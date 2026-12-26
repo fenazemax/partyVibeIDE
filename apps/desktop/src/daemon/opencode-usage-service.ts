@@ -27,7 +27,7 @@ function parseQuotaFromText(rawText: string): {
     for (const re of patterns) {
       const m = text.match(re);
       if (m?.[1]) {
-        const n = Math.round(Number(m[1]));
+        const n = Math.round(Number(m[1].replace(',', '.')));
         if (Number.isFinite(n) && n >= 0 && n <= 100) return n;
       }
     }
@@ -35,24 +35,29 @@ function parseQuotaFromText(rawText: string): {
   };
 
   const fiveHour = matchPct([
-    /(?:5[\s-]?hour|5h|rolling)[^%]{0,60}?(\d{1,3}(?:\.\d+)?)\s*%/i,
-    /(\d{1,3}(?:\.\d+)?)\s*%[^.]{0,30}?(?:5[\s-]?hour|5h)/i,
+    /(?:за\s+5\s+час(?:ов|а)?|5[\s-]?hour|5h|rolling)[^%]{0,60}?(\d{1,3}(?:[.,]\d+)?)\s*%/i,
+    /(\d{1,3}(?:[.,]\d+)?)\s*%[^.]{0,30}?(?:за\s+5\s+час|5[\s-]?hour|5h)/i,
   ]);
   const weekly = matchPct([
-    /(?:weekly|7[\s-]?day|7d|week)[^%]{0,60}?(\d{1,3}(?:\.\d+)?)\s*%/i,
-    /(\d{1,3}(?:\.\d+)?)\s*%[^.]{0,30}?(?:weekly|7[\s-]?day|7d)/i,
+    /(?:за\s+недел[юи]|weekly|7[\s-]?day|7d|week)[^%]{0,60}?(\d{1,3}(?:[.,]\d+)?)\s*%/i,
+    /(\d{1,3}(?:[.,]\d+)?)\s*%[^.]{0,30}?(?:за\s+недел|weekly|7[\s-]?day|7d)/i,
   ]);
   const monthly = matchPct([
-    /(?:monthly|30[\s-]?day|30d|month)[^%]{0,60}?(\d{1,3}(?:\.\d+)?)\s*%/i,
-    /(\d{1,3}(?:\.\d+)?)\s*%[^.]{0,30}?(?:monthly|30[\s-]?day|30d)/i,
+    /(?:за\s+месяц|monthly|30[\s-]?day|30d|month|go\s+использовано)[^%]{0,60}?(\d{1,3}(?:[.,]\d+)?)\s*%/i,
+    /(\d{1,3}(?:[.,]\d+)?)\s*%[^.]{0,30}?(?:за\s+месяц|monthly|30[\s-]?day|30d)/i,
   ]);
 
   let resetLabel: string | null = null;
-  const resetMatch = text.match(
+  const ruResetMatch = text.match(
+    /сброс\s+через\s+(\d+\s*(?:д|ч|мин)(?:\s+\d+\s*(?:ч|мин))?)/i,
+  );
+  const enResetMatch = text.match(
     /resets?\s+(?:in\s+)?(\d+\s*(?:h|hr|hrs|hour|hours|d|day|days)(?:\s+\d+\s*(?:m|min|mins))?|\d+\s*(?:m|min|mins))/i,
   );
-  if (resetMatch?.[1]) {
-    resetLabel = resetMatch[1]
+  if (ruResetMatch?.[1]) {
+    resetLabel = ruResetMatch[1].trim();
+  } else if (enResetMatch?.[1]) {
+    resetLabel = enResetMatch[1]
       .replace(/hours?|hrs?/gi, 'ч')
       .replace(/mins?|minutes?/gi, 'мин')
       .replace(/days?/gi, 'д')
