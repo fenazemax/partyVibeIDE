@@ -125,6 +125,8 @@ export interface PartyVibeAPI {
     rows?: number;
     agentType?: AgentType;
     shellId?: string;
+    localWorktreeId?: string;
+    shareWithParty?: boolean;
   }) => Promise<{ ok: boolean; pid: number; shell: string }>;
   writePty: (id: string, data: string) => void;
   resizePty: (id: string, cols: number, rows: number) => void;

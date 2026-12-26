@@ -83,6 +83,16 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
 
+export const REMOTE_TERMINAL_BUFFER_LIMIT = 64 * 1024;
+
+export interface RemoteTerminalSnapshot {
+  sessionId: string;
+  agentType?: AgentType;
+  active: boolean;
+  exitCode?: number | null;
+  data: string;
+}
+
 export interface DetectedAgent {
   type: AgentType;
   label: string;
@@ -109,6 +119,7 @@ export interface AgentUsageSummary {
   tertiaryPercent?: number | null;
   resetLabel: string | null;
   connectedAccount?: boolean;
+  accountSource?: 'cli' | 'env' | 'cookie' | null;
   detail: string;
 }
 
@@ -392,6 +403,22 @@ export type PartyWsClientMsg =
   | { type: 'worktree.watch'; worktreeId: string | null; activity?: WatcherActivity }
   | { type: 'agent.event'; spaceId: string; localWorktreeId: string; event: AgentEvent }
   | { type: 'diff.update'; spaceId: string; localWorktreeId: string; diffSummary: DiffFileSummary[] }
+  | {
+      type: 'pty.state';
+      spaceId: string;
+      localWorktreeId: string;
+      sessionId: string;
+      agentType?: AgentType;
+      active: boolean;
+      exitCode?: number | null;
+    }
+  | {
+      type: 'pty.output';
+      spaceId: string;
+      localWorktreeId: string;
+      sessionId: string;
+      data: string;
+    }
   | { type: 'party.chat'; spaceId: string; text: string }
   | {
       type: 'side.comment';
@@ -493,9 +520,20 @@ export type PartyWsServerMsg =
       comments: SideComment[];
       strokes: CanvasStroke[];
       pins: CanvasPin[];
+      terminal?: RemoteTerminalSnapshot | null;
     }
   | { type: 'agent.event'; worktreeId: string; event: AgentEvent }
   | { type: 'diff.update'; worktreeId: string; diffSummary: DiffFileSummary[] }
+  | {
+      type: 'pty.state';
+      worktreeId: string;
+      sessionId: string;
+      agentType?: AgentType;
+      active: boolean;
+      exitCode?: number | null;
+    }
+  | { type: 'pty.output'; worktreeId: string; sessionId: string; data: string }
+  | { type: 'pty.clear'; worktreeId: string }
   | { type: 'party.chat'; message: PartyChatMessage }
   | { type: 'side.comment'; comment: SideComment }
   | { type: 'canvas.stroke'; stroke: CanvasStroke }

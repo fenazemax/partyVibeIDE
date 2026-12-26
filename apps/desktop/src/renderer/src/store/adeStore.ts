@@ -1,30 +1,32 @@
 import { create } from 'zustand';
-import type {
-  AgentEvent,
-  AgentStatus,
-  AgentType,
-  AgentUsageSummary,
-  CanvasCursor,
-  CanvasPin,
-  CanvasStroke,
-  DetectedAgent,
-  DiffFileSummary,
-  FileDiffDetail,
-  FileTreeEntry,
-  PartySessionSnapshot,
-  PartyWsServerMsg,
-  ProjectRecord,
-  RemoteExecRequest,
-  RemoteWorktree,
-  SharedPort,
-  SideComment,
-  SpannerCgStatus,
-  StreamInfo,
-  StreamQuality,
-  VoiceParticipant,
-  WatcherActivity,
-  WorktreeInfo,
-  WorktreeVisibility,
+import {
+  REMOTE_TERMINAL_BUFFER_LIMIT,
+  type AgentEvent,
+  type AgentStatus,
+  type AgentType,
+  type AgentUsageSummary,
+  type CanvasCursor,
+  type CanvasPin,
+  type CanvasStroke,
+  type DetectedAgent,
+  type DiffFileSummary,
+  type FileDiffDetail,
+  type FileTreeEntry,
+  type PartySessionSnapshot,
+  type PartyWsServerMsg,
+  type ProjectRecord,
+  type RemoteExecRequest,
+  type RemoteTerminalSnapshot,
+  type RemoteWorktree,
+  type SharedPort,
+  type SideComment,
+  type SpannerCgStatus,
+  type StreamInfo,
+  type StreamQuality,
+  type VoiceParticipant,
+  type WatcherActivity,
+  type WorktreeInfo,
+  type WorktreeVisibility,
 } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
 import { voiceManager } from '../services/voiceManager';
@@ -92,6 +94,13 @@ export function chatKey(chatId: string, agent?: AgentType): string {
   return agent === 'opencode' ? `opencode:${chatId}` : chatId;
 }
 
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
 function sessionAgent(session: AgentChatSession | undefined, agents: DetectedAgent[]) {
   if (!session || session.title === 'Новая сессия') return;
   return agents.find((agent) => agent.available && agent.type === session.agentType)?.type;
@@ -125,6 +134,7 @@ interface AdeState {
   sharedPortsByLocalId: Record<string, SharedPort[]>;
   pendingExecRequests: RemoteExecRequest[];
   remoteExecOutputByWorktree: Record<string, string>;
+  remoteTerminalByWorktree: Record<string, RemoteTerminalSnapshot>;
   spannerByProjectRoot: Record<string, SpannerCgStatus>;
 
   party: PartySessionSnapshot | null;
@@ -280,6 +290,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   sharedPortsByLocalId: {},
   pendingExecRequests: [],
   remoteExecOutputByWorktree: {},
+  remoteTerminalByWorktree: {},
   spannerByProjectRoot: {},
 
   party: null,
@@ -364,10 +375,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         voiceMap[sp.id] = sp.voiceParticipants;
       }
     }
+    let remoteTerminalByWorktree = reset || roomChanged ? {} : state.remoteTerminalByWorktree;
+    if (currentRemote && (!updatedRemote?.isOnline || updatedRemote.visibility !== 'party')) {
+      remoteTerminalByWorktree = withoutKey(remoteTerminalByWorktree, currentRemote.id);
+    }
     set({
       party: snapshot,
       voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
+      remoteTerminalByWorktree,
       pendingExecRequests: reset ? [] : state.pendingExecRequests.filter((req) =>
         space?.members.some((m) => m.id === req.requesterUserId) &&
         space.worktrees.some((w) => w.id === req.worktreeId && w.isOnline &&
@@ -390,6 +406,66 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         sideCommentsByWorktree: { ...s.sideCommentsByWorktree, [msg.worktreeId]: msg.comments },
         canvasStrokesByWorktree: { ...s.canvasStrokesByWorktree, [msg.worktreeId]: msg.strokes },
         canvasPinsByWorktree: { ...s.canvasPinsByWorktree, [msg.worktreeId]: msg.pins ?? [] },
+        remoteTerminalByWorktree: msg.terminal
+          ? { ...s.remoteTerminalByWorktree, [msg.worktreeId]: msg.terminal }
+          : withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
+      }));
+      return;
+    }
+
+    if (msg.type === 'pty.state') {
+      set((s) => {
+        const prev = s.remoteTerminalByWorktree[msg.worktreeId];
+        const same = prev?.sessionId === msg.sessionId;
+        const agentType = msg.agentType ?? (same ? prev?.agentType : undefined);
+        if (msg.active) {
+          const next: RemoteTerminalSnapshot = {
+            sessionId: msg.sessionId,
+            ...(agentType ? { agentType } : {}),
+            active: true,
+            exitCode: null,
+            data: same ? prev?.data ?? '' : '',
+          };
+          return {
+            remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
+          };
+        }
+        if (prev && !same) return s;
+        const next: RemoteTerminalSnapshot = {
+          sessionId: msg.sessionId,
+          ...(agentType ? { agentType } : {}),
+          active: false,
+          exitCode: msg.exitCode ?? null,
+          data: same ? prev?.data ?? '' : '',
+        };
+        return {
+          remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'pty.output') {
+      set((s) => {
+        const prev = s.remoteTerminalByWorktree[msg.worktreeId];
+        const same = prev?.sessionId === msg.sessionId;
+        const next: RemoteTerminalSnapshot = {
+          sessionId: msg.sessionId,
+          ...(same && prev.agentType ? { agentType: prev.agentType } : {}),
+          active: true,
+          exitCode: null,
+          data: ((same ? prev.data : '') + msg.data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT),
+        };
+        return {
+          remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'pty.clear') {
+      set((s) => ({
+        remoteTerminalByWorktree: withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
       }));
       return;
     }
@@ -872,6 +948,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
+      centerMode: 'chat',
+      ...(rwt.visibility !== 'party'
+        ? { remoteTerminalByWorktree: withoutKey(get().remoteTerminalByWorktree, rwt.id) }
+        : {}),
       diffSummary: rwt.isOnline ? rwt.diffSummary : [],
       selectedDiffFile: null,
       fileDiffDetail: null,
