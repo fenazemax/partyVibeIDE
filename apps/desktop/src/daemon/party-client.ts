@@ -43,6 +43,7 @@ export class PartyNetworkClient {
   private publication = 0;
   private watching: { worktreeId: string; activity?: WatcherActivity } | null = null;
   private pendingRpcs = new Map<string, PendingRpc>();
+  private pendingExec = new Map<string, RemoteExecRequest>();
   private pendingTunnelReqs = new Map<
     string,
     { resolve: (res: TunnelHttpResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
@@ -179,6 +180,7 @@ export class PartyNetworkClient {
   setActiveSpace(spaceId: string | null): PartySessionSnapshot {
     if (spaceId !== this.snapshot.activeSpaceId) {
       this.watchRemoteWorktree(null);
+      this.pendingExec.clear();
       this.sharedPortsByLocalId.clear();
       this.worktreeMetaByLocalId.clear();
     }
@@ -273,6 +275,9 @@ export class PartyNetworkClient {
       ...data,
       activeSpaceId,
     };
+    for (const [id, request] of this.pendingExec) {
+      if (!this.canRunScript(request)) this.pendingExec.delete(id);
+    }
     this.emitSnapshot();
   }
 
@@ -395,6 +400,12 @@ export class PartyNetworkClient {
         return;
       }
 
+      if (msg.type === 'exec.request') {
+        const { request } = msg;
+        if (this.pendingExec.has(request.execId) || this.pendingExec.size >= 20 || !this.canRunScript(request)) return;
+        this.pendingExec.set(request.execId, request);
+      }
+
       // A later disconnect or room switch sends this cache back to the renderer.
       // Keep incremental updates that arrived since the last full state.sync.
       if (msg.type === 'party.chat') {
@@ -445,6 +456,7 @@ export class PartyNetworkClient {
 
   private clearConnection(): void {
     this.publication++;
+    this.pendingExec.clear();
     this.worktreeMetaByLocalId.clear();
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = null;
@@ -628,15 +640,25 @@ export class PartyNetworkClient {
     this.sendWs({ type: 'exec.request', targetWorktreeId, scriptName });
   }
 
-  respondRemoteExec(request: RemoteExecRequest, approved: boolean): void {
-    const meta = this.worktreeMetaByLocalId.get(request.localWorktreeId);
+  private canRunScript(request: RemoteExecRequest): boolean {
     const space = this.snapshot.spaces.find((s) => s.id === this.snapshot.activeSpaceId);
-    const allowed = () => this.snapshot.connected && space?.id === this.snapshot.activeSpaceId &&
-      this.snapshot.spaces.find((s) => s.id === space?.id)?.worktrees.some((wt) =>
-        wt.id === request.worktreeId && wt.ownerId === this.snapshot.user?.id &&
-        wt.localId === request.localWorktreeId && wt.isOnline) &&
-      meta && this.stateStore.getWorktreeVisibility(meta.path) === 'party';
-    approved = Boolean(approved && meta && allowed() && readPackageScripts(meta.path).includes(request.scriptName));
+    const wt = space?.worktrees.find((w) => w.id === request.worktreeId);
+    const meta = this.worktreeMetaByLocalId.get(request.localWorktreeId);
+    return Boolean(this.snapshot.connected && space?.members.some((m) => m.id === request.requesterUserId) &&
+      wt?.isOnline && wt.ownerId === this.snapshot.user?.id && wt.localId === request.localWorktreeId &&
+      wt.visibility === 'party' && wt.whitelistedScripts.includes(request.scriptName) &&
+      meta && this.stateStore.getWorktreeVisibility(meta.path) === 'party');
+  }
+
+  respondRemoteExec(execId: string, approved: boolean): boolean {
+    // Use the details received from this connection and consume each approval once.
+    const request = this.pendingExec.get(execId);
+    if (!request) return false;
+    this.pendingExec.delete(execId);
+    const socket = this.ws;
+    const meta = this.worktreeMetaByLocalId.get(request.localWorktreeId);
+    approved = Boolean(approved && meta && this.canRunScript(request) &&
+      readPackageScripts(meta.path).includes(request.scriptName));
     this.sendWs({
       type: 'exec.decision',
       execId: request.execId,
@@ -645,7 +667,7 @@ export class PartyNetworkClient {
       approved,
     });
 
-    if (!approved || !meta) return;
+    if (!approved || !meta) return false;
 
     const child = spawn('npm', ['run', request.scriptName], {
       cwd: meta.path,
@@ -654,8 +676,10 @@ export class PartyNetworkClient {
       env: process.env,
     });
 
+    let finished = false;
     const sendChunk = (chunk: string, done = false, exitCode?: number) => {
-      if (!allowed()) return;
+      if (finished || socket !== this.ws || !this.canRunScript(request)) return;
+      finished = done;
       this.sendWs({
         type: 'exec.output',
         execId: request.execId,
@@ -673,9 +697,10 @@ export class PartyNetworkClient {
     child.on('close', (code) => {
       sendChunk(`\n[exit code ${code ?? 0}]\n`, true, code ?? 0);
     });
-    child.on('error', (err) => {
-      sendChunk(`\n[error: ${err.message}]\n`, true, 1);
+    child.on('error', () => {
+      sendChunk('\n[Не удалось запустить npm]\n', true, 1);
     });
+    return true;
   }
 
   sendTunnelHttpReq(opts: {

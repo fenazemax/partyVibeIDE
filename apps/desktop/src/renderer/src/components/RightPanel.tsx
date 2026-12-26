@@ -549,14 +549,20 @@ export function RightPanel({ visible }: { visible: boolean }) {
       <WorktreeTerminals panel="shell" />
       {rightTab === 'terminal' && !activeWorktree && (
         <div className="min-h-0 flex-1">
-          {activeRemoteWorktree ? (
+          {activeRemoteWorktree && (diffOnly || !activeRemoteWorktree.isOnline) ? (
+            <div className="p-5 text-[13px] text-[var(--text-secondary)]">
+              {diffOnly ? 'Для этого worktree доступна только вкладка Diff.' : 'Владелец worktree сейчас офлайн.'}
+            </div>
+          ) : activeRemoteWorktree ? (
             <div className="flex h-full flex-col bg-[var(--bg-canvas)]">
               <div className="border-b border-[var(--border-hairline)] px-4 py-2 text-[12px] text-[var(--text-secondary)]">
-                Вывод whitelisted-команд · {activeRemoteWorktree.ownerHandle}
+                Вывод скриптов · {activeRemoteWorktree.ownerHandle}
               </div>
               <pre className="min-h-0 flex-1 overflow-auto p-4 font-mono-code text-[12px] leading-5 text-[var(--text-primary)] whitespace-pre-wrap">
                 {remoteExecOutputByWorktree[activeRemoteWorktree.id] ||
-                  'Выбери скрипт npm run в верхней полосе зрителя и нажми Play, чтобы запросить запуск у владельца.'}
+                  (activeRemoteWorktree.whitelistedScripts.length
+                    ? 'Выбери скрипт npm run и запроси запуск у владельца.'
+                    : 'Владелец не открыл доступ к скриптам. Для своего терминала выбери локальный worktree.')}
               </pre>
             </div>
           ) : (

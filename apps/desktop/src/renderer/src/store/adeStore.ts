@@ -290,7 +290,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       party: snapshot,
       voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
-      ...(reset ? { pendingExecRequests: [] } : {}),
+      pendingExecRequests: reset ? [] : state.pendingExecRequests.filter((req) =>
+        space?.members.some((m) => m.id === req.requesterUserId) &&
+        space.worktrees.some((w) => w.id === req.worktreeId && w.isOnline &&
+          w.visibility === 'party' && w.whitelistedScripts.includes(req.scriptName))),
       ...(roomChanged ? { sharedPortsByLocalId: {} } : {}),
       ...(clearRemote ? {
         fileTree: [], diffSummary: [], fileDiffDetail: null, selectedDiffFile: null,
@@ -965,11 +968,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   respondRemoteExec: async (request, approved) => {
-    await window.partyvibe.partyRespondExec(request, approved);
+    const result = await window.partyvibe.partyRespondExec(request.execId, approved);
     set((s) => ({
       pendingExecRequests: s.pendingExecRequests.filter((r) => r.execId !== request.execId),
     }));
-    get().setToast(approved ? `Запущено: npm run ${request.scriptName}` : 'Запрос отклонён');
+    get().setToast(!approved ? 'Запрос отклонён' : result.ok
+      ? `Запуск: npm run ${request.scriptName}` : 'Запрос больше недоступен');
   },
 
   joinVoice: async () => {

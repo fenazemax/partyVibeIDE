@@ -15,7 +15,6 @@ import type {
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
-  RemoteExecRequest,
   SharedPort,
   ShellOption,
   SpannerCgStatus,
@@ -216,7 +215,7 @@ export interface PartyVibeAPI {
   }) => void;
   partyCanvasPinDelete: (worktreeId: string, pinId: string) => void;
   partyRequestExec: (targetWorktreeId: string, scriptName: string) => Promise<{ ok: boolean }>;
-  partyRespondExec: (request: RemoteExecRequest, approved: boolean) => Promise<{ ok: boolean }>;
+  partyRespondExec: (execId: string, approved: boolean) => Promise<{ ok: boolean }>;
   partyVoiceJoin: (spaceId: string, muted?: boolean) => void;
   partyVoiceLeave: (spaceId: string) => void;
   partyVoiceMute: (spaceId: string, muted: boolean) => void;
@@ -385,8 +384,8 @@ const api: PartyVibeAPI = {
     ipcRenderer.send('party:canvasPinDelete', { worktreeId, pinId }),
   partyRequestExec: (targetWorktreeId, scriptName) =>
     ipcRenderer.invoke('party:requestExec', { targetWorktreeId, scriptName }),
-  partyRespondExec: (request, approved) =>
-    ipcRenderer.invoke('party:respondExec', { request, approved }),
+  partyRespondExec: (execId, approved) =>
+    ipcRenderer.invoke('party:respondExec', { execId, approved }),
   partyVoiceJoin: (spaceId, muted) => ipcRenderer.send('party:voiceJoin', { spaceId, muted }),
   partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
   partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),

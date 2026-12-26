@@ -14,7 +14,6 @@ import type {
   DesktopCaptureSource,
   DiffFileStatus,
   ProjectRecord,
-  RemoteExecRequest,
   ShellOption,
   StreamInfo,
   WatcherActivity,
@@ -837,9 +836,8 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(
     'party:respondExec',
-    (_e, opts: { request: RemoteExecRequest; approved: boolean }) => {
-      partyClient.respondRemoteExec(opts.request, opts.approved);
-      return { ok: true };
+    (_e, opts: { execId: string; approved: boolean }) => {
+      return { ok: partyClient.respondRemoteExec(opts.execId, opts.approved === true) };
     },
   );
 

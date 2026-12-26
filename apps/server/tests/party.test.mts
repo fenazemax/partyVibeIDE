@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { FileDiffDetail, PartyChatMessage } from '@partyvibe/shared';
+import type { FileDiffDetail, PartyChatMessage, RemoteExecRequest } from '@partyvibe/shared';
 import { PartyNetworkClient } from '../../desktop/src/daemon/party-client.js';
 import { LocalStateStore } from '../../desktop/src/daemon/store.js';
 
@@ -65,8 +65,12 @@ async function fixture(t: TestContext) {
   function desktop(name: string) {
     const store = new LocalStateStore(join(dir, name));
     const chat: PartyChatMessage[] = [];
+    const requests: RemoteExecRequest[] = [];
+    const decisions: boolean[] = [];
     const client = new PartyNetworkClient(store, (msg) => {
       if (msg.type === 'party.chat') chat.push(msg.message);
+      if (msg.type === 'exec.request') requests.push(msg.request);
+      if (msg.type === 'exec.decision') decisions.push(msg.approved);
     }, () => {});
     clients.push(client);
     const snapshot = () => client.getSnapshot();
@@ -77,7 +81,7 @@ async function fixture(t: TestContext) {
       return state.connected;
     };
     const space = (id: string) => snapshot().spaces.find((s) => s.id === id);
-    return { client, store, chat, snapshot, connected, space };
+    return { client, store, chat, requests, decisions, snapshot, connected, space };
   }
 
   return { dir, url: await start(), desktop, start, stop };
@@ -250,6 +254,22 @@ test('an online owner in another space does not make the cached worktree live', 
   assert.deepEqual(cached.sharedPorts, []);
   assert.deepEqual(cached.whitelistedScripts, []);
   await assert.rejects(bob.client.callRpc(cached.id, 'fs.tree', {}), /офлайн|offline/i);
+});
+
+test('a declined script request or a request from a former member cannot be approved later', async (t) => {
+  const { alice, bob, id, worktree } = await sharedProject(t);
+  bob.client.requestRemoteExec(worktree.id, 'test');
+  const first = await waitFor('first request', () => alice.requests[0]);
+  alice.client.respondRemoteExec(first.execId, false);
+  await waitFor('decline', () => bob.decisions.length === 1);
+  assert.deepEqual(bob.decisions, [false]);
+  assert.equal(alice.client.respondRemoteExec(first.execId, true), false);
+
+  bob.client.requestRemoteExec(worktree.id, 'test');
+  const second = await waitFor('second request', () => alice.requests[1]);
+  await bob.client.leaveSpace(id);
+  await waitFor('member departure', () => alice.space(id)?.members.length === 1);
+  assert.equal(alice.client.respondRemoteExec(second.execId, true), false);
 });
 
 test('diff_only worktree RPCs', async (t) => {

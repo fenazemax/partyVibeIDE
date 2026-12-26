@@ -349,6 +349,10 @@ export function AgentWorkspace() {
   }
 
   const isSpectator = Boolean(activeRemoteWorktree);
+  const pendingApprovals = pendingExecRequests.flatMap((req) => {
+    const target = activeSpace?.worktrees.find((w) => w.id === req.worktreeId);
+    return target ? [{ req, target }] : [];
+  });
 
   const handleSubmit = async () => {
     if (!prompt.trim() || !canSubmit) return;
@@ -372,16 +376,17 @@ export function AgentWorkspace() {
   return (
     <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Incoming Remote Exec Approval Banner (for owner) */}
-      {!isSpectator && pendingExecRequests.length > 0 && (
-        <div className="divide-y divide-[var(--border-hairline)] border-b border-[var(--accent)]/30 bg-[var(--accent-soft)]">
-          {pendingExecRequests.map((req) => (
+      {!isSpectator && pendingApprovals.length > 0 && (
+        <div className="max-h-[35%] overflow-y-auto divide-y divide-[var(--border-hairline)] border-b border-[var(--accent)]/30 bg-[var(--accent-soft)]">
+          {pendingApprovals.map(({ req, target }) => (
             <div
               key={req.execId}
-              className="flex items-center justify-between gap-3 px-5 py-2 text-[13px]"
+              className="flex flex-wrap items-center justify-between gap-3 px-5 py-2 text-[13px]"
             >
-              <span>
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                 <b>{req.requesterHandle}</b> просит запустить{' '}
                 <code className="font-mono-code text-[var(--accent)]">npm run {req.scriptName}</code>
+                <span className="block">{target.projectName} / {target.name} · {target.branch}</span>
               </span>
               <div className="flex items-center gap-2">
                 <button
