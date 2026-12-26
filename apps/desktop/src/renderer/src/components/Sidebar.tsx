@@ -6,13 +6,19 @@ import {
   FolderGit2,
   FolderPlus,
   GitBranch,
+  Headphones,
+  HeadphoneOff,
   Lock,
   LogOut,
+  Mic,
+  MicOff,
+  PhoneOff,
   Plus,
   RefreshCw,
   Trash2,
   UserPlus,
   Users,
+  Volume2,
   X,
 } from 'lucide-react';
 import type { WorktreeVisibility } from '@partyvibe/shared';
@@ -38,6 +44,10 @@ export function Sidebar() {
     agentUsage,
     agentStatusByWorktree,
     party,
+    voiceSpaceId,
+    voiceMuted,
+    voiceDeafened,
+    voicePeersBySpace,
     addProject,
     createNewProject,
     removeProject,
@@ -55,6 +65,10 @@ export function Sidebar() {
     partyCreateSpace,
     partyJoinSpace,
     partyInviteFriend,
+    joinVoice,
+    leaveVoice,
+    toggleVoiceMute,
+    toggleVoiceDeafen,
     setToast,
   } = useAdeStore();
 
@@ -723,6 +737,103 @@ export function Sidebar() {
                   })}
                 </div>
               </div>
+
+              {/* WebRTC Voice Room Dock */}
+              {activeSpace && (
+                <div className="space-y-2.5 px-4 py-3">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-secondary)]">
+                      <Volume2 className="h-3.5 w-3.5 text-[var(--sem-add)]" />
+                      Голосовой канал
+                    </span>
+                    <span className="tabular text-[12px] text-[var(--text-muted)]">
+                      {(voicePeersBySpace[activeSpace.id] ?? []).length}
+                    </span>
+                  </div>
+
+                  {(voicePeersBySpace[activeSpace.id] ?? []).length > 0 && (
+                    <div className="space-y-1">
+                      {(voicePeersBySpace[activeSpace.id] ?? []).map((vp) => (
+                        <div
+                          key={vp.userId}
+                          className="flex items-center justify-between text-[13px]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+                              style={{ backgroundColor: vp.avatarColor }}
+                            >
+                              {vp.handle.slice(0, 1).toUpperCase()}
+                            </span>
+                            <span className="truncate text-[var(--text-primary)]">
+                              {vp.handle.split('#')[0]}
+                            </span>
+                          </div>
+                          {vp.muted && <MicOff className="h-3 w-3 text-[var(--sem-del)]" />}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {voiceSpaceId === activeSpace.id ? (
+                    <div className="flex items-center justify-between rounded-md bg-[var(--bg-elevated)] px-2.5 py-1.5">
+                      <span className="text-[12px] font-medium text-[var(--sem-add)]">
+                        В голосе
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={toggleVoiceMute}
+                          className={`rounded p-1.5 transition-colors duration-150 ${
+                            voiceMuted
+                              ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                          title={voiceMuted ? 'Включить микрофон' : 'Выключить микрофон'}
+                        >
+                          {voiceMuted ? (
+                            <MicOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Mic className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={toggleVoiceDeafen}
+                          className={`rounded p-1.5 transition-colors duration-150 ${
+                            voiceDeafened
+                              ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                          title={voiceDeafened ? 'Включить звук' : 'Отключить звук'}
+                        >
+                          {voiceDeafened ? (
+                            <HeadphoneOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Headphones className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={leaveVoice}
+                          className="rounded p-1.5 text-[var(--sem-del)] hover:bg-[var(--sem-del)]/15"
+                          title="Выйти из голоса"
+                        >
+                          <PhoneOff className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void joinVoice()}
+                      className="w-full rounded-md border border-[var(--border-strong)] py-1.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)]"
+                    >
+                      Подключиться к голосу
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

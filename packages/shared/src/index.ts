@@ -300,6 +300,13 @@ export interface SideComment {
   createdAt: number;
 }
 
+export interface VoiceParticipant {
+  userId: string;
+  handle: string;
+  avatarColor: string;
+  muted: boolean;
+}
+
 export interface PartySpace {
   id: string;
   name: string;
@@ -308,6 +315,7 @@ export interface PartySpace {
   members: PartyUser[];
   worktrees: RemoteWorktree[];
   chatMessages: PartyChatMessage[];
+  voiceParticipants?: VoiceParticipant[];
 }
 
 export interface PartySessionSnapshot {
@@ -356,6 +364,16 @@ export type PartyWsClientMsg =
   | { type: 'canvas.clear'; worktreeId: string }
   | { type: 'canvas.pin.add'; worktreeId: string; id: string; x: number; y: number; text: string }
   | { type: 'canvas.pin.delete'; worktreeId: string; pinId: string }
+  | { type: 'voice.join'; spaceId: string; muted?: boolean }
+  | { type: 'voice.leave'; spaceId: string }
+  | { type: 'voice.mute'; spaceId: string; muted: boolean }
+  | {
+      type: 'voice.signal';
+      spaceId: string;
+      targetUserId: string;
+      signalType: 'offer' | 'answer' | 'ice';
+      payload: unknown;
+    }
   | {
       type: 'tunnel.http.req';
       reqId: string;
@@ -428,6 +446,14 @@ export type PartyWsServerMsg =
   | { type: 'canvas.clear'; worktreeId: string }
   | { type: 'canvas.pin.add'; pin: CanvasPin }
   | { type: 'canvas.pin.delete'; worktreeId: string; pinId: string }
+  | { type: 'voice.peers'; spaceId: string; participants: VoiceParticipant[] }
+  | {
+      type: 'voice.signal';
+      spaceId: string;
+      fromUserId: string;
+      signalType: 'offer' | 'answer' | 'ice';
+      payload: unknown;
+    }
   | {
       type: 'tunnel.http.req';
       reqId: string;

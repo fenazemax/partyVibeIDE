@@ -19,9 +19,11 @@ import type {
   SharedPort,
   SideComment,
   SpannerCgStatus,
+  VoiceParticipant,
   WorktreeInfo,
   WorktreeVisibility,
 } from '@partyvibe/shared';
+import { voiceManager } from '../services/voiceManager';
 
 export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party';
 export type CenterMode = 'chat' | 'pty';
@@ -49,6 +51,10 @@ interface AdeState {
   spannerByProjectRoot: Record<string, SpannerCgStatus>;
 
   party: PartySessionSnapshot | null;
+  voiceSpaceId: string | null;
+  voiceMuted: boolean;
+  voiceDeafened: boolean;
+  voicePeersBySpace: Record<string, VoiceParticipant[]>;
 
   diffSummary: DiffFileSummary[];
   selectedDiffFile: DiffFileSummary | null;
@@ -110,6 +116,10 @@ interface AdeState {
   checkoutRemoteSnapshot: () => Promise<void>;
   requestRemoteExec: (scriptName: string) => Promise<void>;
   respondRemoteExec: (request: RemoteExecRequest, approved: boolean) => Promise<void>;
+  joinVoice: () => Promise<void>;
+  leaveVoice: () => void;
+  toggleVoiceMute: () => void;
+  toggleVoiceDeafen: () => void;
 
   refreshDiffAndFiles: () => Promise<void>;
   selectDiffFile: (file: DiffFileSummary | null) => Promise<void>;
@@ -145,6 +155,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   spannerByProjectRoot: {},
 
   party: null,
+  voiceSpaceId: null,
+  voiceMuted: false,
+  voiceDeafened: false,
+  voicePeersBySpace: {},
 
   diffSummary: [],
   selectedDiffFile: null,
@@ -189,8 +203,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         }
       }
     }
+    const voiceMap: Record<string, VoiceParticipant[]> = { ...get().voicePeersBySpace };
+    for (const sp of snapshot.spaces) {
+      if (sp.voiceParticipants) {
+        voiceMap[sp.id] = sp.voiceParticipants;
+      }
+    }
     set({
       party: snapshot,
+      voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
       ...(updatedRemote ? { diffSummary: updatedRemote.diffSummary } : {}),
     });
@@ -325,6 +346,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           },
         };
       });
+      return;
+    }
+
+    if (msg.type === 'voice.peers') {
+      set((s) => ({
+        voicePeersBySpace: { ...s.voicePeersBySpace, [msg.spaceId]: msg.participants },
+      }));
+      void voiceManager.syncPeers(msg.spaceId, msg.participants);
+      return;
+    }
+
+    if (msg.type === 'voice.signal') {
+      void voiceManager.handleSignal(msg.spaceId, msg.fromUserId, msg.signalType, msg.payload);
       return;
     }
 
@@ -766,6 +800,38 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       pendingExecRequests: s.pendingExecRequests.filter((r) => r.execId !== request.execId),
     }));
     get().setToast(approved ? `Запущено: npm run ${request.scriptName}` : 'Запрос отклонён');
+  },
+
+  joinVoice: async () => {
+    const spaceId = get().party?.activeSpaceId;
+    const myUserId = get().party?.user?.id;
+    if (!spaceId || !myUserId) return;
+    try {
+      await voiceManager.join(spaceId, myUserId);
+      set({ voiceSpaceId: spaceId, voiceMuted: false, voiceDeafened: false });
+      get().setToast('Подключён к голосовому каналу (WebRTC)');
+    } catch (err: unknown) {
+      get().setToast(
+        `Нет доступа к микрофону: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  },
+
+  leaveVoice: () => {
+    voiceManager.leave();
+    set({ voiceSpaceId: null, voiceMuted: false, voiceDeafened: false });
+  },
+
+  toggleVoiceMute: () => {
+    const next = !get().voiceMuted;
+    voiceManager.setMuted(next);
+    set({ voiceMuted: next });
+  },
+
+  toggleVoiceDeafen: () => {
+    const next = !get().voiceDeafened;
+    voiceManager.setDeafened(next);
+    set({ voiceDeafened: next });
   },
 
   refreshDiffAndFiles: async () => {

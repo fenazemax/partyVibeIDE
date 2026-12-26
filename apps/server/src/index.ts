@@ -3,7 +3,13 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import { join } from 'node:path';
 import type { WebSocket } from 'ws';
-import type { CanvasPin, CanvasStroke, PartyWsClientMsg, PartyWsServerMsg } from '@partyvibe/shared';
+import type {
+  CanvasPin,
+  CanvasStroke,
+  PartyWsClientMsg,
+  PartyWsServerMsg,
+  VoiceParticipant,
+} from '@partyvibe/shared';
 import { PartyServerStore, verifyToken } from './store.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
@@ -18,6 +24,25 @@ const activeWorktreeByUser = new Map<string, string | null>();
 const watchersByWorktree = new Map<string, Set<string>>();
 const canvasStrokesByWorktree = new Map<string, CanvasStroke[]>();
 const canvasPinsByWorktree = new Map<string, CanvasPin[]>();
+const voiceBySpace = new Map<string, Map<string, VoiceParticipant>>();
+
+function broadcastVoicePeers(spaceId: string): void {
+  const space = store.getSpaceById(spaceId);
+  if (!space) return;
+  const participants = Array.from(voiceBySpace.get(spaceId)?.values() ?? []);
+  for (const memberId of space.memberIds) {
+    sendToUser(memberId, { type: 'voice.peers', spaceId, participants });
+  }
+}
+
+function removeUserFromAllVoiceRooms(userId: string): void {
+  for (const [spaceId, room] of voiceBySpace.entries()) {
+    if (room.delete(userId)) {
+      if (room.size === 0) voiceBySpace.delete(spaceId);
+      broadcastVoicePeers(spaceId);
+    }
+  }
+}
 
 function getOnlineUsers(): Set<string> {
   const set = new Set<string>();
@@ -49,6 +74,9 @@ function broadcastStateToUsers(userIds: Iterable<string>): void {
       watchersByWorktree,
     );
     if (snapshot) {
+      for (const sp of snapshot.spaces) {
+        sp.voiceParticipants = Array.from(voiceBySpace.get(sp.id)?.values() ?? []);
+      }
       sendToUser(uid, { type: 'state.sync', snapshot });
     }
   }
@@ -514,6 +542,57 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       return;
     }
 
+    if (msg.type === 'voice.join') {
+      const space = store.getSpaceById(msg.spaceId);
+      const user = store.getUserById(userId);
+      if (!space || !user || !space.memberIds.includes(userId)) return;
+      removeUserFromAllVoiceRooms(userId);
+      if (!voiceBySpace.has(space.id)) {
+        voiceBySpace.set(space.id, new Map());
+      }
+      voiceBySpace.get(space.id)!.set(userId, {
+        userId,
+        handle: `${user.username}#${user.tag}`,
+        avatarColor: user.avatarColor,
+        muted: Boolean(msg.muted),
+      });
+      broadcastVoicePeers(space.id);
+      return;
+    }
+
+    if (msg.type === 'voice.leave') {
+      const room = voiceBySpace.get(msg.spaceId);
+      if (room?.delete(userId)) {
+        if (room.size === 0) voiceBySpace.delete(msg.spaceId);
+        broadcastVoicePeers(msg.spaceId);
+      }
+      return;
+    }
+
+    if (msg.type === 'voice.mute') {
+      const p = voiceBySpace.get(msg.spaceId)?.get(userId);
+      if (p) {
+        p.muted = msg.muted;
+        broadcastVoicePeers(msg.spaceId);
+      }
+      return;
+    }
+
+    if (msg.type === 'voice.signal') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId) || !space.memberIds.includes(msg.targetUserId)) {
+        return;
+      }
+      sendToUser(msg.targetUserId, {
+        type: 'voice.signal',
+        spaceId: msg.spaceId,
+        fromUserId: userId,
+        signalType: msg.signalType,
+        payload: msg.payload,
+      });
+      return;
+    }
+
     if (msg.type === 'rpc.request') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
       if (!wt || wt.visibility === 'private') {
@@ -573,6 +652,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (set.size === 0) {
         socketsByUser.delete(userId);
         setUserWatching(userId, null);
+        removeUserFromAllVoiceRooms(userId);
       }
     }
     broadcastStateToUsers(store.getRelatedUserIds(userId));

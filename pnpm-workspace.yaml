@@ -7,3 +7,4 @@ allowBuilds:
   esbuild: true
   node-pty: true
   "@swc/core": true
+  electron-winstaller: false

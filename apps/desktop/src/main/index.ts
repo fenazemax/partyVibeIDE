@@ -597,6 +597,31 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
+
+  // --- Party v0.4: WebRTC Voice Signaling ---
+  ipcMain.on('party:voiceJoin', (_e, opts: { spaceId: string; muted?: boolean }) => {
+    partyClient.voiceJoin(opts.spaceId, opts.muted ?? false);
+  });
+  ipcMain.on('party:voiceLeave', (_e, spaceId: string) => {
+    partyClient.voiceLeave(spaceId);
+  });
+  ipcMain.on('party:voiceMute', (_e, opts: { spaceId: string; muted: boolean }) => {
+    partyClient.voiceMute(opts.spaceId, opts.muted);
+  });
+  ipcMain.on(
+    'party:voiceSignal',
+    (
+      _e,
+      opts: {
+        spaceId: string;
+        targetUserId: string;
+        signalType: 'offer' | 'answer' | 'ice';
+        payload: unknown;
+      },
+    ) => {
+      partyClient.voiceSignal(opts.spaceId, opts.targetUserId, opts.signalType, opts.payload);
+    },
+  );
 }
 
 app.whenReady().then(() => {

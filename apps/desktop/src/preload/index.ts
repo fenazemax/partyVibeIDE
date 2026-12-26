@@ -183,6 +183,15 @@ export interface PartyVibeAPI {
   partyCanvasPinDelete: (worktreeId: string, pinId: string) => void;
   partyRequestExec: (targetWorktreeId: string, scriptName: string) => Promise<{ ok: boolean }>;
   partyRespondExec: (request: RemoteExecRequest, approved: boolean) => Promise<{ ok: boolean }>;
+  partyVoiceJoin: (spaceId: string, muted?: boolean) => void;
+  partyVoiceLeave: (spaceId: string) => void;
+  partyVoiceMute: (spaceId: string, muted: boolean) => void;
+  partyVoiceSignal: (opts: {
+    spaceId: string;
+    targetUserId: string;
+    signalType: 'offer' | 'answer' | 'ice';
+    payload: unknown;
+  }) => void;
   onPartySnapshot: (cb: (snapshot: PartySessionSnapshot) => void) => () => void;
   onPartyEvent: (cb: (msg: PartyWsServerMsg) => void) => () => void;
 }
@@ -322,6 +331,10 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:requestExec', { targetWorktreeId, scriptName }),
   partyRespondExec: (request, approved) =>
     ipcRenderer.invoke('party:respondExec', { request, approved }),
+  partyVoiceJoin: (spaceId, muted) => ipcRenderer.send('party:voiceJoin', { spaceId, muted }),
+  partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
+  partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),
+  partyVoiceSignal: (opts) => ipcRenderer.send('party:voiceSignal', opts),
   onPartySnapshot: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snapshot: PartySessionSnapshot) =>
       cb(snapshot);

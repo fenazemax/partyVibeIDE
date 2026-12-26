@@ -444,6 +444,27 @@ export class PartyNetworkClient {
     this.sendWs({ type: 'canvas.pin.delete', worktreeId, pinId });
   }
 
+  voiceJoin(spaceId: string, muted = false): void {
+    this.sendWs({ type: 'voice.join', spaceId, muted });
+  }
+
+  voiceLeave(spaceId: string): void {
+    this.sendWs({ type: 'voice.leave', spaceId });
+  }
+
+  voiceMute(spaceId: string, muted: boolean): void {
+    this.sendWs({ type: 'voice.mute', spaceId, muted });
+  }
+
+  voiceSignal(
+    spaceId: string,
+    targetUserId: string,
+    signalType: 'offer' | 'answer' | 'ice',
+    payload: unknown,
+  ): void {
+    this.sendWs({ type: 'voice.signal', spaceId, targetUserId, signalType, payload });
+  }
+
   requestRemoteExec(targetWorktreeId: string, scriptName: string): void {
     this.sendWs({ type: 'exec.request', targetWorktreeId, scriptName });
   }
