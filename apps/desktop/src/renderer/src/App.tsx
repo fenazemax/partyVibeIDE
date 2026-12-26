@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Network, RefreshCw } from 'lucide-react';
+import { Network, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
 import { RightPanel } from './components/RightPanel';
@@ -30,6 +30,7 @@ export function App() {
     stopWatchingStream,
     setVoiceSpeakingUserIds,
     toast,
+    setToast,
   } = useAdeStore();
 
   const [profileOpen, setProfileOpen] = useState(false);
@@ -117,8 +118,6 @@ export function App() {
         </div>
 
         <div className="app-no-drag flex items-center gap-4 text-[13px]">
-          {toast && <span className="text-[13px] text-[var(--sem-add)]">{toast}</span>}
-
           {activeSpanner && (
             <button
               type="button"
@@ -185,6 +184,25 @@ export function App() {
           onExpandToTab={() => setStreamPiPMode(false)}
           onClose={stopWatchingStream}
         />
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-5 bottom-5 z-50 flex max-w-sm items-center gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2.5 pr-2.5 pl-3.5 text-[13px] text-[var(--text-primary)] shadow-2xl"
+        >
+          <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--sem-add)]" />
+          <span className="leading-snug">{toast}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="ml-1 shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            title="Закрыть"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
     </div>
   );

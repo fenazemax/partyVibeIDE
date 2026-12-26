@@ -75,6 +75,7 @@ export function Sidebar() {
     partyInviteFriend,
     partyDeleteSpace,
     partyLeaveSpace,
+    watchRemoteStream,
     joinVoice,
     leaveVoice,
     toggleVoiceMute,
@@ -1028,8 +1029,28 @@ export function Sidebar() {
                                                     <div className="flex items-center gap-1">
                                                       {rwt.streamInfo?.active && (
                                                         <span
-                                                          title={`Идёт трансляция: ${rwt.streamInfo.title}`}
-                                                          className="inline-flex items-center justify-center rounded-full bg-[var(--accent)]/20 p-1 text-[var(--accent)] opacity-80"
+                                                          role="button"
+                                                          tabIndex={0}
+                                                          onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            watchRemoteStream(
+                                                              rwt.id,
+                                                              `${rwt.ownerHandle.split('#')[0]} · ${rwt.streamInfo!.title}`,
+                                                              false,
+                                                            );
+                                                          }}
+                                                          onKeyDown={(e) => {
+                                                            if (e.key === 'Enter' || e.key === ' ') {
+                                                              e.stopPropagation();
+                                                              watchRemoteStream(
+                                                                rwt.id,
+                                                                `${rwt.ownerHandle.split('#')[0]} · ${rwt.streamInfo!.title}`,
+                                                                false,
+                                                              );
+                                                            }
+                                                          }}
+                                                          title={`Смотреть стрим: ${rwt.streamInfo.title}`}
+                                                          className="inline-flex cursor-pointer items-center justify-center rounded-full bg-[var(--accent)]/20 p-1 text-[var(--accent)] transition-colors duration-150 hover:bg-[var(--accent)] hover:text-white"
                                                         >
                                                           <Radio className="h-3 w-3 animate-pulse" />
                                                         </span>

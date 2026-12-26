@@ -10,6 +10,7 @@ class WindowStreamManager {
   private localStream: MediaStream | null = null;
   private broadcastingLocalWtId: string | null = null;
   private viewerPeers = new Map<string, RTCPeerConnection>();
+  private broadcasterPendingIce = new Map<string, RTCIceCandidateInit[]>();
   private iceServers: IceServerConfig[] = FALLBACK_ICE;
 
   // Viewer state
@@ -82,6 +83,7 @@ class WindowStreamManager {
       }
     }
     this.viewerPeers.clear();
+    this.broadcasterPendingIce.clear();
 
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
@@ -102,6 +104,7 @@ class WindowStreamManager {
     this.iceServers = await window.partyvibe.partyGetIceServers().catch(() => FALLBACK_ICE);
     const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     this.viewerPeers.set(watcherUserId, pc);
+    this.broadcasterPendingIce.set(watcherUserId, []);
 
     for (const track of this.localStream.getTracks()) {
       pc.addTrack(track, this.localStream);
@@ -180,8 +183,20 @@ class WindowStreamManager {
       try {
         if (signalType === 'answer') {
           await pc.setRemoteDescription(new RTCSessionDescription(payload as RTCSessionDescriptionInit));
+          const queued = this.broadcasterPendingIce.get(fromUserId) ?? [];
+          for (const cand of queued) {
+            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+          this.broadcasterPendingIce.set(fromUserId, []);
         } else if (signalType === 'ice') {
-          await pc.addIceCandidate(new RTCIceCandidate(payload as RTCIceCandidateInit));
+          const cand = payload as RTCIceCandidateInit;
+          if (!pc.remoteDescription) {
+            const q = this.broadcasterPendingIce.get(fromUserId) ?? [];
+            q.push(cand);
+            this.broadcasterPendingIce.set(fromUserId, q);
+          } else {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+          }
         }
       } catch {
         // ignore

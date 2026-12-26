@@ -110,6 +110,7 @@ export function RightPanel() {
     remoteFileError,
     remoteExecOutputByWorktree,
     remoteVideoStream,
+    watchingStreamWorktreeId,
     watchingStreamTitle,
     streamPiPMode,
     setStreamPiPMode,
@@ -209,7 +210,14 @@ export function RightPanel() {
     };
   }, [rightTab, activeWorktree?.id, activeRemoteWorktree?.id]);
 
-  const hasLiveStream = Boolean(remoteVideoStream || activeRemoteWorktree?.streamInfo?.active);
+  const activeSpaceLiveStreams = (activeSpace?.worktrees ?? []).filter(
+    (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party?.user?.id,
+  );
+  const hasLiveStream = Boolean(
+    remoteVideoStream ||
+      activeRemoteWorktree?.streamInfo?.active ||
+      activeSpaceLiveStreams.length > 0,
+  );
   const tabs: { id: RightTab; label: string; count?: number; pulse?: boolean }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
@@ -628,40 +636,72 @@ export function RightPanel() {
                 Вернуть во вкладку
               </button>
             </div>
-          ) : activeRemoteWorktree?.streamInfo?.active ? (
+          ) : watchingStreamWorktreeId && !remoteVideoStream ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
-              <Radio className="h-7 w-7 animate-pulse text-[var(--accent)]" />
+              <RefreshCw className="h-6 w-6 animate-spin text-[var(--accent)]" />
               <div className="text-[14px] font-medium text-[var(--text-primary)]">
-                {activeRemoteWorktree.ownerHandle} стримит: {activeRemoteWorktree.streamInfo.title}
+                Подключение к стриму: {watchingStreamTitle ?? '...'}
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    watchRemoteStream(
-                      activeRemoteWorktree.id,
-                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
-                      false,
-                    )
-                  }
-                  className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
-                >
-                  Смотреть здесь
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    watchRemoteStream(
-                      activeRemoteWorktree.id,
-                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
-                      true,
-                    )
-                  }
-                  className="rounded-md border border-[var(--border-strong)] px-3.5 py-1.5 text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
-                >
-                  Открыть в PiP
-                </button>
+              <p className="max-w-xs text-[12px] text-[var(--text-muted)]">
+                Устанавливаем P2P/TURN видеоканал…
+              </p>
+              <button
+                type="button"
+                onClick={stopWatchingStream}
+                className="rounded-md border border-[var(--border-strong)] px-3 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+              >
+                Отмена
+              </button>
+            </div>
+          ) : activeSpaceLiveStreams.length > 0 ? (
+            <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-5">
+              <div className="text-[13px] font-medium text-[var(--text-secondary)]">
+                Активные трансляции в комнате ({activeSpaceLiveStreams.length})
               </div>
+              {activeSpaceLiveStreams.map((wt) => (
+                <div
+                  key={wt.id}
+                  className="flex flex-col gap-3 rounded-lg border border-[var(--accent)]/35 bg-[var(--bg-elevated)]/60 p-4"
+                >
+                  <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
+                    <Radio className="h-4 w-4 shrink-0 animate-pulse text-[var(--accent)]" />
+                    <span className="truncate">
+                      {wt.ownerHandle.split('#')[0]} · {wt.streamInfo!.title}
+                    </span>
+                  </div>
+                  <div className="text-[12px] text-[var(--text-muted)]">
+                    Проект: {wt.projectName} ({wt.branch}) · {wt.streamInfo!.quality}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        watchRemoteStream(
+                          wt.id,
+                          `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`,
+                          false,
+                        )
+                      }
+                      className="rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
+                    >
+                      Смотреть здесь
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        watchRemoteStream(
+                          wt.id,
+                          `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`,
+                          true,
+                        )
+                      }
+                      className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                    >
+                      Открыть в PiP
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           ) : (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
