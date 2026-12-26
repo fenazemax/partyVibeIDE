@@ -71,6 +71,74 @@ const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 
+interface SharedPtyInfo {
+  localWorktreeId: string;
+  sessionId: string;
+  agentType?: AgentType;
+}
+const sharedPtySessions = new Map<string, SharedPtyInfo>();
+const sharedPtyByWorktree = new Map<string, string>();
+const sharedPtyOutbox = new Map<string, {
+  sessionId: string;
+  chunks: string[];
+  size: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}>();
+const SHARED_PTY_FLUSH_MS = 40;
+const SHARED_PTY_FLUSH_BYTES = 16 * 1024;
+const SHARED_PTY_CHUNK_MAX = 48 * 1024;
+
+function flushSharedPtyOutput(localWorktreeId: string, sessionId?: string): void {
+  const box = sharedPtyOutbox.get(localWorktreeId);
+  if (!box || (sessionId !== undefined && box.sessionId !== sessionId)) return;
+  if (box.timer) clearTimeout(box.timer);
+  sharedPtyOutbox.delete(localWorktreeId);
+  const data = box.chunks.join('');
+  if (!data) return;
+  for (let i = 0; i < data.length; i += SHARED_PTY_CHUNK_MAX) {
+    partyClient?.emitLocalPtyOutput(localWorktreeId, box.sessionId, data.slice(i, i + SHARED_PTY_CHUNK_MAX));
+  }
+}
+
+function queueSharedPtyOutput(info: SharedPtyInfo, data: string): void {
+  let box = sharedPtyOutbox.get(info.localWorktreeId);
+  if (!box || box.sessionId !== info.sessionId) {
+    if (box?.timer) clearTimeout(box.timer);
+    box = { sessionId: info.sessionId, chunks: [], size: 0, timer: null };
+    sharedPtyOutbox.set(info.localWorktreeId, box);
+  }
+  box.chunks.push(data);
+  box.size += data.length;
+  if (box.size >= SHARED_PTY_FLUSH_BYTES) {
+    flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
+  } else if (!box.timer) {
+    const pendingBox = box;
+    box.timer = setTimeout(() => {
+      const pending = sharedPtyOutbox.get(info.localWorktreeId);
+      if (!pending || pending !== pendingBox) return;
+      pending.timer = null;
+      flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
+    }, SHARED_PTY_FLUSH_MS);
+  }
+}
+
+function unsharePty(ptyId: string, exitCode: number | null): void {
+  const info = sharedPtySessions.get(ptyId);
+  if (!info) return;
+  flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
+  sharedPtySessions.delete(ptyId);
+  if (sharedPtyByWorktree.get(info.localWorktreeId) === ptyId) {
+    sharedPtyByWorktree.delete(info.localWorktreeId);
+  }
+  partyClient?.emitLocalPtyState(info.localWorktreeId, info.sessionId, info.agentType, false, exitCode);
+}
+
+function announceSharedPtys(): void {
+  for (const info of sharedPtySessions.values()) {
+    partyClient?.emitLocalPtyState(info.localWorktreeId, info.sessionId, info.agentType, true, null);
+  }
+}
+
 function createWindow(): void {
   Menu.setApplicationMenu(null);
 
@@ -147,6 +215,12 @@ function createWindow(): void {
       session.kill();
     }
     ptySessions.clear();
+    for (const box of sharedPtyOutbox.values()) {
+      if (box.timer) clearTimeout(box.timer);
+    }
+    sharedPtyOutbox.clear();
+    sharedPtySessions.clear();
+    sharedPtyByWorktree.clear();
     mainWindow = null;
   });
   partyClient.initAutoConnect();
@@ -546,12 +620,15 @@ function registerIpcHandlers(): void {
         rows?: number;
         agentType?: AgentType;
         shellId?: string;
+        localWorktreeId?: string;
+        shareWithParty?: boolean;
       },
     ) => {
       const existing = ptySessions.get(opts.id);
       if (existing) {
         existing.kill();
         ptySessions.delete(opts.id);
+        unsharePty(opts.id, null);
       }
 
       const availableShells = detectAvailableShells();
@@ -599,16 +676,32 @@ function registerIpcHandlers(): void {
 
       ptySessions.set(opts.id, term);
 
+      if (opts.shareWithParty && opts.localWorktreeId) {
+        const info: SharedPtyInfo = {
+          localWorktreeId: opts.localWorktreeId,
+          sessionId: opts.id,
+          ...(opts.agentType && opts.agentType !== 'pty' ? { agentType: opts.agentType } : {}),
+        };
+        const previous = sharedPtyByWorktree.get(info.localWorktreeId);
+        if (previous && previous !== info.sessionId) unsharePty(previous, null);
+        sharedPtySessions.set(info.sessionId, info);
+        sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
+        partyClient?.emitLocalPtyState(info.localWorktreeId, info.sessionId, info.agentType, true, null);
+      }
+
       term.onData((data) => {
         if (ptySessions.get(opts.id) !== term) return;
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
+        const shared = sharedPtySessions.get(opts.id);
+        if (shared) queueSharedPtyOutput(shared, data);
       });
 
       term.onExit(({ exitCode }) => {
         if (ptySessions.get(opts.id) !== term) return;
         ptySessions.delete(opts.id);
+        unsharePty(opts.id, exitCode);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:exit', { id: opts.id, exitCode });
         }
@@ -643,6 +736,7 @@ function registerIpcHandlers(): void {
     if (term) {
       term.kill();
       ptySessions.delete(id);
+      unsharePty(id, null);
     }
   });
 
@@ -944,6 +1038,7 @@ app.whenReady().then(() => {
         mainWindow.webContents.send('party:snapshot', snapshot);
       }
     },
+    announceSharedPtys,
   );
   registerIpcHandlers();
   createWindow();

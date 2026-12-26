@@ -2,15 +2,26 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, RotateCw, Terminal as TerminalIcon, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import type { AgentType, ShellOption } from '@partyvibe/shared';
+import { REMOTE_TERMINAL_BUFFER_LIMIT, type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 
 const SHELL_PREF_KEY = 'partyvibe:preferredShell';
+const TERMINAL_THEME = {
+  background: '#111210',
+  foreground: '#f3f1ea',
+  cursor: '#e85d2a',
+  selectionBackground: 'rgba(232, 93, 42, 0.32)',
+  green: '#38c172',
+  red: '#e5534b',
+  yellow: '#d9a036',
+};
 
 interface TerminalViewProps {
   ptyId: string;
   cwd: string;
   agentType?: AgentType;
+  localWorktreeId?: string;
+  shareWithParty?: boolean;
   visible?: boolean;
   onBackToChat?: () => void;
   onClose: () => void;
@@ -49,6 +60,8 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
           cwd={wt.path}
           visible={show}
           agentType={session.agent}
+          localWorktreeId={session.worktree}
+          shareWithParty={panel === 'agent'}
           onBackToChat={panel === 'agent' ? () => setCenterMode('chat') : undefined}
           onClose={() => {
             if (panel === 'agent') setCenterMode('chat');
@@ -65,6 +78,8 @@ function TerminalView({
   ptyId,
   cwd,
   agentType,
+  localWorktreeId,
+  shareWithParty = false,
   visible = true,
   onBackToChat,
   onClose,
@@ -124,15 +139,7 @@ function TerminalView({
       fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
       fontSize: 13,
       lineHeight: 1.35,
-      theme: {
-        background: '#111210',
-        foreground: '#f3f1ea',
-        cursor: '#e85d2a',
-        selectionBackground: 'rgba(232, 93, 42, 0.32)',
-        green: '#38c172',
-        red: '#e5534b',
-        yellow: '#d9a036',
-      },
+      theme: TERMINAL_THEME,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -163,6 +170,8 @@ function TerminalView({
         rows: term.rows,
         agentType,
         shellId: selectedShell || undefined,
+        localWorktreeId,
+        shareWithParty,
       })
       .then((res) => {
         if (active) setStatus(`${res.shell} · PID ${res.pid}`);
@@ -186,7 +195,7 @@ function TerminalView({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [ptyId, cwd, agentType, selectedShell, shellsLoaded, restartTick]);
+  }, [ptyId, cwd, agentType, localWorktreeId, shareWithParty, selectedShell, shellsLoaded, restartTick]);
 
   useEffect(() => {
     if (!visible || !shellsLoaded) return;
@@ -254,6 +263,148 @@ function TerminalView({
         </div>
       </div>
       <div ref={containerRef} className="mx-3 my-2 min-h-0 min-w-0 flex-1 overflow-hidden" />
+    </div>
+  );
+}
+
+export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const writtenRef = useRef<{ sessionId: string; data: string }>({ sessionId: '', data: '' });
+  const terminal = useAdeStore((s) => s.remoteTerminalByWorktree[worktree.id]);
+  const setCenterMode = useAdeStore((s) => s.setCenterMode);
+  const canView = worktree.isOnline && worktree.visibility === 'party';
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const term = new Terminal({
+      cursorBlink: false,
+      disableStdin: true,
+      fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
+      fontSize: 13,
+      lineHeight: 1.35,
+      scrollback: 5000,
+      theme: TERMINAL_THEME,
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(container);
+    if (container.clientWidth && container.clientHeight) fit.fit();
+    termRef.current = term;
+    const ro = new ResizeObserver(() => {
+      if (container.clientWidth && container.clientHeight) fit.fit();
+    });
+    ro.observe(container);
+    return () => {
+      ro.disconnect();
+      term.dispose();
+      termRef.current = null;
+      writtenRef.current = { sessionId: '', data: '' };
+    };
+  }, []);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    const sessionId = terminal?.sessionId ?? '';
+    const data = terminal?.data ?? '';
+    const prev = writtenRef.current;
+    if (prev.sessionId !== sessionId) {
+      term.reset();
+      if (data) term.write(data);
+    } else if (data === prev.data) {
+      // No new output.
+    } else if (data.length > prev.data.length && data.startsWith(prev.data)) {
+      term.write(data.slice(prev.data.length));
+    } else if (
+      prev.data.length === REMOTE_TERMINAL_BUFFER_LIMIT &&
+      data.length === REMOTE_TERMINAL_BUFFER_LIMIT
+    ) {
+      // The shared buffer rolled off the front; find the overlap to append only new bytes.
+      let dropped = 0;
+      const maxProbe = Math.min(prev.data.length, 8192);
+      for (let k = 1; k <= maxProbe; k++) {
+        if (data.startsWith(prev.data.slice(k))) {
+          dropped = k;
+          break;
+        }
+      }
+      if (dropped > 0) {
+        term.write(data.slice(prev.data.length - dropped));
+      } else {
+        term.reset();
+        term.write(data);
+      }
+    } else {
+      term.reset();
+      if (data) term.write(data);
+    }
+    writtenRef.current = { sessionId, data };
+  }, [terminal?.sessionId, terminal?.data]);
+
+  const ownerName = worktree.ownerHandle.split('#')[0];
+  const agent = terminal?.agentType ?? worktree.agentType;
+  let statusText: string;
+  let statusClass = 'text-[var(--text-secondary)]';
+  if (!canView) {
+    statusText = worktree.isOnline
+      ? 'Терминал недоступен в режиме «Только Diff»'
+      : 'Владелец worktree сейчас офлайн';
+    statusClass = 'text-[var(--text-muted)]';
+  } else if (!terminal) {
+    statusText = 'Ожидание запуска терминала владельцем';
+    statusClass = 'text-[var(--text-muted)]';
+  } else if (terminal.active) {
+    statusText = 'Только просмотр · в реальном времени';
+    statusClass = 'text-[var(--sem-add)]';
+  } else {
+    statusText = `Терминал завершён${terminal.exitCode != null ? ` (код ${terminal.exitCode})` : ''} · только просмотр`;
+    if (terminal.exitCode && terminal.exitCode !== 0) statusClass = 'text-[var(--sem-del)]';
+  }
+  const placeholder = !canView
+    ? statusText
+    : !terminal
+      ? `Владелец (${ownerName}) ещё не запускал терминал агента`
+      : !terminal.data
+        ? terminal.active
+          ? 'Ожидание вывода терминала…'
+          : 'Терминал завершён без вывода'
+        : '';
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[13px] text-[var(--text-secondary)]">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setCenterMode('chat')}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            title="Вернуться в ChatUI"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>В Чат</span>
+          </button>
+          <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <span className="truncate font-medium text-[var(--text-primary)]">
+            Терминал агента{agent ? ` · ${agent}` : ''}
+          </span>
+          <span className="truncate font-mono-code text-[12px] text-[var(--text-muted)]">
+            {ownerName}
+          </span>
+        </div>
+        <span role="status" className={`min-w-0 truncate tabular text-[12px] ${statusClass}`} title={statusText}>
+          {statusText}
+        </span>
+      </div>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div ref={containerRef} className="mx-3 my-2 min-h-0 min-w-0 flex-1 overflow-hidden" />
+        {placeholder && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6 text-center text-[13px] text-[var(--text-muted)]">
+            {placeholder}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

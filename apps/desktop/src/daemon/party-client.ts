@@ -5,6 +5,7 @@ import {
   redactAgentEvent,
   redactSecrets,
   type AgentEvent,
+  type AgentType,
   type CanvasStroke,
   type DiffFileSummary,
   type IceServerConfig,
@@ -60,6 +61,7 @@ export class PartyNetworkClient {
     private readonly stateStore: LocalStateStore,
     private readonly onServerMessage: (msg: PartyWsServerMsg) => void,
     private readonly onSnapshotChange: (snapshot: PartySessionSnapshot) => void,
+    private readonly onPublished?: () => void,
   ) {
     const cfg = this.stateStore.getState().party;
     this.snapshot = {
@@ -563,7 +565,9 @@ export class PartyNetworkClient {
 
     if (generation !== this.publication || this.snapshot.activeSpaceId !== spaceId) return;
     this.worktreeMetaByLocalId = metadata;
-    this.sendWs({ type: 'worktree.publish', spaceId, worktrees: payloads });
+    if (this.sendWs({ type: 'worktree.publish', spaceId, worktrees: payloads })) {
+      this.onPublished?.();
+    }
   }
 
   emitLocalAgentEvent(localWorktreeId: string, event: AgentEvent): void {
@@ -578,6 +582,43 @@ export class PartyNetworkClient {
       spaceId,
       localWorktreeId,
       event: redactAgentEvent(event),
+    });
+  }
+
+  emitLocalPtyState(
+    localWorktreeId: string,
+    sessionId: string,
+    agentType: AgentType | undefined,
+    active: boolean,
+    exitCode: number | null = null,
+  ): void {
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected) return;
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
+    this.sendWs({
+      type: 'pty.state',
+      spaceId,
+      localWorktreeId,
+      sessionId,
+      ...(agentType ? { agentType } : {}),
+      active,
+      ...(active ? {} : { exitCode }),
+    });
+  }
+
+  emitLocalPtyOutput(localWorktreeId: string, sessionId: string, data: string): void {
+    if (!data) return;
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected) return;
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
+    this.sendWs({
+      type: 'pty.output',
+      spaceId,
+      localWorktreeId,
+      sessionId,
+      data: redactSecrets(data),
     });
   }
 

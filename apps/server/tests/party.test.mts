@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { FileDiffDetail, PartyChatMessage, RemoteExecRequest } from '@partyvibe/shared';
+import type { FileDiffDetail, PartyChatMessage, PartyWsServerMsg, RemoteExecRequest } from '@partyvibe/shared';
 import { PartyNetworkClient } from '../../desktop/src/daemon/party-client.js';
 import { LocalStateStore } from '../../desktop/src/daemon/store.js';
 
@@ -21,7 +21,7 @@ async function waitFor<T>(description: string, read: () => T | undefined | false
 }
 
 async function fixture(t: TestContext) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'party-test-')));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'party-test-')));
   const clients: PartyNetworkClient[] = [];
   let relay: ChildProcess | undefined;
   let port = '0';
@@ -67,10 +67,18 @@ async function fixture(t: TestContext) {
     const chat: PartyChatMessage[] = [];
     const requests: RemoteExecRequest[] = [];
     const decisions: boolean[] = [];
+    const ptyStates: Array<Extract<PartyWsServerMsg, { type: 'pty.state' }>> = [];
+    const ptyOutput: Array<Extract<PartyWsServerMsg, { type: 'pty.output' }>> = [];
+    const ptyClears: string[] = [];
+    const history: Array<Extract<PartyWsServerMsg, { type: 'worktree.history' }>> = [];
     const client = new PartyNetworkClient(store, (msg) => {
       if (msg.type === 'party.chat') chat.push(msg.message);
       if (msg.type === 'exec.request') requests.push(msg.request);
       if (msg.type === 'exec.decision') decisions.push(msg.approved);
+      if (msg.type === 'pty.state') ptyStates.push(msg);
+      if (msg.type === 'pty.output') ptyOutput.push(msg);
+      if (msg.type === 'pty.clear') ptyClears.push(msg.worktreeId);
+      if (msg.type === 'worktree.history') history.push(msg);
     }, () => {});
     clients.push(client);
     const snapshot = () => client.getSnapshot();
@@ -81,7 +89,8 @@ async function fixture(t: TestContext) {
       return state.connected;
     };
     const space = (id: string) => snapshot().spaces.find((s) => s.id === id);
-    return { client, store, chat, requests, decisions, snapshot, connected, space };
+    return { client, store, chat, requests, decisions, ptyStates, ptyOutput, ptyClears, history,
+      snapshot, connected, space };
   }
 
   return { dir, url: await start(), desktop, start, stop };
@@ -174,8 +183,54 @@ async function sharedProject(t: TestContext, visibility: 'party' | 'diff_only' =
   await alice.client.publishAllLocalWorktrees();
   const worktree = await waitFor('live worktree', () => bob.space(id)?.worktrees.find((w) => w.isOnline));
   assert.equal(worktree.visibility, visibility);
-  return { ...party, worktree };
+  return { ...party, worktree, rootPath };
 }
+
+test('streams owner agent pty output to spectators with buffer, exit state and visibility cleanup', async (t) => {
+  const { alice, bob, worktree, rootPath } = await sharedProject(t);
+  const session = 'agent:claude:pty-1';
+  alice.client.emitLocalPtyState(worktree.localId, session, 'claude', true, null);
+  await waitFor('active terminal state', () =>
+    bob.ptyStates.find((s) => s.worktreeId === worktree.id && s.sessionId === session && s.active));
+  alice.client.emitLocalPtyOutput(worktree.localId, session, 'hello \x1b[32mworld\x1b[0m\n');
+  alice.client.emitLocalPtyOutput(worktree.localId, session, 'token sk-123456789012345678901234567890');
+  await waitFor('terminal output', () =>
+    bob.ptyOutput.map((o) => o.data).join('').includes('world'));
+  const output = bob.ptyOutput.map((o) => o.data).join('');
+  assert.match(output, /hello/);
+  assert.match(output, /\[REDACTED_SECRET\]/);
+  assert.ok(!output.includes('sk-123456789012345678901234567890'));
+
+  // A late watcher receives the buffered terminal in worktree.history.
+  bob.client.watchRemoteWorktree(worktree.id);
+  const history = await waitFor('terminal history', () =>
+    bob.history.find((h) => h.worktreeId === worktree.id && h.terminal?.sessionId === session));
+  assert.equal(history.terminal?.active, true);
+  assert.equal(history.terminal?.agentType, 'claude');
+  assert.match(history.terminal?.data ?? '', /hello/);
+  assert.match(history.terminal?.data ?? '', /\[REDACTED_SECRET\]/);
+
+  alice.client.emitLocalPtyState(worktree.localId, session, 'claude', false, 0);
+  await waitFor('inactive terminal state', () =>
+    bob.ptyStates.find((s) => s.sessionId === session && s.active === false));
+  assert.equal(bob.ptyStates.filter((s) => s.sessionId === session).at(-1)?.exitCode, 0);
+
+  // Hiding the worktree clears the server-side terminal and stops future output.
+  alice.store.setWorktreeVisibility(rootPath, 'diff_only');
+  await alice.client.publishAllLocalWorktrees();
+  await waitFor('terminal clear on visibility change', () => bob.ptyClears.includes(worktree.id));
+  const before = bob.ptyOutput.length;
+  alice.client.emitLocalPtyOutput(worktree.localId, session, 'must not leak');
+  await delay(120);
+  assert.equal(bob.ptyOutput.slice(before).some((o) => o.data.includes('must not leak')), false);
+
+  bob.client.watchRemoteWorktree(null);
+  bob.client.watchRemoteWorktree(worktree.id);
+  await waitFor('cleared terminal history', () => {
+    const latest = bob.history.at(-1);
+    return latest?.worktreeId === worktree.id && latest.terminal === null;
+  });
+});
 
 test('reopening both desktops restores the selected party, live files and two-way chat', async (t) => {
   const { relay, alice, bob, id, worktree } = await sharedProject(t);

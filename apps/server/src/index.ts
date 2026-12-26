@@ -2,15 +2,17 @@ import Fastify, { LogController } from 'fastify';
 import websocket from '@fastify/websocket';
 import { join } from 'node:path';
 import type { WebSocket } from 'ws';
-import type {
-  CanvasPin,
-  CanvasStroke,
-  PartyWsClientMsg,
-  PartyWsServerMsg,
-  StreamInfo,
-  VoiceParticipant,
-  WatcherActivity,
+import {
+  REMOTE_TERMINAL_BUFFER_LIMIT,
+  type CanvasPin,
+  type CanvasStroke,
+  type PartyWsClientMsg,
+  type PartyWsServerMsg,
+  type StreamInfo,
+  type VoiceParticipant,
+  type WatcherActivity,
 } from '@partyvibe/shared';
+import type { AgentType, RemoteTerminalSnapshot } from '@partyvibe/shared';
 import { PartyServerStore, verifyToken } from './store.js';
 import { parseClientMessage } from './messages.js';
 
@@ -29,6 +31,31 @@ const canvasStrokesByWorktree = new Map<string, CanvasStroke[]>();
 const canvasPinsByWorktree = new Map<string, CanvasPin[]>();
 const voiceBySpace = new Map<string, Map<string, VoiceParticipant>>();
 const streamByWorktree = new Map<string, StreamInfo>();
+interface RemoteTerminalState extends RemoteTerminalSnapshot {
+  spaceId: string;
+  ownerId: string;
+  exitCode?: number | null;
+}
+const terminalByWorktree = new Map<string, RemoteTerminalState>();
+
+function clearTerminal(worktreeId: string): void {
+  const terminal = terminalByWorktree.get(worktreeId);
+  if (!terminal) return;
+  terminalByWorktree.delete(worktreeId);
+  const space = store.getSpaceById(terminal.spaceId);
+  for (const memberId of space?.memberIds ?? []) {
+    if (memberId === terminal.ownerId) continue;
+    sendToUser(memberId, { type: 'pty.clear', worktreeId });
+  }
+}
+
+function pruneTerminals(): void {
+  for (const id of Array.from(terminalByWorktree.keys())) {
+    if (!store.isPublished(id) || store.getWorktreeById(id)?.visibility !== 'party') {
+      clearTerminal(id);
+    }
+  }
+}
 const routes = new Map<string, {
   type: 'rpc.response' | 'tunnel.http.res';
   requester: WebSocket;
@@ -337,6 +364,7 @@ app.delete<{ Params: { spaceId: string } }>('/spaces/:spaceId', async (req, repl
   const res = store.deleteSpace(userId, req.params.spaceId);
   if (!res.ok) return reply.code(400).send({ error: res.error });
   voiceBySpace.delete(req.params.spaceId);
+  pruneTerminals();
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
   return { ok: true };
 });
@@ -349,6 +377,7 @@ app.post<{ Params: { spaceId: string } }>('/spaces/:spaceId/leave', async (req, 
   const watched = activeWorktreeByUser.get(userId);
   if (watched && store.getWorktreeById(watched)?.spaceId === req.params.spaceId) setUserWatching(userId, null);
   if (voiceBySpace.get(req.params.spaceId)?.delete(userId)) broadcastVoicePeers(req.params.spaceId);
+  pruneTerminals();
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
   return { ok: true };
 });
@@ -391,6 +420,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           streamByWorktree.delete(id);
         }
       }
+      pruneTerminals();
       if (space) broadcastStateToUsers(store.getRelatedUserIds(userId));
       return;
     }
@@ -403,6 +433,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           if (space && space.memberIds.includes(userId)) {
             const changed = setUserWatching(userId, msg.worktreeId, msg.activity ?? 'chat');
             if (changed) {
+              const terminal = wt.visibility === 'party' ? terminalByWorktree.get(wt.id) : undefined;
               sendToUser(userId, {
                 type: 'worktree.history',
                 worktreeId: wt.id,
@@ -410,6 +441,13 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
                 comments: store.getSideComments(wt.id),
                 strokes: canvasStrokesByWorktree.get(wt.id) ?? [],
                 pins: canvasPinsByWorktree.get(wt.id) ?? [],
+                terminal: terminal ? {
+                  sessionId: terminal.sessionId,
+                  agentType: terminal.agentType,
+                  active: terminal.active,
+                  exitCode: terminal.exitCode ?? null,
+                  data: terminal.data,
+                } : null,
               });
               // Notify owner when a friend enters their worktree
               if (wt.ownerId !== userId) {
@@ -472,6 +510,65 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           type: 'diff.update',
           worktreeId: wt.id,
           diffSummary: msg.diffSummary,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'pty.state') {
+      const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!source || source.visibility !== 'party' || store.publisher(source.id) !== socket) return;
+      const existing = terminalByWorktree.get(source.id);
+      if (msg.active) {
+        terminalByWorktree.set(source.id, {
+          sessionId: msg.sessionId,
+          agentType: msg.agentType ?? existing?.agentType,
+          active: true,
+          exitCode: null,
+          data: existing?.sessionId === msg.sessionId ? existing.data : '',
+          spaceId: source.spaceId,
+          ownerId: userId,
+        });
+      } else {
+        if (!existing || existing.sessionId !== msg.sessionId) return;
+        existing.active = false;
+        existing.exitCode = msg.exitCode ?? null;
+      }
+      const space = store.getSpaceById(source.spaceId);
+      if (!space) return;
+      for (const memberId of space.memberIds) {
+        if (memberId === userId) continue;
+        sendToUser(memberId, {
+          type: 'pty.state',
+          worktreeId: source.id,
+          sessionId: msg.sessionId,
+          agentType: msg.agentType ?? existing?.agentType,
+          active: msg.active,
+          exitCode: msg.active ? null : (msg.exitCode ?? null),
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'pty.output') {
+      const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!source || source.visibility !== 'party' || store.publisher(source.id) !== socket) return;
+      const existing = terminalByWorktree.get(source.id);
+      const state: RemoteTerminalState = existing?.sessionId === msg.sessionId
+        ? existing
+        : { sessionId: msg.sessionId, active: true, exitCode: null, data: '',
+            spaceId: source.spaceId, ownerId: userId };
+      state.data = (state.data + msg.data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT);
+      terminalByWorktree.set(source.id, state);
+      const space = store.getSpaceById(source.spaceId);
+      if (!space) return;
+      for (const memberId of space.memberIds) {
+        if (memberId === userId) continue;
+        sendToUser(memberId, {
+          type: 'pty.output',
+          worktreeId: source.id,
+          sessionId: msg.sessionId,
+          data: msg.data,
         });
       }
       return;
@@ -869,6 +966,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (route.requester === socket || store.publisher(route.worktreeId) === socket) dropRoute(id);
     }
     store.unpublish(socket);
+    pruneTerminals();
     const set = socketsByUser.get(userId);
     if (set) {
       set.delete(socket);

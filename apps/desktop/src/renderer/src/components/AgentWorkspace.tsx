@@ -26,7 +26,7 @@ import { chatKey, useAdeStore } from '../store/adeStore';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { StreamPickerModal } from './StreamPickerModal';
-import { WorktreeTerminals } from './TerminalView';
+import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
 import { UserAvatar } from './UserAvatar';
 
 const CANVAS_COLORS = ['#e85d2a', '#f3f1ea', '#38c172', '#d9a036'];
@@ -355,6 +355,10 @@ export function AgentWorkspace() {
   }
 
   const isSpectator = Boolean(activeRemoteWorktree);
+  const remoteTerminalAvailable = Boolean(
+    activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
+  );
+  const showRemoteTerminal = isSpectator && centerMode === 'pty' && remoteTerminalAvailable;
   const pendingApprovals = pendingExecRequests.flatMap((req) => {
     const target = activeSpace?.worktrees.find((w) => w.id === req.worktreeId);
     return target ? [{ req, target }] : [];
@@ -536,6 +540,54 @@ export function AgentWorkspace() {
           </span>
         </div>
 
+        {isSpectator && activeRemoteWorktree && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="Режим просмотра worktree"
+              className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-0.5 text-[13px]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!showRemoteTerminal}
+                onClick={() => setCenterMode('chat')}
+                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
+                  !showRemoteTerminal
+                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Чат
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={showRemoteTerminal}
+                disabled={!remoteTerminalAvailable}
+                onClick={() => setCenterMode('pty')}
+                title={
+                  remoteTerminalAvailable
+                    ? 'Смотреть терминал агента владельца (только просмотр)'
+                    : activeRemoteWorktree.isOnline
+                      ? 'Терминал недоступен в режиме «Только Diff»'
+                      : 'Владелец worktree сейчас офлайн'
+                }
+                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
+                  showRemoteTerminal
+                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Терминал агента
+              </button>
+            </div>
+            <span className="text-[12px] text-[var(--text-muted)]">
+              Только просмотр · {activeRemoteWorktree.ownerHandle.split('#')[0]}
+            </span>
+          </div>
+        )}
+
         {!isSpectator && activeWorktree && (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <select
@@ -701,7 +753,10 @@ export function AgentWorkspace() {
 
       {/* Body */}
       <WorktreeTerminals key="terminals" panel="agent" />
-      {(isSpectator || centerMode !== 'pty') && (
+      {showRemoteTerminal && activeRemoteWorktree && (
+        <RemoteTerminalView worktree={activeRemoteWorktree} />
+      )}
+      {!showRemoteTerminal && (isSpectator || centerMode !== 'pty') && (
         <>
           {/* Clean Canvas toolbar (13px discipline) */}
           <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] whitespace-nowrap text-[var(--text-secondary)]">

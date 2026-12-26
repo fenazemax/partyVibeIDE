@@ -18,6 +18,7 @@ const target = { targetWorktreeId: worktreeId };
 const reply = { reqId: id, requesterUserId: id };
 const exec = { execId: id, requesterUserId: id, worktreeId };
 const scriptName = z.string().max(256).regex(/^[\w][\w:.-]*$/);
+const ptySessionId = z.string().max(16 * KiB).regex(/\S/);
 const error = z.string().max(8192).optional();
 const port = z.number().int().min(1).max(65535);
 const count = z.number().int().safe().nonnegative();
@@ -103,6 +104,15 @@ const clientMessage = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('agent.event'), ...local, event }),
   z.object({ type: z.literal('diff.update'), ...local, diffSummary }),
+  z.object({
+    type: z.literal('pty.state'), ...local, sessionId: ptySessionId,
+    agentType: AgentTypeSchema.optional(), active: z.boolean(),
+    exitCode: z.number().int().safe().nullable().optional(),
+  }),
+  z.object({
+    type: z.literal('pty.output'), ...local, sessionId: ptySessionId,
+    data: z.string().max(64 * KiB),
+  }),
   z.object({ type: z.literal('party.chat'), spaceId: id, text: z.string().max(2000).regex(/\S/) }),
   z.object({
     type: z.literal('side.comment'), worktreeId, anchorType: z.enum(['message', 'diff_line']),
