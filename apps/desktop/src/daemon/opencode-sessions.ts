@@ -11,7 +11,12 @@ const STREAM_IDLE_TIMEOUT = 60_000;
 
 async function localClient(): Promise<OpenCodeClient> {
   const executable = resolveAgentExecutable('opencode');
-  const endpoint = await Service.ensure({ command: [executable.file, 'serve', '--service'] });
+  const endpoint = await Service.ensure({
+    // Windows npm installs can expose only a .cmd shim. Pass no user input to it.
+    command: executable.useShell
+      ? [process.env.ComSpec || 'cmd.exe', '/d', '/c', 'opencode', 'serve', '--service']
+      : [executable.file, 'serve', '--service'],
+  });
   return OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
 }
 
