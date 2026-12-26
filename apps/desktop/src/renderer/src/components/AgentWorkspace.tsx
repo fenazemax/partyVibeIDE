@@ -844,27 +844,58 @@ export function AgentWorkspace() {
                       )}
 
                       {ev.type === 'thinking' && (
-                        <details className="border-l-2 border-[var(--border-strong)] pl-3.5 text-[13px] text-[var(--text-secondary)]">
-                          <summary className="cursor-pointer font-medium hover:text-[var(--text-primary)]">
-                            Размышления
+                        <details className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-2 text-[13px] text-[var(--text-secondary)]">
+                          <summary className="flex cursor-pointer items-center gap-2 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                            <span>Размышления</span>
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              ({ev.delta.split(/\r?\n/).length} стр.)
+                            </span>
                           </summary>
-                          <pre className="mt-2 whitespace-pre-wrap font-mono-code text-[13px] leading-relaxed text-[var(--text-muted)]">
+                          <pre className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap border-t border-[var(--border-hairline)] pt-2 font-mono-code text-[12px] leading-relaxed text-[var(--text-muted)]">
                             {ev.delta}
                           </pre>
                         </details>
                       )}
 
-                      {ev.type === 'tool_call' && (
-                        <div className="flex items-center gap-2.5 border-l-2 border-[var(--accent)] pl-3.5 py-0.5 text-[13px]">
-                          <Wrench className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                          <span className="font-mono-code font-medium text-[var(--text-primary)]">
-                            {ev.name}
-                          </span>
-                          <span className="truncate font-mono-code text-[var(--text-secondary)]">
-                            {ev.inputSummary}
-                          </span>
-                        </div>
-                      )}
+                      {ev.type === 'tool_call' && (() => {
+                        const resultEv = events.find(
+                          (r): r is Extract<typeof r, { type: 'tool_result' }> =>
+                            r.type === 'tool_result' && r.callId === ev.callId,
+                        );
+                        return (
+                          <details className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/50 px-3 py-1.5 text-[13px]">
+                            <summary className="flex cursor-pointer list-none items-center gap-2 py-0.5">
+                              {ev.status === 'running' ? (
+                                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                              ) : ev.status === 'error' ? (
+                                <X className="h-3.5 w-3.5 shrink-0 text-[var(--sem-del)]" />
+                              ) : (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--sem-add)]" />
+                              )}
+                              <Wrench className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                              <span className="shrink-0 font-mono-code text-[12px] font-medium text-[var(--text-primary)]">
+                                {ev.name}
+                              </span>
+                              {ev.inputSummary && (
+                                <span className="min-w-0 flex-1 truncate font-mono-code text-[12px] text-[var(--text-secondary)]">
+                                  {ev.inputSummary}
+                                </span>
+                              )}
+                              {resultEv && (
+                                <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                                  вывод ▾
+                                </span>
+                              )}
+                            </summary>
+                            {resultEv?.outputSnippet && (
+                              <pre className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap border-t border-[var(--border-hairline)] pt-2 font-mono-code text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                                {resultEv.outputSnippet}
+                              </pre>
+                            )}
+                          </details>
+                        );
+                      })()}
 
                       {ev.type === 'assistant_text' && (
                         <div className="text-[14px] leading-[1.65] text-[var(--text-primary)] whitespace-pre-wrap">
@@ -949,6 +980,14 @@ export function AgentWorkspace() {
                 })
               )}
               <div ref={bottomRef} />
+              {isRunning && (
+                <div className="flex items-center gap-2 py-2 text-[13px] text-[var(--text-secondary)]">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  <span>
+                    {status === 'tool_running' ? 'Агент выполняет инструмент…' : 'Агент думает…'}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 

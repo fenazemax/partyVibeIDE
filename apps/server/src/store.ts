@@ -300,6 +300,22 @@ export class PartyServerStore {
       return { ok: false, error: `Аккаунт "${username}" не найден` };
     }
 
+    // Prevent duplicate users: if an account with the same username already exists, log into it
+    const existingByName = this.db.users.find(
+      (u) => u.username.toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (existingByName) {
+      if (existingByName.passwordHash) {
+        if (!password || !verifyPassword(password.trim(), existingByName.passwordHash)) {
+          return {
+            ok: false,
+            error: `Аккаунт "${existingByName.username}#${existingByName.tag}" защищён паролем`,
+          };
+        }
+      }
+      return { ok: true, user: existingByName, token: signToken(existingByName.id) };
+    }
+
     let tag = '';
     for (let i = 0; i < 20; i++) {
       const candidate = String(1000 + Math.floor(Math.random() * 9000));

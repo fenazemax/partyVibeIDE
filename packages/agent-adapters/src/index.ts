@@ -271,9 +271,38 @@ function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function summarizeToolInput(input: unknown): string {
+  if (typeof input === 'string') return input.slice(0, 220);
+  if (input && typeof input === 'object') {
+    const rec = input as Record<string, unknown>;
+    const preferred =
+      rec.command ??
+      rec.CommandLine ??
+      rec.file_path ??
+      rec.path ??
+      rec.Path ??
+      rec.AbsolutePath ??
+      rec.TargetFile ??
+      rec.pattern ??
+      rec.query ??
+      rec.Query ??
+      rec.url;
+    if (typeof preferred === 'string' && preferred.trim()) {
+      return preferred.trim().slice(0, 220);
+    }
+    try {
+      const s = JSON.stringify(rec);
+      return s === '{}' ? '' : s.slice(0, 220);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 /**
  * Parses a single stdout line from any supported CLI agent into zero or more normalized AgentEvents.
- * Supports Claude stream-json, Codex JSONL, OpenCode JSON, and falls back to plain assistant text.
+ * Supports Antigravity (agy) stream-json, OpenCode JSON, Claude stream-json, Codex JSONL, and plain text.
  */
 export function parseAgentOutputLine(
   line: string,
@@ -287,7 +316,164 @@ export function parseAgentOutputLine(
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
 
-      // Claude stream-json assistant message blocks
+      // 1. Antigravity CLI (agy --output-format stream-json)
+      if (obj.event === 'init') return [];
+      if (obj.event === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+        const su = obj.step_update as Record<string, unknown>;
+        const stepType = String(su.step_type ?? '');
+        const state = String(su.state ?? '');
+        const stepIndex = su.step_index ?? 0;
+        const callId = `agy-step-${stepIndex}`;
+
+        if (stepType === 'user_input') return [];
+
+        const events: AgentEvent[] = [];
+        if (typeof su.thinking_delta === 'string' && su.thinking_delta) {
+          events.push({
+            id: makeId(),
+            ts,
+            type: 'thinking',
+            messageId,
+            delta: su.thinking_delta,
+            collapsed: true,
+          });
+        }
+        if (stepType === 'thinking' && typeof su.text_delta === 'string' && su.text_delta) {
+          events.push({
+            id: makeId(),
+            ts,
+            type: 'thinking',
+            messageId,
+            delta: su.text_delta,
+            collapsed: true,
+          });
+          return events;
+        }
+        if (stepType === 'agent_response') {
+          if (typeof su.text_delta === 'string' && su.text_delta) {
+            events.push({
+              id: makeId(),
+              ts,
+              type: 'assistant_text',
+              messageId,
+              delta: su.text_delta,
+              done: state === 'DONE',
+            });
+          } else if (state === 'DONE') {
+            events.push({
+              id: makeId(),
+              ts,
+              type: 'assistant_text',
+              messageId,
+              delta: '',
+              done: true,
+            });
+          }
+          return events;
+        }
+        // Any other agy step_type (tool execution: view_file, run_command, replace_file_content, etc.)
+        if (stepType) {
+          const toolName = String(su.tool_name ?? su.name ?? stepType);
+          const summary = summarizeToolInput(
+            su.input ?? su.args ?? su.arguments ?? su.summary ?? su.command ?? su.path,
+          );
+          const status = state === 'ERROR' || state === 'FAILED' ? 'error' : state === 'DONE' ? 'done' : 'running';
+          events.push({
+            id: makeId(),
+            ts,
+            type: 'tool_call',
+            callId,
+            name: toolName,
+            inputSummary: summary,
+            status,
+          });
+          const rawOut = su.output ?? su.result ?? su.error;
+          if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
+            const outStr =
+              typeof rawOut === 'string'
+                ? rawOut
+                : rawOut && typeof rawOut === 'object'
+                  ? JSON.stringify(rawOut, null, 2)
+                  : '';
+            if (outStr) {
+              events.push({
+                id: makeId(),
+                ts,
+                type: 'tool_result',
+                callId,
+                outputSnippet: outStr.slice(0, 1500),
+                exitCode: status === 'error' ? 1 : 0,
+              });
+            }
+          }
+          return events;
+        }
+        return events;
+      }
+      if (obj.event === 'result') {
+        return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: '', done: true }];
+      }
+
+      // 2. OpenCode CLI (opencode run --format json)
+      if (obj.part && typeof obj.part === 'object') {
+        const part = obj.part as Record<string, unknown>;
+        const partType = String(part.type ?? '');
+        if (partType === 'text' && typeof part.text === 'string' && part.text) {
+          return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: part.text }];
+        }
+        if (partType === 'reasoning' && typeof part.text === 'string' && part.text) {
+          return [
+            {
+              id: makeId(),
+              ts,
+              type: 'thinking',
+              messageId,
+              delta: part.text,
+              collapsed: true,
+            },
+          ];
+        }
+        if (partType === 'tool') {
+          const callId = String(part.callID ?? part.id ?? makeId());
+          const name = String(part.tool ?? 'tool');
+          const st = (part.state && typeof part.state === 'object'
+            ? (part.state as Record<string, unknown>)
+            : {}) as Record<string, unknown>;
+          const rawStatus = String(st.status ?? 'running');
+          const status =
+            rawStatus === 'error' ? 'error' : rawStatus === 'completed' ? 'done' : 'running';
+          const summary = summarizeToolInput(st.input ?? st.title);
+          const events: AgentEvent[] = [
+            {
+              id: makeId(),
+              ts,
+              type: 'tool_call',
+              callId,
+              name,
+              inputSummary: summary,
+              status,
+            },
+          ];
+          const out = st.output ?? st.error;
+          if ((status === 'done' || status === 'error') && typeof out === 'string' && out.trim()) {
+            events.push({
+              id: makeId(),
+              ts,
+              type: 'tool_result',
+              callId,
+              outputSnippet: out.slice(0, 1500),
+              exitCode: status === 'error' ? 1 : 0,
+            });
+          }
+          return events;
+        }
+        if (partType === 'step-finish') {
+          return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: '', done: true }];
+        }
+        return [];
+      }
+
+      // 3. Claude Code stream-json assistant & user (tool_result) blocks
       if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
         const msg = obj.message as { content?: Array<Record<string, unknown>> };
         const events: AgentEvent[] = [];
@@ -316,8 +502,36 @@ export function parseAgentOutputLine(
               type: 'tool_call',
               callId: String(block.id ?? makeId()),
               name: String(block.name ?? 'tool'),
-              inputSummary: JSON.stringify(block.input ?? {}).slice(0, 240),
+              inputSummary: summarizeToolInput(block.input),
               status: 'running',
+            });
+          }
+        }
+        return events;
+      }
+
+      if (obj.type === 'user' && obj.message && typeof obj.message === 'object') {
+        const msg = obj.message as { content?: Array<Record<string, unknown>> };
+        const events: AgentEvent[] = [];
+        for (const block of msg.content ?? []) {
+          if (block.type === 'tool_result') {
+            const callId = String(block.tool_use_id ?? makeId());
+            const raw = block.content;
+            const snippet =
+              typeof raw === 'string'
+                ? raw
+                : Array.isArray(raw)
+                  ? raw
+                      .map((r) => (typeof r === 'object' && r && 'text' in r ? String((r as { text: unknown }).text) : ''))
+                      .join('\n')
+                  : '';
+            events.push({
+              id: makeId(),
+              ts,
+              type: 'tool_result',
+              callId,
+              outputSnippet: snippet.slice(0, 1500),
+              exitCode: block.is_error ? 1 : 0,
             });
           }
         }
@@ -338,27 +552,43 @@ export function parseAgentOutputLine(
         ];
       }
 
-      // Codex / OpenCode generic text / item events
+      // 4. Codex / generic JSONL item events
       if (typeof obj.text === 'string') {
         return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: obj.text + '\n' }];
       }
       if (obj.item && typeof obj.item === 'object') {
         const item = obj.item as Record<string, unknown>;
+        if (item.type === 'reasoning' && typeof item.text === 'string') {
+          return [{ id: makeId(), ts, type: 'thinking', messageId, delta: item.text, collapsed: true }];
+        }
         if (typeof item.text === 'string') {
           return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: item.text + '\n' }];
         }
         if (item.type === 'command_execution' && typeof item.command === 'string') {
-          return [
+          const callId = String(item.id ?? makeId());
+          const done = item.status === 'completed';
+          const events: AgentEvent[] = [
             {
               id: makeId(),
               ts,
               type: 'tool_call',
-              callId: String(item.id ?? makeId()),
+              callId,
               name: 'shell',
-              inputSummary: item.command.slice(0, 240),
-              status: item.status === 'completed' ? 'done' : 'running',
+              inputSummary: item.command.slice(0, 220),
+              status: done ? (item.exit_code && item.exit_code !== 0 ? 'error' : 'done') : 'running',
             },
           ];
+          if (done && typeof item.aggregated_output === 'string' && item.aggregated_output.trim()) {
+            events.push({
+              id: makeId(),
+              ts,
+              type: 'tool_result',
+              callId,
+              outputSnippet: item.aggregated_output.slice(0, 1500),
+              exitCode: typeof item.exit_code === 'number' ? item.exit_code : 0,
+            });
+          }
+          return events;
         }
       }
 

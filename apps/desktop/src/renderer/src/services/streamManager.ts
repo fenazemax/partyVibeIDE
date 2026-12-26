@@ -17,6 +17,7 @@ class WindowStreamManager {
   private watchingWorktreeId: string | null = null;
   private viewerPc: RTCPeerConnection | null = null;
   private viewerPendingIce: RTCIceCandidateInit[] = [];
+  private viewerTracks: MediaStreamTrack[] = [];
   private onRemoteStreamCb: ((stream: MediaStream | null) => void) | null = null;
 
   async startBroadcast(opts: {
@@ -32,26 +33,39 @@ class WindowStreamManager {
     const maxHeight = opts.quality === '1080p60' ? 1080 : 720;
     const maxFrameRate = opts.quality === '1080p60' ? 60 : 30;
 
-    const constraints: MediaStreamConstraints = {
-      audio: opts.hasAudio
-        ? ({
-            mandatory: {
-              chromeMediaSource: 'desktop',
-            },
-          } as unknown as MediaTrackConstraints)
-        : false,
-      video: {
-        mandatory: {
-          chromeMediaSource: 'desktop',
-          chromeMediaSourceId: opts.sourceId,
-          maxWidth,
-          maxHeight,
-          maxFrameRate,
-        },
-      } as unknown as MediaTrackConstraints,
-    };
+    const videoConstraint = {
+      mandatory: {
+        chromeMediaSource: 'desktop',
+        chromeMediaSourceId: opts.sourceId,
+        maxWidth,
+        maxHeight,
+        maxFrameRate,
+      },
+    } as unknown as MediaTrackConstraints;
 
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const isMac = /mac/i.test(navigator.userAgent);
+    const tryAudio = opts.hasAudio && !isMac;
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: tryAudio
+          ? ({
+              mandatory: {
+                chromeMediaSource: 'desktop',
+              },
+            } as unknown as MediaTrackConstraints)
+          : false,
+        video: videoConstraint,
+      });
+    } catch {
+      // Fallback to video-only if system audio capture fails on this OS/window
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: videoConstraint,
+      });
+    }
+
     this.localStream = stream;
     this.broadcastingLocalWtId = opts.localWorktreeId;
 
@@ -66,7 +80,7 @@ class WindowStreamManager {
       active: true,
       title: opts.title,
       quality: opts.quality,
-      hasAudio: opts.hasAudio && stream.getAudioTracks().length > 0,
+      hasAudio: stream.getAudioTracks().length > 0,
     });
   }
 
@@ -141,6 +155,7 @@ class WindowStreamManager {
       pc.close();
       this.viewerPeers.delete(watcherUserId);
     }
+    this.broadcasterPendingIce.delete(watcherUserId);
   }
 
   startWatching(
@@ -159,6 +174,7 @@ class WindowStreamManager {
       this.watchingWorktreeId = null;
     }
     this.viewerPendingIce = [];
+    this.viewerTracks = [];
     if (this.viewerPc) {
       try {
         this.viewerPc.close();
@@ -169,6 +185,14 @@ class WindowStreamManager {
     }
     this.onRemoteStreamCb?.(null);
     this.onRemoteStreamCb = null;
+  }
+
+  private emitViewerStream(): void {
+    const liveTracks = this.viewerTracks.filter((t) => t.readyState !== 'ended');
+    if (liveTracks.length > 0) {
+      // Always emit a fresh MediaStream instance so React re-binds <video>.srcObject
+      this.onRemoteStreamCb?.(new MediaStream(liveTracks));
+    }
   }
 
   async handleSignal(
@@ -182,7 +206,9 @@ class WindowStreamManager {
       const pc = this.viewerPeers.get(fromUserId)!;
       try {
         if (signalType === 'answer') {
-          await pc.setRemoteDescription(new RTCSessionDescription(payload as RTCSessionDescriptionInit));
+          await pc.setRemoteDescription(
+            new RTCSessionDescription(payload as RTCSessionDescriptionInit),
+          );
           const queued = this.broadcasterPendingIce.get(fromUserId) ?? [];
           for (const cand of queued) {
             await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
@@ -210,6 +236,7 @@ class WindowStreamManager {
       this.iceServers = await window.partyvibe.partyGetIceServers().catch(() => FALLBACK_ICE);
       const pc = new RTCPeerConnection({ iceServers: this.iceServers });
       this.viewerPc = pc;
+      this.viewerTracks = [];
       pc.onicecandidate = (ev) => {
         if (ev.candidate) {
           window.partyvibe.partyStreamSignal({
@@ -221,8 +248,14 @@ class WindowStreamManager {
         }
       };
       pc.ontrack = (ev) => {
-        const stream = ev.streams[0];
-        if (stream) this.onRemoteStreamCb?.(stream);
+        const track = ev.track;
+        if (!this.viewerTracks.some((t) => t.id === track.id)) {
+          this.viewerTracks.push(track);
+        }
+        track.onunmute = () => {
+          this.emitViewerStream();
+        };
+        this.emitViewerStream();
       };
     }
 

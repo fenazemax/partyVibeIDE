@@ -621,7 +621,10 @@ export function RightPanel() {
                   autoPlay
                   playsInline
                   muted={streamMuted}
-                  className="max-h-full max-w-full object-contain"
+                  onLoadedMetadata={(e) => {
+                    void e.currentTarget.play().catch(() => {});
+                  }}
+                  className="h-full w-full object-contain"
                 />
               </div>
             </>

@@ -1144,6 +1144,38 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         }
       }
 
+      if (event.type === 'tool_call') {
+        const idx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId);
+        if (idx >= 0) {
+          const existing = prev[idx] as Extract<AgentEvent, { type: 'tool_call' }>;
+          const next = [...prev];
+          next[idx] = {
+            ...existing,
+            status: event.status,
+            inputSummary: event.inputSummary || existing.inputSummary,
+          };
+          return {
+            chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: next },
+          };
+        }
+      }
+
+      if (event.type === 'tool_result') {
+        const callIdx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId);
+        const next = [...prev];
+        if (callIdx >= 0) {
+          const existing = next[callIdx] as Extract<AgentEvent, { type: 'tool_call' }>;
+          next[callIdx] = {
+            ...existing,
+            status: event.exitCode && event.exitCode !== 0 ? 'error' : 'done',
+          };
+        }
+        next.push(event);
+        return {
+          chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: next },
+        };
+      }
+
       return {
         chatEventsByWorktree: {
           ...state.chatEventsByWorktree,

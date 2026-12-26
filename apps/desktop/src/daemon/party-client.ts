@@ -89,7 +89,7 @@ export class PartyNetworkClient {
   private async apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     const token = this.getToken();
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+      ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
     const res = await fetch(`${this.getBaseUrl()}${path}`, {
