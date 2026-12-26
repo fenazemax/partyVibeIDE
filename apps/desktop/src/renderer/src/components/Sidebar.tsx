@@ -591,6 +591,11 @@ export function Sidebar() {
                   placeholder="Пароль (опционально)"
                   className="w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
+                {!loginPassword && (
+                  <p className="text-[12px] text-[var(--sem-warn)]">
+                    Без пароля любой, кто знает ник, может войти в твой аккаунт.
+                  </p>
+                )}
                 <input
                   type="text"
                   value={serverUrl}

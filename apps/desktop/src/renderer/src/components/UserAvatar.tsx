@@ -26,10 +26,8 @@ export function UserAvatar({
 }: UserAvatarProps) {
   const serverUrl = useAdeStore((s) => s.party?.serverUrl ?? '');
   const fullUrl =
-    avatarUrl && serverUrl
-      ? avatarUrl.startsWith('http')
-        ? avatarUrl
-        : `${serverUrl.replace(/\/+$/, '')}${avatarUrl}`
+    avatarUrl?.startsWith('/avatars/') && serverUrl
+      ? `${serverUrl.replace(/\/+$/, '')}${avatarUrl}`
       : null;
 
   return (
