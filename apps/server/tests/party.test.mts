@@ -104,6 +104,20 @@ test('login persists the authenticated session and failed login leaves it intact
   assert.equal(reopened.store.getState().party.token, null);
 });
 
+test('an expired saved login returns to sign-in and can reconnect', async (t) => {
+  const { desktop, url } = await fixture(t);
+  const alice = desktop('alice');
+  alice.store.setPartyConfig({ serverUrl: url, token: 'expired' });
+  alice.client.initAutoConnect();
+  await waitFor('expired session', () => alice.snapshot().connectionState === 'expired');
+  assert.equal(alice.store.getState().party.token, null);
+  assert.equal(alice.snapshot().user, null);
+  assert.equal(alice.snapshot().connected, false);
+  await alice.client.login(url, 'alice');
+  await waitFor('new session', alice.connected);
+  assert.equal(alice.snapshot().connectionState, undefined);
+});
+
 async function joinedParty(t: TestContext) {
   const relay = await fixture(t);
   const alice = relay.desktop('alice');
@@ -240,13 +254,14 @@ test('an online owner in another space does not make the cached worktree live', 
 
 test('diff_only worktree RPCs', async (t) => {
   const { bob, worktree } = await sharedProject(t, 'diff_only');
+  assert.deepEqual(worktree.whitelistedScripts, []);
   const file = worktree.diffSummary.find((entry) => entry.path === 'note.txt');
   assert.ok(file);
   assert.equal(file.status, 'M');
 
-  for (const method of ['fs.tree', 'git.exportSnapshot'] as const) {
+  for (const method of ['fs.tree', 'fs.read', 'git.exportSnapshot'] as const) {
     await t.test(`denies ${method}`, async () => {
-      await assert.rejects(bob.client.callRpc(worktree.id, method, {}), /недоступен|скрыт|denied/i);
+      await assert.rejects(bob.client.callRpc(worktree.id, method, { relPath: file.path }), /недоступен|скрыт|denied/i);
     });
   }
 
