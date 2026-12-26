@@ -387,16 +387,21 @@ function registerIpcHandlers(): void {
     ]);
     return base.map((item) => {
       if (item.type !== 'opencode') return item;
+      const hasGoQuota =
+        openCode.fiveHourPercent !== null ||
+        openCode.weeklyPercent !== null ||
+        openCode.monthlyPercent !== null;
       return {
         ...item,
-        label: openCode.connected ? 'OpenCode Go' : item.label,
+        label: hasGoQuota ? 'OpenCode Go' : item.label,
         available: item.available || openCode.connected,
         connectedAccount: openCode.connected,
+        accountSource: openCode.source,
         limitPercent: openCode.fiveHourPercent,
         secondaryPercent: openCode.weeklyPercent,
         tertiaryPercent: openCode.monthlyPercent,
         resetLabel: openCode.resetLabel,
-        detail: openCode.connected ? openCode.detail : item.detail,
+        detail: openCode.detail || item.detail,
       };
     });
   });

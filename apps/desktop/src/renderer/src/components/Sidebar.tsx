@@ -578,7 +578,7 @@ export function Sidebar() {
                             Сброс {u.resetLabel}
                           </span>
                         ) : u.type === 'opencode' ? (
-                          u.connectedAccount ? (
+                          u.accountSource === 'cookie' ? (
                             <button
                               type="button"
                               onClick={() =>
@@ -591,6 +591,10 @@ export function Sidebar() {
                             >
                               Выйти
                             </button>
+                          ) : u.connectedAccount && hasRateLimits ? (
+                            <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                              {u.accountSource === 'env' ? 'ENV' : 'CLI'}
+                            </span>
                           ) : (
                             <button
                               type="button"

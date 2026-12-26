@@ -109,6 +109,7 @@ export interface AgentUsageSummary {
   tertiaryPercent?: number | null;
   resetLabel: string | null;
   connectedAccount?: boolean;
+  accountSource?: 'cli' | 'env' | 'cookie' | null;
   detail: string;
 }
 
