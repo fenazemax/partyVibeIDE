@@ -480,7 +480,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   refreshAgents: async () => {
     const [agents, agentUsage] = await Promise.all([
       window.partyvibe.detectAgents(),
-      window.partyvibe.getAgentsUsage(),
+      window.partyvibe.getAgentsUsage(true),
     ]);
     set({ agents, agentUsage });
   },

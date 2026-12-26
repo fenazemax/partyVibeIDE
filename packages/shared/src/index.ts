@@ -106,7 +106,9 @@ export interface AgentUsageSummary {
   sessionsToday: number;
   limitPercent: number | null;
   secondaryPercent?: number | null;
+  tertiaryPercent?: number | null;
   resetLabel: string | null;
+  connectedAccount?: boolean;
   detail: string;
 }
 

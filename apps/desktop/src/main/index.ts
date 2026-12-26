@@ -24,6 +24,11 @@ import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
+  disconnectOpenCode,
+  fetchOpenCodeGoUsage,
+  openOpenCodeLoginWindow,
+} from '../daemon/opencode-usage-service';
+import {
   listFileTree,
   readWorktreeFile,
   WorktreeWatcher,
@@ -334,7 +339,34 @@ function registerIpcHandlers(): void {
 
   // --- Agents ---
   ipcMain.handle('agents:detect', async () => detectInstalledAgents());
-  ipcMain.handle('agents:usage', async () => getAgentsUsage());
+  ipcMain.handle('agents:usage', async (_e, forceRefresh?: boolean) => {
+    const [base, openCode] = await Promise.all([
+      getAgentsUsage(),
+      fetchOpenCodeGoUsage(Boolean(forceRefresh)),
+    ]);
+    return base.map((item) => {
+      if (item.type !== 'opencode') return item;
+      return {
+        ...item,
+        label: openCode.connected ? 'OpenCode Go' : item.label,
+        available: item.available || openCode.connected,
+        connectedAccount: openCode.connected,
+        limitPercent: openCode.fiveHourPercent,
+        secondaryPercent: openCode.weeklyPercent,
+        tertiaryPercent: openCode.monthlyPercent,
+        resetLabel: openCode.resetLabel,
+        detail: openCode.connected ? openCode.detail : item.detail,
+      };
+    });
+  });
+  ipcMain.handle('usage:openCodeLogin', async () => {
+    await openOpenCodeLoginWindow(mainWindow);
+    return { ok: true };
+  });
+  ipcMain.handle('usage:openCodeDisconnect', async () => {
+    await disconnectOpenCode();
+    return { ok: true };
+  });
   ipcMain.handle(
     'agents:models',
     async (_e, opts: { agentType: AgentType; forceRefresh?: boolean }) =>

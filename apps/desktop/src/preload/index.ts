@@ -93,7 +93,9 @@ export interface PartyVibeAPI {
 
   // Agents
   detectAgents: () => Promise<DetectedAgent[]>;
-  getAgentsUsage: () => Promise<AgentUsageSummary[]>;
+  getAgentsUsage: (forceRefresh?: boolean) => Promise<AgentUsageSummary[]>;
+  openCodeLogin: () => Promise<{ ok: boolean }>;
+  openCodeDisconnect: () => Promise<{ ok: boolean }>;
   fetchAgentModels: (
     agentType: AgentType,
     forceRefresh?: boolean,
@@ -282,7 +284,9 @@ const api: PartyVibeAPI = {
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
 
   detectAgents: () => ipcRenderer.invoke('agents:detect'),
-  getAgentsUsage: () => ipcRenderer.invoke('agents:usage'),
+  getAgentsUsage: (forceRefresh) => ipcRenderer.invoke('agents:usage', forceRefresh),
+  openCodeLogin: () => ipcRenderer.invoke('usage:openCodeLogin'),
+  openCodeDisconnect: () => ipcRenderer.invoke('usage:openCodeDisconnect'),
   fetchAgentModels: (agentType, forceRefresh) =>
     ipcRenderer.invoke('agents:models', { agentType, forceRefresh }),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),

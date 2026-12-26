@@ -404,9 +404,19 @@ export function Sidebar() {
             </div>
             <div className="space-y-2.5">
               {agentUsage
-                .filter((u) => u.available || u.limitPercent !== null || u.secondaryPercent !== null)
+                .filter(
+                  (u) =>
+                    u.available ||
+                    u.type === 'opencode' ||
+                    u.limitPercent !== null ||
+                    u.secondaryPercent !== null ||
+                    u.tertiaryPercent !== null,
+                )
                 .map((u) => {
-                  const hasRateLimits = u.limitPercent !== null || u.secondaryPercent !== null;
+                  const hasRateLimits =
+                    u.limitPercent !== null ||
+                    (u.secondaryPercent !== null && u.secondaryPercent !== undefined) ||
+                    (u.tertiaryPercent !== null && u.tertiaryPercent !== undefined);
                   const getBarColor = (pct: number) =>
                     pct >= 80
                       ? 'var(--sem-del)'
@@ -424,6 +434,33 @@ export function Sidebar() {
                           <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
                             Сброс {u.resetLabel}
                           </span>
+                        ) : u.type === 'opencode' ? (
+                          u.connectedAccount ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.partyvibe
+                                  .openCodeDisconnect()
+                                  .then(() => refreshAgents())
+                              }
+                              className="shrink-0 text-[11px] text-[var(--text-muted)] hover:text-[var(--sem-del)]"
+                              title="Отключить аккаунт OpenCode Go"
+                            >
+                              Выйти
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.partyvibe
+                                  .openCodeLogin()
+                                  .then(() => refreshAgents())
+                              }
+                              className="shrink-0 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                            >
+                              Войти
+                            </button>
+                          )
                         ) : (
                           <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
                             {hasRateLimits ? '' : 'CLI'}
@@ -432,9 +469,9 @@ export function Sidebar() {
                       </div>
 
                       {hasRateLimits ? (
-                        <div className="flex items-center gap-3 text-[12px]">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px]">
                           {u.limitPercent !== null && (
-                            <div className="flex flex-1 items-center gap-1.5">
+                            <div className="flex min-w-[78px] flex-1 items-center gap-1.5">
                               <span className="text-[11px] text-[var(--text-muted)]">5h</span>
                               <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
                                 <div
@@ -451,7 +488,7 @@ export function Sidebar() {
                             </div>
                           )}
                           {u.secondaryPercent !== null && u.secondaryPercent !== undefined && (
-                            <div className="flex flex-1 items-center gap-1.5">
+                            <div className="flex min-w-[82px] flex-1 items-center gap-1.5">
                               <span className="text-[11px] text-[var(--text-muted)]">нед.</span>
                               <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
                                 <div
@@ -467,10 +504,31 @@ export function Sidebar() {
                               </span>
                             </div>
                           )}
+                          {u.tertiaryPercent !== null && u.tertiaryPercent !== undefined && (
+                            <div className="flex min-w-[82px] flex-1 items-center gap-1.5">
+                              <span className="text-[11px] text-[var(--text-muted)]">30d</span>
+                              <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                                <div
+                                  className="h-full rounded-full transition-[width] duration-300"
+                                  style={{
+                                    width: `${u.tertiaryPercent}%`,
+                                    backgroundColor: getBarColor(u.tertiaryPercent),
+                                  }}
+                                />
+                              </div>
+                              <span className="tabular font-mono-code text-[11px] text-[var(--text-primary)]">
+                                {u.tertiaryPercent}%
+                              </span>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="text-[12px] text-[var(--text-muted)]">
-                          Квота % не отдаётся через CLI
+                          {u.type === 'opencode' && !u.connectedAccount
+                            ? 'Нажми «Войти», чтобы подключить квоту OpenCode Go'
+                            : u.type === 'opencode' && u.connectedAccount
+                              ? u.detail
+                              : 'Квота % не отдаётся через CLI'}
                         </div>
                       )}
                     </div>
