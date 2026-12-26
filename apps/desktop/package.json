@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
   },
   "dependencies": {
+    "@opencode/client": "2.6.6",
     "@partyvibe/agent-adapters": "workspace:*",
     "@partyvibe/shared": "workspace:*",
     "@xterm/addon-fit": "^0.10.0",

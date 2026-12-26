@@ -40,8 +40,8 @@ export function App() {
     void loadInitial();
     void window.partyvibe.getSystemInfo().then((info) => setPlatform(info.platform));
 
-    const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, event }) => {
-      pushAgentEvent(worktreeId, event);
+    const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, event, source }) => {
+      pushAgentEvent(source === 'opencode' && event.type !== 'status' ? `opencode:${worktreeId}` : worktreeId, event);
     });
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();

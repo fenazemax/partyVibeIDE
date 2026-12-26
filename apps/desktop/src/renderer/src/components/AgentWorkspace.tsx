@@ -160,33 +160,60 @@ export function AgentWorkspace() {
     Partial<Record<AgentType, Array<{ id: string; label: string }>>>
   >({});
   const [loadingModels, setLoadingModels] = useState(false);
+  const modelsRequest = useRef(0);
+  const [modelError, setModelError] = useState('');
   const [customModelMode, setCustomModelMode] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const loadModels = (agent: AgentType, forceRefresh = false) => {
     if (agent === 'pty') return;
+    const request = ++modelsRequest.current;
+    setModelError('');
     setLoadingModels(true);
     void window.partyvibe
-      .fetchAgentModels(agent, forceRefresh)
+      .fetchAgentModels(agent, forceRefresh, activeWorktree?.path)
       .then((list) => {
-        if (list.length > 0) {
+        if (request === modelsRequest.current && list.length > 0) {
           setModelsByAgent((prev) => ({ ...prev, [agent]: list }));
         }
       })
-      .catch(() => {})
-      .finally(() => setLoadingModels(false));
+      .catch((err) => {
+        if (request === modelsRequest.current) setModelError(String(err));
+      })
+      .finally(() => { if (request === modelsRequest.current) setLoadingModels(false); });
   };
 
   useEffect(() => {
-    if (selectedAgent === 'pty') return;
+    ++modelsRequest.current;
+    setModelError('');
+    setLoadingModels(false);
+    if (selectedAgent === 'pty' || !activeWorktree) return;
     setCustomModelMode(false);
-    if (!modelsByAgent[selectedAgent]) {
+    if (selectedAgent === 'opencode' || !modelsByAgent[selectedAgent]) {
       loadModels(selectedAgent, false);
     }
-  }, [selectedAgent]);
+  }, [selectedAgent, activeWorktree?.id]);
+
+  const nativeKey = activeWorktree && selectedAgent === 'opencode' ? `opencode:${activeWorktree.id}` : null;
+  useEffect(() => {
+    if (!nativeKey || !activeWorktree || useAdeStore.getState().chatEventsByWorktree[nativeKey]) return;
+    let active = true;
+    void window.partyvibe.openCodeHistory(activeWorktree.id, activeWorktree.path).then((events) => {
+      if (!active) return;
+      useAdeStore.setState((s) => ({
+        chatEventsByWorktree: { ...s.chatEventsByWorktree,
+          [nativeKey]: [...events, ...(s.chatEventsByWorktree[nativeKey] ?? [])] },
+      }));
+    }).catch(() => {
+      if (active) useAdeStore.getState().setToast('Не удалось открыть сессию OpenCode. Доступен новый чат.');
+    });
+    return () => { active = false; };
+  }, [nativeKey]);
 
   const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
-  const modelFamilies = groupModelsIntoFamilies(availableModels);
+  const modelFamilies: ModelFamily[] = selectedAgent === 'opencode'
+    ? availableModels.map(({ id, label }) => ({ baseId: id, directId: id, label, variants: {} }))
+    : groupModelsIntoFamilies(availableModels);
   const currentFamily =
     modelFamilies.find(
       (f) =>
@@ -213,7 +240,7 @@ export function AgentWorkspace() {
   const isBroadcastingThisWt = Boolean(
     activeWorktree && broadcastingWorktreeId === activeWorktree.id && broadcastingInfo?.active,
   );
-  const events = currentWorktreeId ? chatEventsByWorktree[currentWorktreeId] ?? [] : [];
+  const events = currentWorktreeId ? chatEventsByWorktree[nativeKey ?? currentWorktreeId] ?? [] : [];
   const comments = currentWorktreeId ? sideCommentsByWorktree[currentWorktreeId] ?? [] : [];
   const canvasStrokes = globalCanvasWorktreeId
     ? canvasStrokesByWorktree[globalCanvasWorktreeId] ?? []
@@ -230,7 +257,7 @@ export function AgentWorkspace() {
       ? activeRemoteWorktree.agentStatus
       : agentStatusByWorktree[currentWorktreeId] ?? 'idle'
     : 'idle';
-  const isRunning = status === 'thinking' || status === 'tool_running';
+  const isRunning = status === 'thinking' || status === 'tool_running' || status === 'waiting_approval';
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -481,6 +508,7 @@ export function AgentWorkspace() {
           <div className="flex shrink-0 flex-wrap items-center gap-2.5">
             <select
               value={selectedAgent}
+              disabled={isRunning}
               onChange={(e) => setSelectedAgent(e.target.value as AgentType)}
               aria-label="Выбор агента"
               className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
@@ -981,7 +1009,8 @@ export function AgentWorkspace() {
                 <div className="flex items-center gap-2 py-2 text-[13px] text-[var(--text-secondary)]">
                   <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                   <span>
-                    {status === 'tool_running' ? 'Агент выполняет инструмент…' : 'Агент думает…'}
+                    {status === 'waiting_approval' ? 'Ожидание разрешения…'
+                      : status === 'tool_running' ? 'Агент выполняет инструмент…' : 'Агент думает…'}
                   </span>
                 </div>
               )}
@@ -990,13 +1019,18 @@ export function AgentWorkspace() {
 
           {/* Composer with Model selector */}
           <div className="border-t border-[var(--border-hairline)] px-6 py-4">
+            {modelError && !isSpectator && (
+              <div role="alert" className="mb-2 text-xs break-words text-[var(--sem-warn)]">
+                Не удалось загрузить модели. {modelError}
+              </div>
+            )}
             <div className="mx-auto max-w-[70ch] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)]">
               <textarea
                 rows={2}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSubmit();
                   }
@@ -1056,8 +1090,19 @@ export function AgentWorkspace() {
                       </button>
                     </div>
 
-                    {/* Effort slider (Low · Med · High · XHigh) */}
-                    <div
+                    {nativeKey && activeWorktree ? (
+                      <button type="button" disabled={isRunning}
+                        title="Начать отдельную сессию в этом worktree. Старая останется в OpenCode."
+                        className="rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                        onClick={async () => {
+                          await window.partyvibe.newOpenCodeSession(activeWorktree.id);
+                          useAdeStore.setState((s) => ({
+                            chatEventsByWorktree: { ...s.chatEventsByWorktree, [nativeKey]: [] },
+                          }));
+                        }}>
+                        + Новый чат
+                      </button>
+                    ) : <div
                       className="flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1"
                       title={`Уровень рассуждения (Effort): ${EFFORT_LEVELS[effortIndex]?.short}`}
                     >
@@ -1081,7 +1126,7 @@ export function AgentWorkspace() {
                       <span className="w-10 font-mono-code text-[11px] font-medium text-[var(--text-primary)]">
                         {EFFORT_LEVELS[effortIndex]?.short}
                       </span>
-                    </div>
+                    </div>}
 
                     {(customModelMode || (!currentFamily && selectedModel !== '')) && (
                       <input

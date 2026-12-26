@@ -22,6 +22,7 @@ import type {
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
   disconnectOpenCode,
@@ -59,6 +60,7 @@ app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 let mainWindow: BrowserWindow | null = null;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
+let openCode: OpenCodeSessions;
 let partyClient: PartyNetworkClient;
 let activeWatchedWorktreeId: string | null = null;
 const worktreeWatcher = new WorktreeWatcher();
@@ -131,6 +133,7 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     worktreeWatcher.stop();
     agentManager.stopAll();
+    openCode.stopAll();
     tunnelProxy.closeAll();
     partyClient?.disconnectWs();
     browserManager?.destroy();
@@ -370,9 +373,13 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(
     'agents:models',
-    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean }) =>
-      fetchAgentModels(opts.agentType, opts.forceRefresh),
+    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) =>
+      opts.agentType === 'opencode' && opts.cwd
+        ? openCode.models(opts.cwd)
+        : fetchAgentModels(opts.agentType, opts.forceRefresh),
   );
+  ipcMain.handle('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
+  ipcMain.handle('opencode:new', (_e, id: string) => openCode.reset(id));
 
   ipcMain.handle(
     'agents:runPrompt',
@@ -387,6 +394,23 @@ function registerIpcHandlers(): void {
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
+      if (opts.agentType === 'opencode') {
+        const { worktreeId } = opts;
+        agentManager.stop(worktreeId);
+        void openCode.run(worktreeId, opts.cwd, opts.prompt, opts.model, (event) => {
+          mainWindow?.webContents.send('agents:event', { worktreeId, event, source: 'opencode' });
+          partyClient.emitLocalAgentEvent(worktreeId, event);
+        }).catch((err: unknown) => {
+          if (err instanceof Error && err.name === 'AbortError') return;
+          const id = crypto.randomUUID();
+          const detail = err instanceof Error ? err.message : String(err);
+          mainWindow?.webContents.send('agents:event', { worktreeId, source: 'opencode',
+            event: { id, ts: Date.now(), type: 'assistant_text', messageId: id, done: true,
+              delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` } });
+        });
+        return { ok: true };
+      }
+      openCode.stop(opts.worktreeId);
       agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
@@ -406,6 +430,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('agents:stop', (_e, worktreeId: string) => {
+    openCode.stop(worktreeId);
     agentManager.stop(worktreeId);
     return { ok: true };
   });
@@ -840,6 +865,15 @@ function registerIpcHandlers(): void {
 
 app.whenReady().then(() => {
   stateStore = new LocalStateStore(app.getPath('userData'));
+  openCode = new OpenCodeSessions(stateStore, async (cwd, action, resources) => {
+    if (!mainWindow) return false;
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question', title: 'OpenCode', message: `Разрешить действие: ${action}?`,
+      detail: [cwd, ...resources].join('\n'), buttons: ['Отклонить', 'Разрешить один раз'],
+      defaultId: 0, cancelId: 0,
+    });
+    return response === 1;
+  });
   partyClient = new PartyNetworkClient(
     stateStore,
     (msg) => {

@@ -9,6 +9,7 @@ export interface PartyPersistedConfig {
 }
 
 export interface PersistedState {
+  openCodeSessions: Record<string, string>;
   projects: ProjectRecord[];
   worktreeVisibility: Record<string, WorktreeVisibility>;
   preferredEditor: 'code' | 'cursor';
@@ -16,6 +17,7 @@ export interface PersistedState {
 }
 
 const DEFAULT_STATE: PersistedState = {
+  openCodeSessions: {},
   projects: [],
   worktreeVisibility: {},
   preferredEditor: 'code',
@@ -40,6 +42,7 @@ export class LocalStateStore {
       if (!existsSync(this.filePath)) return structuredClone(DEFAULT_STATE);
       const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PersistedState>;
       return {
+        openCodeSessions: parsed.openCodeSessions ?? {},
         projects: Array.isArray(parsed.projects) ? parsed.projects : [],
         worktreeVisibility: parsed.worktreeVisibility ?? {},
         preferredEditor: parsed.preferredEditor === 'cursor' ? 'cursor' : 'code',
@@ -93,6 +96,12 @@ export class LocalStateStore {
 
   setPreferredEditor(editor: 'code' | 'cursor'): void {
     this.state.preferredEditor = editor;
+    this.save();
+  }
+
+  setOpenCodeSession(worktreeId: string, sessionID: string | null): void {
+    if (sessionID) this.state.openCodeSessions[worktreeId] = sessionID;
+    else delete this.state.openCodeSessions[worktreeId];
     this.save();
   }
 

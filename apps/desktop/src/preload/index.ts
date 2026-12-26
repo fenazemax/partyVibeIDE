@@ -99,7 +99,10 @@ export interface PartyVibeAPI {
   fetchAgentModels: (
     agentType: AgentType,
     forceRefresh?: boolean,
+    cwd?: string,
   ) => Promise<Array<{ id: string; label: string }>>;
+  openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
+  newOpenCodeSession: (id: string) => Promise<void>;
   runAgentPrompt: (opts: {
     worktreeId: string;
     cwd: string;
@@ -110,7 +113,7 @@ export interface PartyVibeAPI {
   }) => Promise<{ ok: boolean }>;
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
-    cb: (payload: { worktreeId: string; event: AgentEvent }) => void,
+    cb: (payload: { worktreeId: string; event: AgentEvent; source?: AgentType }) => void,
   ) => () => void;
 
   // PTY
@@ -287,8 +290,10 @@ const api: PartyVibeAPI = {
   getAgentsUsage: (forceRefresh) => ipcRenderer.invoke('agents:usage', forceRefresh),
   openCodeLogin: () => ipcRenderer.invoke('usage:openCodeLogin'),
   openCodeDisconnect: () => ipcRenderer.invoke('usage:openCodeDisconnect'),
-  fetchAgentModels: (agentType, forceRefresh) =>
-    ipcRenderer.invoke('agents:models', { agentType, forceRefresh }),
+  fetchAgentModels: (agentType, forceRefresh, cwd) =>
+    ipcRenderer.invoke('agents:models', { agentType, forceRefresh, cwd }),
+  openCodeHistory: (id, cwd) => ipcRenderer.invoke('opencode:history', id, cwd),
+  newOpenCodeSession: (id) => ipcRenderer.invoke('opencode:new', id),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
   stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
   onAgentEvent: (cb) => {

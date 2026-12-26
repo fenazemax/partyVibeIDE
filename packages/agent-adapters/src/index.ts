@@ -13,6 +13,17 @@ export interface AgentModelOption {
 }
 
 export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
+  if (command === 'opencode' && process.platform !== 'win32') {
+    // Finder-launched apps may have a minimal PATH.
+    const direct = [
+      ...(process.env.PATH ?? '').split(':').filter(Boolean).map((dir) => join(dir, command)),
+      join(homedir(), '.opencode', 'bin', command),
+      join(homedir(), '.local', 'bin', command),
+      '/opt/homebrew/bin/opencode',
+      '/usr/local/bin/opencode',
+    ].find((path) => existsSync(path));
+    if (direct) return { file: direct, useShell: false };
+  }
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
     if (command === 'agy') {

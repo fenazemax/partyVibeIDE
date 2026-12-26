@@ -233,8 +233,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   setCenterMode: (centerMode) => set({ centerMode }),
   setRightTab: (rightTab) => set({ rightTab }),
-  setSelectedAgent: (selectedAgent) => set({ selectedAgent, selectedModel: '' }),
-  setSelectedModel: (selectedModel) => set({ selectedModel }),
+  setSelectedAgent: (selectedAgent) => {
+    localStorage.setItem('partyvibe:agent', selectedAgent);
+    set({ selectedAgent, selectedModel: selectedAgent === 'opencode'
+      ? localStorage.getItem('partyvibe:openCodeModel') ?? '' : '',
+      ...(selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) });
+  },
+  setSelectedModel: (selectedModel) => {
+    if (get().selectedAgent === 'opencode') localStorage.setItem('partyvibe:openCodeModel', selectedModel);
+    set({ selectedModel });
+  },
   setSelectedEffort: (selectedEffort) => set({ selectedEffort }),
   setVoiceSpeakingUserIds: (voiceSpeakingUserIds) => set({ voiceSpeakingUserIds }),
   setSpannerStatus: (projectRoot, status) =>
@@ -460,7 +468,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     void window.partyvibe.getAgentsUsage().then((agentUsage) => set({ agentUsage })).catch(() => {});
     void window.partyvibe.detectAgents().then((agents) => {
       const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
-      set({ agents, selectedAgent: firstAvailable });
+      const saved = agents.find((a) => a.available && a.type === localStorage.getItem('partyvibe:agent'));
+      set({ agents });
+      get().setSelectedAgent(saved?.type ?? firstAvailable);
     }).catch((err) => get().setToast(String(err)));
     const projects = await window.partyvibe.listProjects();
     set({ projects });

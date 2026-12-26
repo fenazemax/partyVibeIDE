@@ -464,7 +464,7 @@ export function Sidebar() {
                               }
                               className="shrink-0 text-[11px] font-medium text-[var(--accent)] hover:underline"
                             >
-                              Войти
+                              Квота Go
                             </button>
                           )
                         ) : (
@@ -531,7 +531,7 @@ export function Sidebar() {
                       ) : (
                         <div className="text-[12px] text-[var(--text-muted)]">
                           {u.type === 'opencode' && !u.connectedAccount
-                            ? 'Нажми «Войти», чтобы подключить квоту OpenCode Go'
+                            ? u.available ? 'Локальные модели · Go не обязателен' : 'Установи OpenCode v2'
                             : u.detail || 'Квота % недоступна'}
                         </div>
                       )}

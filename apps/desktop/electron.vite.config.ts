@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin({ exclude: ['@partyvibe/shared', '@partyvibe/agent-adapters'] })],
+    plugins: [externalizeDepsPlugin({ exclude: ['@partyvibe/shared', '@partyvibe/agent-adapters', '@opencode/client'] })],
   },
   preload: {
     plugins: [externalizeDepsPlugin({ exclude: ['@partyvibe/shared'] })],
