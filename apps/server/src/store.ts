@@ -1,0 +1,602 @@
+import { createHmac, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import type {
+  AgentEvent,
+  AgentStatus,
+  AgentType,
+  DiffFileSummary,
+  FriendRequestItem,
+  PartyChatMessage,
+  PartySpace,
+  PartyUser,
+  PublishedWorktreePayload,
+  RemoteWorktree,
+  SideComment,
+  WorktreeVisibility,
+} from '@partyvibe/shared';
+
+interface StoredUser {
+  id: string;
+  username: string;
+  tag: string;
+  avatarColor: string;
+  createdAt: number;
+}
+
+interface StoredFriendRequest {
+  id: string;
+  fromUserId: string;
+  toUserId: string;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAt: number;
+}
+
+interface StoredSpace {
+  id: string;
+  name: string;
+  inviteCode: string;
+  ownerId: string;
+  memberIds: string[];
+  createdAt: number;
+}
+
+interface StoredWorktree {
+  id: string;
+  localId: string;
+  spaceId: string;
+  projectName: string;
+  name: string;
+  branch: string;
+  ownerId: string;
+  visibility: WorktreeVisibility;
+  agentStatus: AgentStatus;
+  agentType?: AgentType;
+  diffSummary: DiffFileSummary[];
+  cachedEvents: AgentEvent[];
+  lastSeenAt: number;
+}
+
+interface DbSchema {
+  users: StoredUser[];
+  friendRequests: StoredFriendRequest[];
+  spaces: StoredSpace[];
+  worktrees: StoredWorktree[];
+  chatMessages: PartyChatMessage[];
+  sideComments: SideComment[];
+}
+
+const AVATAR_COLORS = [
+  '#e85d2a',
+  '#38c172',
+  '#3b82f6',
+  '#d9a036',
+  '#ec4899',
+  '#14b8a6',
+  '#f97316',
+];
+
+const SERVER_SECRET = process.env.PARTYVIBE_SECRET ?? 'partyvibe-local-dev-secret-change-in-prod';
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
+}
+
+function makeInviteCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let part = '';
+  for (let i = 0; i < 4; i++) {
+    part += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `VIBE-${part}`;
+}
+
+export function signToken(userId: string): string {
+  const payload = Buffer.from(JSON.stringify({ uid: userId, iat: Date.now() })).toString('base64url');
+  const sig = createHmac('sha256', SERVER_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifyToken(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return null;
+  const expected = createHmac('sha256', SERVER_SECRET).update(payload).digest('base64url');
+  if (sig !== expected) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      uid?: string;
+    };
+    return parsed.uid ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export class PartyServerStore {
+  private readonly filePath: string;
+  private db: DbSchema;
+
+  constructor(dataDir: string) {
+    this.filePath = join(dataDir, 'partyvibe-server.json');
+    this.db = this.load();
+  }
+
+  private load(): DbSchema {
+    try {
+      if (existsSync(this.filePath)) {
+        const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<DbSchema>;
+        return {
+          users: parsed.users ?? [],
+          friendRequests: parsed.friendRequests ?? [],
+          spaces: parsed.spaces ?? [],
+          worktrees: parsed.worktrees ?? [],
+          chatMessages: parsed.chatMessages ?? [],
+          sideComments: parsed.sideComments ?? [],
+        };
+      }
+    } catch {
+      // fall through to fresh db
+    }
+    return {
+      users: [],
+      friendRequests: [],
+      spaces: [],
+      worktrees: [],
+      chatMessages: [],
+      sideComments: [],
+    };
+  }
+
+  private save(): void {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    writeFileSync(this.filePath, JSON.stringify(this.db, null, 2), 'utf8');
+  }
+
+  toPublicUser(
+    u: StoredUser,
+    onlineUserIds: Set<string>,
+    activeWorktreeByUser: Map<string, string | null>,
+  ): PartyUser {
+    return {
+      id: u.id,
+      username: u.username,
+      tag: u.tag,
+      handle: `${u.username}#${u.tag}`,
+      avatarColor: u.avatarColor,
+      online: onlineUserIds.has(u.id),
+      activeWorktreeId: activeWorktreeByUser.get(u.id) ?? null,
+    };
+  }
+
+  getUserById(userId: string): StoredUser | null {
+    return this.db.users.find((u) => u.id === userId) ?? null;
+  }
+
+  findUserByHandle(rawHandle: string): StoredUser | null {
+    const clean = rawHandle.trim().toLowerCase();
+    return (
+      this.db.users.find((u) => `${u.username}#${u.tag}`.toLowerCase() === clean) ?? null
+    );
+  }
+
+  loginOrRegister(username: string): { user: StoredUser; token: string } {
+    const cleanName =
+      username
+        .trim()
+        .replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]+/g, '')
+        .slice(0, 24) || 'viber';
+
+    // If user passed "nick#1234", re-login into that existing user
+    if (username.includes('#')) {
+      const existing = this.findUserByHandle(username);
+      if (existing) {
+        return { user: existing, token: signToken(existing.id) };
+      }
+    }
+
+    let tag = '';
+    for (let i = 0; i < 20; i++) {
+      const candidate = String(1000 + Math.floor(Math.random() * 9000));
+      if (!this.db.users.some((u) => u.username.toLowerCase() === cleanName.toLowerCase() && u.tag === candidate)) {
+        tag = candidate;
+        break;
+      }
+    }
+    if (!tag) tag = String(1000 + Math.floor(Math.random() * 9000));
+
+    const user: StoredUser = {
+      id: makeId('usr'),
+      username: cleanName,
+      tag,
+      avatarColor: AVATAR_COLORS[this.db.users.length % AVATAR_COLORS.length]!,
+      createdAt: Date.now(),
+    };
+    this.db.users.push(user);
+
+    // Create a default personal/party space for quick start if none exists
+    const defaultSpace: StoredSpace = {
+      id: makeId('spc'),
+      name: `${cleanName}'s Party`,
+      inviteCode: makeInviteCode(),
+      ownerId: user.id,
+      memberIds: [user.id],
+      createdAt: Date.now(),
+    };
+    this.db.spaces.push(defaultSpace);
+    this.save();
+
+    return { user, token: signToken(user.id) };
+  }
+
+  sendFriendRequest(fromUserId: string, handle: string): { ok: boolean; error?: string; targetUserId?: string } {
+    const target = this.findUserByHandle(handle);
+    if (!target) return { ok: false, error: `Пользователь "${handle}" не найден` };
+    if (target.id === fromUserId) return { ok: false, error: 'Нельзя добавить самого себя' };
+
+    const existing = this.db.friendRequests.find(
+      (r) =>
+        (r.fromUserId === fromUserId && r.toUserId === target.id) ||
+        (r.fromUserId === target.id && r.toUserId === fromUserId),
+    );
+    if (existing) {
+      if (existing.status === 'accepted') return { ok: false, error: 'Вы уже друзья' };
+      if (existing.status === 'pending') {
+        if (existing.toUserId === fromUserId) {
+          existing.status = 'accepted';
+          this.save();
+          return { ok: true, targetUserId: target.id };
+        }
+        return { ok: false, error: 'Заявка уже отправлена' };
+      }
+      existing.status = 'pending';
+      existing.fromUserId = fromUserId;
+      existing.toUserId = target.id;
+      this.save();
+      return { ok: true, targetUserId: target.id };
+    }
+
+    this.db.friendRequests.push({
+      id: makeId('frq'),
+      fromUserId,
+      toUserId: target.id,
+      status: 'pending',
+      createdAt: Date.now(),
+    });
+    this.save();
+    return { ok: true, targetUserId: target.id };
+  }
+
+  respondFriendRequest(
+    userId: string,
+    requestId: string,
+    action: 'accept' | 'decline',
+  ): { ok: boolean; error?: string; otherUserId?: string } {
+    const req = this.db.friendRequests.find((r) => r.id === requestId && r.toUserId === userId);
+    if (!req) return { ok: false, error: 'Заявка не найдена' };
+    req.status = action === 'accept' ? 'accepted' : 'declined';
+    this.save();
+    return { ok: true, otherUserId: req.fromUserId };
+  }
+
+  createSpace(ownerId: string, name: string): StoredSpace {
+    const space: StoredSpace = {
+      id: makeId('spc'),
+      name: name.trim().slice(0, 48) || 'Party Room',
+      inviteCode: makeInviteCode(),
+      ownerId,
+      memberIds: [ownerId],
+      createdAt: Date.now(),
+    };
+    this.db.spaces.push(space);
+    this.save();
+    return space;
+  }
+
+  joinSpaceByCode(userId: string, inviteCode: string): { ok: boolean; space?: StoredSpace; error?: string } {
+    const code = inviteCode.trim().toUpperCase();
+    const space = this.db.spaces.find((s) => s.inviteCode.toUpperCase() === code);
+    if (!space) return { ok: false, error: `Пространство с кодом "${code}" не найдено` };
+    if (!space.memberIds.includes(userId)) {
+      space.memberIds.push(userId);
+      this.save();
+    }
+    return { ok: true, space };
+  }
+
+  inviteFriendToSpace(
+    requesterId: string,
+    spaceId: string,
+    friendUserId: string,
+  ): { ok: boolean; space?: StoredSpace; error?: string } {
+    const space = this.db.spaces.find((s) => s.id === spaceId && s.memberIds.includes(requesterId));
+    if (!space) return { ok: false, error: 'Пространство не найдено' };
+    if (!this.getUserById(friendUserId)) return { ok: false, error: 'Друг не найден' };
+    if (!space.memberIds.includes(friendUserId)) {
+      space.memberIds.push(friendUserId);
+      this.save();
+    }
+    return { ok: true, space };
+  }
+
+  getSpaceById(spaceId: string): StoredSpace | null {
+    return this.db.spaces.find((s) => s.id === spaceId) ?? null;
+  }
+
+  publishWorktrees(
+    ownerId: string,
+    spaceId: string,
+    payloads: PublishedWorktreePayload[],
+  ): StoredSpace | null {
+    const space = this.db.spaces.find((s) => s.id === spaceId && s.memberIds.includes(ownerId));
+    if (!space) return null;
+
+    const now = Date.now();
+    const keptIds = new Set<string>();
+
+    for (const p of payloads) {
+      if (p.visibility === 'private') continue;
+      const globalId = `wt:${ownerId}:${p.localId}`;
+      keptIds.add(globalId);
+      const existing = this.db.worktrees.find((w) => w.id === globalId && w.spaceId === spaceId);
+      if (existing) {
+        existing.projectName = p.projectName;
+        existing.name = p.name;
+        existing.branch = p.branch;
+        existing.visibility = p.visibility;
+        existing.agentStatus = p.agentStatus;
+        existing.agentType = p.agentType;
+        existing.diffSummary = p.diffSummary;
+        existing.lastSeenAt = now;
+      } else {
+        this.db.worktrees.push({
+          id: globalId,
+          localId: p.localId,
+          spaceId,
+          projectName: p.projectName,
+          name: p.name,
+          branch: p.branch,
+          ownerId,
+          visibility: p.visibility,
+          agentStatus: p.agentStatus,
+          agentType: p.agentType,
+          diffSummary: p.diffSummary,
+          cachedEvents: [],
+          lastSeenAt: now,
+        });
+      }
+    }
+
+    // Remove worktrees that owner switched to private or deleted
+    this.db.worktrees = this.db.worktrees.filter(
+      (w) => !(w.ownerId === ownerId && w.spaceId === spaceId && !keptIds.has(w.id)),
+    );
+    this.save();
+    return space;
+  }
+
+  recordAgentEvent(
+    ownerId: string,
+    spaceId: string,
+    localWorktreeId: string,
+    event: AgentEvent,
+  ): StoredWorktree | null {
+    const globalId = `wt:${ownerId}:${localWorktreeId}`;
+    const wt = this.db.worktrees.find((w) => w.id === globalId && w.spaceId === spaceId);
+    if (!wt || wt.visibility !== 'party') return null;
+
+    wt.lastSeenAt = Date.now();
+    if (event.type === 'status') {
+      wt.agentStatus = event.state;
+    } else if (event.type === 'assistant_text') {
+      const idx = wt.cachedEvents.findIndex(
+        (e) => e.type === 'assistant_text' && e.messageId === event.messageId,
+      );
+      if (idx >= 0) {
+        const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'assistant_text' }>;
+        wt.cachedEvents[idx] = {
+          ...prev,
+          delta: prev.delta + event.delta,
+          done: event.done ?? prev.done,
+        };
+      } else {
+        wt.cachedEvents.push(event);
+      }
+    } else {
+      wt.cachedEvents.push(event);
+    }
+
+    if (wt.cachedEvents.length > 100) {
+      wt.cachedEvents = wt.cachedEvents.slice(-100);
+    }
+    this.save();
+    return wt;
+  }
+
+  updateDiffSummary(
+    ownerId: string,
+    spaceId: string,
+    localWorktreeId: string,
+    diffSummary: DiffFileSummary[],
+  ): StoredWorktree | null {
+    const globalId = `wt:${ownerId}:${localWorktreeId}`;
+    const wt = this.db.worktrees.find((w) => w.id === globalId && w.spaceId === spaceId);
+    if (!wt) return null;
+    wt.diffSummary = diffSummary;
+    wt.lastSeenAt = Date.now();
+    this.save();
+    return wt;
+  }
+
+  getWorktreeById(worktreeId: string): StoredWorktree | null {
+    return this.db.worktrees.find((w) => w.id === worktreeId) ?? null;
+  }
+
+  addPartyChatMessage(spaceId: string, authorId: string, text: string): PartyChatMessage | null {
+    const space = this.db.spaces.find((s) => s.id === spaceId && s.memberIds.includes(authorId));
+    const user = this.getUserById(authorId);
+    if (!space || !user || !text.trim()) return null;
+
+    const msg: PartyChatMessage = {
+      id: makeId('msg'),
+      spaceId,
+      authorId,
+      authorHandle: `${user.username}#${user.tag}`,
+      authorColor: user.avatarColor,
+      text: text.trim().slice(0, 2000),
+      createdAt: Date.now(),
+    };
+    this.db.chatMessages.push(msg);
+    const spaceMsgs = this.db.chatMessages.filter((m) => m.spaceId === spaceId);
+    if (spaceMsgs.length > 200) {
+      const dropId = spaceMsgs[0]!.id;
+      this.db.chatMessages = this.db.chatMessages.filter((m) => m.id !== dropId);
+    }
+    this.save();
+    return msg;
+  }
+
+  addSideComment(
+    authorId: string,
+    worktreeId: string,
+    anchorType: 'message' | 'diff_line',
+    anchorId: string,
+    text: string,
+    emoji?: string,
+  ): SideComment | null {
+    const wt = this.getWorktreeById(worktreeId);
+    const user = this.getUserById(authorId);
+    if (!wt || !user) return null;
+    const space = this.getSpaceById(wt.spaceId);
+    if (!space || !space.memberIds.includes(authorId)) return null;
+
+    const comment: SideComment = {
+      id: makeId('cmt'),
+      worktreeId,
+      anchorType,
+      anchorId,
+      authorId,
+      authorHandle: `${user.username}#${user.tag}`,
+      authorColor: user.avatarColor,
+      text: text.trim().slice(0, 1000),
+      emoji,
+      createdAt: Date.now(),
+    };
+    this.db.sideComments.push(comment);
+    this.save();
+    return comment;
+  }
+
+  getSideComments(worktreeId: string): SideComment[] {
+    return this.db.sideComments.filter((c) => c.worktreeId === worktreeId);
+  }
+
+  getRelatedUserIds(userId: string): Set<string> {
+    const related = new Set<string>([userId]);
+    for (const r of this.db.friendRequests) {
+      if (r.fromUserId === userId) related.add(r.toUserId);
+      if (r.toUserId === userId) related.add(r.fromUserId);
+    }
+    for (const s of this.db.spaces) {
+      if (s.memberIds.includes(userId)) {
+        for (const m of s.memberIds) related.add(m);
+      }
+    }
+    return related;
+  }
+
+  buildSnapshotForUser(
+    userId: string,
+    onlineUserIds: Set<string>,
+    activeWorktreeByUser: Map<string, string | null>,
+    watchersByWorktree: Map<string, Set<string>>,
+  ) {
+    const me = this.getUserById(userId);
+    if (!me) return null;
+
+    const pub = (uid: string): PartyUser | null => {
+      const u = this.getUserById(uid);
+      return u ? this.toPublicUser(u, onlineUserIds, activeWorktreeByUser) : null;
+    };
+
+    const friends: PartyUser[] = [];
+    const incomingRequests: FriendRequestItem[] = [];
+    const outgoingRequests: FriendRequestItem[] = [];
+
+    for (const r of this.db.friendRequests) {
+      const fromU = pub(r.fromUserId);
+      const toU = pub(r.toUserId);
+      if (!fromU || !toU) continue;
+      if (r.status === 'accepted') {
+        if (r.fromUserId === userId) friends.push(toU);
+        else if (r.toUserId === userId) friends.push(fromU);
+      } else if (r.status === 'pending') {
+        const item: FriendRequestItem = {
+          id: r.id,
+          fromUser: fromU,
+          toUser: toU,
+          status: r.status,
+          createdAt: r.createdAt,
+        };
+        if (r.toUserId === userId) incomingRequests.push(item);
+        else if (r.fromUserId === userId) outgoingRequests.push(item);
+      }
+    }
+
+    const spaces: PartySpace[] = this.db.spaces
+      .filter((s) => s.memberIds.includes(userId))
+      .map((s) => {
+        const members = s.memberIds
+          .map((id) => pub(id))
+          .filter((u): u is PartyUser => Boolean(u));
+
+        const worktrees: RemoteWorktree[] = this.db.worktrees
+          .filter((w) => w.spaceId === s.id && w.visibility !== 'private')
+          .map((w) => {
+            const owner = this.getUserById(w.ownerId);
+            const watcherSet = watchersByWorktree.get(w.id) ?? new Set<string>();
+            const watchers = Array.from(watcherSet)
+              .map((wid) => pub(wid))
+              .filter((u): u is PartyUser => Boolean(u));
+            return {
+              id: w.id,
+              localId: w.localId,
+              spaceId: w.spaceId,
+              projectName: w.projectName,
+              name: w.name,
+              branch: w.branch,
+              ownerId: w.ownerId,
+              ownerHandle: owner ? `${owner.username}#${owner.tag}` : 'unknown',
+              ownerColor: owner?.avatarColor ?? '#e85d2a',
+              visibility: w.visibility,
+              isOnline: onlineUserIds.has(w.ownerId),
+              agentStatus: onlineUserIds.has(w.ownerId) ? w.agentStatus : 'idle',
+              agentType: w.agentType,
+              diffSummary: onlineUserIds.has(w.ownerId) ? w.diffSummary : [],
+              watchers,
+              lastSeenAt: w.lastSeenAt,
+            };
+          });
+
+        const chatMessages = this.db.chatMessages.filter((m) => m.spaceId === s.id);
+        return {
+          id: s.id,
+          name: s.name,
+          inviteCode: s.inviteCode,
+          ownerId: s.ownerId,
+          members,
+          worktrees,
+          chatMessages,
+        };
+      });
+
+    return {
+      user: this.toPublicUser(me, onlineUserIds, activeWorktreeByUser),
+      friends,
+      incomingRequests,
+      outgoingRequests,
+      spaces,
+    };
+  }
+}

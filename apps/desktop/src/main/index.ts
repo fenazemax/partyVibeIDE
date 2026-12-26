@@ -30,6 +30,7 @@ import {
   getSpannerCgStatus,
   syncProjectSpannerCg,
 } from '../daemon/spannercg-service';
+import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
 import { EmbeddedBrowserManager } from './browser-manager';
 
@@ -39,6 +40,8 @@ app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 let mainWindow: BrowserWindow | null = null;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
+let partyClient: PartyNetworkClient;
+let activeWatchedWorktreeId: string | null = null;
 const worktreeWatcher = new WorktreeWatcher();
 const agentManager = new AgentSessionManager();
 const ptySessions = new Map<string, pty.IPty>();
@@ -95,6 +98,7 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     worktreeWatcher.stop();
     agentManager.stopAll();
+    partyClient?.disconnectWs();
     browserManager?.destroy();
     browserManager = null;
     for (const session of ptySessions.values()) {
@@ -219,22 +223,37 @@ function registerIpcHandlers(): void {
     'worktrees:setVisibility',
     (_e, opts: { worktreePath: string; visibility: WorktreeVisibility }) => {
       stateStore.setWorktreeVisibility(opts.worktreePath, opts.visibility);
+      void partyClient?.publishAllLocalWorktrees();
       return { ok: true };
     },
   );
 
-  ipcMain.handle('worktrees:watch', (_e, worktreePath: string | null) => {
-    if (!worktreePath) {
-      worktreeWatcher.stop();
-      return { ok: true };
-    }
-    worktreeWatcher.watch(worktreePath, () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('worktree:changed', { worktreePath });
+  ipcMain.handle(
+    'worktrees:watch',
+    (_e, payload: string | { worktreePath: string | null; worktreeId?: string | null } | null) => {
+      const worktreePath =
+        typeof payload === 'string' || payload === null ? payload : payload.worktreePath;
+      activeWatchedWorktreeId =
+        typeof payload === 'object' && payload !== null ? payload.worktreeId ?? null : null;
+
+      if (!worktreePath) {
+        worktreeWatcher.stop();
+        return { ok: true };
       }
-    });
-    return { ok: true };
-  });
+      worktreeWatcher.watch(worktreePath, () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('worktree:changed', { worktreePath });
+        }
+        if (activeWatchedWorktreeId) {
+          const wtId = activeWatchedWorktreeId;
+          void getDiffSummary(worktreePath).then((diff) => {
+            partyClient?.emitLocalDiffUpdate(wtId, diff);
+          });
+        }
+      });
+      return { ok: true };
+    },
+  );
 
   // --- Git Diff & Files ---
   ipcMain.handle('git:diffSummary', async (_e, worktreePath: string) => {
@@ -297,6 +316,7 @@ function registerIpcHandlers(): void {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('agents:event', { worktreeId: wtId, event: ev });
         }
+        partyClient?.emitLocalAgentEvent(wtId, ev);
       });
       return { ok: true };
     },
@@ -408,12 +428,98 @@ function registerIpcHandlers(): void {
   ipcMain.handle('browser:reload', () => browserManager?.reload());
   ipcMain.handle('browser:devtools', () => browserManager?.toggleDevTools());
   ipcMain.handle('browser:getState', () => browserManager?.getState());
+
+  // --- Party Online v0.2 ---
+  ipcMain.handle('party:getSnapshot', () => partyClient.getSnapshot());
+  ipcMain.handle('party:login', (_e, opts: { serverUrl: string; username: string }) =>
+    partyClient.login(opts.serverUrl, opts.username),
+  );
+  ipcMain.handle('party:logout', () => partyClient.logout());
+  ipcMain.handle('party:setActiveSpace', (_e, spaceId: string | null) =>
+    partyClient.setActiveSpace(spaceId),
+  );
+  ipcMain.handle('party:sendFriendRequest', (_e, handle: string) =>
+    partyClient.sendFriendRequest(handle),
+  );
+  ipcMain.handle(
+    'party:respondFriendRequest',
+    (_e, opts: { requestId: string; action: 'accept' | 'decline' }) =>
+      partyClient.respondFriendRequest(opts.requestId, opts.action),
+  );
+  ipcMain.handle('party:createSpace', (_e, name: string) => partyClient.createSpace(name));
+  ipcMain.handle('party:joinSpace', (_e, inviteCode: string) => partyClient.joinSpace(inviteCode));
+  ipcMain.handle(
+    'party:inviteFriend',
+    (_e, opts: { spaceId: string; friendUserId: string }) =>
+      partyClient.inviteFriendToSpace(opts.spaceId, opts.friendUserId),
+  );
+  ipcMain.handle('party:publishWorktrees', () => partyClient.publishAllLocalWorktrees());
+  ipcMain.handle('party:watchWorktree', (_e, worktreeId: string | null) => {
+    partyClient.watchRemoteWorktree(worktreeId);
+    return { ok: true };
+  });
+  ipcMain.handle('party:sendChat', (_e, opts: { spaceId: string; text: string }) => {
+    partyClient.sendPartyChat(opts.spaceId, opts.text);
+    return { ok: true };
+  });
+  ipcMain.handle(
+    'party:sendSideComment',
+    (
+      _e,
+      opts: {
+        worktreeId: string;
+        anchorType: 'message' | 'diff_line';
+        anchorId: string;
+        text: string;
+        emoji?: string;
+      },
+    ) => {
+      partyClient.sendSideComment(
+        opts.worktreeId,
+        opts.anchorType,
+        opts.anchorId,
+        opts.text,
+        opts.emoji,
+      );
+      return { ok: true };
+    },
+  );
+  ipcMain.handle('party:remoteFileTree', (_e, targetWorktreeId: string) =>
+    partyClient.callRpc(targetWorktreeId, 'fs.tree', {}),
+  );
+  ipcMain.handle(
+    'party:remoteReadFile',
+    (_e, opts: { targetWorktreeId: string; relPath: string }) =>
+      partyClient.callRpc(opts.targetWorktreeId, 'fs.read', { relPath: opts.relPath }),
+  );
+  ipcMain.handle(
+    'party:remoteFileDiff',
+    (_e, opts: { targetWorktreeId: string; relPath: string; status: DiffFileStatus }) =>
+      partyClient.callRpc(opts.targetWorktreeId, 'git.fileDiff', {
+        relPath: opts.relPath,
+        status: opts.status,
+      }),
+  );
 }
 
 app.whenReady().then(() => {
   stateStore = new LocalStateStore(app.getPath('userData'));
+  partyClient = new PartyNetworkClient(
+    stateStore,
+    (msg) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('party:event', msg);
+      }
+    },
+    (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('party:snapshot', snapshot);
+      }
+    },
+  );
   registerIpcHandlers();
   createWindow();
+  void partyClient.initAutoConnect();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

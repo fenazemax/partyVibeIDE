@@ -8,6 +8,8 @@ import type {
   DiffFileStatus,
   DiffFileSummary,
   FileTreeEntry,
+  PartySessionSnapshot,
+  PartyWsServerMsg,
   ProjectRecord,
   SpannerCgStatus,
   WorktreeInfo,
@@ -55,7 +57,9 @@ export interface PartyVibeAPI {
     worktreePath: string,
     visibility: WorktreeVisibility,
   ) => Promise<{ ok: boolean }>;
-  watchWorktree: (worktreePath: string | null) => Promise<{ ok: boolean }>;
+  watchWorktree: (
+    payload: string | { worktreePath: string | null; worktreeId?: string | null } | null,
+  ) => Promise<{ ok: boolean }>;
   onWorktreeChanged: (cb: (payload: { worktreePath: string }) => void) => () => void;
 
   // Git & Files
@@ -120,6 +124,39 @@ export interface PartyVibeAPI {
   browserDevTools: () => Promise<void>;
   getBrowserState: () => Promise<BrowserState | undefined>;
   onBrowserState: (cb: (state: BrowserState) => void) => () => void;
+
+  // Party Online v0.2
+  partyGetSnapshot: () => Promise<PartySessionSnapshot>;
+  partyLogin: (serverUrl: string, username: string) => Promise<PartySessionSnapshot>;
+  partyLogout: () => Promise<PartySessionSnapshot>;
+  partySetActiveSpace: (spaceId: string | null) => Promise<PartySessionSnapshot>;
+  partySendFriendRequest: (handle: string) => Promise<void>;
+  partyRespondFriendRequest: (requestId: string, action: 'accept' | 'decline') => Promise<void>;
+  partyCreateSpace: (name: string) => Promise<string>;
+  partyJoinSpace: (inviteCode: string) => Promise<string>;
+  partyInviteFriend: (spaceId: string, friendUserId: string) => Promise<void>;
+  partyPublishWorktrees: () => Promise<void>;
+  partyWatchWorktree: (worktreeId: string | null) => Promise<{ ok: boolean }>;
+  partySendChat: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partySendSideComment: (opts: {
+    worktreeId: string;
+    anchorType: 'message' | 'diff_line';
+    anchorId: string;
+    text: string;
+    emoji?: string;
+  }) => Promise<{ ok: boolean }>;
+  partyRemoteFileTree: (targetWorktreeId: string) => Promise<FileTreeEntry[]>;
+  partyRemoteReadFile: (
+    targetWorktreeId: string,
+    relPath: string,
+  ) => Promise<{ content: string; isBinary: boolean }>;
+  partyRemoteFileDiff: (
+    targetWorktreeId: string,
+    relPath: string,
+    status: DiffFileStatus,
+  ) => Promise<FileDiffDetail>;
+  onPartySnapshot: (cb: (snapshot: PartySessionSnapshot) => void) => () => void;
+  onPartyEvent: (cb: (msg: PartyWsServerMsg) => void) => () => void;
 }
 
 const api: PartyVibeAPI = {
@@ -212,6 +249,39 @@ const api: PartyVibeAPI = {
     const listener = (_e: Electron.IpcRendererEvent, state: BrowserState) => cb(state);
     ipcRenderer.on('browser:state', listener);
     return () => ipcRenderer.removeListener('browser:state', listener);
+  },
+
+  partyGetSnapshot: () => ipcRenderer.invoke('party:getSnapshot'),
+  partyLogin: (serverUrl, username) => ipcRenderer.invoke('party:login', { serverUrl, username }),
+  partyLogout: () => ipcRenderer.invoke('party:logout'),
+  partySetActiveSpace: (spaceId) => ipcRenderer.invoke('party:setActiveSpace', spaceId),
+  partySendFriendRequest: (handle) => ipcRenderer.invoke('party:sendFriendRequest', handle),
+  partyRespondFriendRequest: (requestId, action) =>
+    ipcRenderer.invoke('party:respondFriendRequest', { requestId, action }),
+  partyCreateSpace: (name) => ipcRenderer.invoke('party:createSpace', name),
+  partyJoinSpace: (inviteCode) => ipcRenderer.invoke('party:joinSpace', inviteCode),
+  partyInviteFriend: (spaceId, friendUserId) =>
+    ipcRenderer.invoke('party:inviteFriend', { spaceId, friendUserId }),
+  partyPublishWorktrees: () => ipcRenderer.invoke('party:publishWorktrees'),
+  partyWatchWorktree: (worktreeId) => ipcRenderer.invoke('party:watchWorktree', worktreeId),
+  partySendChat: (spaceId, text) => ipcRenderer.invoke('party:sendChat', { spaceId, text }),
+  partySendSideComment: (opts) => ipcRenderer.invoke('party:sendSideComment', opts),
+  partyRemoteFileTree: (targetWorktreeId) =>
+    ipcRenderer.invoke('party:remoteFileTree', targetWorktreeId),
+  partyRemoteReadFile: (targetWorktreeId, relPath) =>
+    ipcRenderer.invoke('party:remoteReadFile', { targetWorktreeId, relPath }),
+  partyRemoteFileDiff: (targetWorktreeId, relPath, status) =>
+    ipcRenderer.invoke('party:remoteFileDiff', { targetWorktreeId, relPath, status }),
+  onPartySnapshot: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, snapshot: PartySessionSnapshot) =>
+      cb(snapshot);
+    ipcRenderer.on('party:snapshot', listener);
+    return () => ipcRenderer.removeListener('party:snapshot', listener);
+  },
+  onPartyEvent: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, msg: PartyWsServerMsg) => cb(msg);
+    ipcRenderer.on('party:event', listener);
+    return () => ipcRenderer.removeListener('party:event', listener);
   },
 };
 

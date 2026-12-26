@@ -11,9 +11,13 @@ export function App() {
     pushAgentEvent,
     refreshDiffAndFiles,
     setSpannerStatus,
+    setPartySnapshot,
+    handlePartyEvent,
     syncActiveSpannerCg,
     activeWorktree,
+    activeRemoteWorktree,
     projects,
+    party,
     spannerByProjectRoot,
     toast,
   } = useAdeStore();
@@ -30,13 +34,28 @@ export function App() {
     const offSpanner = window.partyvibe.onSpannerCgStatus(({ projectRoot, status }) => {
       setSpannerStatus(projectRoot, status);
     });
+    const offPartySnap = window.partyvibe.onPartySnapshot((snap) => {
+      setPartySnapshot(snap);
+    });
+    const offPartyEv = window.partyvibe.onPartyEvent((msg) => {
+      handlePartyEvent(msg);
+    });
 
     return () => {
       offAgent();
       offWatch();
       offSpanner();
+      offPartySnap();
+      offPartyEv();
     };
-  }, [loadInitial, pushAgentEvent, refreshDiffAndFiles, setSpannerStatus]);
+  }, [
+    loadInitial,
+    pushAgentEvent,
+    refreshDiffAndFiles,
+    setSpannerStatus,
+    setPartySnapshot,
+    handlePartyEvent,
+  ]);
 
   const activeProject = activeWorktree
     ? projects.find((p) => p.id === activeWorktree.projectId) ?? null
@@ -47,10 +66,8 @@ export function App() {
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Single-line calm architectural top bar */}
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-4">
         <div className="flex items-center gap-3">
-          {/* Bespoke geometric mark */}
           <svg
             width="20"
             height="20"
@@ -67,16 +84,17 @@ export function App() {
             PartyVibe
           </span>
           {activeProject && (
-            <span className="text-[13px] text-[var(--text-muted)]">
-              / {activeProject.name}
+            <span className="text-[13px] text-[var(--text-muted)]">/ {activeProject.name}</span>
+          )}
+          {activeRemoteWorktree && (
+            <span className="text-[13px] text-[var(--accent)]">
+              / {activeRemoteWorktree.ownerHandle} · {activeRemoteWorktree.projectName}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-4 text-[13px]">
-          {toast && (
-            <span className="text-[13px] text-[var(--sem-add)]">{toast}</span>
-          )}
+          {toast && <span className="text-[13px] text-[var(--sem-add)]">{toast}</span>}
 
           {activeSpanner && (
             <button
@@ -104,10 +122,21 @@ export function App() {
               </span>
             </button>
           )}
+
+          {party?.user && (
+            <div className="flex items-center gap-2 border-l border-[var(--border-hairline)] pl-4 font-mono-code text-[12px] text-[var(--text-secondary)]">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'
+                }`}
+              />
+              <span>{party.user.handle}</span>
+            </div>
+          )}
         </div>
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-[248px_1fr_490px]">
+      <div className="grid min-h-0 flex-1 grid-cols-[260px_1fr_490px]">
         <Sidebar />
         <AgentWorkspace />
         <RightPanel />

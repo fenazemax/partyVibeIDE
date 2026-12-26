@@ -2,16 +2,28 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ProjectRecord, WorktreeVisibility } from '@partyvibe/shared';
 
+export interface PartyPersistedConfig {
+  serverUrl: string;
+  token: string | null;
+  activeSpaceId: string | null;
+}
+
 export interface PersistedState {
   projects: ProjectRecord[];
   worktreeVisibility: Record<string, WorktreeVisibility>;
   preferredEditor: 'code' | 'cursor';
+  party: PartyPersistedConfig;
 }
 
 const DEFAULT_STATE: PersistedState = {
   projects: [],
   worktreeVisibility: {},
   preferredEditor: 'code',
+  party: {
+    serverUrl: 'http://127.0.0.1:4780',
+    token: null,
+    activeSpaceId: null,
+  },
 };
 
 export class LocalStateStore {
@@ -25,15 +37,20 @@ export class LocalStateStore {
 
   private load(): PersistedState {
     try {
-      if (!existsSync(this.filePath)) return { ...DEFAULT_STATE };
+      if (!existsSync(this.filePath)) return structuredClone(DEFAULT_STATE);
       const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PersistedState>;
       return {
         projects: Array.isArray(parsed.projects) ? parsed.projects : [],
         worktreeVisibility: parsed.worktreeVisibility ?? {},
         preferredEditor: parsed.preferredEditor === 'cursor' ? 'cursor' : 'code',
+        party: {
+          serverUrl: parsed.party?.serverUrl || 'http://127.0.0.1:4780',
+          token: parsed.party?.token ?? null,
+          activeSpaceId: parsed.party?.activeSpaceId ?? null,
+        },
       };
     } catch {
-      return { ...DEFAULT_STATE };
+      return structuredClone(DEFAULT_STATE);
     }
   }
 
@@ -77,5 +94,11 @@ export class LocalStateStore {
   setPreferredEditor(editor: 'code' | 'cursor'): void {
     this.state.preferredEditor = editor;
     this.save();
+  }
+
+  setPartyConfig(patch: Partial<PartyPersistedConfig>): PartyPersistedConfig {
+    this.state.party = { ...this.state.party, ...patch };
+    this.save();
+    return this.state.party;
   }
 }

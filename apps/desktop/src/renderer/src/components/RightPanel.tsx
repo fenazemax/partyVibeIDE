@@ -9,6 +9,7 @@ import {
   Lock,
   RefreshCw,
   Save,
+  Send,
   Wrench,
 } from 'lucide-react';
 import type { BrowserState, FileTreeEntry } from '@partyvibe/shared';
@@ -85,11 +86,14 @@ function FileTreeNode({
 export function RightPanel() {
   const {
     activeWorktree,
+    activeRemoteWorktree,
+    party,
     rightTab,
     setRightTab,
     diffSummary,
     selectedDiffFile,
     fileDiffDetail,
+    remoteDiffError,
     selectDiffFile,
     refreshDiffAndFiles,
     fileTree,
@@ -97,12 +101,15 @@ export function RightPanel() {
     openFileContent,
     openFileBinary,
     openFileDirty,
+    remoteFileError,
     openFile,
     setOpenFileContent,
     saveOpenFile,
+    partySendChat,
   } = useAdeStore();
 
   const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
+  const [chatInput, setChatInput] = useState('');
   const [browserState, setBrowserState] = useState<BrowserState>({
     url: 'http://localhost:5173',
     title: 'Browser',
@@ -113,6 +120,15 @@ export function RightPanel() {
   });
   const [urlInput, setUrlInput] = useState('http://localhost:5173');
   const browserSlotRef = useRef<HTMLDivElement | null>(null);
+  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+
+  const isSpectator = Boolean(activeRemoteWorktree);
+  const hasAnyWorktree = Boolean(activeWorktree || activeRemoteWorktree);
+  const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeSpace?.chatMessages.length]);
 
   useEffect(() => {
     void window.partyvibe.getBrowserState().then((st) => {
@@ -166,20 +182,21 @@ export function RightPanel() {
         visible: false,
       });
     };
-  }, [rightTab, activeWorktree?.id]);
+  }, [rightTab, activeWorktree?.id, activeRemoteWorktree?.id]);
 
   const tabs: { id: RightTab; label: string; count?: number }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
     { id: 'browser', label: 'Браузер' },
     { id: 'terminal', label: 'Терминал' },
+    { id: 'party', label: 'Пати', count: activeSpace?.chatMessages.length },
   ];
 
   return (
     <section className="flex h-full min-h-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-rail)]">
       {/* Clean underline tab bar */}
       <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4">
-        <div role="tablist" className="flex items-center gap-5">
+        <div role="tablist" className="flex items-center gap-4">
           {tabs.map((t) => {
             const active = rightTab === t.id;
             return (
@@ -209,7 +226,7 @@ export function RightPanel() {
           })}
         </div>
 
-        {(rightTab === 'diff' || rightTab === 'files') && activeWorktree && (
+        {(rightTab === 'diff' || rightTab === 'files') && hasAnyWorktree && (
           <button
             type="button"
             onClick={() => void refreshDiffAndFiles()}
@@ -224,13 +241,15 @@ export function RightPanel() {
       {/* DIFF TAB */}
       {rightTab === 'diff' && (
         <div className="flex min-h-0 flex-1 flex-col">
-          {!activeWorktree ? (
+          {!hasAnyWorktree ? (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               Выбери worktree слева для просмотра изменений.
             </div>
           ) : diffSummary.length === 0 ? (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
-              Рабочее дерево чистое, незакоммиченных изменений нет.
+              {activeRemoteWorktree && !activeRemoteWorktree.isOnline
+                ? 'Владелец worktree сейчас офлайн, живой Diff недоступен.'
+                : 'Рабочее дерево чистое, незакоммиченных изменений нет.'}
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
@@ -271,7 +290,7 @@ export function RightPanel() {
 
               <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] text-[var(--text-secondary)]">
                 <span className="truncate font-mono-code text-[12px]">
-                  {fileDiffDetail?.path ?? ''}
+                  {fileDiffDetail?.path ?? selectedDiffFile?.path ?? ''}
                 </span>
                 <div
                   role="tablist"
@@ -307,7 +326,9 @@ export function RightPanel() {
               </div>
 
               <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)] font-mono-code text-[12px] leading-5">
-                {fileDiffDetail?.isBinary ? (
+                {remoteDiffError ? (
+                  <div className="p-4 text-[13px] text-[var(--sem-warn)]">{remoteDiffError}</div>
+                ) : fileDiffDetail?.isBinary ? (
                   <div className="p-4 text-[var(--text-muted)]">Бинарный файл</div>
                 ) : diffMode === 'unified' ? (
                   <div className="py-2">
@@ -347,15 +368,23 @@ export function RightPanel() {
       {rightTab === 'files' && (
         <div className="grid min-h-0 flex-1 grid-cols-[200px_1fr]">
           <div className="overflow-y-auto border-r border-[var(--border-hairline)] p-2">
-            {fileTree.map((entry) => (
-              <FileTreeNode
-                key={entry.path}
-                entry={entry}
-                depth={0}
-                selectedPath={openFilePath}
-                onSelect={(p) => void openFile(p)}
-              />
-            ))}
+            {fileTree.length === 0 ? (
+              <div className="p-2 text-[13px] text-[var(--text-muted)]">
+                {activeRemoteWorktree && !activeRemoteWorktree.isOnline
+                  ? 'Офлайн'
+                  : 'Нет файлов'}
+              </div>
+            ) : (
+              fileTree.map((entry) => (
+                <FileTreeNode
+                  key={entry.path}
+                  entry={entry}
+                  depth={0}
+                  selectedPath={openFilePath}
+                  onSelect={(p) => void openFile(p)}
+                />
+              ))
+            )}
           </div>
           <div className="flex min-h-0 flex-col bg-[var(--bg-canvas)]">
             {openFilePath ? (
@@ -364,24 +393,33 @@ export function RightPanel() {
                   <span className="truncate font-mono-code text-[12px] text-[var(--text-primary)]">
                     {openFilePath} {openFileDirty ? '*' : ''}
                   </span>
-                  <button
-                    type="button"
-                    disabled={!openFileDirty || openFileBinary}
-                    onClick={() => void saveOpenFile()}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    Сохранить
-                  </button>
+                  {!isSpectator ? (
+                    <button
+                      type="button"
+                      disabled={!openFileDirty || openFileBinary}
+                      onClick={() => void saveOpenFile()}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      Сохранить
+                    </button>
+                  ) : (
+                    <span className="text-[12px] text-[var(--text-muted)]">Только чтение</span>
+                  )}
                 </div>
-                {openFileBinary ? (
+                {remoteFileError ? (
+                  <div className="p-4 text-[13px] text-[var(--sem-warn)]">{remoteFileError}</div>
+                ) : openFileBinary ? (
                   <div className="p-4 text-[13px] text-[var(--text-muted)]">Бинарный файл</div>
                 ) : (
                   <textarea
                     value={openFileContent}
-                    onChange={(e) => setOpenFileContent(e.target.value)}
+                    readOnly={isSpectator}
+                    onChange={(e) => {
+                      if (!isSpectator) setOpenFileContent(e.target.value);
+                    }}
                     onKeyDown={(e) => {
-                      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                      if (!isSpectator && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                         e.preventDefault();
                         void saveOpenFile();
                       }
@@ -393,14 +431,14 @@ export function RightPanel() {
               </>
             ) : (
               <div className="p-5 text-[13px] text-[var(--text-secondary)]">
-                Выбери файл слева для просмотра или правки.
+                Выбери файл слева для просмотра{isSpectator ? '' : ' или правки'}.
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* BROWSER TAB (WebContentsView + CDP) */}
+      {/* BROWSER TAB */}
       {rightTab === 'browser' && (
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex items-center gap-1.5 border-b border-[var(--border-hairline)] px-3 py-2">
@@ -469,8 +507,76 @@ export function RightPanel() {
             />
           ) : (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
-              Выбери worktree для запуска терминала.
+              {isSpectator
+                ? 'Удалённый запуск whitelisted-команд и туннелирование появятся на Этапе 3 (v0.3).'
+                : 'Выбери свой worktree для запуска терминала.'}
             </div>
+          )}
+        </div>
+      )}
+
+      {/* PARTY CHAT TAB */}
+      {rightTab === 'party' && (
+        <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+          {!activeSpace ? (
+            <div className="p-5 text-[13px] text-[var(--text-secondary)]">
+              Войди во вкладку «Пати» слева, чтобы открыть общий чат пространства.
+            </div>
+          ) : (
+            <>
+              <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
+                {activeSpace.chatMessages.length === 0 ? (
+                  <div className="text-[13px] text-[var(--text-muted)]">
+                    Чат пространства «{activeSpace.name}» пуст. Напиши что-нибудь друзьям.
+                  </div>
+                ) : (
+                  activeSpace.chatMessages.map((m) => (
+                    <div key={m.id} className="space-y-0.5 text-[13px]">
+                      <div className="flex items-baseline gap-2">
+                        <span className="font-semibold" style={{ color: m.authorColor }}>
+                          {m.authorHandle}
+                        </span>
+                        <span className="tabular text-[11px] text-[var(--text-muted)]">
+                          {new Date(m.createdAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <div className="leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+                        {m.text}
+                      </div>
+                    </div>
+                  ))
+                )}
+                <div ref={chatBottomRef} />
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!chatInput.trim()) return;
+                  void partySendChat(chatInput);
+                  setChatInput('');
+                }}
+                className="flex gap-2 border-t border-[var(--border-hairline)] p-3"
+              >
+                <input
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder={`Написать в ${activeSpace.name}...`}
+                  className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!chatInput.trim()}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              </form>
+            </>
           )}
         </div>
       )}

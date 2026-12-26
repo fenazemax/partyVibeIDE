@@ -83,30 +83,6 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
 
-export const WsMessageSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('ping'),
-    ts: z.number(),
-  }),
-  z.object({
-    type: z.literal('pong'),
-    ts: z.number(),
-  }),
-  z.object({
-    type: z.literal('presence.update'),
-    userId: z.string(),
-    spaceId: z.string(),
-    worktreeId: z.string().nullable(),
-    agentStatus: AgentStatusSchema.optional(),
-  }),
-  z.object({
-    type: z.literal('agent.event'),
-    worktreeId: z.string(),
-    event: AgentEventSchema,
-  }),
-]);
-export type WsMessage = z.infer<typeof WsMessageSchema>;
-
 export interface DetectedAgent {
   type: AgentType;
   label: string;
@@ -168,7 +144,7 @@ export interface FileDiffDetail {
 
 export interface FileTreeEntry {
   name: string;
-  path: string; // relative posix path
+  path: string;
   type: 'file' | 'dir';
   isSecret: boolean;
   children?: FileTreeEntry[];
@@ -182,6 +158,168 @@ export interface BrowserState {
   canGoForward: boolean;
   cdpPort: number;
 }
+
+// ============================================================================
+// Party Online v0.2 Protocol & Models
+// ============================================================================
+
+export interface PartyUser {
+  id: string;
+  username: string;
+  tag: string;
+  handle: string; // e.g. "max#4821"
+  avatarColor: string;
+  online: boolean;
+  activeWorktreeId?: string | null;
+}
+
+export interface FriendRequestItem {
+  id: string;
+  fromUser: PartyUser;
+  toUser: PartyUser;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAt: number;
+}
+
+export interface RemoteWorktree {
+  id: string; // global unique worktree key (ownerId + localId)
+  localId: string;
+  spaceId: string;
+  projectName: string;
+  name: string;
+  branch: string;
+  ownerId: string;
+  ownerHandle: string;
+  ownerColor: string;
+  visibility: WorktreeVisibility;
+  isOnline: boolean;
+  agentStatus: AgentStatus;
+  agentType?: AgentType;
+  diffSummary: DiffFileSummary[];
+  watchers: PartyUser[];
+  lastSeenAt: number;
+}
+
+export interface PartyChatMessage {
+  id: string;
+  spaceId: string;
+  authorId: string;
+  authorHandle: string;
+  authorColor: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface SideComment {
+  id: string;
+  worktreeId: string;
+  anchorType: 'message' | 'diff_line';
+  anchorId: string;
+  authorId: string;
+  authorHandle: string;
+  authorColor: string;
+  text: string;
+  emoji?: string;
+  createdAt: number;
+}
+
+export interface PartySpace {
+  id: string;
+  name: string;
+  inviteCode: string;
+  ownerId: string;
+  members: PartyUser[];
+  worktrees: RemoteWorktree[];
+  chatMessages: PartyChatMessage[];
+}
+
+export interface PartySessionSnapshot {
+  connected: boolean;
+  serverUrl: string;
+  user: PartyUser | null;
+  friends: PartyUser[];
+  incomingRequests: FriendRequestItem[];
+  outgoingRequests: FriendRequestItem[];
+  spaces: PartySpace[];
+  activeSpaceId: string | null;
+}
+
+export type RpcMethod = 'fs.tree' | 'fs.read' | 'git.fileDiff';
+
+export interface PublishedWorktreePayload {
+  localId: string;
+  projectName: string;
+  name: string;
+  branch: string;
+  visibility: WorktreeVisibility;
+  agentStatus: AgentStatus;
+  agentType?: AgentType;
+  diffSummary: DiffFileSummary[];
+}
+
+export type PartyWsClientMsg =
+  | { type: 'ping'; ts: number }
+  | { type: 'worktree.publish'; spaceId: string; worktrees: PublishedWorktreePayload[] }
+  | { type: 'worktree.watch'; worktreeId: string | null }
+  | { type: 'agent.event'; spaceId: string; localWorktreeId: string; event: AgentEvent }
+  | { type: 'diff.update'; spaceId: string; localWorktreeId: string; diffSummary: DiffFileSummary[] }
+  | { type: 'party.chat'; spaceId: string; text: string }
+  | {
+      type: 'side.comment';
+      worktreeId: string;
+      anchorType: 'message' | 'diff_line';
+      anchorId: string;
+      text: string;
+      emoji?: string;
+    }
+  | {
+      type: 'rpc.request';
+      reqId: string;
+      targetWorktreeId: string;
+      method: RpcMethod;
+      params: Record<string, unknown>;
+    }
+  | {
+      type: 'rpc.response';
+      reqId: string;
+      requesterUserId: string;
+      ok: boolean;
+      data?: unknown;
+      error?: string;
+    };
+
+export type PartyWsServerMsg =
+  | { type: 'pong'; ts: number }
+  | { type: 'state.sync'; snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'> }
+  | { type: 'worktree.history'; worktreeId: string; events: AgentEvent[]; comments: SideComment[] }
+  | { type: 'agent.event'; worktreeId: string; event: AgentEvent }
+  | { type: 'diff.update'; worktreeId: string; diffSummary: DiffFileSummary[] }
+  | { type: 'party.chat'; message: PartyChatMessage }
+  | { type: 'side.comment'; comment: SideComment }
+  | {
+      type: 'rpc.request';
+      reqId: string;
+      requesterUserId: string;
+      localWorktreeId: string;
+      method: RpcMethod;
+      params: Record<string, unknown>;
+    }
+  | {
+      type: 'rpc.response';
+      reqId: string;
+      ok: boolean;
+      data?: unknown;
+      error?: string;
+    }
+  | { type: 'error'; message: string };
+
+export const WsMessageSchema = z.object({
+  type: z.string(),
+});
+
+// ============================================================================
+// Privacy & Secret Redaction Helpers
+// ============================================================================
 
 export const SECRET_FILE_DENYLIST = [
   /(^|[\\/])\.env($|\.(?!example$|sample$).*)/i,
@@ -213,4 +351,23 @@ export function redactSecrets(input: string): string {
     out = out.replace(rx, '[REDACTED_SECRET]');
   }
   return out;
+}
+
+export function redactAgentEvent(event: AgentEvent): AgentEvent {
+  switch (event.type) {
+    case 'user_message':
+      return { ...event, text: redactSecrets(event.text) };
+    case 'assistant_text':
+      return { ...event, delta: redactSecrets(event.delta) };
+    case 'thinking':
+      return { ...event, delta: redactSecrets(event.delta) };
+    case 'tool_call':
+      return { ...event, inputSummary: redactSecrets(event.inputSummary) };
+    case 'tool_result':
+      return { ...event, outputSnippet: redactSecrets(event.outputSnippet) };
+    case 'pty_chunk':
+      return { ...event, data: redactSecrets(event.data) };
+    default:
+      return event;
+  }
 }

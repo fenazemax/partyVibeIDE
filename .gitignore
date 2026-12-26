@@ -24,6 +24,7 @@ release/
 *.sqlite
 *.sqlite3
 .spannercg/
+apps/server/data/
 
 # OS & Editor
 .DS_Store

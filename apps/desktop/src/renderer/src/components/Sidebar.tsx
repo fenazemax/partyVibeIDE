@@ -1,14 +1,19 @@
 import { useState } from 'react';
 import {
+  Check,
+  Copy,
   Eye,
   FolderGit2,
   FolderPlus,
   GitBranch,
   Lock,
+  LogOut,
   Plus,
   RefreshCw,
   Trash2,
+  UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import type { WorktreeVisibility } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
@@ -29,22 +34,47 @@ export function Sidebar() {
     projects,
     worktreesByProject,
     activeWorktree,
+    activeRemoteWorktree,
     agents,
     agentStatusByWorktree,
+    party,
     addProject,
     createNewProject,
     removeProject,
     createWorktree,
     removeWorktree,
     selectWorktree,
+    selectRemoteWorktree,
     setWorktreeVisibility,
     refreshAgents,
+    partyLogin,
+    partyLogout,
+    partySetActiveSpace,
+    partySendFriendRequest,
+    partyRespondFriendRequest,
+    partyCreateSpace,
+    partyJoinSpace,
+    partyInviteFriend,
+    setToast,
   } = useAdeStore();
 
+  const [section, setSection] = useState<'local' | 'party'>('local');
   const [creatingForProject, setCreatingForProject] = useState<string | null>(null);
   const [newWtName, setNewWtName] = useState('');
   const [showNewProjInput, setShowNewProjInput] = useState(false);
   const [newProjName, setNewProjName] = useState('');
+
+  // Party form states
+  const [serverUrl, setServerUrl] = useState(party?.serverUrl || 'http://127.0.0.1:4780');
+  const [username, setUsername] = useState('');
+  const [friendHandle, setFriendHandle] = useState('');
+  const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
+  const [spaceInputValue, setSpaceInputValue] = useState('');
+
+  const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+  const friendWorktrees =
+    activeSpace?.worktrees.filter((w) => w.ownerId !== party?.user?.id) ?? [];
+  const incomingCount = party?.incomingRequests.length ?? 0;
 
   const handleCreateWorktree = async (projectId: string) => {
     if (!newWtName.trim()) return;
@@ -60,241 +90,601 @@ export function Sidebar() {
     setShowNewProjInput(false);
   };
 
+  const copyText = (text: string, label: string) => {
+    void navigator.clipboard.writeText(text);
+    setToast(`Скопировано: ${label}`);
+  };
+
   return (
     <aside className="flex h-full min-h-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-rail)]">
-      {/* Projects header */}
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
-        <span className="text-[13px] font-semibold text-[var(--text-primary)]">Проекты</span>
-        <div className="flex items-center gap-1">
+      {/* Top segmented switch: Local vs Party */}
+      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-3 py-2.5">
+        <div
+          role="tablist"
+          className="inline-flex flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[13px]"
+        >
           <button
             type="button"
-            onClick={() => setShowNewProjInput((v) => !v)}
-            className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Создать новый проект (git init + SpannerCG)"
+            role="tab"
+            aria-selected={section === 'local'}
+            onClick={() => setSection('local')}
+            className={`flex-1 rounded py-1 font-medium transition-colors duration-150 ${
+              section === 'local'
+                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
           >
-            <Plus className="h-4 w-4" />
+            Мои
           </button>
           <button
             type="button"
-            onClick={() => void addProject()}
-            className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Добавить существующую папку"
+            role="tab"
+            aria-selected={section === 'party'}
+            onClick={() => setSection('party')}
+            className={`flex flex-1 items-center justify-center gap-1.5 rounded py-1 font-medium transition-colors duration-150 ${
+              section === 'party'
+                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
           >
-            <FolderPlus className="h-4 w-4" />
+            <span>Пати</span>
+            {incomingCount > 0 && (
+              <span className="tabular text-[12px] text-[var(--accent)]">{incomingCount}</span>
+            )}
           </button>
         </div>
-      </div>
 
-      {showNewProjInput && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleCreateProject();
-          }}
-          className="flex gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2.5"
-        >
-          <input
-            type="text"
-            value={newProjName}
-            onChange={(e) => setNewProjName(e.target.value)}
-            placeholder="Название проекта"
-            autoFocus
-            className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-          />
-          <button
-            type="submit"
-            className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[13px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
-          >
-            Создать
-          </button>
-        </form>
-      )}
-
-      {/* Projects & Worktrees flat architectural list */}
-      <div className="min-h-0 flex-1 overflow-y-auto py-2">
-        {projects.length === 0 ? (
-          <div className="px-4 py-6 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-            Открой существующую папку или создай новый проект. Git и SpannerCG подключатся
-            автоматически.
-          </div>
-        ) : (
-          <div className="divide-y divide-[var(--border-hairline)]">
-            {projects.map((proj) => {
-              const wts = worktreesByProject[proj.id] ?? [];
-              return (
-                <div key={proj.id} className="px-2 py-2.5">
-                  <div className="group flex items-center justify-between gap-1 px-2 pb-1.5">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                      <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
-                        {proj.name}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-0.5 opacity-70 transition-opacity duration-150 group-hover:opacity-100">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setCreatingForProject(creatingForProject === proj.id ? null : proj.id)
-                        }
-                        className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        title="Новый worktree"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void removeProject(proj.id)}
-                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
-                        title="Убрать из списка"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {creatingForProject === proj.id && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void handleCreateWorktree(proj.id);
-                      }}
-                      className="mb-2 flex gap-1.5 px-2"
-                    >
-                      <input
-                        type="text"
-                        value={newWtName}
-                        onChange={(e) => setNewWtName(e.target.value)}
-                        placeholder="feat-auth"
-                        autoFocus
-                        className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                      />
-                      <button
-                        type="submit"
-                        className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
-                      >
-                        ОК
-                      </button>
-                    </form>
-                  )}
-
-                  <div className="space-y-0.5">
-                    {wts.map((wt) => {
-                      const isActive = activeWorktree?.id === wt.id;
-                      const status = agentStatusByWorktree[wt.id] ?? 'idle';
-                      const visMeta = VISIBILITY_META[wt.visibility];
-                      const VisIcon = visMeta.icon;
-
-                      return (
-                        <div
-                          key={wt.id}
-                          onClick={() => void selectWorktree(wt)}
-                          className={`group flex cursor-pointer items-center justify-between rounded-md px-2.5 py-2 transition-colors duration-150 ${
-                            isActive
-                              ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          <div className="flex min-w-0 flex-1 items-start gap-2">
-                            <span
-                              className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
-                                status === 'thinking' || status === 'tool_running'
-                                  ? 'animate-pulse bg-[var(--accent)]'
-                                  : status === 'error'
-                                    ? 'bg-[var(--sem-del)]'
-                                    : isActive
-                                      ? 'bg-[var(--accent)]'
-                                      : 'bg-[var(--sem-add)]'
-                              }`}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-[13px] font-medium leading-tight">
-                                {wt.name}
-                              </div>
-                              <div className="mt-0.5 flex items-center gap-1 font-mono-code text-[12px] text-[var(--text-muted)]">
-                                <GitBranch className="h-3 w-3 shrink-0" />
-                                <span className="truncate">{wt.branch}</span>
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const nextIdx =
-                                  (VISIBILITY_CYCLE.indexOf(wt.visibility) + 1) %
-                                  VISIBILITY_CYCLE.length;
-                                void setWorktreeVisibility(wt, VISIBILITY_CYCLE[nextIdx]!);
-                              }}
-                              className={`rounded p-1 hover:bg-[var(--bg-canvas)] ${visMeta.color}`}
-                              title={visMeta.label}
-                            >
-                              <VisIcon className="h-3.5 w-3.5" />
-                            </button>
-                            {!wt.isMain && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void removeWorktree(proj.id, wt.path);
-                                }}
-                                className="hidden rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-canvas)] hover:text-[var(--sem-del)] group-hover:block"
-                                title="Удалить worktree"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
+        {section === 'local' && (
+          <div className="ml-2 flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => setShowNewProjInput((v) => !v)}
+              className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="Создать новый проект (git init + SpannerCG)"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void addProject()}
+              className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="Открыть существующую папку"
+            >
+              <FolderPlus className="h-4 w-4" />
+            </button>
           </div>
         )}
       </div>
 
-      {/* Installed BYO agents — clean flat list */}
-      <div className="border-t border-[var(--border-hairline)] px-4 py-3">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="text-[13px] font-medium text-[var(--text-secondary)]">
-            Локальные агенты
-          </span>
-          <button
-            type="button"
-            onClick={() => void refreshAgents()}
-            className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Пересканировать CLI"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
-        </div>
-        <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[13px]">
-          {agents.map((a) => (
-            <div
-              key={a.type}
-              className="flex items-center gap-2 truncate"
-              title={a.version ?? a.command}
+      {/* ================= LOCAL TAB ================= */}
+      {section === 'local' && (
+        <>
+          {showNewProjInput && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreateProject();
+              }}
+              className="flex gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2.5"
             >
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                  a.available ? 'bg-[var(--sem-add)]' : 'bg-[var(--border-strong)]'
-                }`}
+              <input
+                type="text"
+                value={newProjName}
+                onChange={(e) => setNewProjName(e.target.value)}
+                placeholder="Название проекта"
+                autoFocus
+                className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
               />
-              <span
-                className={`truncate ${
-                  a.available ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
-                }`}
+              <button
+                type="submit"
+                className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
               >
-                {a.label.replace(' CLI', '').replace(' Shell', '')}
+                ОК
+              </button>
+            </form>
+          )}
+
+          <div className="min-h-0 flex-1 overflow-y-auto py-2">
+            {projects.length === 0 ? (
+              <div className="px-4 py-6 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                Открой существующую папку или создай новый проект. Git и SpannerCG подключатся
+                автоматически.
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border-hairline)]">
+                {projects.map((proj) => {
+                  const wts = worktreesByProject[proj.id] ?? [];
+                  return (
+                    <div key={proj.id} className="px-2 py-2.5">
+                      <div className="group flex items-center justify-between gap-1 px-2 pb-1.5">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                          <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                            {proj.name}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-0.5 opacity-70 transition-opacity duration-150 group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCreatingForProject(creatingForProject === proj.id ? null : proj.id)
+                            }
+                            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            title="Новый worktree"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void removeProject(proj.id)}
+                            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                            title="Убрать из списка"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {creatingForProject === proj.id && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleCreateWorktree(proj.id);
+                          }}
+                          className="mb-2 flex gap-1.5 px-2"
+                        >
+                          <input
+                            type="text"
+                            value={newWtName}
+                            onChange={(e) => setNewWtName(e.target.value)}
+                            placeholder="feat-auth"
+                            autoFocus
+                            className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                          >
+                            ОК
+                          </button>
+                        </form>
+                      )}
+
+                      <div className="space-y-0.5">
+                        {wts.map((wt) => {
+                          const isActive = activeWorktree?.id === wt.id;
+                          const status = agentStatusByWorktree[wt.id] ?? 'idle';
+                          const visMeta = VISIBILITY_META[wt.visibility];
+                          const VisIcon = visMeta.icon;
+
+                          return (
+                            <div
+                              key={wt.id}
+                              onClick={() => void selectWorktree(wt)}
+                              className={`group flex cursor-pointer items-center justify-between rounded-md px-2.5 py-2 transition-colors duration-150 ${
+                                isActive
+                                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              <div className="flex min-w-0 flex-1 items-start gap-2">
+                                <span
+                                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    status === 'thinking' || status === 'tool_running'
+                                      ? 'animate-pulse bg-[var(--accent)]'
+                                      : status === 'error'
+                                        ? 'bg-[var(--sem-del)]'
+                                        : isActive
+                                          ? 'bg-[var(--accent)]'
+                                          : 'bg-[var(--sem-add)]'
+                                  }`}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate text-[13px] font-medium leading-tight">
+                                    {wt.name}
+                                  </div>
+                                  <div className="mt-0.5 flex items-center gap-1 font-mono-code text-[12px] text-[var(--text-muted)]">
+                                    <GitBranch className="h-3 w-3 shrink-0" />
+                                    <span className="truncate">{wt.branch}</span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const nextIdx =
+                                      (VISIBILITY_CYCLE.indexOf(wt.visibility) + 1) %
+                                      VISIBILITY_CYCLE.length;
+                                    void setWorktreeVisibility(wt, VISIBILITY_CYCLE[nextIdx]!);
+                                  }}
+                                  className={`rounded p-1 hover:bg-[var(--bg-canvas)] ${visMeta.color}`}
+                                  title={visMeta.label}
+                                >
+                                  <VisIcon className="h-3.5 w-3.5" />
+                                </button>
+                                {!wt.isMain && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void removeWorktree(proj.id, wt.path);
+                                    }}
+                                    className="hidden rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-canvas)] hover:text-[var(--sem-del)] group-hover:block"
+                                    title="Удалить worktree"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-[var(--border-hairline)] px-4 py-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[13px] font-medium text-[var(--text-secondary)]">
+                Локальные агенты
               </span>
+              <button
+                type="button"
+                onClick={() => void refreshAgents()}
+                className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                title="Пересканировать CLI"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
             </div>
-          ))}
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[13px]">
+              {agents.map((a) => (
+                <div
+                  key={a.type}
+                  className="flex items-center gap-2 truncate"
+                  title={a.version ?? a.command}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      a.available ? 'bg-[var(--sem-add)]' : 'bg-[var(--border-strong)]'
+                    }`}
+                  />
+                  <span
+                    className={`truncate ${
+                      a.available ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {a.label.replace(' CLI', '').replace(' Shell', '')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ================= PARTY TAB ================= */}
+      {section === 'party' && (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {!party?.user ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!username.trim()) return;
+                void partyLogin(serverUrl, username);
+              }}
+              className="space-y-3 p-4"
+            >
+              <div className="space-y-1">
+                <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  Подключение к пати
+                </div>
+                <p className="text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                  Выбери ник (получишь тег вида <span className="font-mono-code">nick#4821</span>)
+                  или введи существующий тег для входа.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Никнейм или nick#1234"
+                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={serverUrl}
+                  onChange={(e) => setServerUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:4780"
+                  className="w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 font-mono-code text-[12px] text-[var(--text-secondary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!username.trim()}
+                className="w-full rounded-md bg-[var(--accent)] py-2 text-[13px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              >
+                Войти в онлайн
+              </button>
+            </form>
+          ) : (
+            <div className="divide-y divide-[var(--border-hairline)]">
+              {/* Profile row */}
+              <div className="flex items-center justify-between px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                    style={{
+                      backgroundColor: party.connected ? 'var(--sem-add)' : 'var(--sem-warn)',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyText(party.user!.handle, party.user!.handle)}
+                    className="flex min-w-0 items-center gap-1.5 truncate font-mono-code text-[13px] font-medium text-[var(--text-primary)] hover:text-[var(--accent)]"
+                    title="Нажми чтобы скопировать свой тег"
+                  >
+                    <span className="truncate">{party.user.handle}</span>
+                    <Copy className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void partyLogout()}
+                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                  title="Выйти"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {/* Active Space selector & invite code */}
+              <div className="space-y-2.5 px-4 py-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-medium text-[var(--text-secondary)]">
+                    Пространство
+                  </span>
+                  <div className="flex items-center gap-2 text-[12px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSpaceInputMode(spaceInputMode === 'create' ? 'none' : 'create')
+                      }
+                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      + Создать
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSpaceInputMode(spaceInputMode === 'join' ? 'none' : 'join')
+                      }
+                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Войти
+                    </button>
+                  </div>
+                </div>
+
+                {spaceInputMode !== 'none' && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!spaceInputValue.trim()) return;
+                      if (spaceInputMode === 'create') void partyCreateSpace(spaceInputValue);
+                      else void partyJoinSpace(spaceInputValue);
+                      setSpaceInputValue('');
+                      setSpaceInputMode('none');
+                    }}
+                    className="flex gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={spaceInputValue}
+                      onChange={(e) => setSpaceInputValue(e.target.value)}
+                      placeholder={
+                        spaceInputMode === 'create' ? 'Название комнаты' : 'Код VIBE-XXXX'
+                      }
+                      autoFocus
+                      className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[13px] font-medium text-white"
+                    >
+                      ОК
+                    </button>
+                  </form>
+                )}
+
+                <select
+                  value={party.activeSpaceId ?? ''}
+                  onChange={(e) => void partySetActiveSpace(e.target.value)}
+                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                >
+                  {party.spaces.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      {sp.name} ({sp.members.length})
+                    </option>
+                  ))}
+                </select>
+
+                {activeSpace && (
+                  <button
+                    type="button"
+                    onClick={() => copyText(activeSpace.inviteCode, activeSpace.inviteCode)}
+                    className="flex w-full items-center justify-between rounded-md bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    title="Скопировать инвайт-код пространства"
+                  >
+                    <span>Инвайт-код</span>
+                    <span className="flex items-center gap-1.5 font-mono-code text-[var(--text-primary)]">
+                      {activeSpace.inviteCode}
+                      <Copy className="h-3 w-3 text-[var(--text-muted)]" />
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* Friend Worktrees */}
+              <div className="space-y-2 px-3 py-3">
+                <div className="px-1 text-[13px] font-medium text-[var(--text-secondary)]">
+                  Worktrees друзей ({friendWorktrees.length})
+                </div>
+                {friendWorktrees.length === 0 ? (
+                  <div className="px-1 text-[13px] text-[var(--text-muted)]">
+                    Пока никого нет. Поделись кодом комнаты с другом.
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {friendWorktrees.map((rwt) => {
+                      const active = activeRemoteWorktree?.id === rwt.id;
+                      return (
+                        <button
+                          key={rwt.id}
+                          type="button"
+                          onClick={() => void selectRemoteWorktree(rwt)}
+                          className={`flex w-full items-start justify-between rounded-md px-2.5 py-2 text-left transition-colors duration-150 ${
+                            active
+                              ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full"
+                                style={{
+                                  backgroundColor: rwt.isOnline
+                                    ? rwt.agentStatus === 'thinking' ||
+                                      rwt.agentStatus === 'tool_running'
+                                      ? 'var(--accent)'
+                                      : 'var(--sem-add)'
+                                    : 'var(--border-strong)',
+                                }}
+                              />
+                              <span className="truncate text-[13px] font-medium">
+                                {rwt.ownerHandle.split('#')[0]} / {rwt.name}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-2 pl-3.5 font-mono-code text-[12px] text-[var(--text-muted)]">
+                              <span className="truncate">{rwt.branch}</span>
+                              {!rwt.isOnline && <span>· офлайн</span>}
+                            </div>
+                          </div>
+                          {rwt.diffSummary.length > 0 && (
+                            <span className="tabular text-[12px] text-[var(--accent)]">
+                              {rwt.diffSummary.length}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Friends & Requests */}
+              <div className="space-y-2.5 px-4 py-3">
+                <span className="text-[13px] font-medium text-[var(--text-secondary)]">
+                  Друзья ({party.friends.length})
+                </span>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!friendHandle.trim()) return;
+                    void partySendFriendRequest(friendHandle);
+                    setFriendHandle('');
+                  }}
+                  className="flex gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={friendHandle}
+                    onChange={(e) => setFriendHandle(e.target.value)}
+                    placeholder="Добавить nick#1234"
+                    className="min-w-0 flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-md border border-[var(--border-strong)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    title="Отправить заявку"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+
+                {party.incomingRequests.map((req) => (
+                  <div
+                    key={req.id}
+                    className="flex items-center justify-between rounded-md bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[13px]"
+                  >
+                    <span className="truncate font-mono-code text-[12px] text-[var(--text-primary)]">
+                      {req.fromUser.handle}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void partyRespondFriendRequest(req.id, 'accept')}
+                        className="rounded p-1 text-[var(--sem-add)] hover:bg-[var(--bg-canvas)]"
+                        title="Принять"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void partyRespondFriendRequest(req.id, 'decline')}
+                        className="rounded p-1 text-[var(--sem-del)] hover:bg-[var(--bg-canvas)]"
+                        title="Отклонить"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="space-y-1">
+                  {party.friends.map((fr) => {
+                    const inSpace = activeSpace?.members.some((m) => m.id === fr.id) ?? false;
+                    return (
+                      <div
+                        key={fr.id}
+                        className="flex items-center justify-between py-1 text-[13px]"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              fr.online ? 'bg-[var(--sem-add)]' : 'bg-[var(--border-strong)]'
+                            }`}
+                          />
+                          <span className="truncate text-[var(--text-primary)]">{fr.handle}</span>
+                        </div>
+                        {activeSpace && !inSpace && (
+                          <button
+                            type="button"
+                            onClick={() => void partyInviteFriend(activeSpace.id, fr.id)}
+                            className="text-[12px] text-[var(--accent)] hover:underline"
+                          >
+                            + в пати
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
     </aside>
   );
 }
