@@ -526,9 +526,7 @@ export function Sidebar() {
                         <div className="text-[12px] text-[var(--text-muted)]">
                           {u.type === 'opencode' && !u.connectedAccount
                             ? 'Нажми «Войти», чтобы подключить квоту OpenCode Go'
-                            : u.type === 'opencode' && u.connectedAccount
-                              ? u.detail
-                              : 'Квота % не отдаётся через CLI'}
+                            : u.detail || 'Квота % недоступна'}
                         </div>
                       )}
                     </div>

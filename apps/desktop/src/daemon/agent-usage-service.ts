@@ -73,6 +73,7 @@ async function fetchClaudeOAuthUsage(): Promise<{
   limitPercent: number | null;
   secondaryPercent: number | null;
   resetLabel: string | null;
+  error?: string;
 } | null> {
   try {
     const credsPath = join(homedir(), '.claude', '.credentials.json');
@@ -105,8 +106,16 @@ async function fetchClaudeOAuthUsage(): Promise<{
       typeof seven?.utilization === 'number' ? Math.round(seven.utilization) : null;
     const resetLabel = formatResetCountdown(five?.resets_at ?? seven?.resets_at);
     return { limitPercent, secondaryPercent, resetLabel };
-  } catch {
-    return null;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      limitPercent: null,
+      secondaryPercent: null,
+      resetLabel: null,
+      error: /401|403/.test(msg)
+        ? 'Токен Claude истёк — войди в claude CLI'
+        : 'Нет доступа к api.anthropic.com (проверь VPN/прокси)',
+    };
   }
 }
 
@@ -205,7 +214,7 @@ function scanCodexUsage(): {
   resetLabel: string | null;
 } {
   const dir = join(homedir(), '.codex', 'sessions');
-  const files = collectRecentJsonl(dir, WEEK_MS, 4, 60);
+  const files = collectRecentJsonl(dir, 60 * DAY_MS, 4, 60);
   const now = Date.now();
   let todayTokens = 0;
   let weekTokens = 0;
@@ -236,16 +245,26 @@ function scanCodexUsage(): {
         }
         const primary = obj.payload?.rate_limits?.primary;
         if (limitPercent === null && typeof primary?.used_percent === 'number') {
-          limitPercent = Math.round(primary.used_percent);
-          if (typeof primary.resets_at === 'number') {
-            const diffMin = Math.max(0, Math.round((primary.resets_at * 1000 - now) / 60_000));
-            resetLabel =
-              diffMin >= 60 ? `${Math.floor(diffMin / 60)}ч ${diffMin % 60}м` : `${diffMin}м`;
+          const resetMs = typeof primary.resets_at === 'number' ? primary.resets_at * 1000 : null;
+          if (resetMs !== null && resetMs <= now) {
+            limitPercent = 0;
+          } else {
+            limitPercent = Math.round(primary.used_percent);
+            if (resetMs !== null) {
+              const diffMin = Math.max(0, Math.round((resetMs - now) / 60_000));
+              resetLabel =
+                diffMin >= 60 ? `${Math.floor(diffMin / 60)}ч ${diffMin % 60}м` : `${diffMin}м`;
+            }
           }
         }
         const secondary = obj.payload?.rate_limits?.secondary;
         if (secondaryPercent === null && typeof secondary?.used_percent === 'number') {
-          secondaryPercent = Math.round(secondary.used_percent);
+          const secReset = (secondary as { resets_at?: number }).resets_at;
+          if (typeof secReset === 'number' && secReset * 1000 <= now) {
+            secondaryPercent = 0;
+          } else {
+            secondaryPercent = Math.round(secondary.used_percent);
+          }
         }
       }
       weekTokens += fileMaxTokens;
@@ -290,10 +309,10 @@ export async function getAgentsUsage(): Promise<AgentUsageSummary[]> {
           ? claudeReset
             ? `Сброс через ${claudeReset}`
             : 'OAuth квота'
-          : claude.todayTokens > 0
-            ? `${claude.sessionsToday} сес. за 24ч`
+          : claudeOAuth?.error
+            ? claudeOAuth.error
             : byType.get('claude')?.available
-              ? 'Нет токенов за 24ч'
+              ? 'Войди в Claude CLI для квоты %'
               : 'CLI не установлен',
     },
     {
