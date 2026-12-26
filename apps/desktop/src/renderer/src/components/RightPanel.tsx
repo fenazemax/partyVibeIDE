@@ -124,6 +124,41 @@ export function RightPanel() {
   } = useAdeStore();
 
   const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
+  const [diffListHeight, setDiffListHeight] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:diffListHeight'));
+      return Number.isFinite(n) && n >= 72 && n <= 440 ? n : 168;
+    } catch {
+      return 168;
+    }
+  });
+  const [draggingDiffList, setDraggingDiffList] = useState(false);
+
+  const startDiffListResize = (startY: number) => {
+    const startH = diffListHeight;
+    setDraggingDiffList(true);
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const dy = ev.clientY - startY;
+      const next = Math.min(440, Math.max(72, startH + dy));
+      setDiffListHeight(next);
+      try {
+        localStorage.setItem('partyvibe:diffListHeight', String(next));
+      } catch {
+        // ignore
+      }
+    };
+    const onUp = () => {
+      setDraggingDiffList(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
   const [chatInput, setChatInput] = useState('');
   const [streamMuted, setStreamMuted] = useState(false);
   const streamVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -296,7 +331,10 @@ export function RightPanel() {
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="max-h-44 overflow-y-auto border-b border-[var(--border-hairline)] p-2 space-y-0.5">
+              <div
+                style={{ height: `${diffListHeight}px` }}
+                className="shrink-0 space-y-0.5 overflow-y-auto p-2"
+              >
                 {diffSummary.map((f) => (
                   <button
                     key={f.path}
@@ -330,6 +368,21 @@ export function RightPanel() {
                   </button>
                 ))}
               </div>
+
+              <div
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Изменить высоту списка файлов Diff"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  startDiffListResize(e.clientY);
+                }}
+                className={`h-1 shrink-0 cursor-row-resize border-t border-[var(--border-hairline)] transition-colors duration-150 ${
+                  draggingDiffList
+                    ? 'bg-[var(--accent)]'
+                    : 'bg-transparent hover:bg-[var(--accent)]/60'
+                }`}
+              />
 
               <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] text-[var(--text-secondary)]">
                 <span className="truncate font-mono-code text-[12px]">

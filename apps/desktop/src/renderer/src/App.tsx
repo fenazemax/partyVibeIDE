@@ -34,6 +34,63 @@ export function App() {
   } = useAdeStore();
 
   const [profileOpen, setProfileOpen] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:sidebarWidth'));
+      return Number.isFinite(n) && n >= 200 && n <= 480 ? n : 260;
+    } catch {
+      return 260;
+    }
+  });
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:rightPanelWidth'));
+      return Number.isFinite(n) && n >= 320 && n <= 820 ? n : 490;
+    } catch {
+      return 490;
+    }
+  });
+  const [draggingPane, setDraggingPane] = useState<'left' | 'right' | null>(null);
+
+  const startPaneResize = (pane: 'left' | 'right', startX: number) => {
+    const startWidth = pane === 'left' ? sidebarWidth : rightPanelWidth;
+    setDraggingPane(pane);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      if (pane === 'left') {
+        const next = Math.min(480, Math.max(200, startWidth + dx));
+        setSidebarWidth(next);
+        try {
+          localStorage.setItem('partyvibe:sidebarWidth', String(next));
+        } catch {
+          // ignore
+        }
+      } else {
+        const maxRight = Math.min(820, Math.floor(window.innerWidth * 0.58));
+        const next = Math.min(maxRight, Math.max(320, startWidth - dx));
+        setRightPanelWidth(next);
+        try {
+          localStorage.setItem('partyvibe:rightPanelWidth', String(next));
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const onUp = () => {
+      setDraggingPane(null);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
   const [platform, setPlatform] = useState<string>('win32');
 
   useEffect(() => {
@@ -169,9 +226,42 @@ export function App() {
         </div>
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_490px] overflow-hidden">
+      <div
+        className="grid min-h-0 flex-1 overflow-hidden"
+        style={{
+          gridTemplateColumns: `${sidebarWidth}px 4px minmax(0, 1fr) 4px ${rightPanelWidth}px`,
+        }}
+      >
         <Sidebar />
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Изменить ширину левой панели"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            startPaneResize('left', e.clientX);
+          }}
+          className={`cursor-col-resize transition-colors duration-150 ${
+            draggingPane === 'left'
+              ? 'bg-[var(--accent)]'
+              : 'bg-transparent hover:bg-[var(--accent)]/60'
+          }`}
+        />
         <AgentWorkspace />
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Изменить ширину правой панели"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            startPaneResize('right', e.clientX);
+          }}
+          className={`cursor-col-resize transition-colors duration-150 ${
+            draggingPane === 'right'
+              ? 'bg-[var(--accent)]'
+              : 'bg-transparent hover:bg-[var(--accent)]/60'
+          }`}
+        />
         <RightPanel />
       </div>
 

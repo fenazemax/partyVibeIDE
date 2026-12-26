@@ -103,6 +103,41 @@ export function Sidebar() {
   const [newWtName, setNewWtName] = useState('');
   const [showNewProjInput, setShowNewProjInput] = useState(false);
   const [newProjName, setNewProjName] = useState('');
+  const [usageHeight, setUsageHeight] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:usageHeight'));
+      return Number.isFinite(n) && n >= 90 && n <= 440 ? n : 210;
+    } catch {
+      return 210;
+    }
+  });
+  const [draggingUsage, setDraggingUsage] = useState(false);
+
+  const startUsageResize = (startY: number) => {
+    const startH = usageHeight;
+    setDraggingUsage(true);
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const dy = startY - ev.clientY;
+      const next = Math.min(440, Math.max(90, startH + dy));
+      setUsageHeight(next);
+      try {
+        localStorage.setItem('partyvibe:usageHeight', String(next));
+      } catch {
+        // ignore
+      }
+    };
+    const onUp = () => {
+      setDraggingUsage(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   // Party form states
   const [serverUrl, setServerUrl] = useState(party?.serverUrl || 'http://127.0.0.1:4780');
@@ -468,8 +503,26 @@ export function Sidebar() {
             )}
           </div>
 
-          <div className="border-t border-[var(--border-hairline)] px-4 py-3">
-            <div className="mb-2.5 flex items-center justify-between">
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Изменить высоту блока Usage"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              startUsageResize(e.clientY);
+            }}
+            className={`h-1 shrink-0 cursor-row-resize border-t border-[var(--border-hairline)] transition-colors duration-150 ${
+              draggingUsage
+                ? 'bg-[var(--accent)]'
+                : 'bg-transparent hover:bg-[var(--accent)]/60'
+            }`}
+          />
+
+          <div
+            style={{ height: `${usageHeight}px` }}
+            className="flex shrink-0 flex-col overflow-hidden px-4 py-3"
+          >
+            <div className="mb-2.5 flex shrink-0 items-center justify-between">
               <span className="text-[13px] font-medium text-[var(--text-secondary)]">
                 Usage агентов
               </span>
@@ -482,7 +535,7 @@ export function Sidebar() {
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
             </div>
-            <div className="space-y-2.5">
+            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
               {agentUsage
                 .filter(
                   (u) =>
