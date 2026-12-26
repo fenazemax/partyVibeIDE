@@ -54,11 +54,18 @@ export class AgentSessionManager {
       state: 'thinking',
     });
 
-    const args = descriptor.buildPromptArgs(prompt, model, effort);
+    const rawArgs = descriptor.buildPromptArgs(prompt, model, effort);
     const resolved = resolveAgentExecutable(descriptor.command);
+    const args =
+      resolved.useShell && process.platform === 'win32'
+        ? rawArgs.map((a) =>
+            /[\s"&|<>^()]/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a,
+          )
+        : rawArgs;
     const child = spawn(resolved.file, args, {
       cwd,
       shell: resolved.useShell,
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       env: process.env,
     });
