@@ -600,7 +600,8 @@ export const SECRET_FILE_DENYLIST = [
   /(^|[\\/])id_(rsa|ed25519)(\.pub)?$/i,
   /credentials.*\.json$/i,
   /service-account.*\.json$/i,
-  /(^|[\\/])\.git[\\/]config$/i,
+  /(^|[\\/])(\.git|\.ssh|\.aws|\.gnupg)([\\/]|$)/i,
+  /(^|[\\/])(\.npmrc|\.netrc|\.pypirc|\.git-credentials|auth\.json)$/i,
 ] as const;
 
 export function isSecretFile(relativePath: string): boolean {

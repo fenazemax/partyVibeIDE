@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import { isSecretFile, type FileTreeEntry } from '@partyvibe/shared';
@@ -15,12 +15,22 @@ const IGNORED_DIRS = new Set([
   'coverage',
 ]);
 
-function assertInsideRoot(rootPath: string, relPath: string): string {
-  const absRoot = resolve(rootPath);
-  const target = resolve(absRoot, relPath);
-  const rel = relative(absRoot, target);
-  if (rel.startsWith('..') || resolve(target) === resolve('..')) {
-    throw new Error('Access outside worktree root is denied');
+const MAX_FILE_BYTES = 512 * 1024;
+
+// Use the same portable path syntax for the editor, Git and received snapshots.
+// Missing components are allowed for deleted files and new snapshot directories.
+export function worktreeFilePath(rootPath: string, relPath: string): string {
+  const parts = relPath.split('/');
+  let target = resolve(rootPath);
+  for (const [index, part] of parts.entries()) {
+    if (!part || /[\\:\0]|[. ]$/.test(part) || /^\.git$/i.test(part)) {
+      throw new Error('Invalid worktree file path');
+    }
+    target = join(target, part);
+    const st = lstatSync(target, { throwIfNoEntry: false });
+    if (st && (index === parts.length - 1 ? !st.isFile() : !st.isDirectory())) {
+      throw new Error('Only regular files within the worktree are supported');
+    }
   }
   return target;
 }
@@ -43,7 +53,7 @@ export function listFileTree(rootPath: string, maxDepth = 4): FileTreeEntry[] {
       const fullPath = join(dir, name);
       const relPath = relative(rootPath, fullPath).replace(/\\/g, '/');
       try {
-        const st = statSync(fullPath);
+        const st = lstatSync(fullPath);
         if (st.isDirectory()) {
           dirs.push({
             name,
@@ -52,7 +62,7 @@ export function listFileTree(rootPath: string, maxDepth = 4): FileTreeEntry[] {
             isSecret: false,
             children: depth < maxDepth ? walk(fullPath, depth + 1) : [],
           });
-        } else {
+        } else if (st.isFile()) {
           files.push({
             name,
             path: relPath,
@@ -77,16 +87,21 @@ export function readWorktreeFile(rootPath: string, relPath: string): {
   content: string;
   isBinary: boolean;
 } {
-  const target = assertInsideRoot(rootPath, relPath);
+  const target = worktreeFilePath(rootPath, relPath);
+  if (lstatSync(target).size > MAX_FILE_BYTES) throw new Error('Файл больше 512 КиБ');
   const buf = readFileSync(target);
-  if (buf.subarray(0, 8000).includes(0)) {
+  if (buf.includes(0) || !Buffer.from(buf.toString('utf8')).equals(buf)) {
     return { content: '', isBinary: true };
   }
-  return { content: buf.subarray(0, 512 * 1024).toString('utf8'), isBinary: false };
+  return { content: buf.toString('utf8'), isBinary: false };
 }
 
 export function writeWorktreeFile(rootPath: string, relPath: string, content: string): void {
-  const target = assertInsideRoot(rootPath, relPath);
+  const target = worktreeFilePath(rootPath, relPath);
+  if (Buffer.byteLength(content) > MAX_FILE_BYTES ||
+      (lstatSync(target, { throwIfNoEntry: false })?.size ?? 0) > MAX_FILE_BYTES) {
+    throw new Error('Файл больше 512 КиБ');
+  }
   writeFileSync(target, content, 'utf8');
 }
 
@@ -110,6 +125,7 @@ export class WorktreeWatcher {
 
     this.watcher = chokidar.watch(worktreePath, {
       ignoreInitial: true,
+      followSymlinks: false,
       ignored: (p: string) => {
         const norm = p.replace(/\\/g, '/');
         return (
@@ -126,6 +142,7 @@ export class WorktreeWatcher {
     this.watcher.on('add', trigger);
     this.watcher.on('change', trigger);
     this.watcher.on('unlink', trigger);
+    this.watcher.on('error', (error) => console.warn('Worktree watcher:', error));
   }
 
   stop(): void {

@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { readWorktreeFile, worktreeFilePath } from './fs-service';
 import {
   isSecretFile,
   redactSecrets,
@@ -187,31 +188,30 @@ export async function removeWorktree(
 }
 
 export async function getDiffSummary(worktreePath: string): Promise<DiffFileSummary[]> {
-  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-uall'], true);
+  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall'], true);
   if (statusRes.code !== 0) return [];
 
-  const numstatRes = await runGit(worktreePath, ['diff', 'HEAD', '--numstat'], true);
+  const numstatRes = await runGit(worktreePath, ['diff', 'HEAD', '--numstat', '-z', '--no-renames'], true);
   const statsMap = new Map<string, { additions: number; deletions: number }>();
 
-  for (const line of numstatRes.stdout.split(/\r?\n/)) {
+  for (const line of numstatRes.stdout.split('\0')) {
     if (!line.trim()) continue;
     const parts = line.split('\t');
     if (parts.length < 3) continue;
     const additions = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
     const deletions = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
-    const filePath = parts.slice(2).join('\t').replace(/\\/g, '/');
+    const filePath = parts.slice(2).join('\t');
     statsMap.set(filePath, { additions, deletions });
   }
 
   const results: DiffFileSummary[] = [];
-  for (const line of statusRes.stdout.split(/\r?\n/)) {
+  const records = statusRes.stdout.split('\0');
+  for (let i = 0; i < records.length; i++) {
+    const line = records[i]!;
     if (line.length < 4) continue;
     const xy = line.slice(0, 2);
-    let filePath = line.slice(3).trim();
-    if (filePath.includes(' -> ')) {
-      filePath = filePath.split(' -> ').pop()!.trim();
-    }
-    filePath = filePath.replace(/^"|"$/g, '').replace(/\\/g, '/');
+    const filePath = line.slice(3);
+    if (/[RC]/.test(xy)) i++; // -z emits the old name in a separate record
 
     let status: DiffFileStatus = 'M';
     if (xy === '??') status = '?';
@@ -224,11 +224,8 @@ export async function getDiffSummary(worktreePath: string): Promise<DiffFileSumm
 
     if (status === '?') {
       try {
-        const abs = join(worktreePath, filePath);
-        if (existsSync(abs)) {
-          const content = readFileSync(abs, 'utf8');
-          additions = content ? content.split(/\r?\n/).length : 0;
-        }
+        const { content } = readWorktreeFile(worktreePath, filePath);
+        additions = content ? content.split(/\r?\n/).length : 0;
       } catch {
         // ignore unreadable/binary
       }
@@ -251,8 +248,8 @@ export async function getFileDiff(
   relPath: string,
   status: DiffFileStatus,
 ): Promise<FileDiffDetail> {
-  const posixPath = relPath.replace(/\\/g, '/');
-  const absPath = resolve(worktreePath, posixPath);
+  const posixPath = relPath;
+  const absPath = worktreeFilePath(worktreePath, posixPath);
   const maxBytes = 512 * 1024;
 
   let oldContent = '';
@@ -267,12 +264,9 @@ export async function getFileDiff(
   }
 
   if (status !== 'D' && existsSync(absPath)) {
-    const buf = readFileSync(absPath);
-    if (buf.subarray(0, 8000).includes(0)) {
-      isBinary = true;
-    } else {
-      newContent = buf.subarray(0, maxBytes).toString('utf8');
-    }
+    const file = readWorktreeFile(worktreePath, posixPath);
+    isBinary = file.isBinary;
+    newContent = file.content;
   }
 
   let unifiedDiff = '';
@@ -281,7 +275,9 @@ export async function getFileDiff(
       const lines = newContent.split(/\r?\n/).map((l) => `+${l}`);
       unifiedDiff = `--- /dev/null\n+++ b/${posixPath}\n@@ -0,0 +1,${lines.length} @@\n${lines.join('\n')}`;
     } else {
-      const diffRes = await runGit(worktreePath, ['diff', 'HEAD', '--', posixPath], true);
+      const diffRes = await runGit(worktreePath, [
+        '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--', posixPath,
+      ], true);
       unifiedDiff = diffRes.stdout;
     }
   }
@@ -298,12 +294,10 @@ export async function getFileDiff(
 
 export function readPackageScripts(worktreePath: string): string[] {
   try {
-    const pkgPath = join(worktreePath, 'package.json');
-    if (!existsSync(pkgPath)) return [];
-    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+    const parsed = JSON.parse(readWorktreeFile(worktreePath, 'package.json').content) as {
       scripts?: Record<string, string>;
     };
-    return Object.keys(parsed.scripts ?? {}).slice(0, 10);
+    return Object.keys(parsed.scripts ?? {}).filter((name) => /^[\w][\w:.-]*$/.test(name)).slice(0, 10);
   } catch {
     return [];
   }
@@ -344,7 +338,7 @@ export function exportWorktreeSnapshot(
       const abs = join(dir, name);
       const rel = relative(worktreePath, abs).replace(/\\/g, '/');
       try {
-        const st = statSync(abs);
+        const st = lstatSync(abs);
         if (st.isDirectory()) {
           walk(abs, depth + 1);
         } else if (st.isFile() && st.size <= 200 * 1024 && !isSecretFile(rel)) {
@@ -372,20 +366,24 @@ export function materializeWorktreeSnapshot(snapshot: WorktreeSnapshot): string 
   const ownerSlug = slugify(snapshot.ownerHandle.split('#')[0] ?? 'friend');
   const projSlug = slugify(snapshot.projectName);
   const wtSlug = slugify(snapshot.worktreeName);
-  const targetDir = join(
-    homedir(),
-    '.partyvibe',
-    'snapshots',
-    `${ownerSlug}-${projSlug}-${wtSlug}-${Date.now().toString(36).slice(-4)}`,
-  );
-  mkdirSync(targetDir, { recursive: true });
-
-  for (const file of snapshot.files) {
-    const cleanRel = file.path.replace(/^\/+/, '').replace(/\.\./g, '');
-    const dest = resolve(targetDir, cleanRel);
-    if (!dest.startsWith(resolve(targetDir))) continue;
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, file.content, 'utf8');
+  const parent = join(homedir(), '.partyvibe', 'snapshots');
+  mkdirSync(parent, { recursive: true });
+  if (!Array.isArray(snapshot.files) || snapshot.files.length > 180) throw new Error('Invalid snapshot');
+  const targetDir = mkdtempSync(join(parent, `${ownerSlug}-${projSlug}-${wtSlug}-`));
+  try {
+    let bytes = 0;
+    for (const file of snapshot.files) {
+      const dest = worktreeFilePath(targetDir, file.path);
+      if (isSecretFile(file.path) || typeof file.content !== 'string' ||
+          (bytes += Buffer.byteLength(file.content)) > 2 * 1024 * 1024) {
+        throw new Error('Invalid snapshot file');
+      }
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, file.content, { encoding: 'utf8', flag: 'wx' });
+    }
+  } catch (err) {
+    rmSync(targetDir, { recursive: true, force: true });
+    throw err;
   }
 
   return resolve(targetDir);
