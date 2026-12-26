@@ -19,17 +19,16 @@ import {
   Send,
   Sparkles,
   Square,
-  Wrench,
   X,
 } from 'lucide-react';
 import type { AgentType } from '@partyvibe/shared';
-import { useAdeStore } from '../store/adeStore';
+import { chatKey, useAdeStore } from '../store/adeStore';
+import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { StreamPickerModal } from './StreamPickerModal';
 import { WorktreeTerminals } from './TerminalView';
 import { UserAvatar } from './UserAvatar';
 
-const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
 const CANVAS_COLORS = ['#e85d2a', '#f3f1ea', '#38c172', '#d9a036'];
 
 const ACTIVITY_LABELS: Record<string, string> = {
@@ -113,6 +112,10 @@ export function AgentWorkspace() {
     centerMode,
     setCenterMode,
     chatEventsByWorktree,
+    chatEventsBySession,
+    activeSessionIdByWorktree,
+    runningChatByWorktree,
+    createChatSession,
     agentStatusByWorktree,
     sideCommentsByWorktree,
     canvasStrokesByWorktree,
@@ -144,8 +147,10 @@ export function AgentWorkspace() {
     updateWatcherActivity,
   } = useAdeStore();
 
+  const chatId = activeWorktree && activeSessionIdByWorktree[activeWorktree.id];
+  const localKey = chatId && chatKey(chatId, selectedAgent);
   const draftKey = activeRemoteWorktree
-    ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : activeWorktree?.id ?? '';
+    ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : localKey ?? '';
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const prompt = drafts[draftKey] ?? '';
   const setPrompt = (text: string) => setDrafts((prev) => ({ ...prev, [draftKey]: text }));
@@ -199,24 +204,23 @@ export function AgentWorkspace() {
     }
   }, [selectedAgent, activeWorktree?.id, agents.length]);
 
-  const nativeKey = activeWorktree && selectedAgent === 'opencode' ? `opencode:${activeWorktree.id}` : null;
   useEffect(() => {
-    if (!nativeKey || !activeWorktree || useAdeStore.getState().chatEventsByWorktree[nativeKey]) return;
+    if (selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree ||
+        useAdeStore.getState().chatEventsBySession[localKey]) return;
     let active = true;
-    void window.partyvibe.openCodeHistory(activeWorktree.id, activeWorktree.path).then((events) => {
+    void window.partyvibe.openCodeHistory(chatId, activeWorktree.path).then((events) => {
       if (!active) return;
       useAdeStore.setState((s) => {
-        const recent = s.chatEventsByWorktree[nativeKey];
-        if (recent?.length === 0) return s; // The user explicitly started a new chat.
+        const recent = s.chatEventsBySession[localKey];
         const seen = new Set(recent?.map((event) => event.id));
-        return { chatEventsByWorktree: { ...s.chatEventsByWorktree,
-          [nativeKey]: [...events.filter((event) => !seen.has(event.id)), ...(recent ?? [])] } };
+        return { chatEventsBySession: { ...s.chatEventsBySession,
+          [localKey]: [...events.filter((event) => !seen.has(event.id)), ...(recent ?? [])] } };
       });
     }).catch(() => {
       if (active) useAdeStore.getState().setToast('Не удалось открыть сессию OpenCode. Доступен новый чат.');
     });
     return () => { active = false; };
-  }, [nativeKey]);
+  }, [localKey, activeWorktree?.path]);
 
   const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
   const modelFamilies: ModelFamily[] = selectedAgent === 'opencode'
@@ -248,7 +252,8 @@ export function AgentWorkspace() {
   const isBroadcastingThisWt = Boolean(
     activeWorktree && broadcastingWorktreeId === activeWorktree.id && broadcastingInfo?.active,
   );
-  const events = currentWorktreeId ? chatEventsByWorktree[nativeKey ?? currentWorktreeId] ?? [] : [];
+  const events = activeRemoteWorktree ? chatEventsByWorktree[activeRemoteWorktree.id] ?? []
+    : localKey ? chatEventsBySession[localKey] ?? [] : [];
   const comments = globalCanvasWorktreeId ? sideCommentsByWorktree[globalCanvasWorktreeId] ?? [] : [];
   const canvasStrokes = globalCanvasWorktreeId
     ? canvasStrokesByWorktree[globalCanvasWorktreeId] ?? []
@@ -266,6 +271,7 @@ export function AgentWorkspace() {
       : agentStatusByWorktree[currentWorktreeId] ?? 'idle'
     : 'idle';
   const isRunning = status === 'thinking' || status === 'tool_running' || status === 'waiting_approval';
+  const runningElsewhere = isRunning && activeWorktree && runningChatByWorktree[activeWorktree.id] !== chatId;
   const canShare = party?.connected && myPublishedWorktree?.isOnline && activeWorktree?.visibility === 'party';
   const canSubmit = activeRemoteWorktree ? party?.connected : agents.length && !isRunning && selectedAgent !== 'pty';
 
@@ -275,11 +281,11 @@ export function AgentWorkspace() {
     setSelectedScript('');
     setShowPortForm(false);
     setShowStreamPicker(false);
-  }, [currentWorktreeId, party?.activeSpaceId]);
+  }, [currentWorktreeId, party?.activeSpaceId, localKey]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [events.length]);
+  }, [currentWorktreeId, localKey, events.length]);
 
   // Empty state (no local or remote worktree selected)
   if (!activeWorktree && !activeRemoteWorktree) {
@@ -366,12 +372,7 @@ export function AgentWorkspace() {
     }
   };
 
-  const handleSendComment = async (anchorId: string) => {
-    if (!commentText.trim()) return;
-    await partySendSideComment('message', anchorId, commentText.trim());
-    setCommentText('');
-    setCommentingAnchor(null);
-  };
+  const turns = groupEventsIntoTurns(events);
 
   return (
     <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -879,166 +880,34 @@ export function AgentWorkspace() {
                   )}
                 </div>
               ) : (
-                events.map((ev) => {
-                  const anchorId = ev.type === 'assistant_text' ? ev.messageId : ev.id;
-                  const attachedComments = comments.filter((c) => c.anchorId === anchorId);
-
-                  return (
-                    <div key={ev.id} className="group space-y-1.5">
-                      {ev.type === 'user_message' && (
-                        <div className="flex justify-end">
-                          <div className="max-w-[85%] rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
-                            {ev.text}
-                          </div>
-                        </div>
-                      )}
-
-                      {ev.type === 'thinking' && (
-                        <details className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-2 text-[13px] text-[var(--text-secondary)]">
-                          <summary className="flex cursor-pointer items-center gap-2 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-                            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                            <span>Размышления</span>
-                            <span className="text-[11px] text-[var(--text-muted)]">
-                              ({ev.delta.split(/\r?\n/).length} стр.)
-                            </span>
-                          </summary>
-                          <pre className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap border-t border-[var(--border-hairline)] pt-2 font-mono-code text-[12px] leading-relaxed text-[var(--text-muted)]">
-                            {ev.delta}
-                          </pre>
-                        </details>
-                      )}
-
-                      {ev.type === 'tool_call' && (() => {
-                        const resultEv = events.find(
-                          (r): r is Extract<typeof r, { type: 'tool_result' }> =>
-                            r.type === 'tool_result' && r.callId === ev.callId,
-                        );
-                        return (
-                          <details className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/50 px-3 py-1.5 text-[13px]">
-                            <summary className="flex cursor-pointer list-none items-center gap-2 py-0.5">
-                              {ev.status === 'running' ? (
-                                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-                              ) : ev.status === 'error' ? (
-                                <X className="h-3.5 w-3.5 shrink-0 text-[var(--sem-del)]" />
-                              ) : (
-                                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--sem-add)]" />
-                              )}
-                              <Wrench className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                              <span className="shrink-0 font-mono-code text-[12px] font-medium text-[var(--text-primary)]">
-                                {ev.name}
-                              </span>
-                              {ev.inputSummary && (
-                                <span className="min-w-0 flex-1 truncate font-mono-code text-[12px] text-[var(--text-secondary)]">
-                                  {ev.inputSummary}
-                                </span>
-                              )}
-                              {resultEv && (
-                                <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                                  вывод ▾
-                                </span>
-                              )}
-                            </summary>
-                            {resultEv?.outputSnippet && (
-                              <pre className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap border-t border-[var(--border-hairline)] pt-2 font-mono-code text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                                {resultEv.outputSnippet}
-                              </pre>
-                            )}
-                          </details>
-                        );
-                      })()}
-
-                      {ev.type === 'assistant_text' && (
-                        <div className="text-[14px] leading-[1.65] text-[var(--text-primary)] whitespace-pre-wrap">
-                          {ev.delta || (ev.done ? '' : '...')}
-                        </div>
-                      )}
-
-                      {/* Spectator side-comment & quick emoji bar (invisible to agent) */}
-                      {isSpectator &&
-                        (ev.type === 'assistant_text' || ev.type === 'user_message') && (
-                          <div className="flex items-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                            {QUICK_EMOJIS.map((em) => (
-                              <button
-                                key={em}
-                                type="button"
-                                onClick={() => void partySendSideComment('message', anchorId, '', em)}
-                                className="rounded px-1.5 py-0.5 text-[12px] hover:bg-[var(--bg-elevated)]"
-                              >
-                                {em}
-                              </button>
-                            ))}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCommentingAnchor(commentingAnchor === anchorId ? null : anchorId)
-                              }
-                              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                            >
-                              <MessageSquarePlus className="h-3 w-3" />
-                              Коммент
-                            </button>
-                          </div>
-                        )}
-
-                      {/* Attached side-comments */}
-                      {attachedComments.length > 0 && (
-                        <div className="space-y-1 border-l border-[var(--border-strong)] pl-3">
-                          {attachedComments.map((c) => (
-                            <div
-                              key={c.id}
-                              className="flex items-baseline gap-2 text-[13px] text-[var(--text-secondary)]"
-                            >
-                              <span
-                                className="font-medium"
-                                style={{ color: c.authorColor }}
-                              >
-                                {c.authorHandle.split('#')[0]}
-                              </span>
-                              {c.emoji && <span>{c.emoji}</span>}
-                              {c.text && <span className="text-[var(--text-primary)]">{c.text}</span>}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {commentingAnchor === anchorId && (
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void handleSendComment(anchorId);
-                          }}
-                          className="flex gap-2 pl-3 pt-1"
-                        >
-                          <input
-                            type="text"
-                            value={commentText}
-                            onChange={(e) => setCommentText(e.target.value)}
-                            placeholder="Сайд-комментарий для пати (агент не увидит)..."
-                            autoFocus
-                            className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                          />
-                          <button
-                            type="submit"
-                            className="rounded-md bg-[var(--accent)] px-3 py-1 text-[13px] font-medium text-white"
-                          >
-                            ОК
-                          </button>
-                        </form>
-                      )}
-                    </div>
-                  );
-                })
+                turns.map((turn, idx) => (
+                  <AgentTurnBlock
+                    key={turn.id}
+                    turn={turn}
+                    isLiveTurn={isRunning && !runningElsewhere && idx === turns.length - 1}
+                    isSpectator={isSpectator}
+                    comments={comments}
+                    commentingAnchor={commentingAnchor}
+                    setCommentingAnchor={setCommentingAnchor}
+                    commentText={commentText}
+                    setCommentText={setCommentText}
+                    onSendSideComment={(anchorId, text, emoji) =>
+                      partySendSideComment('message', anchorId, text, emoji)
+                    }
+                  />
+                ))
               )}
-              <div ref={bottomRef} />
-              {isRunning && (
+              {isRunning && (runningElsewhere || !turns.length || status !== 'thinking') && (
                 <div className="flex items-center gap-2 py-2 text-[13px] text-[var(--text-secondary)]">
                   <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                   <span>
-                    {status === 'waiting_approval' ? 'Ожидание разрешения…'
+                    {runningElsewhere ? 'Агент работает в другой сессии этого worktree'
+                      : status === 'waiting_approval' ? 'Ожидание разрешения…'
                       : status === 'tool_running' ? 'Агент выполняет инструмент…' : 'Агент думает…'}
                   </span>
                 </div>
               )}
+              <div ref={bottomRef} />
             </div>
           </div>
 
@@ -1120,21 +989,11 @@ export function AgentWorkspace() {
                       </button>
                     </div>
 
-                    {nativeKey && activeWorktree ? (
+                    {selectedAgent === 'opencode' && activeWorktree ? (
                       <button type="button" disabled={isRunning}
                         title="Начать отдельную сессию в этом worktree. Старая останется в OpenCode."
                         className="rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                        onClick={async () => {
-                          try {
-                            await window.partyvibe.newOpenCodeSession(activeWorktree.id);
-                          } catch (err) {
-                            useAdeStore.getState().setToast(String(err));
-                            return;
-                          }
-                          useAdeStore.setState((s) => ({
-                            chatEventsByWorktree: { ...s.chatEventsByWorktree, [nativeKey]: [] },
-                          }));
-                        }}>
+                        onClick={() => void createChatSession(activeWorktree)}>
                         + Новый чат
                       </button>
                     ) : <div
@@ -1179,7 +1038,7 @@ export function AgentWorkspace() {
                   </span>
                 )}
 
-                {!isSpectator && isRunning ? (
+                {!isSpectator && isRunning && !runningElsewhere ? (
                   <button
                     type="button"
                     onClick={() => void stopAgent()}

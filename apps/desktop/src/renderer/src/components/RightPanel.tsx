@@ -127,6 +127,45 @@ export function RightPanel({ visible }: { visible: boolean }) {
   const diffOnly = activeRemoteWorktree?.visibility === 'diff_only';
   const diffMode = diffOnly ? 'unified' : preferredDiff;
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  const [diffListHeight, setDiffListHeight] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:diffListHeight'));
+      return Number.isFinite(n) && n >= 72 && n <= 440 ? n : 168;
+    } catch {
+      return 168;
+    }
+  });
+  const [draggingDiffList, setDraggingDiffList] = useState(false);
+
+  const startDiffListResize = (startY: number) => {
+    const maxHeight = Math.min(440, Math.floor(window.innerHeight / 2));
+    const startH = Math.min(diffListHeight, maxHeight);
+    setDraggingDiffList(true);
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const dy = ev.clientY - startY;
+      const next = Math.min(maxHeight, Math.max(72, startH + dy));
+      setDiffListHeight(next);
+      try {
+        localStorage.setItem('partyvibe:diffListHeight', String(next));
+      } catch {
+        // ignore
+      }
+    };
+    const onUp = () => {
+      setDraggingDiffList(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
+
   const [streamMuted, setStreamMuted] = useState(false);
   const streamVideoRef = useRef<HTMLVideoElement | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>({
@@ -301,7 +340,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="max-h-44 overflow-y-auto border-b border-[var(--border-hairline)] p-2 space-y-0.5">
+              <div
+                style={{ height: diffListHeight, maxHeight: '50vh' }}
+                className="shrink-0 space-y-0.5 overflow-y-auto p-2"
+              >
                 {diffSummary.map((f) => (
                   <button
                     key={f.path}
@@ -335,6 +377,22 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   </button>
                 ))}
               </div>
+
+              <div
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Изменить высоту списка файлов Diff"
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  startDiffListResize(e.clientY);
+                }}
+                className={`h-1 shrink-0 cursor-row-resize border-t border-[var(--border-hairline)] transition-colors duration-150 ${
+                  draggingDiffList
+                    ? 'bg-[var(--accent)]'
+                    : 'bg-transparent hover:bg-[var(--accent)]/60'
+                }`}
+              />
 
               <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] text-[var(--text-secondary)]">
                 <span className="truncate font-mono-code text-[12px]">
@@ -522,7 +580,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 e.preventDefault();
                 void window.partyvibe.navigateBrowser(urlInput);
               }}
-              className="flex-1"
+              className="min-w-0 flex-1"
             >
               <input
                 type="text"
@@ -775,7 +833,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   maxLength={2000}
                   onChange={(e) => setChatInput(e.target.value)}
                   placeholder={party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'}
-                  className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <button
                   type="submit"

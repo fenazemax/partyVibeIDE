@@ -12,6 +12,7 @@ import {
   HeadphoneOff,
   Lock,
   LogOut,
+  MessageSquarePlus,
   Mic,
   MicOff,
   MoreHorizontal,
@@ -42,12 +43,23 @@ const VISIBILITY_META: Record<
   private: { label: 'Приватный', color: 'text-[var(--text-muted)]', icon: Lock },
 };
 
+function formatRelativeTime(ts: number): string {
+  const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
+  if (diffMin < 1) return 'сейчас';
+  if (diffMin < 60) return `${diffMin} мин`;
+  const h = Math.floor(diffMin / 60);
+  if (h < 24) return `${h} ч`;
+  return `${Math.floor(h / 24)} д`;
+}
+
 export function Sidebar() {
   const {
     projects,
     worktreesByProject,
     activeWorktree,
     activeRemoteWorktree,
+    sessionsByWorktree,
+    activeSessionIdByWorktree,
     agentUsage,
     agentStatusByWorktree,
     party,
@@ -62,6 +74,9 @@ export function Sidebar() {
     createWorktree,
     removeWorktree,
     selectWorktree,
+    createChatSession,
+    selectChatSession,
+    deleteChatSession,
     selectRemoteWorktree,
     setWorktreeVisibility,
     refreshAgents,
@@ -88,6 +103,44 @@ export function Sidebar() {
   const [newWtName, setNewWtName] = useState('');
   const [showNewProjInput, setShowNewProjInput] = useState(false);
   const [newProjName, setNewProjName] = useState('');
+  const [usageHeight, setUsageHeight] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:usageHeight'));
+      return Number.isFinite(n) && n >= 90 && n <= 440 ? n : 210;
+    } catch {
+      return 210;
+    }
+  });
+  const [draggingUsage, setDraggingUsage] = useState(false);
+
+  const startUsageResize = (startY: number) => {
+    const maxHeight = Math.min(440, Math.floor(window.innerHeight / 2));
+    const startH = Math.min(usageHeight, maxHeight);
+    setDraggingUsage(true);
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const dy = startY - ev.clientY;
+      const next = Math.min(maxHeight, Math.max(90, startH + dy));
+      setUsageHeight(next);
+      try {
+        localStorage.setItem('partyvibe:usageHeight', String(next));
+      } catch {
+        // ignore
+      }
+    };
+    const onUp = () => {
+      setDraggingUsage(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
 
   // Party form states
   const [serverUrl, setServerUrl] = useState(party?.serverUrl || 'http://127.0.0.1:4780');
@@ -314,75 +367,140 @@ export function Sidebar() {
                         </form>
                       )}
 
-                      <div className="space-y-0.5">
+                      <div className="space-y-2">
                         {wts.map((wt) => {
                           const isActive = activeWorktree?.id === wt.id;
                           const status = agentStatusByWorktree[wt.id] ?? 'idle';
                           const visMeta = VISIBILITY_META[wt.visibility];
                           const VisIcon = visMeta.icon;
+                          const sessions = sessionsByWorktree[wt.id] ?? [];
+                          const activeSid = activeSessionIdByWorktree[wt.id];
 
                           return (
                             <div
                               key={wt.id}
-                              onClick={() => void selectWorktree(wt)}
-                              className={`group flex cursor-pointer items-center justify-between rounded-md px-2.5 py-2 transition-colors duration-150 ${
+                              className={`rounded-lg border transition-colors duration-150 ${
                                 isActive
-                                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                  ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)]/70'
+                                  : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 hover:border-[var(--border-strong)]'
                               }`}
                             >
-                              <div className="flex min-w-0 flex-1 items-start gap-2">
-                                <span
-                                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
-                                    status === 'thinking' || status === 'tool_running'
-                                      ? 'animate-pulse bg-[var(--accent)]'
-                                      : status === 'error'
-                                        ? 'bg-[var(--sem-del)]'
-                                        : isActive
-                                          ? 'bg-[var(--accent)]'
-                                          : 'bg-[var(--sem-add)]'
-                                  }`}
-                                />
-                                <div className="min-w-0 flex-1">
-                                  <div className="truncate text-[13px] font-medium leading-tight">
-                                    {wt.name}
-                                  </div>
-                                  <div className="mt-0.5 flex items-center gap-1 font-mono-code text-[12px] text-[var(--text-muted)]">
-                                    <GitBranch className="h-3 w-3 shrink-0" />
-                                    <span className="truncate">{wt.branch}</span>
+                              {/* Worktree card header */}
+                              <div
+                                onClick={() => void selectWorktree(wt)}
+                                className="group flex cursor-pointer items-start justify-between gap-1.5 px-2.5 py-2"
+                              >
+                                <div className="flex min-w-0 flex-1 items-start gap-2">
+                                  <span
+                                    className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                                      status === 'thinking' || status === 'tool_running'
+                                        ? 'animate-pulse bg-[var(--accent)]'
+                                        : status === 'error'
+                                          ? 'bg-[var(--sem-del)]'
+                                          : isActive
+                                            ? 'bg-[var(--accent)]'
+                                            : 'bg-[var(--sem-add)]'
+                                    }`}
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate text-[13px] font-semibold leading-tight text-[var(--text-primary)]">
+                                        {wt.name.replace(/\s*\(main\)$/, '')}
+                                      </span>
+                                      {wt.isMain && (
+                                        <span className="shrink-0 rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] font-medium tracking-wide text-[var(--text-secondary)]">
+                                          ОСНОВНОЕ
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="mt-0.5 flex items-center gap-1 font-mono-code text-[12px] text-[var(--text-muted)]">
+                                      <GitBranch className="h-3 w-3 shrink-0" />
+                                      <span className="truncate">{wt.branch}</span>
+                                    </div>
                                   </div>
                                 </div>
-                              </div>
 
-                              <div className="flex items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const nextIdx =
-                                      (VISIBILITY_CYCLE.indexOf(wt.visibility) + 1) %
-                                      VISIBILITY_CYCLE.length;
-                                    void setWorktreeVisibility(wt, VISIBILITY_CYCLE[nextIdx]!);
-                                  }}
-                                  className={`rounded p-1 hover:bg-[var(--bg-canvas)] ${visMeta.color}`}
-                                  title={visMeta.label}
-                                >
-                                  <VisIcon className="h-3.5 w-3.5" />
-                                </button>
-                                {!wt.isMain && (
+                                <div className="flex shrink-0 items-center gap-0.5">
                                   <button
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      void removeWorktree(proj.id, wt.path);
+                                      void createChatSession(wt);
                                     }}
-                                    className="hidden rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-canvas)] hover:text-[var(--sem-del)] group-hover:block"
-                                    title="Удалить worktree"
+                                    className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--accent)]"
+                                    title="Новая сессия с агентом"
                                   >
-                                    <Trash2 className="h-3.5 w-3.5" />
+                                    <MessageSquarePlus className="h-3.5 w-3.5" />
                                   </button>
-                                )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const nextIdx =
+                                        (VISIBILITY_CYCLE.indexOf(wt.visibility) + 1) %
+                                        VISIBILITY_CYCLE.length;
+                                      void setWorktreeVisibility(wt, VISIBILITY_CYCLE[nextIdx]!);
+                                    }}
+                                    className={`rounded p-1 transition-colors duration-150 hover:bg-[var(--bg-canvas)] ${visMeta.color}`}
+                                    title={visMeta.label}
+                                  >
+                                    <VisIcon className="h-3.5 w-3.5" />
+                                  </button>
+                                  {!wt.isMain && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void removeWorktree(proj.id, wt.path);
+                                      }}
+                                      className="hidden rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--sem-del)] group-hover:block"
+                                      title="Удалить worktree"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                                </div>
                               </div>
+
+                              {/* Agent chat sessions list inside worktree card */}
+                              {sessions.length > 0 && (
+                                <div className="space-y-0.5 border-t border-[var(--border-hairline)] px-1.5 py-1.5">
+                                  {sessions.map((sess) => {
+                                    const isSessActive = isActive && activeSid === sess.id;
+                                    return (
+                                      <div
+                                        key={sess.id}
+                                        onClick={() => void selectChatSession(wt, sess.id)}
+                                        className={`group/sess flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
+                                          isSessActive
+                                            ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)]'
+                                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        <span className="truncate">{sess.title}</span>
+                                        <div className="flex shrink-0 items-center gap-1">
+                                          <span className="tabular text-[11px] text-[var(--text-muted)] group-hover/sess:hidden">
+                                            {formatRelativeTime(sess.updatedAt)}
+                                          </span>
+                                          {sessions.length > 1 && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                deleteChatSession(wt.id, sess.id);
+                                              }}
+                                              className="hidden rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--sem-del)] group-hover/sess:block"
+                                              title="Удалить сессию"
+                                            >
+                                              <X className="h-3 w-3" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -394,8 +512,27 @@ export function Sidebar() {
             )}
           </div>
 
-          <div className="border-t border-[var(--border-hairline)] px-4 py-3">
-            <div className="mb-2.5 flex items-center justify-between">
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Изменить высоту блока Usage"
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              startUsageResize(e.clientY);
+            }}
+            className={`h-1 shrink-0 cursor-row-resize border-t border-[var(--border-hairline)] transition-colors duration-150 ${
+              draggingUsage
+                ? 'bg-[var(--accent)]'
+                : 'bg-transparent hover:bg-[var(--accent)]/60'
+            }`}
+          />
+
+          <div
+            style={{ height: usageHeight, maxHeight: '50vh' }}
+            className="flex shrink-0 flex-col overflow-hidden px-4 py-3"
+          >
+            <div className="mb-2.5 flex shrink-0 items-center justify-between">
               <span className="text-[13px] font-medium text-[var(--text-secondary)]">
                 Usage агентов
               </span>
@@ -408,7 +545,7 @@ export function Sidebar() {
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
             </div>
-            <div className="space-y-2.5">
+            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
               {agentUsage
                 .filter(
                   (u) =>

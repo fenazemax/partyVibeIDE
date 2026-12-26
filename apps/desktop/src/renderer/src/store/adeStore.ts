@@ -32,6 +32,73 @@ import { voiceManager } from '../services/voiceManager';
 export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
 export type CenterMode = 'chat' | 'pty';
 
+export interface AgentChatSession {
+  id: string;
+  worktreeId: string;
+  title: string;
+  agentType: AgentType;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const SESSIONS_STORAGE_KEY = 'partyvibe:chatSessions:v1';
+
+interface PersistedSessions {
+  sessionsByWorktree: Record<string, AgentChatSession[]>;
+  activeSessionIdByWorktree: Record<string, string>;
+  chatEventsBySession: Record<string, AgentEvent[]>;
+}
+
+function loadPersistedSessions(): PersistedSessions {
+  try {
+    const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
+    if (!raw) {
+      return { sessionsByWorktree: {}, activeSessionIdByWorktree: {}, chatEventsBySession: {} };
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedSessions>;
+    return {
+      sessionsByWorktree: parsed.sessionsByWorktree ?? {},
+      activeSessionIdByWorktree: parsed.activeSessionIdByWorktree ?? {},
+      chatEventsBySession: parsed.chatEventsBySession ?? {},
+    };
+  } catch {
+    return { sessionsByWorktree: {}, activeSessionIdByWorktree: {}, chatEventsBySession: {} };
+  }
+}
+
+function savePersistedSessions(data: PersistedSessions): void {
+  try {
+    // Cap stored events per session so localStorage stays lean
+    const trimmedEvents: Record<string, AgentEvent[]> = {};
+    for (const [sid, evs] of Object.entries(data.chatEventsBySession)) {
+      // The OpenCode service owns its transcripts. Persist only the session index here.
+      if (sid.startsWith('opencode:')) continue;
+      trimmedEvents[sid] = evs.slice(-120);
+    }
+    localStorage.setItem(
+      SESSIONS_STORAGE_KEY,
+      JSON.stringify({
+        sessionsByWorktree: data.sessionsByWorktree,
+        activeSessionIdByWorktree: data.activeSessionIdByWorktree,
+        chatEventsBySession: trimmedEvents,
+      }),
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function chatKey(chatId: string, agent?: AgentType): string {
+  return agent === 'opencode' ? `opencode:${chatId}` : chatId;
+}
+
+function sessionAgent(session: AgentChatSession | undefined, agents: DetectedAgent[]) {
+  if (!session || session.title === 'Новая сессия') return;
+  return agents.find((agent) => agent.available && agent.type === session.agentType)?.type;
+}
+
+const initialPersistedSessions = loadPersistedSessions();
+
 interface AdeState {
   projects: ProjectRecord[];
   worktreesByProject: Record<string, WorktreeInfo[]>;
@@ -46,7 +113,11 @@ interface AdeState {
   rightTab: RightTab;
 
   chatEventsByWorktree: Record<string, AgentEvent[]>;
+  sessionsByWorktree: Record<string, AgentChatSession[]>;
+  activeSessionIdByWorktree: Record<string, string>;
+  chatEventsBySession: Record<string, AgentEvent[]>;
   agentStatusByWorktree: Record<string, AgentStatus>;
+  runningChatByWorktree: Record<string, string | undefined>;
   sideCommentsByWorktree: Record<string, SideComment[]>;
   canvasStrokesByWorktree: Record<string, CanvasStroke[]>;
   canvasCursorsByWorktree: Record<string, CanvasCursor[]>;
@@ -106,7 +177,10 @@ interface AdeState {
   createWorktree: (projectId: string, name: string) => Promise<void>;
   removeWorktree: (projectId: string, worktreePath: string) => Promise<void>;
   setWorktreeVisibility: (wt: WorktreeInfo, visibility: WorktreeVisibility) => Promise<void>;
-  selectWorktree: (wt: WorktreeInfo | null) => Promise<void>;
+  selectWorktree: (wt: WorktreeInfo | null, chat?: 'new' | { id: string }) => Promise<void>;
+  createChatSession: (wt: WorktreeInfo) => Promise<void>;
+  selectChatSession: (wt: WorktreeInfo, sessionId: string) => Promise<void>;
+  deleteChatSession: (worktreeId: string, sessionId: string) => void;
   selectRemoteWorktree: (rwt: RemoteWorktree) => Promise<void>;
 
   partyLogin: (serverUrl: string, username: string, password?: string) => Promise<void>;
@@ -165,7 +239,7 @@ interface AdeState {
   setOpenFileContent: (content: string) => void;
   saveOpenFile: () => Promise<void>;
 
-  pushAgentEvent: (worktreeId: string, event: AgentEvent) => void;
+  pushAgentEvent: (worktreeId: string, event: AgentEvent, chatId?: string, source?: AgentType) => void;
   sendPrompt: (prompt: string) => Promise<void>;
   stopAgent: () => Promise<void>;
 }
@@ -194,7 +268,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   rightTab: 'diff',
 
   chatEventsByWorktree: {},
+  sessionsByWorktree: initialPersistedSessions.sessionsByWorktree,
+  activeSessionIdByWorktree: initialPersistedSessions.activeSessionIdByWorktree,
+  chatEventsBySession: initialPersistedSessions.chatEventsBySession,
   agentStatusByWorktree: {},
+  runningChatByWorktree: {},
   sideCommentsByWorktree: {},
   canvasStrokesByWorktree: {},
   canvasCursorsByWorktree: {},
@@ -505,8 +583,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     void window.partyvibe.detectAgents().then((agents) => {
       const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
       const saved = agents.find((a) => a.available && a.type === localStorage.getItem('partyvibe:agent'));
+      // Discovery may finish after the last worktree and chat have been restored.
+      const { activeWorktree, activeSessionIdByWorktree, sessionsByWorktree } = get();
+      const id = activeWorktree?.id;
+      const session = id ? sessionsByWorktree[id]?.find((item) => item.id === activeSessionIdByWorktree[id]) : undefined;
       set({ agents });
-      get().setSelectedAgent(saved?.type ?? firstAvailable);
+      get().setSelectedAgent(sessionAgent(session, agents) ?? saved?.type ?? firstAvailable);
     }).catch((err) => {
       set({ agents: [{ type: 'pty', command: '', label: 'Universal PTY Shell', available: true }] });
       get().setSelectedAgent('pty');
@@ -622,15 +704,21 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const trimmed = name.trim();
     if (!trimmed) return;
     const previous = new Set(get().worktreesByProject[projectId]?.map((w) => w.id));
-    const wts = await window.partyvibe.createWorktree(projectId, trimmed);
-    set((s) => ({
-      worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
-    }));
-    void window.partyvibe.partyPublishWorktrees();
-    const created = wts.find((w) => !w.isMain && !previous.has(w.id));
-    if (created) {
-      await get().selectWorktree(created);
-      get().setToast(`Создан worktree "${created.name}" (${created.branch})`);
+    try {
+      const wts = await window.partyvibe.createWorktree(projectId, trimmed);
+      set((s) => ({
+        worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
+      }));
+      void window.partyvibe.partyPublishWorktrees();
+      const created = wts.find((w) => !w.isMain && !previous.has(w.id));
+      if (created) {
+        await get().createChatSession(created);
+        get().setToast(`Создан worktree "${created.name}" (${created.branch})`);
+      }
+    } catch (err: unknown) {
+      get().setToast(
+        `Не удалось создать worktree: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   },
 
@@ -673,14 +761,50 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }));
   },
 
-  selectWorktree: async (wt) => {
-    if (wt && get().activeWorktree?.id === wt.id) return;
-    if (!canDiscardFile(get())) return;
+  selectWorktree: async (wt, chat) => {
+    const state = get();
+    const sameWorktree = wt && state.activeWorktree?.id === wt.id;
+    if (sameWorktree && !chat) return;
+    if (!sameWorktree && !canDiscardFile(state)) return;
+
+    let sessionsByWorktree = state.sessionsByWorktree;
+    let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
+    if (wt) {
+      const list = sessionsByWorktree[wt.id] ?? [];
+      const wanted = chat === 'new' ? undefined : chat?.id ?? activeSessionIdByWorktree[wt.id];
+      let session = list.find((item) => item.id === wanted);
+      if (chat && chat !== 'new' && !session) return;
+      if (!session && chat !== 'new') session = list[0];
+      if (!session) {
+        const now = Date.now();
+        session = {
+          // The first chat keeps the OpenCode mapping used before multi-session support.
+          id: list.length ? `sess_${crypto.randomUUID()}` : wt.id,
+          worktreeId: wt.id, title: 'Новая сессия', agentType: state.selectedAgent,
+          createdAt: now, updatedAt: now,
+        };
+        sessionsByWorktree = { ...sessionsByWorktree, [wt.id]: [session, ...list] };
+      } else if (chat || state.centerMode === 'chat') {
+        const agent = sessionAgent(session, state.agents);
+        if (agent && agent !== state.selectedAgent) state.setSelectedAgent(agent);
+      }
+      if (activeSessionIdByWorktree[wt.id] !== session.id) {
+        activeSessionIdByWorktree = { ...activeSessionIdByWorktree, [wt.id]: session.id };
+        savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
+      }
+    }
+    const selection = { sessionsByWorktree, activeSessionIdByWorktree, ...(chat ? { centerMode: 'chat' as const } : {}) };
+    if (sameWorktree) {
+      // Changing chats must not close the editor, restart file watches or discard edits.
+      set(selection);
+      return;
+    }
     fileRequest++;
     diffRequest++;
     refreshRequest++;
     if (wt) localStorage.setItem('partyvibe:lastWorktree', wt.id);
     set({
+      ...selection,
       activeWorktree: wt,
       activeRemoteWorktree: null,
       diffSummary: [],
@@ -698,6 +822,46 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       wt ? { worktreePath: wt.path, worktreeId: wt.id } : null,
     );
     if (wt && get().activeWorktree?.id === wt.id) await get().refreshDiffAndFiles();
+  },
+
+  createChatSession: (wt) => get().selectWorktree(wt, 'new'),
+  selectChatSession: (wt, id) => get().selectWorktree(wt, { id }),
+
+  deleteChatSession: (worktreeId, sessionId) => {
+    if (get().runningChatByWorktree[worktreeId] === sessionId) {
+      get().setToast('Сначала останови агента');
+      return;
+    }
+    const sessions = get().sessionsByWorktree[worktreeId];
+    if (!sessions?.some((session) => session.id === sessionId) || sessions.length < 2) return;
+    const active = get().activeWorktree?.id === worktreeId && get().activeSessionIdByWorktree[worktreeId] === sessionId;
+    void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(String(err)));
+    set((s) => {
+      const remaining = (s.sessionsByWorktree[worktreeId] ?? []).filter((x) => x.id !== sessionId);
+      const nextBySession = { ...s.chatEventsBySession };
+      delete nextBySession[sessionId];
+      delete nextBySession[chatKey(sessionId, 'opencode')];
+      let nextActiveId = s.activeSessionIdByWorktree[worktreeId];
+      if (nextActiveId === sessionId) {
+        nextActiveId = remaining[0]?.id ?? '';
+      }
+      const nextSessions = { ...s.sessionsByWorktree, [worktreeId]: remaining };
+      const nextActive = { ...s.activeSessionIdByWorktree, [worktreeId]: nextActiveId };
+      savePersistedSessions({
+        sessionsByWorktree: nextSessions,
+        activeSessionIdByWorktree: nextActive,
+        chatEventsBySession: nextBySession,
+      });
+      return {
+        sessionsByWorktree: nextSessions,
+        activeSessionIdByWorktree: nextActive,
+        chatEventsBySession: nextBySession,
+      };
+    });
+    if (active && get().centerMode === 'chat') {
+      const agent = sessionAgent(get().sessionsByWorktree[worktreeId]?.[0], get().agents);
+      if (agent && agent !== get().selectedAgent) get().setSelectedAgent(agent);
+    }
   },
 
   selectRemoteWorktree: async (rwt) => {
@@ -1224,10 +1388,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     await get().refreshDiffAndFiles();
   },
 
-  pushAgentEvent: (worktreeId, event) => {
+  pushAgentEvent: (worktreeId, event, chatId, source) => {
     set((state) => {
+      // Local replies stay with the chat that sent the prompt, even if the user
+      // switched cards mid-turn. Spectator events only have a remote worktree ID.
+      if (chatId && !state.sessionsByWorktree[worktreeId]?.some((s) => s.id === chatId)) return state;
       if (event.type === 'status') {
         return {
+          ...(chatId ? { runningChatByWorktree: {
+            ...state.runningChatByWorktree,
+            [worktreeId]: event.state === 'idle' || event.state === 'error' ? undefined : chatId,
+          } } : {}),
           agentStatusByWorktree: {
             ...state.agentStatusByWorktree,
             [worktreeId]: event.state,
@@ -1235,58 +1406,48 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         };
       }
 
-      const prev = state.chatEventsByWorktree[worktreeId] ?? [];
+      const key = chatId ? chatKey(chatId, source) : worktreeId;
+      const prev = (chatId ? state.chatEventsBySession : state.chatEventsByWorktree)[key] ?? [];
+      let next: AgentEvent[] | null = null;
+
       if (event.type === 'assistant_text') {
         const idx = prev.findIndex(
           (e) => e.type === 'assistant_text' && e.messageId === event.messageId,
         );
         if (idx >= 0) {
           const existing = prev[idx] as Extract<AgentEvent, { type: 'assistant_text' }>;
-          const next = [...prev];
+          next = [...prev];
           next[idx] = {
             ...existing,
+            ts: event.ts,
             delta: existing.delta + event.delta,
             done: event.done ?? existing.done,
           };
-          return {
-            chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: next },
-          };
         }
-      }
-
-      if (event.type === 'thinking') {
+      } else if (event.type === 'thinking') {
         const idx = prev.findIndex(
           (e) => e.type === 'thinking' && e.messageId === event.messageId,
         );
         if (idx >= 0) {
           const existing = prev[idx] as Extract<AgentEvent, { type: 'thinking' }>;
-          const next = [...prev];
-          next[idx] = { ...existing, delta: existing.delta + event.delta };
-          return {
-            chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: next },
-          };
+          next = [...prev];
+          next[idx] = { ...existing, ts: event.ts, delta: existing.delta + event.delta };
         }
-      }
-
-      if (event.type === 'tool_call') {
+      } else if (event.type === 'tool_call') {
         const idx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId);
         if (idx >= 0) {
           const existing = prev[idx] as Extract<AgentEvent, { type: 'tool_call' }>;
-          const next = [...prev];
+          next = [...prev];
           next[idx] = {
             ...existing,
+            ts: event.ts,
             status: event.status,
             inputSummary: event.inputSummary || existing.inputSummary,
           };
-          return {
-            chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: next },
-          };
         }
-      }
-
-      if (event.type === 'tool_result') {
+      } else if (event.type === 'tool_result') {
         const callIdx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId);
-        const next = [...prev];
+        next = [...prev];
         if (callIdx >= 0) {
           const existing = next[callIdx] as Extract<AgentEvent, { type: 'tool_call' }>;
           next[callIdx] = {
@@ -1295,25 +1456,43 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           };
         }
         next.push(event);
-        return {
-          chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: next },
-        };
       }
 
-      return {
-        chatEventsByWorktree: {
-          ...state.chatEventsByWorktree,
-          [worktreeId]: [...prev, event],
-        },
-      };
+      const finalList = next ?? [...prev, event];
+      if (!chatId) {
+        return { chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: finalList } };
+      }
+
+      const chatEventsBySession = { ...state.chatEventsBySession, [key]: finalList };
+      let sessionsByWorktree = state.sessionsByWorktree;
+      if (event.type === 'user_message') {
+        sessionsByWorktree = {
+          ...sessionsByWorktree,
+          [worktreeId]: sessionsByWorktree[worktreeId]!.map((item) => item.id === chatId ? {
+            ...item,
+            title: item.title === 'Новая сессия' ? event.text.slice(0, 44) : item.title,
+            agentType: source ?? state.selectedAgent,
+            updatedAt: Date.now(),
+          } : item),
+        };
+      }
+      if (event.type === 'user_message' || event.type === 'tool_result' ||
+          (event.type === 'assistant_text' && event.done)) {
+        savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree: state.activeSessionIdByWorktree,
+          chatEventsBySession });
+      }
+      return { sessionsByWorktree, chatEventsBySession };
     });
   },
 
   sendPrompt: async (prompt) => {
-    const { activeWorktree, selectedAgent, selectedModel, selectedEffort } = get();
+    const { activeWorktree, activeSessionIdByWorktree, selectedAgent, selectedModel, selectedEffort } = get();
     if (!activeWorktree || !prompt.trim()) return;
+    const chatId = activeSessionIdByWorktree[activeWorktree.id];
+    if (!chatId) throw new Error('Выбери сессию');
     const result = await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
+      chatId,
       cwd: activeWorktree.path,
       agentType: selectedAgent,
       prompt: prompt.trim(),
@@ -1328,6 +1507,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (!activeWorktree) return;
     await window.partyvibe.stopAgent(activeWorktree.id);
     set((s) => ({
+      runningChatByWorktree: { ...s.runningChatByWorktree, [activeWorktree.id]: undefined },
       agentStatusByWorktree: { ...s.agentStatusByWorktree, [activeWorktree.id]: 'idle' },
     }));
   },

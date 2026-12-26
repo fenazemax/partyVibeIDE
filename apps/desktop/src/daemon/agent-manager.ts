@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import {
   getAgentDescriptor,
   parseAgentOutputLine,
-  resolveAgentExecutable,
+  resolveAgentLaunch,
   type AgentEffort,
 } from '@partyvibe/agent-adapters';
 import type { AgentEvent, AgentType } from '@partyvibe/shared';
@@ -13,8 +13,9 @@ function makeId(): string {
 
 export class AgentSessionManager {
   private activeProcs = new Map<string, ChildProcess>();
+  private preparing = new Map<string, symbol>();
 
-  runPrompt(
+  async runPrompt(
     worktreeId: string,
     cwd: string,
     agentType: AgentType,
@@ -22,16 +23,8 @@ export class AgentSessionManager {
     emit: (worktreeId: string, event: AgentEvent) => void,
     model?: string,
     effort?: AgentEffort,
-  ): void {
+  ): Promise<boolean> {
     this.stop(worktreeId);
-
-    const ts = Date.now();
-    emit(worktreeId, {
-      id: makeId(),
-      ts,
-      type: 'user_message',
-      text: prompt,
-    });
 
     const descriptor = getAgentDescriptor(agentType);
     if (!descriptor) {
@@ -43,7 +36,7 @@ export class AgentSessionManager {
         delta: 'Universal PTY выбран — переключитесь во вкладку «PTY Агента» или выберите CLI-агента для чат-режима.\n',
         done: true,
       });
-      return;
+      return false;
     }
 
     const messageId = makeId();
@@ -55,22 +48,36 @@ export class AgentSessionManager {
     });
 
     const rawArgs = descriptor.buildPromptArgs(prompt, model, effort);
-    const resolved = resolveAgentExecutable(descriptor.command);
-    const args =
-      resolved.useShell && process.platform === 'win32'
-        ? rawArgs.map((a) =>
-            /[\s"&|<>^()]/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a,
-          )
-        : rawArgs;
-    const child = spawn(resolved.file, args, {
-      cwd,
-      shell: resolved.useShell,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: process.env,
-    });
+    // A local prepare hook may still be running when the user stops or replaces this turn.
+    const launch = Symbol();
+    this.preparing.set(worktreeId, launch);
+    let child: ChildProcess;
+    try {
+      const resolved = await resolveAgentLaunch(descriptor.command);
+      if (this.preparing.get(worktreeId) !== launch) return false;
+      const args =
+        resolved.useShell && process.platform === 'win32'
+          ? rawArgs.map((a) =>
+              /[\s"&|<>^()]/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a,
+            )
+          : rawArgs;
+      child = spawn(resolved.file, args, {
+        cwd,
+        shell: resolved.useShell,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: resolved.env,
+      });
+    } catch (error) {
+      if (this.preparing.get(worktreeId) !== launch) return false;
+      emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
+      throw error;
+    } finally {
+      if (this.preparing.get(worktreeId) === launch) this.preparing.delete(worktreeId);
+    }
 
     this.activeProcs.set(worktreeId, child);
+    emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'user_message', text: prompt });
 
     let stdoutBuf = '';
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -140,9 +147,11 @@ export class AgentSessionManager {
         state: code === 0 ? 'idle' : 'error',
       });
     });
+    return true;
   }
 
   stop(worktreeId: string): boolean {
+    if (this.preparing.delete(worktreeId)) return true;
     const proc = this.activeProcs.get(worktreeId);
     if (proc) {
       proc.kill();
@@ -153,6 +162,7 @@ export class AgentSessionManager {
   }
 
   stopAll(): void {
+    this.preparing.clear();
     for (const proc of this.activeProcs.values()) {
       proc.kill();
     }

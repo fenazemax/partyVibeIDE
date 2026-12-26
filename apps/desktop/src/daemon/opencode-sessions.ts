@@ -1,6 +1,6 @@
 import { OpenCode, type ModelRef, type OpenCodeClient, type SessionMessageInfo } from '@opencode/client';
 import { Service } from '@opencode/client/service';
-import { resolveAgentExecutable } from '@partyvibe/agent-adapters';
+import { resolveAgentLaunch } from '@partyvibe/agent-adapters';
 import type { AgentEvent, AgentStatus } from '@partyvibe/shared';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,12 +10,14 @@ const REQUEST_TIMEOUT = 20_000;
 const STREAM_IDLE_TIMEOUT = 60_000;
 
 async function localClient(): Promise<OpenCodeClient> {
-  const executable = resolveAgentExecutable('opencode');
+  const executable = await resolveAgentLaunch('opencode');
   const endpoint = await Service.ensure({
     // Windows npm installs can expose only a .cmd shim. Pass no user input to it.
     command: executable.useShell
-      ? [process.env.ComSpec || 'cmd.exe', '/d', '/c', 'opencode', 'serve', '--service']
+      ? [process.env.ComSpec || 'cmd.exe', '/d', '/c', executable.file, 'serve', '--service']
       : [executable.file, 'serve', '--service'],
+    env: Object.fromEntries(Object.entries(executable.env)
+      .filter((entry): entry is [string, string] => entry[1] !== undefined)),
   });
   return OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
 }

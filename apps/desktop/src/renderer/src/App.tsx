@@ -9,6 +9,18 @@ import { UserAvatar } from './components/UserAvatar';
 import { voiceManager } from './services/voiceManager';
 import { useAdeStore } from './store/adeStore';
 
+const SPLITTER_WIDTH = 4;
+const MIN_WORKSPACE_WIDTH = 400;
+
+function savedPaneWidth(key: string, min: number, max: number) {
+  try {
+    const width = Number(localStorage.getItem(key));
+    return width >= min && width <= max ? width : null;
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   const {
     loadInitial,
@@ -36,7 +48,64 @@ export function App() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [sidebar, setSidebar] = useState(true);
   const [panel, setPanel] = useState(true);
+  const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
+  const [sidebarWidth, setSidebarWidth] = useState(() => savedPaneWidth('partyvibe:sidebarWidth', 200, 480));
+  const [rightPanelWidth, setRightPanelWidth] = useState(() => savedPaneWidth('partyvibe:rightPanelWidth', 320, 820));
+  const [draggingPane, setDraggingPane] = useState<'left' | 'right' | null>(null);
   const [platform, setPlatform] = useState<string>('win32');
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Limit the rendered widths, not the saved preferences, when the window shrinks.
+  const leftGrip = sidebar ? SPLITTER_WIDTH : 0;
+  const rightGrip = panel ? SPLITTER_WIDTH : 0;
+  const paneSpace = viewportWidth - MIN_WORKSPACE_WIDTH - leftGrip - rightGrip;
+  const maxLeft = Math.max(200, Math.min(480, paneSpace - (panel ? 320 : 0)));
+  const defaultLeft = Math.max(212, Math.min(260, Math.round(viewportWidth * 0.18)));
+  const leftWidth = sidebar ? Math.min(maxLeft, sidebarWidth ?? defaultLeft) : 0;
+  const maxRight = Math.max(320, Math.min(820, Math.floor(viewportWidth * 0.58), paneSpace - leftWidth));
+  const defaultRight = Math.max(320, Math.min(490, Math.round(viewportWidth * 0.33)));
+  const rightWidth = panel ? Math.min(maxRight, rightPanelWidth ?? defaultRight) : 0;
+
+  const startPaneResize = (pane: 'left' | 'right', startX: number) => {
+    const left = pane === 'left';
+    const startWidth = left ? leftWidth : rightWidth;
+    const setWidth = left ? setSidebarWidth : setRightPanelWidth;
+    const key = left ? 'partyvibe:sidebarWidth' : 'partyvibe:rightPanelWidth';
+    setDraggingPane(pane);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const next = left
+        ? Math.min(maxLeft, Math.max(200, startWidth + dx))
+        : Math.min(maxRight, Math.max(320, startWidth - dx));
+      setWidth(next);
+      try {
+        localStorage.setItem(key, String(next));
+      } catch {
+        // Keep resizing even if storage is unavailable.
+      }
+    };
+
+    const onUp = () => {
+      setDraggingPane(null);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
 
   useEffect(() => {
     const onClose = (event: BeforeUnloadEvent) => {
@@ -53,8 +122,8 @@ export function App() {
     void loadInitial();
     void window.partyvibe.getSystemInfo().then((info) => setPlatform(info.platform));
 
-    const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, event, source }) => {
-      pushAgentEvent(source === 'opencode' && event.type !== 'status' ? `opencode:${worktreeId}` : worktreeId, event);
+    const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, chatId, event, source }) => {
+      pushAgentEvent(worktreeId, event, chatId, source);
     });
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();
@@ -192,10 +261,48 @@ export function App() {
         </div>
       </header>
 
-      <div className="grid min-h-0 flex-1 overflow-hidden"
-        style={{ gridTemplateColumns: `${sidebar ? 'clamp(212px, 18vw, 280px)' : '0px'} minmax(0,1fr) ${panel ? 'clamp(310px, 33vw, 600px)' : '0px'}` }}>
-        <div className="min-h-0 min-w-0 overflow-hidden" inert={!sidebar}><Sidebar /></div>
+      <div
+        className="grid min-h-0 flex-1 overflow-hidden"
+        style={{
+          gridTemplateColumns: `${leftWidth}px ${leftGrip}px minmax(0, 1fr) ${rightGrip}px ${rightWidth}px`,
+        }}
+      >
+        <div className="min-h-0 min-w-0 overflow-hidden" inert={!sidebar}>
+          <Sidebar />
+        </div>
+        <div
+          role="separator"
+          inert={!sidebar}
+          aria-orientation="vertical"
+          aria-label="Изменить ширину левой панели"
+          onMouseDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            startPaneResize('left', e.clientX);
+          }}
+          className={`cursor-col-resize transition-colors duration-150 ${
+            draggingPane === 'left'
+              ? 'bg-[var(--accent)]'
+              : 'bg-transparent hover:bg-[var(--accent)]/60'
+          }`}
+        />
         <AgentWorkspace />
+        <div
+          role="separator"
+          inert={!panel}
+          aria-orientation="vertical"
+          aria-label="Изменить ширину правой панели"
+          onMouseDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            startPaneResize('right', e.clientX);
+          }}
+          className={`cursor-col-resize transition-colors duration-150 ${
+            draggingPane === 'right'
+              ? 'bg-[var(--accent)]'
+              : 'bg-transparent hover:bg-[var(--accent)]/60'
+          }`}
+        />
         <div className="min-h-0 min-w-0 overflow-hidden" inert={!panel}>
           <RightPanel visible={panel && !profileOpen} />
         </div>

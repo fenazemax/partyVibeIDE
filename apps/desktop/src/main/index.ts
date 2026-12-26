@@ -63,7 +63,7 @@ let mainWindow: BrowserWindow | null = null;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let openCode: OpenCodeSessions;
-const nativeRuns = new Map<string, Promise<void>>();
+const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let activeWatchedWorktreeId: string | null = null;
 const worktreeWatcher = new WorktreeWatcher();
@@ -152,17 +152,17 @@ function createWindow(): void {
   partyClient.initAutoConnect();
 }
 
-function submitOpenCode(worktreeId: string, cwd: string, prompt: string, model?: string) {
+function submitOpenCode(worktreeId: string, chatId: string, cwd: string, prompt: string, model?: string) {
   // Keep the draft until OpenCode accepts this prompt. The live event feed
   // continues independently, but stop must wait for its final status.
   return new Promise<{ ok: boolean }>((resolve, reject) => {
     let submitted = false;
-    const run = openCode.run(worktreeId, cwd, prompt, model, (event) => {
+    const run = openCode.run(chatId, cwd, prompt, model, (event) => {
       if (event.type === 'user_message') {
         submitted = true;
         resolve({ ok: true });
       }
-      mainWindow?.webContents.send('agents:event', { worktreeId, event, source: 'opencode' });
+      mainWindow?.webContents.send('agents:event', { worktreeId, chatId, event, source: 'opencode' });
       partyClient.emitLocalAgentEvent(worktreeId, event);
     }).catch((err: unknown) => {
       if (err instanceof Error && err.name === 'AbortError') return;
@@ -172,14 +172,14 @@ function submitOpenCode(worktreeId: string, cwd: string, prompt: string, model?:
         return;
       }
       const id = crypto.randomUUID();
-      mainWindow?.webContents.send('agents:event', { worktreeId, source: 'opencode',
+      mainWindow?.webContents.send('agents:event', { worktreeId, chatId, source: 'opencode',
         event: { id, ts: Date.now(), type: 'assistant_text', messageId: id, done: true,
           delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` } });
     }).finally(() => {
       resolve({ ok: false });
       nativeRuns.delete(worktreeId);
     });
-    nativeRuns.set(worktreeId, run);
+    nativeRuns.set(worktreeId, { chatId, done: run });
   });
 }
 
@@ -420,10 +420,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'agents:runPrompt',
-    (
+    async (
       _e,
       opts: {
         worktreeId: string;
+        chatId: string;
         cwd: string;
         agentType: AgentType;
         prompt: string;
@@ -434,30 +435,34 @@ function registerIpcHandlers(): void {
       if (nativeRuns.has(opts.worktreeId)) throw new Error('OpenCode ещё работает в этом worktree');
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId);
-        return submitOpenCode(opts.worktreeId, opts.cwd, opts.prompt, opts.model);
+        return submitOpenCode(opts.worktreeId, opts.chatId, opts.cwd, opts.prompt, opts.model);
       }
-      agentManager.runPrompt(
+      const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
         opts.agentType,
         opts.prompt,
         (wtId, ev) => {
           if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('agents:event', { worktreeId: wtId, event: ev });
+            mainWindow.webContents.send('agents:event', {
+              worktreeId: wtId, chatId: opts.chatId, source: opts.agentType, event: ev,
+            });
           }
           partyClient?.emitLocalAgentEvent(wtId, ev);
         },
         opts.model,
         opts.effort,
       );
-      return { ok: true };
+      return { ok };
     },
   );
 
   ipcMain.handle('agents:stop', async (_e, worktreeId: string) => {
-    openCode.stop(worktreeId);
-    await nativeRuns.get(worktreeId);
-    if (agentManager.stop(worktreeId)) {
+    const run = nativeRuns.get(worktreeId);
+    if (run) {
+      openCode.stop(run.chatId);
+      await run.done;
+    } else if (agentManager.stop(worktreeId)) {
       partyClient.emitLocalAgentEvent(worktreeId, {
         type: 'status', state: 'idle', id: crypto.randomUUID(), ts: Date.now(),
       });

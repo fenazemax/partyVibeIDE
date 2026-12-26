@@ -159,19 +159,23 @@ export async function createWorktree(
 ): Promise<{ path: string; branch: string }> {
   const repoSlug = slugify(basename(repoPath));
   const wtSlug = slugify(name);
-  const branch = `party/${wtSlug}`;
+  const suffix = Date.now().toString(36).slice(-4);
   const baseDir = join(homedir(), '.partyvibe', 'worktrees', repoSlug);
   mkdirSync(baseDir, { recursive: true });
 
-  const targetPath = join(baseDir, `${wtSlug}-${Date.now().toString(36).slice(-4)}`);
+  // Clean up any stale/prunable worktree references first
+  await runGit(repoPath, ['worktree', 'prune'], true);
 
-  // Check if branch already exists
+  let branch = `party/${wtSlug}`;
+  const targetPath = join(baseDir, `${wtSlug}-${suffix}`);
+
+  // If branch already exists (may be checked out in another worktree), create a unique branch name
   const branchCheck = await runGit(repoPath, ['rev-parse', '--verify', branch], true);
   if (branchCheck.code === 0) {
-    await runGit(repoPath, ['worktree', 'add', targetPath, branch]);
-  } else {
-    await runGit(repoPath, ['worktree', 'add', '-b', branch, targetPath]);
+    branch = `party/${wtSlug}-${suffix}`;
   }
+
+  await runGit(repoPath, ['worktree', 'add', '-b', branch, targetPath]);
 
   return { path: resolve(targetPath), branch };
 }

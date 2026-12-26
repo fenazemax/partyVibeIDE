@@ -104,6 +104,7 @@ export interface PartyVibeAPI {
   newOpenCodeSession: (id: string) => Promise<void>;
   runAgentPrompt: (opts: {
     worktreeId: string;
+    chatId: string;
     cwd: string;
     agentType: AgentType;
     prompt: string;
@@ -112,7 +113,7 @@ export interface PartyVibeAPI {
   }) => Promise<{ ok: boolean }>;
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
-    cb: (payload: { worktreeId: string; event: AgentEvent; source?: AgentType }) => void,
+    cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
   ) => () => void;
 
   // PTY
@@ -298,7 +299,7 @@ const api: PartyVibeAPI = {
   onAgentEvent: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
-      payload: { worktreeId: string; event: AgentEvent },
+      payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType },
     ) => cb(payload);
     ipcRenderer.on('agents:event', listener);
     return () => ipcRenderer.removeListener('agents:event', listener);
