@@ -26,7 +26,7 @@ import type { AgentType } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { StreamPickerModal } from './StreamPickerModal';
-import { TerminalView } from './TerminalView';
+import { WorktreeTerminals } from './TerminalView';
 import { UserAvatar } from './UserAvatar';
 
 const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
@@ -664,18 +664,8 @@ export function AgentWorkspace() {
       )}
 
       {/* Body */}
-      {!isSpectator && centerMode === 'pty' && activeWorktree ? (
-        <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-          <TerminalView
-            key={`agent-pty-${activeWorktree.id}-${selectedAgent}`}
-            ptyId={`agent-pty-${activeWorktree.id}`}
-            cwd={activeWorktree.path}
-            agentType={selectedAgent}
-            visible={centerMode === 'pty'}
-            onBackToChat={() => setCenterMode('chat')}
-          />
-        </div>
-      ) : (
+      <WorktreeTerminals panel="agent" />
+      {(isSpectator || centerMode !== 'pty') && (
         <>
           {/* Clean Canvas toolbar (13px discipline) */}
           <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-2 text-[13px] text-[var(--text-secondary)]">

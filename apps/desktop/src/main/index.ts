@@ -1,11 +1,12 @@
 import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import {
   detectInstalledAgents,
   fetchAgentModels,
   getAgentDescriptor,
+  resolveAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import type {
   AgentType,
@@ -541,23 +542,30 @@ function registerIpcHandlers(): void {
         args = descriptor ? ['-c', `${descriptor.command}; exec "${chosenShell.executable}"`] : [];
       }
 
+      const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+      if (descriptor && chosenShell.id !== 'wsl') {
+        const { file: executable } = resolveAgentExecutable(descriptor.command);
+        if (isAbsolute(executable)) env.PATH = `${dirname(executable)}${delimiter}${env.PATH ?? ''}`;
+      }
       const term = pty.spawn(file, args, {
         name: 'xterm-256color',
         cols: opts.cols ?? 90,
         rows: opts.rows ?? 24,
         cwd: opts.cwd || process.cwd(),
-        env: process.env as Record<string, string>,
+        env,
       });
 
       ptySessions.set(opts.id, term);
 
       term.onData((data) => {
+        if (ptySessions.get(opts.id) !== term) return;
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
       });
 
       term.onExit(({ exitCode }) => {
+        if (ptySessions.get(opts.id) !== term) return;
         ptySessions.delete(opts.id);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:exit', { id: opts.id, exitCode });
@@ -579,7 +587,11 @@ function registerIpcHandlers(): void {
   ipcMain.on(
     'pty:resize',
     (_event, payload: { id: string; cols: number; rows: number }) => {
-      ptySessions.get(payload.id)?.resize(payload.cols, payload.rows);
+      if (payload.cols < 2 || payload.rows < 1) return;
+      const term = ptySessions.get(payload.id);
+      if (term && (term.cols !== payload.cols || term.rows !== payload.rows)) {
+        term.resize(payload.cols, payload.rows);
+      }
     },
   );
 

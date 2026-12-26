@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import type { BrowserState, FileTreeEntry } from '@partyvibe/shared';
 import { useAdeStore, type RightTab } from '../store/adeStore';
-import { TerminalView } from './TerminalView';
+import { WorktreeTerminals } from './TerminalView';
 
 function FileTreeNode({
   entry,
@@ -539,16 +539,10 @@ export function RightPanel() {
       )}
 
       {/* TERMINAL TAB */}
-      {rightTab === 'terminal' && (
+      <WorktreeTerminals panel="shell" />
+      {rightTab === 'terminal' && !activeWorktree && (
         <div className="min-h-0 flex-1">
-          {activeWorktree ? (
-            <TerminalView
-              key={`wt-term-${activeWorktree.id}`}
-              ptyId={`wt-term-${activeWorktree.id}`}
-              cwd={activeWorktree.path}
-              visible={rightTab === 'terminal'}
-            />
-          ) : activeRemoteWorktree ? (
+          {activeRemoteWorktree ? (
             <div className="flex h-full flex-col bg-[var(--bg-canvas)]">
               <div className="border-b border-[var(--border-hairline)] px-4 py-2 text-[12px] text-[var(--text-secondary)]">
                 Вывод whitelisted-команд · {activeRemoteWorktree.ownerHandle}
