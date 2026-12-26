@@ -55,8 +55,10 @@ import { LocalStateStore } from '../daemon/store';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 
-const CDP_PORT = Number(process.env.PARTYVIBE_CDP_PORT ?? 9333);
-app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
+const requestedPort = Number(process.env.PARTYVIBE_CDP_PORT);
+const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535
+  ? requestedPort : 0;
+if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 
 let mainWindow: BrowserWindow | null = null;
 let browserManager: EmbeddedBrowserManager | null = null;
@@ -94,10 +96,12 @@ function createWindow(): void {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
   browserManager = new EmbeddedBrowserManager(mainWindow, CDP_PORT, (state) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('browser:state', state);
@@ -116,7 +120,7 @@ function createWindow(): void {
     console.error('[preload-error]', preloadPath, err);
   });
 
-  if (process.env.ELECTRON_RENDERER_URL) {
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
     const devUrl = process.env.ELECTRON_RENDERER_URL.replace('://localhost:', '://127.0.0.1:');
     const loadWithRetry = (attempt = 0): void => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -180,7 +184,8 @@ function registerIpcHandlers(): void {
         mainWindow.webContents.send('spannercg:status', { projectRoot: rootPath, status: st });
       }
     });
-    return { project, projects, spannerCreated: spanner.created };
+    return { project: projects.find((p) => p.rootPath === rootPath) ?? project,
+      projects, spannerCreated: spanner.created };
   }
 
   ipcMain.handle('projects:pickAndAdd', async () => {
@@ -205,6 +210,7 @@ function registerIpcHandlers(): void {
         .trim()
         .replace(/[<>:"/\\|?*]+/g, '-')
         .replace(/^-+|-+$/g, '') || 'new-party-project';
+    if (/^\.+$/.test(safeName)) throw new Error('Укажи имя новой папки');
     const targetDir = join(picked.filePaths[0]!, safeName);
     mkdirSync(targetDir, { recursive: true });
     return registerFolderAsProject(targetDir);
@@ -644,7 +650,10 @@ function registerIpcHandlers(): void {
       },
     ) => partyClient.updateProfile(patch),
   );
-  ipcMain.handle('party:logout', () => partyClient.logout());
+  ipcMain.handle('party:logout', () => {
+    tunnelProxy.closeAll();
+    return partyClient.logout();
+  });
   ipcMain.handle('party:setActiveSpace', (_e, spaceId: string | null) =>
     partyClient.setActiveSpace(spaceId),
   );
@@ -763,6 +772,7 @@ function registerIpcHandlers(): void {
       spannerCgRepoId: spanner.repoId,
       addedAt: Date.now(),
     };
+    stateStore.setWorktreeVisibility(rootPath, 'private');
     const projects = stateStore.upsertProject(project);
     return { project, projects, fileCount: snapshot.files.length, truncated: snapshot.truncated };
   });

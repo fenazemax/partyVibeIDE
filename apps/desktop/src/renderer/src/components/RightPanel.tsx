@@ -133,7 +133,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
     isLoading: false,
     canGoBack: false,
     canGoForward: false,
-    cdpPort: 9333,
+    cdpPort: 0,
   });
   const [urlInput, setUrlInput] = useState('http://localhost:5173');
   const browserSlotRef = useRef<HTMLDivElement | null>(null);
@@ -530,7 +530,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
               type="button"
               onClick={() => void window.partyvibe.browserDevTools()}
               className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              title={`DevTools (CDP :${browserState.cdpPort})`}
+              title={browserState.cdpPort ? `DevTools (CDP :${browserState.cdpPort})` : 'DevTools'}
             >
               <Wrench className="h-3.5 w-3.5" />
             </button>
