@@ -41,6 +41,7 @@ interface AdeState {
   agentUsage: AgentUsageSummary[];
   selectedAgent: AgentType;
   selectedModel: string;
+  selectedEffort: 'low' | 'medium' | 'high' | 'xhigh';
   centerMode: CenterMode;
   rightTab: RightTab;
 
@@ -89,6 +90,7 @@ interface AdeState {
   setRightTab: (tab: RightTab) => void;
   setSelectedAgent: (agent: AgentType) => void;
   setSelectedModel: (model: string) => void;
+  setSelectedEffort: (effort: 'low' | 'medium' | 'high' | 'xhigh') => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
   setSpannerStatus: (projectRoot: string, status: SpannerCgStatus) => void;
   setPartySnapshot: (snapshot: PartySessionSnapshot) => void;
@@ -177,6 +179,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   agentUsage: [],
   selectedAgent: 'agy',
   selectedModel: '',
+  selectedEffort: 'medium',
   centerMode: 'chat',
   rightTab: 'diff',
 
@@ -232,6 +235,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   setRightTab: (rightTab) => set({ rightTab }),
   setSelectedAgent: (selectedAgent) => set({ selectedAgent, selectedModel: '' }),
   setSelectedModel: (selectedModel) => set({ selectedModel }),
+  setSelectedEffort: (selectedEffort) => set({ selectedEffort }),
   setVoiceSpeakingUserIds: (voiceSpeakingUserIds) => set({ voiceSpeakingUserIds }),
   setSpannerStatus: (projectRoot, status) =>
     set((s) => ({
@@ -1150,7 +1154,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   sendPrompt: async (prompt) => {
-    const { activeWorktree, selectedAgent, selectedModel } = get();
+    const { activeWorktree, selectedAgent, selectedModel, selectedEffort } = get();
     if (!activeWorktree || !prompt.trim()) return;
     await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
@@ -1158,6 +1162,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       agentType: selectedAgent,
       prompt: prompt.trim(),
       model: selectedModel.trim() || undefined,
+      effort: selectedEffort,
     });
   },
 

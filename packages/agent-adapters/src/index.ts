@@ -36,6 +36,8 @@ export function resolveAgentExecutable(command: string): { file: string; useShel
   return { file: command, useShell: false };
 }
 
+export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
 export interface AgentDescriptor {
   type: Exclude<AgentType, 'pty'>;
   label: string;
@@ -43,7 +45,7 @@ export interface AgentDescriptor {
   versionArgs: string[];
   interactiveArgs: string[];
   models: AgentModelOption[];
-  buildPromptArgs: (prompt: string, model?: string) => string[];
+  buildPromptArgs: (prompt: string, model?: string, effort?: AgentEffort) => string[];
 }
 
 export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
@@ -54,10 +56,13 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     versionArgs: ['--version'],
     interactiveArgs: [],
     models: [{ id: '', label: 'По умолчанию' }],
-    buildPromptArgs: (prompt, model) => [
+    buildPromptArgs: (prompt, model, effort) => [
       '-p',
       prompt,
       ...(model ? ['--model', model] : []),
+      ...(effort && (!model || !/-(low|medium|high|xhigh)$/i.test(model))
+        ? ['--effort', effort]
+        : []),
       '--output-format',
       'stream-json',
     ],

@@ -44,6 +44,60 @@ const DEFAULT_MODELS: Array<{ id: string; label: string }> = [
   { id: '', label: 'Модель: по умолчанию' },
 ];
 
+type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
+const EFFORT_LEVELS: Array<{ id: EffortLevel; short: string }> = [
+  { id: 'low', short: 'Low' },
+  { id: 'medium', short: 'Med' },
+  { id: 'high', short: 'High' },
+  { id: 'xhigh', short: 'XHigh' },
+];
+
+interface ModelFamily {
+  baseId: string;
+  label: string;
+  variants: Partial<Record<EffortLevel, string>>;
+  directId?: string;
+}
+
+function groupModelsIntoFamilies(models: Array<{ id: string; label: string }>): ModelFamily[] {
+  const families: ModelFamily[] = [];
+  const byBase = new Map<string, ModelFamily>();
+  for (const m of models) {
+    if (!m.id) {
+      families.push({ baseId: '', label: m.label, variants: {}, directId: '' });
+      continue;
+    }
+    const idMatch = m.id.match(/^(.+)-(low|medium|high|xhigh)$/i);
+    if (idMatch) {
+      const baseId = idMatch[1]!;
+      const eff = idMatch[2]!.toLowerCase() as EffortLevel;
+      const cleanLabel = m.label.replace(/\s*\((Low|Medium|High|XHigh)\)\s*$/i, '').trim() || baseId;
+      let fam = byBase.get(baseId);
+      if (!fam) {
+        fam = { baseId, label: cleanLabel, variants: {} };
+        byBase.set(baseId, fam);
+        families.push(fam);
+      }
+      fam.variants[eff] = m.id;
+    } else {
+      families.push({ baseId: m.id, label: m.label, variants: {}, directId: m.id });
+    }
+  }
+  return families;
+}
+
+function resolveModelForFamily(fam: ModelFamily, effort: EffortLevel): string {
+  if (fam.directId !== undefined) return fam.directId;
+  if (fam.variants[effort]) return fam.variants[effort]!;
+  return (
+    fam.variants.medium ??
+    fam.variants.high ??
+    fam.variants.low ??
+    fam.variants.xhigh ??
+    fam.baseId
+  );
+}
+
 export function AgentWorkspace() {
   const {
     activeWorktree,
@@ -52,8 +106,10 @@ export function AgentWorkspace() {
     agents,
     selectedAgent,
     selectedModel,
+    selectedEffort,
     setSelectedAgent,
     setSelectedModel,
+    setSelectedEffort,
     centerMode,
     setCenterMode,
     chatEventsByWorktree,
@@ -130,6 +186,18 @@ export function AgentWorkspace() {
   }, [selectedAgent]);
 
   const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
+  const modelFamilies = groupModelsIntoFamilies(availableModels);
+  const currentFamily =
+    modelFamilies.find(
+      (f) =>
+        f.directId === selectedModel ||
+        f.baseId === selectedModel ||
+        Object.values(f.variants).includes(selectedModel),
+    ) ?? null;
+  const effortIndex = Math.max(
+    0,
+    EFFORT_LEVELS.findIndex((e) => e.id === selectedEffort),
+  );
 
   const currentWorktreeId = activeRemoteWorktree?.id ?? activeWorktree?.id ?? null;
   const globalCanvasWorktreeId = activeRemoteWorktree
@@ -906,47 +974,80 @@ export function AgentWorkspace() {
               />
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
                 {!isSpectator && selectedAgent !== 'pty' ? (
-                  <div className="flex items-center gap-1.5">
-                    <select
-                      value={
-                        customModelMode
-                          ? '__custom__'
-                          : availableModels.some((m) => m.id === selectedModel)
-                            ? selectedModel
-                            : '__custom__'
-                      }
-                      onChange={(e) => {
-                        if (e.target.value === '__custom__') {
-                          setCustomModelMode(true);
-                        } else {
-                          setCustomModelMode(false);
-                          setSelectedModel(e.target.value);
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1">
+                      <select
+                        value={
+                          customModelMode
+                            ? '__custom__'
+                            : currentFamily
+                              ? currentFamily.baseId
+                              : '__custom__'
                         }
-                      }}
-                      aria-label="Выбор модели"
-                      className="max-w-[230px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        onChange={(e) => {
+                          if (e.target.value === '__custom__') {
+                            setCustomModelMode(true);
+                          } else {
+                            setCustomModelMode(false);
+                            const fam = modelFamilies.find((f) => f.baseId === e.target.value);
+                            if (fam) {
+                              setSelectedModel(resolveModelForFamily(fam, selectedEffort));
+                            } else {
+                              setSelectedModel(e.target.value);
+                            }
+                          }
+                        }}
+                        aria-label="Выбор модели"
+                        className="max-w-[210px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      >
+                        {modelFamilies.map((f) => (
+                          <option key={f.baseId || 'default'} value={f.baseId}>
+                            {f.label}
+                          </option>
+                        ))}
+                        <option value="__custom__">Своя модель...</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => loadModels(selectedAgent, true)}
+                        disabled={loadingModels}
+                        className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        title="Обновить список моделей у провайдера"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${loadingModels ? 'animate-spin text-[var(--accent)]' : ''}`}
+                        />
+                      </button>
+                    </div>
+
+                    {/* Effort slider (Low · Med · High · XHigh) */}
+                    <div
+                      className="flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1"
+                      title={`Уровень рассуждения (Effort): ${EFFORT_LEVELS[effortIndex]?.short}`}
                     >
-                      {availableModels.map((m) => (
-                        <option key={m.id || 'default'} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                      <option value="__custom__">Своя модель...</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => loadModels(selectedAgent, true)}
-                      disabled={loadingModels}
-                      className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                      title="Обновить список моделей у провайдера"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${loadingModels ? 'animate-spin text-[var(--accent)]' : ''}`}
+                      <span className="text-[11px] text-[var(--text-muted)]">Effort</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={EFFORT_LEVELS.length - 1}
+                        step={1}
+                        value={effortIndex}
+                        onChange={(e) => {
+                          const next = EFFORT_LEVELS[Number(e.target.value)]?.id ?? 'medium';
+                          setSelectedEffort(next);
+                          if (currentFamily && currentFamily.directId === undefined) {
+                            setSelectedModel(resolveModelForFamily(currentFamily, next));
+                          }
+                        }}
+                        aria-label="Уровень Effort"
+                        className="h-1 w-16 cursor-pointer accent-[var(--accent)]"
                       />
-                    </button>
-                    {(customModelMode ||
-                      (!availableModels.some((m) => m.id === selectedModel) &&
-                        selectedModel !== '')) && (
+                      <span className="w-10 font-mono-code text-[11px] font-medium text-[var(--text-primary)]">
+                        {EFFORT_LEVELS[effortIndex]?.short}
+                      </span>
+                    </div>
+
+                    {(customModelMode || (!currentFamily && selectedModel !== '')) && (
                       <input
                         type="text"
                         value={selectedModel}

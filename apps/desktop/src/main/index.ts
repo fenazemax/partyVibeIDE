@@ -351,6 +351,7 @@ function registerIpcHandlers(): void {
         agentType: AgentType;
         prompt: string;
         model?: string;
+        effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
       agentManager.runPrompt(
@@ -365,6 +366,7 @@ function registerIpcHandlers(): void {
           partyClient?.emitLocalAgentEvent(wtId, ev);
         },
         opts.model,
+        opts.effort,
       );
       return { ok: true };
     },

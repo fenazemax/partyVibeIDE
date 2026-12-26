@@ -404,31 +404,9 @@ export function Sidebar() {
             </div>
             <div className="space-y-2.5">
               {agentUsage
-                .filter((u) => u.available || u.weekTokens > 0)
+                .filter((u) => u.available || u.limitPercent !== null || u.secondaryPercent !== null)
                 .map((u) => {
-                  const fmtTok = (n: number) =>
-                    n >= 1_000_000
-                      ? `${(n / 1_000_000).toFixed(1)}M`
-                      : n >= 1_000
-                        ? `${Math.round(n / 1_000)}K`
-                        : `${n}`;
                   const hasRateLimits = u.limitPercent !== null || u.secondaryPercent !== null;
-                  const rightLabel =
-                    u.limitPercent !== null
-                      ? `${u.limitPercent}%`
-                      : u.todayTokens > 0
-                        ? `${fmtTok(u.todayTokens)} tok`
-                        : u.sessionsToday > 0
-                          ? `${u.sessionsToday} сес.`
-                          : '—';
-                  const barPct =
-                    u.limitPercent !== null
-                      ? u.limitPercent
-                      : u.todayTokens > 0
-                        ? Math.min(100, Math.max(8, Math.round((u.todayTokens / 1_500_000) * 100)))
-                        : u.sessionsToday > 0
-                          ? 18
-                          : 0;
                   const getBarColor = (pct: number) =>
                     pct >= 80
                       ? 'var(--sem-del)'
@@ -447,8 +425,8 @@ export function Sidebar() {
                             Сброс {u.resetLabel}
                           </span>
                         ) : (
-                          <span className="tabular shrink-0 font-mono-code text-[12px] text-[var(--text-secondary)]">
-                            {rightLabel}
+                          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                            {hasRateLimits ? '' : 'CLI'}
                           </span>
                         )}
                       </div>
@@ -491,22 +469,9 @@ export function Sidebar() {
                           )}
                         </div>
                       ) : (
-                        <>
-                          {barPct > 0 && (
-                            <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]">
-                              <div
-                                className="h-full rounded-full transition-[width] duration-300"
-                                style={{ width: `${barPct}%`, backgroundColor: getBarColor(barPct) }}
-                              />
-                            </div>
-                          )}
-                          <div className="flex items-center justify-between text-[12px] text-[var(--text-muted)]">
-                            <span className="truncate">{u.detail}</span>
-                            {u.weekTokens > 0 && (
-                              <span className="tabular shrink-0">7д: {fmtTok(u.weekTokens)}</span>
-                            )}
-                          </div>
-                        </>
+                        <div className="text-[12px] text-[var(--text-muted)]">
+                          Квота % не отдаётся через CLI
+                        </div>
                       )}
                     </div>
                   );

@@ -104,6 +104,7 @@ export interface PartyVibeAPI {
     agentType: AgentType;
     prompt: string;
     model?: string;
+    effort?: 'low' | 'medium' | 'high' | 'xhigh';
   }) => Promise<{ ok: boolean }>;
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (

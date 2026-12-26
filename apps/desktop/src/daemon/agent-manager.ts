@@ -3,6 +3,7 @@ import {
   getAgentDescriptor,
   parseAgentOutputLine,
   resolveAgentExecutable,
+  type AgentEffort,
 } from '@partyvibe/agent-adapters';
 import type { AgentEvent, AgentType } from '@partyvibe/shared';
 
@@ -20,6 +21,7 @@ export class AgentSessionManager {
     prompt: string,
     emit: (worktreeId: string, event: AgentEvent) => void,
     model?: string,
+    effort?: AgentEffort,
   ): void {
     this.stop(worktreeId);
 
@@ -52,7 +54,7 @@ export class AgentSessionManager {
       state: 'thinking',
     });
 
-    const args = descriptor.buildPromptArgs(prompt, model);
+    const args = descriptor.buildPromptArgs(prompt, model, effort);
     const resolved = resolveAgentExecutable(descriptor.command);
     const child = spawn(resolved.file, args, {
       cwd,
