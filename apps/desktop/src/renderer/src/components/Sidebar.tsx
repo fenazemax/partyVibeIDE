@@ -93,6 +93,12 @@ export function Sidebar() {
   const [serverUrl, setServerUrl] = useState(party?.serverUrl || 'http://127.0.0.1:4780');
   const [username, setUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  useEffect(() => {
+    if (party?.serverUrl) setServerUrl(party.serverUrl);
+  }, [party?.serverUrl]);
+  useEffect(() => {
+    if (party?.user) setLoginPassword('');
+  }, [party?.user?.id]);
   const [friendHandle, setFriendHandle] = useState('');
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
@@ -545,6 +551,13 @@ export function Sidebar() {
       {/* ================= PARTY TAB ================= */}
       {section === 'party' && (
         <div className="min-h-0 flex-1 overflow-y-auto">
+          {party?.connectionState && (
+            <div role="status" className="px-4 py-2 text-[13px] text-[var(--sem-warn)]">
+              {party.connectionState === 'expired' ? 'Сессия истекла. Войди снова.'
+                : party.connectionState === 'retrying' ? 'Нет связи. Переподключение…'
+                : 'Подключение к пати…'}
+            </div>
+          )}
           {!party?.user ? (
             <form
               onSubmit={(e) => {

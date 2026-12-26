@@ -361,6 +361,7 @@ export interface PartySpace {
 
 export interface PartySessionSnapshot {
   connected: boolean;
+  connectionState?: 'connecting' | 'retrying' | 'expired';
   serverUrl: string;
   user: PartyUser | null;
   friends: PartyUser[];

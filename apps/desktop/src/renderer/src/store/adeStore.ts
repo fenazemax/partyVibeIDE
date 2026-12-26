@@ -243,18 +243,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     })),
 
   setPartySnapshot: (snapshot) => {
-    const currentRemote = get().activeRemoteWorktree;
-    let updatedRemote = currentRemote;
-    if (currentRemote) {
-      for (const sp of snapshot.spaces) {
-        const found = sp.worktrees.find((w) => w.id === currentRemote.id);
-        if (found) {
-          updatedRemote = found;
-          break;
-        }
-      }
+    const state = get();
+    const currentRemote = state.activeRemoteWorktree;
+    const space = snapshot.spaces.find((s) => s.id === snapshot.activeSpaceId);
+    const updatedRemote = space?.worktrees.find((w) => w.id === currentRemote?.id) ?? null;
+    const reset = !snapshot.connected || snapshot.activeSpaceId !== state.party?.activeSpaceId;
+    if (reset) {
+      if (state.voiceSpaceId) state.leaveVoice();
+      if (state.broadcastingWorktreeId) state.stopWindowStream();
+      if (state.watchingStreamWorktreeId) state.stopWatchingStream();
     }
-    const voiceMap: Record<string, VoiceParticipant[]> = { ...get().voicePeersBySpace };
+    const voiceMap: Record<string, VoiceParticipant[]> = {};
     for (const sp of snapshot.spaces) {
       if (sp.voiceParticipants) {
         voiceMap[sp.id] = sp.voiceParticipants;
@@ -264,8 +263,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       party: snapshot,
       voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
+      ...(reset ? { pendingExecRequests: [] } : {}),
       ...(updatedRemote ? { diffSummary: updatedRemote.diffSummary } : {}),
+      ...(currentRemote && !updatedRemote?.isOnline ? {
+        fileTree: [], diffSummary: [], fileDiffDetail: null, selectedDiffFile: null,
+        openFilePath: null, openFileContent: '', remoteDiffError: null, remoteFileError: null,
+      } : {}),
     });
+    if (currentRemote && !updatedRemote) void window.partyvibe.partyWatchWorktree(null);
+    if (updatedRemote?.isOnline && !currentRemote?.isOnline) void get().refreshDiffAndFiles();
   },
 
   handlePartyEvent: (msg) => {
@@ -447,15 +453,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   loadInitial: async () => {
-    const [projects, agents, agentUsage, party] = await Promise.all([
-      window.partyvibe.listProjects(),
-      window.partyvibe.detectAgents(),
-      window.partyvibe.getAgentsUsage(),
-      window.partyvibe.partyGetSnapshot(),
-    ]);
-
-    const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
-    set({ projects, agents, agentUsage, selectedAgent: firstAvailable, party });
+    // A slow CLI or quota lookup must never overwrite a newer live snapshot.
+    void window.partyvibe.partyGetSnapshot().then((snapshot) => {
+      if (!get().party) get().setPartySnapshot(snapshot);
+    }).catch((err) => get().setToast(String(err)));
+    void window.partyvibe.getAgentsUsage().then((agentUsage) => set({ agentUsage })).catch(() => {});
+    void window.partyvibe.detectAgents().then((agents) => {
+      const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
+      set({ agents, selectedAgent: firstAvailable });
+    }).catch((err) => get().setToast(String(err)));
+    const projects = await window.partyvibe.listProjects();
+    set({ projects });
 
     const wtMap: Record<string, WorktreeInfo[]> = {};
     let firstWt: WorktreeInfo | null = null;
@@ -472,8 +480,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
     }
     set({ worktreesByProject: wtMap });
-    if (firstWt) {
-      await get().selectWorktree(firstWt);
+    if (firstWt && !get().activeWorktree && !get().activeRemoteWorktree) {
+      const lastId = localStorage.getItem('partyvibe:lastWorktree');
+      await get().selectWorktree(Object.values(wtMap).flat().find((w) => w.id === lastId) ?? firstWt);
     }
   },
 
@@ -599,6 +608,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   selectWorktree: async (wt) => {
+    if (wt) localStorage.setItem('partyvibe:lastWorktree', wt.id);
     set({
       activeWorktree: wt,
       activeRemoteWorktree: null,
@@ -654,9 +664,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   partyLogin: async (serverUrl, username, password) => {
     try {
-      const snap = await window.partyvibe.partyLogin(serverUrl, username, password);
-      set({ party: snap });
-      get().setToast(`Подключён как ${snap.user?.handle ?? username}`);
+      await window.partyvibe.partyLogin(serverUrl, username, password);
     } catch (err: unknown) {
       get().setToast(`Ошибка входа: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -664,8 +672,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   partyUpdateProfile: async (patch) => {
     try {
-      const snap = await window.partyvibe.partyUpdateProfile(patch);
-      set({ party: snap });
+      await window.partyvibe.partyUpdateProfile(patch);
       get().setToast('Профиль обновлён');
     } catch (err: unknown) {
       get().setToast(`Ошибка профиля: ${err instanceof Error ? err.message : String(err)}`);
@@ -673,14 +680,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   partyLogout: async () => {
-    const snap = await window.partyvibe.partyLogout();
-    set({ party: snap, activeRemoteWorktree: null });
+    await window.partyvibe.partyLogout();
     get().setToast('Вышел из пати');
   },
 
   partySetActiveSpace: async (spaceId) => {
-    const snap = await window.partyvibe.partySetActiveSpace(spaceId);
-    set({ party: snap });
+    await window.partyvibe.partySetActiveSpace(spaceId);
   },
 
   partySendFriendRequest: async (handle) => {
@@ -747,6 +752,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   partySendChat: async (text) => {
+    if (!get().party?.connected) throw new Error('Пати недоступна. Дождись подключения.');
     const spaceId = get().party?.activeSpaceId;
     if (!spaceId || !text.trim()) return;
     await window.partyvibe.partySendChat(spaceId, text);

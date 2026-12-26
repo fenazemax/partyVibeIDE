@@ -200,17 +200,13 @@ export function AgentWorkspace() {
   );
 
   const currentWorktreeId = activeRemoteWorktree?.id ?? activeWorktree?.id ?? null;
-  const globalCanvasWorktreeId = activeRemoteWorktree
-    ? activeRemoteWorktree.id
-    : activeWorktree && party?.user
-      ? `wt:${party.user.id}:${activeWorktree.id}`
-      : activeWorktree?.id ?? null;
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
   const myPublishedWorktree =
     activeWorktree && party?.user
-      ? activeSpace?.worktrees.find((w) => w.id === `wt:${party.user!.id}:${activeWorktree.id}`) ??
+      ? activeSpace?.worktrees.find((w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id) ??
         null
       : null;
+  const globalCanvasWorktreeId = activeRemoteWorktree?.id ?? myPublishedWorktree?.id ?? activeWorktree?.id ?? null;
   const liveWatchers = activeRemoteWorktree
     ? activeRemoteWorktree.watchers
     : myPublishedWorktree?.watchers ?? [];
@@ -309,13 +305,14 @@ export function AgentWorkspace() {
   const isSpectator = Boolean(activeRemoteWorktree);
 
   const handleSubmit = async () => {
-    if (!prompt.trim()) return;
+    if (!prompt.trim() || (!isSpectator && isRunning)) return;
     const text = prompt;
-    setPrompt('');
-    if (isSpectator) {
-      await partySendChat(text);
-    } else if (!isRunning) {
-      await sendPrompt(text);
+    try {
+      if (isSpectator) await partySendChat(text);
+      else await sendPrompt(text);
+      setPrompt((draft) => draft === text ? '' : draft);
+    } catch (error) {
+      useAdeStore.getState().setToast(String(error));
     }
   };
 

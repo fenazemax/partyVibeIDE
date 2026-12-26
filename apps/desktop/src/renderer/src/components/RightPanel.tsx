@@ -755,9 +755,10 @@ export function RightPanel() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!chatInput.trim()) return;
-                  void partySendChat(chatInput);
-                  setChatInput('');
+                  if (!chatInput.trim() || !party?.connected) return;
+                  void partySendChat(chatInput)
+                    .then(() => setChatInput((draft) => draft === chatInput ? '' : draft))
+                    .catch((err) => useAdeStore.getState().setToast(String(err)));
                 }}
                 className="flex gap-2 border-t border-[var(--border-hairline)] p-3"
               >
@@ -765,12 +766,12 @@ export function RightPanel() {
                   type="text"
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
-                  placeholder={`Написать в ${activeSpace.name}...`}
+                  placeholder={party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'}
                   className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <button
                   type="submit"
-                  disabled={!chatInput.trim()}
+                  disabled={!chatInput.trim() || !party?.connected}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-35"
                 >
                   <Send className="h-4 w-4" />

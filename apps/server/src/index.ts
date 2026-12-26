@@ -337,18 +337,18 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'worktree.publish') {
-      const space = store.publishWorktrees(userId, msg.spaceId, msg.worktrees);
-      if (space) broadcastStateToUsers(space.memberIds);
+      const space = store.publishWorktrees(userId, msg.spaceId, msg.worktrees, socket);
+      if (space) broadcastStateToUsers(store.getRelatedUserIds(userId));
       return;
     }
 
     if (msg.type === 'worktree.watch') {
-      const changed = setUserWatching(userId, msg.worktreeId, msg.activity ?? 'chat');
       if (msg.worktreeId) {
         const wt = store.getWorktreeById(msg.worktreeId);
         if (wt) {
           const space = store.getSpaceById(wt.spaceId);
           if (space && space.memberIds.includes(userId)) {
+            const changed = setUserWatching(userId, msg.worktreeId, msg.activity ?? 'chat');
             if (changed) {
               sendToUser(userId, {
                 type: 'worktree.history',
@@ -379,6 +379,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           }
         }
       } else {
+        setUserWatching(userId, null);
         broadcastStateToUsers(store.getRelatedUserIds(userId));
       }
       return;
@@ -560,7 +561,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
 
     if (msg.type === 'tunnel.http.req') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
-      if (!wt || wt.visibility === 'private' || !getOnlineUsers().has(wt.ownerId)) {
+      if (!wt || wt.visibility === 'private' || !store.isPublished(wt.id)) {
         sendToUser(userId, {
           type: 'tunnel.http.res',
           reqId: msg.reqId,
@@ -614,7 +615,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     if (msg.type === 'exec.request') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
       const requester = store.getUserById(userId);
-      if (!wt || !requester || !getOnlineUsers().has(wt.ownerId)) return;
+      if (!wt || !requester || !store.isPublished(wt.id)) return;
       const space = store.getSpaceById(wt.spaceId);
       if (!space || !space.memberIds.includes(userId)) return;
       if (!(wt.whitelistedScripts ?? []).includes(msg.scriptName)) return;
@@ -709,9 +710,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'stream.status') {
-      const globalId = `wt:${userId}:${msg.localWorktreeId}`;
-      const wt = store.getWorktreeById(globalId);
-      if (!wt) return;
+      const wt = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!wt || !store.isPublished(wt.id)) return;
+      const globalId = wt.id;
       if (msg.streamInfo && msg.streamInfo.active) {
         streamByWorktree.set(globalId, msg.streamInfo);
       } else {
@@ -779,7 +780,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         });
         return;
       }
-      if (!getOnlineUsers().has(wt.ownerId)) {
+      if (!store.isPublished(wt.id)) {
         sendToUser(userId, {
           type: 'rpc.response',
           reqId: msg.reqId,
@@ -811,6 +812,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
   });
 
   socket.on('close', () => {
+    store.unpublish(socket);
     const set = socketsByUser.get(userId);
     if (set) {
       set.delete(socket);

@@ -140,6 +140,19 @@ function verifyPassword(password: string, stored: string): boolean {
 }
 
 export class PartyServerStore {
+  // A persisted publication is only live while its publishing connection is active.
+  private readonly publishers = new Map<string, object>();
+
+  unpublish(connection: object): void {
+    for (const [id, publisher] of this.publishers) {
+      if (publisher === connection) this.publishers.delete(id);
+    }
+  }
+
+  isPublished(id: string): boolean {
+    return this.publishers.has(id);
+  }
+
   private readonly filePath: string;
   private readonly avatarsDir: string;
   private db: DbSchema;
@@ -148,6 +161,12 @@ export class PartyServerStore {
     this.filePath = join(dataDir, 'partyvibe-server.json');
     this.avatarsDir = join(dataDir, 'avatars');
     this.db = this.load();
+    // Older relays assigned the same id to a worktree shared in several spaces.
+    const seen = new Set<string>();
+    for (const wt of this.db.worktrees) {
+      if (seen.has(wt.id)) wt.id = `wt:${wt.ownerId}:${wt.spaceId}:${wt.localId}`;
+      seen.add(wt.id);
+    }
   }
 
   private load(): DbSchema {
@@ -491,18 +510,23 @@ export class PartyServerStore {
     ownerId: string,
     spaceId: string,
     payloads: PublishedWorktreePayload[],
+    connection: object,
   ): StoredSpace | null {
     const space = this.db.spaces.find((s) => s.id === spaceId && s.memberIds.includes(ownerId));
     if (!space) return null;
 
     const now = Date.now();
+    this.unpublish(connection);
     const keptIds = new Set<string>();
 
     for (const p of payloads) {
       if (p.visibility === 'private') continue;
-      const globalId = `wt:${ownerId}:${p.localId}`;
+      const existing = this.findPublication(ownerId, spaceId, p.localId);
+      const legacyId = `wt:${ownerId}:${p.localId}`;
+      const globalId = existing?.id ?? (this.getWorktreeById(legacyId)
+        ? `wt:${ownerId}:${spaceId}:${p.localId}` : legacyId);
       keptIds.add(globalId);
-      const existing = this.db.worktrees.find((w) => w.id === globalId && w.spaceId === spaceId);
+      this.publishers.set(globalId, connection);
       if (existing) {
         existing.projectName = p.projectName;
         existing.name = p.name;
@@ -549,8 +573,7 @@ export class PartyServerStore {
     localWorktreeId: string,
     event: AgentEvent,
   ): StoredWorktree | null {
-    const globalId = `wt:${ownerId}:${localWorktreeId}`;
-    const wt = this.db.worktrees.find((w) => w.id === globalId && w.spaceId === spaceId);
+    const wt = this.findPublication(ownerId, spaceId, localWorktreeId);
     if (!wt || wt.visibility !== 'party') return null;
 
     wt.lastSeenAt = Date.now();
@@ -587,13 +610,17 @@ export class PartyServerStore {
     localWorktreeId: string,
     diffSummary: DiffFileSummary[],
   ): StoredWorktree | null {
-    const globalId = `wt:${ownerId}:${localWorktreeId}`;
-    const wt = this.db.worktrees.find((w) => w.id === globalId && w.spaceId === spaceId);
+    const wt = this.findPublication(ownerId, spaceId, localWorktreeId);
     if (!wt) return null;
     wt.diffSummary = diffSummary;
     wt.lastSeenAt = Date.now();
     this.save();
     return wt;
+  }
+
+  findPublication(ownerId: string, spaceId: string, localId: string): StoredWorktree | undefined {
+    return this.db.worktrees.find((w) =>
+      w.ownerId === ownerId && w.spaceId === spaceId && w.localId === localId);
   }
 
   getWorktreeById(worktreeId: string): StoredWorktree | null {
@@ -724,6 +751,7 @@ export class PartyServerStore {
           .filter((w) => w.spaceId === s.id && w.visibility !== 'private')
           .map((w) => {
             const owner = this.getUserById(w.ownerId);
+            const live = this.isPublished(w.id) && onlineUserIds.has(w.ownerId);
             const watcherSet = watchersByWorktree.get(w.id) ?? new Set<string>();
             const watchers: WorktreeWatcher[] = Array.from(watcherSet)
               .map((wid) => {
@@ -746,13 +774,13 @@ export class PartyServerStore {
               ownerHandle: owner ? `${owner.username}#${owner.tag}` : 'unknown',
               ownerColor: owner?.avatarColor ?? '#e85d2a',
               visibility: w.visibility,
-              isOnline: onlineUserIds.has(w.ownerId),
-              agentStatus: onlineUserIds.has(w.ownerId) ? w.agentStatus : 'idle',
+              isOnline: live,
+              agentStatus: live ? w.agentStatus : 'idle',
               agentType: w.agentType,
-              diffSummary: onlineUserIds.has(w.ownerId) ? w.diffSummary : [],
-              sharedPorts: onlineUserIds.has(w.ownerId) ? w.sharedPorts ?? [] : [],
-              whitelistedScripts: onlineUserIds.has(w.ownerId) ? w.whitelistedScripts ?? [] : [],
-              streamInfo: onlineUserIds.has(w.ownerId) ? streamByWorktree?.get(w.id) ?? null : null,
+              diffSummary: live ? w.diffSummary : [],
+              sharedPorts: live ? w.sharedPorts ?? [] : [],
+              whitelistedScripts: live ? w.whitelistedScripts ?? [] : [],
+              streamInfo: live ? streamByWorktree?.get(w.id) ?? null : null,
               watchers,
               lastSeenAt: w.lastSeenAt,
             };

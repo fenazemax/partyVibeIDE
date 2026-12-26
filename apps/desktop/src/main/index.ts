@@ -141,6 +141,7 @@ function createWindow(): void {
     ptySessions.clear();
     mainWindow = null;
   });
+  partyClient.initAutoConnect();
 }
 
 function registerIpcHandlers(): void {
@@ -854,10 +855,9 @@ app.whenReady().then(() => {
   );
   registerIpcHandlers();
   createWindow();
-  void partyClient.initAutoConnect();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!mainWindow) {
       createWindow();
     }
   });

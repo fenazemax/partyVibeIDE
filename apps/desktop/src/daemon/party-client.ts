@@ -40,6 +40,9 @@ export class PartyNetworkClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
+  private retry = 0;
+  private publication = 0;
+  private watching: { worktreeId: string; activity?: WatcherActivity } | null = null;
   private pendingRpcs = new Map<string, PendingRpc>();
   private pendingTunnelReqs = new Map<
     string,
@@ -86,13 +89,15 @@ export class PartyNetworkClient {
     return this.stateStore.getState().party.token;
   }
 
-  private async apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-    const token = this.getToken();
+  private async apiFetch<T>(path: string, init?: RequestInit, base = this.getBaseUrl()): Promise<T> {
+    const token = path === '/auth/login' ? null : this.getToken();
     const headers: Record<string, string> = {
       ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
-    const res = await fetch(`${this.getBaseUrl()}${path}`, {
+    const res = await fetch(`${base}${path}`, {
+      signal: AbortSignal.timeout(12_000),
+      redirect: 'error',
       ...init,
       headers,
     });
@@ -103,18 +108,9 @@ export class PartyNetworkClient {
     return body as T;
   }
 
-  async initAutoConnect(): Promise<void> {
-    const token = this.getToken();
-    if (!token) return;
-    try {
-      const { snapshot } = await this.apiFetch<{
-        snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'>;
-      }>('/me');
-      this.applyServerSnapshot(snapshot);
-      this.connectWs();
-    } catch {
-      // server might be offline locally; keep token for manual reconnect
-    }
+  initAutoConnect(): void {
+    // The relay sends an authenticated state.sync on every new socket.
+    if (this.getToken() && !this.ws) this.connectWs();
   }
 
   async login(
@@ -123,8 +119,10 @@ export class PartyNetworkClient {
     password?: string,
   ): Promise<PartySessionSnapshot> {
     const cleanUrl = serverUrl.trim().replace(/\/+$/, '') || 'http://127.0.0.1:4780';
-    this.stateStore.setPartyConfig({ serverUrl: cleanUrl });
-    this.snapshot.serverUrl = cleanUrl;
+    const url = new URL(cleanUrl);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error('Укажи HTTP(S) адрес сервера');
+    }
 
     const { token, snapshot } = await this.apiFetch<{
       token: string;
@@ -132,10 +130,12 @@ export class PartyNetworkClient {
     }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
-    });
+    }, cleanUrl);
 
+    this.disconnectWs();
+    this.snapshot.serverUrl = cleanUrl;
     const firstSpaceId = snapshot.spaces[0]?.id ?? null;
-    this.stateStore.setPartyConfig({ token, activeSpaceId: firstSpaceId });
+    this.stateStore.setPartyConfig({ serverUrl: cleanUrl, token, activeSpaceId: firstSpaceId });
     this.snapshot.activeSpaceId = firstSpaceId;
     this.applyServerSnapshot(snapshot);
     this.connectWs();
@@ -177,6 +177,7 @@ export class PartyNetworkClient {
   }
 
   setActiveSpace(spaceId: string | null): PartySessionSnapshot {
+    if (spaceId !== this.snapshot.activeSpaceId) this.watchRemoteWorktree(null);
     this.stateStore.setPartyConfig({ activeSpaceId: spaceId });
     this.snapshot.activeSpaceId = spaceId;
     this.emitSnapshot();
@@ -266,29 +267,50 @@ export class PartyNetworkClient {
     this.emitSnapshot();
   }
 
-  private sendWs(msg: PartyWsClientMsg): void {
+  private sendWs(msg: PartyWsClientMsg): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
+      return true;
     }
+    return false;
   }
 
-  connectWs(): void {
+  private scheduleReconnect(): void {
+    if (!this.getToken() || this.reconnectTimer) return;
+    this.snapshot.connectionState = 'retrying';
+    this.emitSnapshot();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectWs();
+    }, Math.min(1000 * 2 ** this.retry++, 30_000));
+  }
+
+  private connectWs(): void {
     const token = this.getToken();
-    if (!token) return;
-    this.disconnectWs();
+    if (!token || this.ws) return;
+    this.snapshot.connectionState = this.retry ? 'retrying' : 'connecting';
+    this.emitSnapshot();
 
     const wsUrl = this.getBaseUrl().replace(/^http/i, 'ws') + `/ws?token=${encodeURIComponent(token)}`;
-    const ws = new WebSocket(wsUrl);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl, { handshakeTimeout: 10_000 });
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
     this.ws = ws;
 
     ws.on('open', () => {
-      this.snapshot.connected = true;
-      this.emitSnapshot();
-      void this.publishAllLocalWorktrees();
-
+      let lastReply = Date.now();
+      ws.on('message', () => { lastReply = Date.now(); });
       this.pingTimer = setInterval(() => {
+        if (!this.snapshot.connected || Date.now() - lastReply > 45_000) {
+          ws.terminate();
+          return;
+        }
         this.sendWs({ type: 'ping', ts: Date.now() });
-      }, 25_000);
+      }, 15_000);
     });
 
     ws.on('message', (raw) => {
@@ -299,8 +321,29 @@ export class PartyNetworkClient {
         return;
       }
 
+      if (!msg || typeof msg.type !== 'string') return;
+      if (msg.type === 'error' && msg.message === 'Unauthorized') {
+        this.logout();
+        this.snapshot.connectionState = 'expired';
+        this.emitSnapshot();
+        return;
+      }
       if (msg.type === 'state.sync') {
+        const firstSync = !this.snapshot.connected;
+        const previousSpace = this.snapshot.activeSpaceId;
+        this.retry = 0;
+        this.snapshot.connected = true;
+        this.snapshot.connectionState = undefined;
         this.applyServerSnapshot(msg.snapshot);
+        if (firstSync || previousSpace !== this.snapshot.activeSpaceId) {
+          void this.publishAllLocalWorktrees();
+          if (this.watching) {
+            const space = this.snapshot.spaces.find((s) => s.id === this.snapshot.activeSpaceId);
+            if (space?.worktrees.some((wt) => wt.id === this.watching?.worktreeId)) {
+              this.sendWs({ type: 'worktree.watch', ...this.watching });
+            } else this.watching = null;
+          }
+        }
         return;
       }
 
@@ -344,15 +387,9 @@ export class PartyNetworkClient {
     });
 
     ws.on('close', () => {
-      this.snapshot.connected = false;
-      this.emitSnapshot();
-      if (this.pingTimer) {
-        clearInterval(this.pingTimer);
-        this.pingTimer = null;
-      }
-      if (this.getToken()) {
-        this.reconnectTimer = setTimeout(() => this.connectWs(), 4000);
-      }
+      this.ws = null;
+      this.clearConnection();
+      this.scheduleReconnect();
     });
 
     ws.on('error', () => {
@@ -361,24 +398,48 @@ export class PartyNetworkClient {
   }
 
   disconnectWs(): void {
+    this.retry = 0;
+    this.watching = null;
+    this.sharedPortsByLocalId.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
     if (this.ws) {
       try {
         this.ws.removeAllListeners();
+        this.ws.on('error', () => {});
         this.ws.close();
       } catch {
         // ignore
       }
       this.ws = null;
     }
+    this.clearConnection();
+  }
+
+  private clearConnection(): void {
+    this.publication++;
+    this.worktreeMetaByLocalId.clear();
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = null;
+    for (const pending of [this.pendingRpcs, this.pendingTunnelReqs]) {
+      for (const request of pending.values()) {
+        clearTimeout(request.timer);
+        request.reject(new Error('Соединение с пати прервано'));
+      }
+      pending.clear();
+    }
     this.snapshot.connected = false;
+    for (const space of this.snapshot.spaces) {
+      space.voiceParticipants = [];
+      for (const wt of space.worktrees) {
+        wt.isOnline = false;
+        wt.watchers = [];
+        wt.streamInfo = null;
+        wt.agentStatus = 'idle';
+      }
+    }
   }
 
   getSharedPorts(localWorktreeId: string): SharedPort[] {
@@ -410,7 +471,8 @@ export class PartyNetworkClient {
 
     const projects = this.stateStore.getState().projects;
     const payloads: PublishedWorktreePayload[] = [];
-    this.worktreeMetaByLocalId.clear();
+    const generation = ++this.publication;
+    const metadata: typeof this.worktreeMetaByLocalId = new Map();
 
     for (const proj of projects) {
       try {
@@ -418,13 +480,13 @@ export class PartyNetworkClient {
           this.stateStore.getWorktreeVisibility(p),
         );
         for (const wt of wts) {
-          this.worktreeMetaByLocalId.set(wt.id, {
+          if (wt.visibility === 'private') continue;
+          metadata.set(wt.id, {
             path: wt.path,
             projectName: proj.name,
             name: wt.name,
             branch: wt.branch,
           });
-          if (wt.visibility === 'private') continue;
           const diffSummary = await getDiffSummary(wt.path);
           const whitelistedScripts = readPackageScripts(wt.path);
           payloads.push({
@@ -444,6 +506,8 @@ export class PartyNetworkClient {
       }
     }
 
+    if (generation !== this.publication || this.snapshot.activeSpaceId !== spaceId) return;
+    this.worktreeMetaByLocalId = metadata;
     this.sendWs({ type: 'worktree.publish', spaceId, worktrees: payloads });
   }
 
@@ -451,7 +515,7 @@ export class PartyNetworkClient {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
     const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
-    if (meta && this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
 
     this.sendWs({
       type: 'agent.event',
@@ -465,7 +529,7 @@ export class PartyNetworkClient {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
     const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
-    if (meta && this.stateStore.getWorktreeVisibility(meta.path) === 'private') return;
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) === 'private') return;
 
     this.sendWs({
       type: 'diff.update',
@@ -648,6 +712,7 @@ export class PartyNetworkClient {
   }
 
   watchRemoteWorktree(worktreeId: string | null, activity?: WatcherActivity): void {
+    this.watching = worktreeId ? { worktreeId, activity } : null;
     this.sendWs({ type: 'worktree.watch', worktreeId, activity });
   }
 
@@ -676,7 +741,9 @@ export class PartyNetworkClient {
 
   sendPartyChat(spaceId: string, text: string): void {
     if (!text.trim()) return;
-    this.sendWs({ type: 'party.chat', spaceId, text });
+    if (!this.snapshot.connected || !this.sendWs({ type: 'party.chat', spaceId, text })) {
+      throw new Error('Сообщение не отправлено: нет связи с пати');
+    }
   }
 
   sendSideComment(
