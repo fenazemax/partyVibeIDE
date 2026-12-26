@@ -395,6 +395,19 @@ export class PartyNetworkClient {
         return;
       }
 
+      // A later disconnect or room switch sends this cache back to the renderer.
+      // Keep incremental updates that arrived since the last full state.sync.
+      if (msg.type === 'party.chat') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.message.spaceId);
+        if (space && !space.chatMessages.some((m) => m.id === msg.message.id)) {
+          space.chatMessages = [...space.chatMessages, msg.message].slice(-200);
+        }
+      } else if (msg.type === 'diff.update') {
+        for (const space of this.snapshot.spaces) {
+          const worktree = space.worktrees.find((w) => w.id === msg.worktreeId);
+          if (worktree) worktree.diffSummary = msg.diffSummary;
+        }
+      }
       this.onServerMessage(msg);
     });
 
@@ -443,11 +456,23 @@ export class PartyNetworkClient {
       pending.clear();
     }
     this.snapshot.connected = false;
+    const users = [this.snapshot.user, ...this.snapshot.friends,
+      ...this.snapshot.spaces.flatMap((s) => s.members),
+      ...[...this.snapshot.incomingRequests, ...this.snapshot.outgoingRequests]
+        .flatMap((r) => [r.fromUser, r.toUser])];
+    for (const user of users) {
+      if (!user) continue;
+      user.online = false;
+      user.activeWorktreeId = null;
+    }
     for (const space of this.snapshot.spaces) {
       space.voiceParticipants = [];
       for (const wt of space.worktrees) {
         wt.isOnline = false;
         wt.watchers = [];
+        wt.diffSummary = [];
+        wt.sharedPorts = [];
+        wt.whitelistedScripts = [];
         wt.streamInfo = null;
         wt.agentStatus = 'idle';
       }

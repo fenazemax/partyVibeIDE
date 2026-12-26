@@ -150,7 +150,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSpace?.chatMessages.length]);
+  }, [activeSpace?.chatMessages.at(-1)?.id, rightTab]);
 
   useEffect(() => {
     if (rightTab === 'stream' && !streamPiPMode && streamVideoRef.current) {

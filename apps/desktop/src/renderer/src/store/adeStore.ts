@@ -411,6 +411,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'diff.update') {
+      set((s) => s.party ? {
+        party: {
+          ...s.party,
+          spaces: s.party.spaces.map((sp) => ({
+            ...sp,
+            worktrees: sp.worktrees.map((wt) =>
+              wt.id === msg.worktreeId ? { ...wt, diffSummary: msg.diffSummary } : wt),
+          })),
+        },
+      } : s);
       const remote = get().activeRemoteWorktree;
       if (remote?.id === msg.worktreeId) {
         set({ diffSummary: msg.diffSummary, activeRemoteWorktree: { ...remote, diffSummary: msg.diffSummary } });
@@ -426,8 +436,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           party: {
             ...s.party,
             spaces: s.party.spaces.map((sp) =>
-              sp.id === msg.message.spaceId
-                ? { ...sp, chatMessages: [...sp.chatMessages, msg.message] }
+              sp.id === msg.message.spaceId && !sp.chatMessages.some((m) => m.id === msg.message.id)
+                ? { ...sp, chatMessages: [...sp.chatMessages, msg.message].slice(-200) }
                 : sp,
             ),
           },
