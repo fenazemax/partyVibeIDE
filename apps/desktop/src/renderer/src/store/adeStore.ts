@@ -176,6 +176,9 @@ function canDiscardFile(state: AdeState): boolean {
 
 let fileRequest = 0;
 let diffRequest = 0;
+let refreshRequest = 0;
+let voiceRequest = 0;
+let streamRequest = 0;
 
 export const useAdeStore = create<AdeState>((set, get) => ({
   projects: [],
@@ -262,10 +265,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const currentRemote = state.activeRemoteWorktree;
     const space = snapshot.spaces.find((s) => s.id === snapshot.activeSpaceId);
     const updatedRemote = space?.worktrees.find((w) => w.id === currentRemote?.id) ?? null;
-    const reset = !snapshot.connected || snapshot.activeSpaceId !== state.party?.activeSpaceId;
+    const roomChanged = snapshot.activeSpaceId !== state.party?.activeSpaceId ||
+      snapshot.user?.id !== state.party?.user?.id || snapshot.serverUrl !== state.party?.serverUrl;
+    const reset = !snapshot.connected || roomChanged;
+    const clearRemote = currentRemote && (!updatedRemote?.isOnline ||
+      updatedRemote.visibility !== currentRemote.visibility);
+    if (clearRemote) {
+      ++fileRequest;
+      ++diffRequest;
+      ++refreshRequest;
+    }
     if (reset) {
-      if (state.voiceSpaceId) state.leaveVoice();
-      if (state.broadcastingWorktreeId) state.stopWindowStream();
+      state.leaveVoice();
+      state.stopWindowStream();
       if (state.watchingStreamWorktreeId) state.stopWatchingStream();
     }
     const voiceMap: Record<string, VoiceParticipant[]> = {};
@@ -279,14 +291,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
       ...(reset ? { pendingExecRequests: [] } : {}),
-      ...(updatedRemote ? { diffSummary: updatedRemote.diffSummary } : {}),
-      ...(currentRemote && !updatedRemote?.isOnline ? {
+      ...(roomChanged ? { sharedPortsByLocalId: {} } : {}),
+      ...(clearRemote ? {
         fileTree: [], diffSummary: [], fileDiffDetail: null, selectedDiffFile: null,
         openFilePath: null, openFileContent: '', remoteDiffError: null, remoteFileError: null,
       } : {}),
+      ...(updatedRemote?.isOnline ? { diffSummary: updatedRemote.diffSummary } : {}),
     });
     if (currentRemote && !updatedRemote) void window.partyvibe.partyWatchWorktree(null);
-    if (updatedRemote?.isOnline && !currentRemote?.isOnline) void get().refreshDiffAndFiles();
+    if (updatedRemote?.isOnline && (!currentRemote?.isOnline || clearRemote)) void get().refreshDiffAndFiles();
   },
 
   handlePartyEvent: (msg) => {
@@ -398,8 +411,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'diff.update') {
-      if (get().activeRemoteWorktree?.id === msg.worktreeId) {
-        set({ diffSummary: msg.diffSummary });
+      const remote = get().activeRemoteWorktree;
+      if (remote?.id === msg.worktreeId) {
+        set({ diffSummary: msg.diffSummary, activeRemoteWorktree: { ...remote, diffSummary: msg.diffSummary } });
+        void get().refreshDiffAndFiles();
       }
       return;
     }
@@ -440,6 +455,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'stream.watch') {
+      if (get().broadcastingWorktreeId !== msg.localWorktreeId) return;
       void streamManager.handleWatcherJoined(msg.worktreeId, msg.watcherUserId);
       return;
     }
@@ -478,7 +494,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const saved = agents.find((a) => a.available && a.type === localStorage.getItem('partyvibe:agent'));
       set({ agents });
       get().setSelectedAgent(saved?.type ?? firstAvailable);
-    }).catch((err) => get().setToast(String(err)));
+    }).catch((err) => {
+      set({ agents: [{ type: 'pty', command: '', label: 'Universal PTY Shell', available: true }] });
+      get().setSelectedAgent('pty');
+      get().setToast(String(err));
+    });
     const projects = await window.partyvibe.listProjects();
     set({ projects });
 
@@ -626,9 +646,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   setWorktreeVisibility: async (wt, visibility) => {
     await window.partyvibe.setWorktreeVisibility(wt.path, visibility);
+    if (visibility !== 'party' && get().broadcastingWorktreeId === wt.id) get().stopWindowStream();
     const updated = { ...wt, visibility };
     set((s) => ({
       activeWorktree: s.activeWorktree?.id === wt.id ? updated : s.activeWorktree,
+      ...(visibility !== 'party' ? { sharedPortsByLocalId: { ...s.sharedPortsByLocalId, [wt.id]: [] } } : {}),
       worktreesByProject: {
         ...s.worktreesByProject,
         [wt.projectId]: (s.worktreesByProject[wt.projectId] ?? []).map((item) =>
@@ -643,6 +665,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (!canDiscardFile(get())) return;
     fileRequest++;
     diffRequest++;
+    refreshRequest++;
     if (wt) localStorage.setItem('partyvibe:lastWorktree', wt.id);
     set({
       activeWorktree: wt,
@@ -661,22 +684,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     await window.partyvibe.watchWorktree(
       wt ? { worktreePath: wt.path, worktreeId: wt.id } : null,
     );
-    if (wt) {
-      await get().refreshDiffAndFiles();
-    } else {
-      set({ diffSummary: [], fileTree: [] });
-    }
+    if (wt && get().activeWorktree?.id === wt.id) await get().refreshDiffAndFiles();
   },
 
   selectRemoteWorktree: async (rwt) => {
     if (!canDiscardFile(get())) return;
     fileRequest++;
     diffRequest++;
+    refreshRequest++;
     set({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
-      centerMode: 'chat',
-      diffSummary: rwt.diffSummary,
+      diffSummary: rwt.isOnline ? rwt.diffSummary : [],
       selectedDiffFile: null,
       fileDiffDetail: null,
       remoteDiffError: null,
@@ -690,12 +709,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (get().activeRemoteWorktree?.id !== rwt.id) return;
     await window.partyvibe.partyWatchWorktree(rwt.id);
 
-    if (rwt.isOnline) {
-      await get().refreshDiffAndFiles();
-      if (get().activeRemoteWorktree?.id === rwt.id && !get().selectedDiffFile && rwt.diffSummary.length > 0) {
-        await get().selectDiffFile(rwt.diffSummary[0]!);
-      }
-    }
+    if (rwt.isOnline && get().activeRemoteWorktree?.id === rwt.id) await get().refreshDiffAndFiles();
   },
 
   partyLogin: async (serverUrl, username, password) => {
@@ -789,6 +803,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   partySendChat: async (text) => {
     if (!get().party?.connected) throw new Error('Пати недоступна. Дождись подключения.');
+    if (text.length > 2000) throw new Error('Сообщение в пати ограничено 2000 символами');
     const spaceId = get().party?.activeSpaceId;
     if (!spaceId || !text.trim()) return;
     await window.partyvibe.partySendChat(spaceId, text);
@@ -878,7 +893,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   shareLocalPort: async (port, label) => {
     const wt = get().activeWorktree;
     if (!wt || !Number.isFinite(port) || port < 1 || port > 65535) return;
-    const ports = await window.partyvibe.partySharePort(wt.id, port, label);
+    const ports = await window.partyvibe.partySharePort(wt.id, port, label).catch((err) => {
+      get().setToast(String(err));
+      return null;
+    });
+    if (!ports) return;
     set((s) => ({
       sharedPortsByLocalId: { ...s.sharedPortsByLocalId, [wt.id]: ports },
     }));
@@ -946,12 +965,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   joinVoice: async () => {
     const spaceId = get().party?.activeSpaceId;
     const myUserId = get().party?.user?.id;
-    if (!spaceId || !myUserId) return;
+    if (!spaceId || !myUserId || !get().party?.connected) return;
+    const request = ++voiceRequest;
     try {
       await voiceManager.join(spaceId, myUserId);
+      if (request !== voiceRequest || get().party?.activeSpaceId !== spaceId || !get().party?.connected) return;
       set({ voiceSpaceId: spaceId, voiceMuted: false, voiceDeafened: false });
       get().setToast('Подключён к голосовому каналу (WebRTC)');
     } catch (err: unknown) {
+      if (request !== voiceRequest) return;
       get().setToast(
         `Нет доступа к микрофону: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -959,6 +981,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   leaveVoice: () => {
+    ++voiceRequest;
     voiceManager.leave();
     set({ voiceSpaceId: null, voiceMuted: false, voiceDeafened: false });
   },
@@ -977,9 +1000,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   startWindowStream: async (opts) => {
     const wt = get().activeWorktree;
-    if (!wt) return;
+    if (wt?.visibility !== 'party' || !get().party?.connected) return;
+    const request = ++streamRequest;
     try {
       await streamManager.startBroadcast({ localWorktreeId: wt.id, ...opts });
+      if (request !== streamRequest) return;
+      if (get().activeWorktree?.id !== wt.id || get().activeWorktree?.visibility !== 'party') {
+        get().stopWindowStream();
+        return;
+      }
       set({
         broadcastingWorktreeId: wt.id,
         broadcastingInfo: {
@@ -991,12 +1020,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       });
       get().setToast(`Стрим запущен: ${opts.title}`);
     } catch (err: unknown) {
+      if (request !== streamRequest) return;
       get().setToast(`Ошибка захвата окна: ${err instanceof Error ? err.message : String(err)}`);
     }
   },
 
   stopWindowStream: () => {
+    ++streamRequest;
     streamManager.stopBroadcast();
+    if (!get().broadcastingWorktreeId) return;
     set({ broadcastingWorktreeId: null, broadcastingInfo: null });
     get().setToast('Стрим остановлен');
   },
@@ -1034,19 +1066,25 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   refreshDiffAndFiles: async () => {
+    const request = ++refreshRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {
-      if (remote.isOnline) {
+      if (!remote.isOnline) return;
+      const selected = get().selectedDiffFile;
+      const file = remote.diffSummary.find((f) => f.path === selected?.path) ?? remote.diffSummary[0];
+      const diff = get().selectDiffFile(file ?? null);
+      if (remote.visibility === 'party') {
         try {
           const tree = await window.partyvibe.partyRemoteFileTree(remote.id);
-          if (get().activeRemoteWorktree?.id === remote.id && get().activeRemoteWorktree?.isOnline) {
+          if (request === refreshRequest && get().activeRemoteWorktree?.id === remote.id) {
             set({ fileTree: tree, remoteFileError: null });
           }
         } catch (err: unknown) {
-          if (get().activeRemoteWorktree?.id !== remote.id) return;
+          if (request !== refreshRequest || get().activeRemoteWorktree?.id !== remote.id) return;
           set({ remoteFileError: err instanceof Error ? err.message : String(err) });
         }
       }
+      await diff;
       return;
     }
 
@@ -1056,7 +1094,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       window.partyvibe.getDiffSummary(wt.path),
       window.partyvibe.getFileTree(wt.path),
     ]);
-    if (get().activeWorktree?.id !== wt.id) return;
+    if (request !== refreshRequest || get().activeWorktree?.id !== wt.id) return;
     set({ diffSummary, fileTree });
 
     const currentSelected = get().selectedDiffFile;
@@ -1119,7 +1157,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const request = ++fileRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {
-      set({ openFilePath: relPath, openFileDirty: false, remoteFileError: null });
+      set({ openFilePath: relPath, openFileContent: '', openFileDirty: false, remoteFileError: null });
       try {
         const res = await window.partyvibe.partyRemoteReadFile(remote.id, relPath);
         if (request !== fileRequest || get().activeRemoteWorktree?.id !== remote.id) return;
@@ -1151,7 +1189,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
   },
 
-  setOpenFileContent: (content) => set({ openFileContent: content, openFileDirty: true }),
+  setOpenFileContent: (content) => {
+    ++fileRequest;
+    set({ openFileContent: content, openFileDirty: true });
+  },
 
   saveOpenFile: async () => {
     const { activeWorktree, openFilePath, openFileContent } = get();

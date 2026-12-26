@@ -123,8 +123,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
     partySendChat,
   } = useAdeStore();
 
-  const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
-  const [chatInput, setChatInput] = useState('');
+  const [preferredDiff, setDiffMode] = useState<'unified' | 'split'>('unified');
+  const diffOnly = activeRemoteWorktree?.visibility === 'diff_only';
+  const diffMode = diffOnly ? 'unified' : preferredDiff;
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [streamMuted, setStreamMuted] = useState(false);
   const streamVideoRef = useRef<HTMLVideoElement | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>({
@@ -142,7 +144,9 @@ export function RightPanel({ visible }: { visible: boolean }) {
   const isSpectator = Boolean(activeRemoteWorktree);
   const hasAnyWorktree = Boolean(activeWorktree || activeRemoteWorktree);
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
-  useEffect(() => { setChatInput(''); }, [activeSpace?.id]);
+  const room = `${party?.serverUrl}:${party?.user?.id}:${activeSpace?.id}`;
+  const chatInput = chatDrafts[room] ?? '';
+  const setChatInput = (value: string) => setChatDrafts((prev) => ({ ...prev, [room]: value }));
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -357,6 +361,8 @@ export function RightPanel({ visible }: { visible: boolean }) {
                     type="button"
                     role="tab"
                     aria-selected={diffMode === 'split'}
+                    disabled={diffOnly}
+                    title={diffOnly ? 'Владелец разрешил только Diff' : 'Обе версии файла'}
                     onClick={() => setDiffMode('split')}
                     className={`rounded px-2 py-0.5 ${
                       diffMode === 'split'
@@ -414,7 +420,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
           <div className="overflow-y-auto border-r border-[var(--border-hairline)] p-2">
             {fileTree.length === 0 ? (
               <div className="p-2 text-[13px] text-[var(--text-muted)]">
-                {activeRemoteWorktree && !activeRemoteWorktree.isOnline
+                {diffOnly ? 'Доступен только Diff' : activeRemoteWorktree && !activeRemoteWorktree.isOnline
                   ? 'Офлайн'
                   : 'Нет файлов'}
               </div>
@@ -752,7 +758,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   e.preventDefault();
                   if (!chatInput.trim() || !party?.connected) return;
                   void partySendChat(chatInput)
-                    .then(() => setChatInput((draft) => draft === chatInput ? '' : draft))
+                    .then(() => setChatDrafts((prev) => prev[room] === chatInput ? { ...prev, [room]: '' } : prev))
                     .catch((err) => useAdeStore.getState().setToast(String(err)));
                 }}
                 className="flex gap-2 border-t border-[var(--border-hairline)] p-3"
@@ -760,6 +766,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 <input
                   type="text"
                   value={chatInput}
+                  maxLength={2000}
                   onChange={(e) => setChatInput(e.target.value)}
                   placeholder={party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'}
                   className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"

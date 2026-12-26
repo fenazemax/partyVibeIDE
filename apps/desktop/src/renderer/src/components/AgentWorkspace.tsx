@@ -144,7 +144,8 @@ export function AgentWorkspace() {
     updateWatcherActivity,
   } = useAdeStore();
 
-  const draftKey = activeRemoteWorktree ? `space:${party?.activeSpaceId}` : activeWorktree?.id ?? '';
+  const draftKey = activeRemoteWorktree
+    ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : activeWorktree?.id ?? '';
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const prompt = drafts[draftKey] ?? '';
   const setPrompt = (text: string) => setDrafts((prev) => ({ ...prev, [draftKey]: text }));
@@ -190,12 +191,13 @@ export function AgentWorkspace() {
     ++modelsRequest.current;
     setModelError('');
     setLoadingModels(false);
-    if (selectedAgent === 'pty' || !activeWorktree) return;
+    if (!agents.length || selectedAgent === 'pty' || !activeWorktree) return;
     setCustomModelMode(false);
+    if (selectedAgent === 'opencode') setModelsByAgent((prev) => ({ ...prev, opencode: undefined }));
     if (selectedAgent === 'opencode' || !modelsByAgent[selectedAgent]) {
       loadModels(selectedAgent, false);
     }
-  }, [selectedAgent, activeWorktree?.id]);
+  }, [selectedAgent, activeWorktree?.id, agents.length]);
 
   const nativeKey = activeWorktree && selectedAgent === 'opencode' ? `opencode:${activeWorktree.id}` : null;
   useEffect(() => {
@@ -203,10 +205,13 @@ export function AgentWorkspace() {
     let active = true;
     void window.partyvibe.openCodeHistory(activeWorktree.id, activeWorktree.path).then((events) => {
       if (!active) return;
-      useAdeStore.setState((s) => ({
-        chatEventsByWorktree: { ...s.chatEventsByWorktree,
-          [nativeKey]: [...events, ...(s.chatEventsByWorktree[nativeKey] ?? [])] },
-      }));
+      useAdeStore.setState((s) => {
+        const recent = s.chatEventsByWorktree[nativeKey];
+        if (recent?.length === 0) return s; // The user explicitly started a new chat.
+        const seen = new Set(recent?.map((event) => event.id));
+        return { chatEventsByWorktree: { ...s.chatEventsByWorktree,
+          [nativeKey]: [...events.filter((event) => !seen.has(event.id)), ...(recent ?? [])] } };
+      });
     }).catch(() => {
       if (active) useAdeStore.getState().setToast('Не удалось открыть сессию OpenCode. Доступен новый чат.');
     });
@@ -244,7 +249,7 @@ export function AgentWorkspace() {
     activeWorktree && broadcastingWorktreeId === activeWorktree.id && broadcastingInfo?.active,
   );
   const events = currentWorktreeId ? chatEventsByWorktree[nativeKey ?? currentWorktreeId] ?? [] : [];
-  const comments = currentWorktreeId ? sideCommentsByWorktree[currentWorktreeId] ?? [] : [];
+  const comments = globalCanvasWorktreeId ? sideCommentsByWorktree[globalCanvasWorktreeId] ?? [] : [];
   const canvasStrokes = globalCanvasWorktreeId
     ? canvasStrokesByWorktree[globalCanvasWorktreeId] ?? []
     : [];
@@ -261,6 +266,16 @@ export function AgentWorkspace() {
       : agentStatusByWorktree[currentWorktreeId] ?? 'idle'
     : 'idle';
   const isRunning = status === 'thinking' || status === 'tool_running' || status === 'waiting_approval';
+  const canShare = party?.connected && myPublishedWorktree?.isOnline && activeWorktree?.visibility === 'party';
+  const canSubmit = activeRemoteWorktree ? party?.connected : agents.length && !isRunning && selectedAgent !== 'pty';
+
+  useEffect(() => {
+    setCommentingAnchor(null);
+    setCommentText('');
+    setSelectedScript('');
+    setShowPortForm(false);
+    setShowStreamPicker(false);
+  }, [currentWorktreeId, party?.activeSpaceId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -270,6 +285,7 @@ export function AgentWorkspace() {
   if (!activeWorktree && !activeRemoteWorktree) {
     return (
       <section className="flex h-full items-center justify-center bg-[var(--bg-canvas)] px-8">
+        <WorktreeTerminals key="terminals" panel="agent" />
         <div className="w-full max-w-md space-y-5">
           <div className="space-y-2">
             <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
@@ -335,7 +351,7 @@ export function AgentWorkspace() {
   const isSpectator = Boolean(activeRemoteWorktree);
 
   const handleSubmit = async () => {
-    if (!prompt.trim() || (!isSpectator && isRunning)) return;
+    if (!prompt.trim() || !canSubmit) return;
     const text = prompt;
     try {
       if (isSpectator) await partySendChat(text);
@@ -410,7 +426,7 @@ export function AgentWorkspace() {
               }}>К своему проекту</button>
           </div>
 
-          {activeRemoteWorktree.isOnline && (
+          {activeRemoteWorktree.isOnline && activeRemoteWorktree.visibility === 'party' && (
             <div className="flex flex-wrap items-center gap-3">
               {activeRemoteWorktree.streamInfo?.active && (
                 <div className="inline-flex items-center overflow-hidden rounded-md bg-[var(--bg-elevated)] ring-1 ring-[var(--accent)]/50">
@@ -518,11 +534,12 @@ export function AgentWorkspace() {
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <select
               value={selectedAgent}
-              disabled={isRunning}
+              disabled={isRunning || !agents.length}
               onChange={(e) => setSelectedAgent(e.target.value as AgentType)}
               aria-label="Выбор агента"
               className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             >
+              {!agents.length && <option>Поиск агентов…</option>}
               {agents.map((a) => (
                 <option key={a.type} value={a.type}>
                   {a.label} {a.available ? '' : '(не найден)'}
@@ -551,6 +568,7 @@ export function AgentWorkspace() {
                 type="button"
                 role="tab"
                 aria-selected={centerMode === 'pty'}
+                disabled={!agents.length}
                 onClick={() => setCenterMode('pty')}
                 className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
                   centerMode === 'pty'
@@ -577,8 +595,9 @@ export function AgentWorkspace() {
                 <button
                   type="button"
                   onClick={() => setShowStreamPicker(true)}
-                  className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  title="Запустить WebRTC стрим окна (Godot, игра, сайт, экран)"
+                  disabled={!canShare}
+                  className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                  title={canShare ? 'Запустить WebRTC стрим окна' : 'Нужен опубликованный worktree в пати'}
                 >
                   <Radio className="h-3.5 w-3.5" />
                   <span>Стрим</span>
@@ -587,12 +606,13 @@ export function AgentWorkspace() {
               <button
                 type="button"
                 onClick={() => setShowPortForm((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
+                disabled={!canShare}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 disabled:opacity-40 ${
                   mySharedPorts.length > 0
                     ? 'text-[var(--sem-add)] hover:bg-[var(--bg-hover)]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
-                title="Расшарить локальный порт dev-сервера в пати"
+                title={canShare ? 'Расшарить локальный порт dev-сервера в пати' : 'Нужен опубликованный worktree в пати'}
               >
                 <Globe className="h-3.5 w-3.5" />
                 <span className="tabular">
@@ -623,7 +643,7 @@ export function AgentWorkspace() {
       </div>
 
       {/* Share local port bar */}
-      {!isSpectator && showPortForm && activeWorktree && (
+      {canShare && showPortForm && activeWorktree && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-5 py-2 text-[13px]">
           <form
             onSubmit={(e) => {
@@ -674,7 +694,7 @@ export function AgentWorkspace() {
       )}
 
       {/* Body */}
-      <WorktreeTerminals panel="agent" />
+      <WorktreeTerminals key="terminals" panel="agent" />
       {(isSpectator || centerMode !== 'pty') && (
         <>
           {/* Clean Canvas toolbar (13px discipline) */}
@@ -1028,6 +1048,8 @@ export function AgentWorkspace() {
               <textarea
                 rows={2}
                 value={prompt}
+                maxLength={isSpectator ? 2000 : undefined}
+                disabled={!isSpectator && (!agents.length || selectedAgent === 'pty')}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -1038,6 +1060,8 @@ export function AgentWorkspace() {
                 placeholder={
                   isSpectator
                     ? 'Написать в общий пати-чат комнаты (агент друга это не видит)...'
+                    : !agents.length ? 'Поиск агентов…'
+                    : selectedAgent === 'pty' ? 'Для чата выбери агента или открой терминал'
                     : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
                 }
                 className="max-h-40 min-h-[42px] w-full resize-none bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
@@ -1068,7 +1092,8 @@ export function AgentWorkspace() {
                           }
                         }}
                         aria-label="Выбор модели"
-                        className="max-w-[210px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        title={selectedModel || 'По умолчанию'}
+                        className="min-w-0 max-w-[210px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                       >
                         {modelFamilies.map((f) => (
                           <option key={f.baseId || 'default'} value={f.baseId}>
@@ -1095,7 +1120,12 @@ export function AgentWorkspace() {
                         title="Начать отдельную сессию в этом worktree. Старая останется в OpenCode."
                         className="rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
                         onClick={async () => {
-                          await window.partyvibe.newOpenCodeSession(activeWorktree.id);
+                          try {
+                            await window.partyvibe.newOpenCodeSession(activeWorktree.id);
+                          } catch (err) {
+                            useAdeStore.getState().setToast(String(err));
+                            return;
+                          }
                           useAdeStore.setState((s) => ({
                             chatEventsByWorktree: { ...s.chatEventsByWorktree, [nativeKey]: [] },
                           }));
@@ -1157,7 +1187,7 @@ export function AgentWorkspace() {
                   <button
                     type="button"
                     onClick={() => void handleSubmit()}
-                    disabled={!prompt.trim() || (isSpectator && !party?.connected)}
+                    disabled={!prompt.trim() || !canSubmit}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
                     title="Отправить (Enter)"
                   >
