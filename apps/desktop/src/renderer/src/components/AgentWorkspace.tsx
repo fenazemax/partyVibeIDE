@@ -852,8 +852,8 @@ export function AgentWorkspace() {
             <div className="relative z-10 mx-auto max-w-[70ch] space-y-5 [overflow-wrap:anywhere]">
               {activeRemoteWorktree && activeRemoteWorktree.visibility === 'diff_only' ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">
-                  Владелец открыл этот worktree в режиме <b>Только Diff</b>. Чат агента скрыт, но ты
-                  можешь смотреть изменения кода и файлы в правой панели.
+                  Владелец открыл этот worktree в режиме <b>Только Diff</b>. Изменённые строки
+                  и контекст доступны на вкладке Diff в правой панели.
                 </div>
               ) : events.length === 0 ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">

@@ -42,10 +42,13 @@ test('tree, editor, diff and export ignore links and protect private files', {
     assert.throws(() => writeWorktreeFile(root, name, 'change'));
     await assert.rejects(getFileDiff(root, name, '?'));
   }
-  for (const name of ['.env', '.npmrc', 'auth.json', '.git-credentials']) {
+  for (const name of ['.env', '.npmrc', 'auth.json', '.git-credentials', 'partyvibe-state.json',
+    'partyvibe-server.json', 'partyvibe-server.json.1234.tmp', 'partyvibe-server.key.1234.tmp']) {
     writeFileSync(join(root, name), 'private');
   }
   writeWorktreeFile(root, 'doc.md', 'hello');
+  assert.ok(listFileTree(root).some((file) => file.path === 'partyvibe-state.json' && file.isSecret));
+  assert.deepEqual(listFileTree(root, 4, true).map((file) => file.path), ['doc.md']);
   const snapshot = exportWorktreeSnapshot(root, {
     ownerHandle: 'test', projectName: 'project', worktreeName: 'wt', branch: 'main',
   });

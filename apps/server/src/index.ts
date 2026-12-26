@@ -346,6 +346,8 @@ app.post<{ Params: { spaceId: string } }>('/spaces/:spaceId/leave', async (req, 
   if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
   const res = store.leaveSpace(userId, req.params.spaceId);
   if (!res.ok) return reply.code(400).send({ error: res.error });
+  const watched = activeWorktreeByUser.get(userId);
+  if (watched && store.getWorktreeById(watched)?.spaceId === req.params.spaceId) setUserWatching(userId, null);
   if (voiceBySpace.get(req.params.spaceId)?.delete(userId)) broadcastVoicePeers(req.params.spaceId);
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
   return { ok: true };
@@ -860,7 +862,6 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       });
       return;
     }
-
   });
 
   socket.on('close', () => {

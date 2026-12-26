@@ -839,7 +839,7 @@ export class PartyNetworkClient {
       }
 
       if (msg.method === 'fs.tree') {
-        const tree = listFileTree(wtPath);
+        const tree = listFileTree(wtPath, 4, true);
         this.sendWs({
           type: 'rpc.response',
           reqId: msg.reqId,

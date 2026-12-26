@@ -176,7 +176,9 @@ export function verifyToken(token: string): string | null {
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
   const expected = createHmac('sha256', tokenSecret()).update(payload).digest('base64url');
-  if (sig !== expected) return null;
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       uid?: string;
@@ -224,6 +226,7 @@ export class PartyServerStore {
   private readonly avatarsDir: string;
   readonly #secret: string;
   private db: DbSchema;
+  private queuedSave?: NodeJS.Timeout;
 
   constructor(dataDir: string) {
     this.filePath = join(dataDir, 'partyvibe-server.json');
@@ -293,6 +296,8 @@ export class PartyServerStore {
   }
 
   private save(): void {
+    clearTimeout(this.queuedSave);
+    this.queuedSave = undefined;
     writePrivateFile(this.filePath, JSON.stringify(this.db, null, 2), 'replace');
   }
 
@@ -703,7 +708,13 @@ export class PartyServerStore {
     if (wt.cachedEvents.length > 100) {
       wt.cachedEvents = wt.cachedEvents.slice(-100);
     }
-    this.save();
+    // Keep the live feed immediate without rewriting and fsyncing the entire
+    // database on every token. Completion and status changes flush immediately.
+    if (event.type === 'assistant_text' && !event.done) {
+      this.queuedSave ??= setTimeout(() => this.save(), 500);
+    } else {
+      this.save();
+    }
     return wt;
   }
 
@@ -816,7 +827,13 @@ export class PartyServerStore {
 
     const pub = (uid: string): PartyUser | null => {
       const u = this.getUserById(uid);
-      return u ? this.toPublicUser(u, onlineUserIds, activeWorktreeByUser) : null;
+      if (!u) return null;
+      const user = this.toPublicUser(u, onlineUserIds, activeWorktreeByUser);
+      if (user.activeWorktreeId) {
+        const wt = this.getWorktreeById(user.activeWorktreeId);
+        if (!wt || !this.getSpaceById(wt.spaceId)?.memberIds.includes(userId)) user.activeWorktreeId = null;
+      }
+      return user;
     };
 
     const friends: PartyUser[] = [];
@@ -857,6 +874,7 @@ export class PartyServerStore {
             const live = this.isPublished(w.id) && onlineUserIds.has(w.ownerId);
             const watcherSet = watchersByWorktree.get(w.id) ?? new Set<string>();
             const watchers: WorktreeWatcher[] = Array.from(watcherSet)
+              .filter((wid) => s.memberIds.includes(wid))
               .map((wid) => {
                 const u = pub(wid);
                 if (!u) return null;
@@ -881,9 +899,9 @@ export class PartyServerStore {
               agentStatus: live ? w.agentStatus : 'idle',
               agentType: w.agentType,
               diffSummary: live ? w.diffSummary : [],
-              sharedPorts: live ? w.sharedPorts ?? [] : [],
-              whitelistedScripts: live ? w.whitelistedScripts ?? [] : [],
-              streamInfo: live ? streamByWorktree?.get(w.id) ?? null : null,
+              sharedPorts: live && w.visibility === 'party' ? w.sharedPorts ?? [] : [],
+              whitelistedScripts: live && w.visibility === 'party' ? w.whitelistedScripts ?? [] : [],
+              streamInfo: live && w.visibility === 'party' ? streamByWorktree?.get(w.id) ?? null : null,
               watchers,
               lastSeenAt: w.lastSeenAt,
             };

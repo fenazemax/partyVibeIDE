@@ -35,7 +35,7 @@ export function worktreeFilePath(rootPath: string, relPath: string): string {
   return target;
 }
 
-export function listFileTree(rootPath: string, maxDepth = 4): FileTreeEntry[] {
+export function listFileTree(rootPath: string, maxDepth = 4, shared = false): FileTreeEntry[] {
   const walk = (dir: string, depth: number): FileTreeEntry[] => {
     if (depth > maxDepth) return [];
     let entries: string[];
@@ -52,6 +52,7 @@ export function listFileTree(rootPath: string, maxDepth = 4): FileTreeEntry[] {
       if (IGNORED_DIRS.has(name)) continue;
       const fullPath = join(dir, name);
       const relPath = relative(rootPath, fullPath).replace(/\\/g, '/');
+      if (shared && isSecretFile(relPath)) continue;
       try {
         const st = lstatSync(fullPath);
         if (st.isDirectory()) {
