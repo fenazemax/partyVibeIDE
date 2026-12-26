@@ -25,6 +25,8 @@ release/
 *.sqlite3
 .spannercg/
 apps/server/data/
+artifacts/
+grill-me/
 
 # OS & Editor
 .DS_Store

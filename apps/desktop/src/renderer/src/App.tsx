@@ -1,8 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Network, RefreshCw } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
 import { RightPanel } from './components/RightPanel';
+import { ProfileModal } from './components/ProfileModal';
+import { FloatingStreamPiP } from './components/FloatingStreamPiP';
+import { UserAvatar } from './components/UserAvatar';
 import { useAdeStore } from './store/adeStore';
 
 export function App() {
@@ -19,8 +22,15 @@ export function App() {
     projects,
     party,
     spannerByProjectRoot,
+    remoteVideoStream,
+    watchingStreamTitle,
+    streamPiPMode,
+    setStreamPiPMode,
+    stopWatchingStream,
     toast,
   } = useAdeStore();
+
+  const [profileOpen, setProfileOpen] = useState(false);
 
   useEffect(() => {
     void loadInitial();
@@ -124,14 +134,25 @@ export function App() {
           )}
 
           {party?.user && (
-            <div className="flex items-center gap-2 border-l border-[var(--border-hairline)] pl-4 font-mono-code text-[12px] text-[var(--text-secondary)]">
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              className="flex items-center gap-2 border-l border-[var(--border-hairline)] pl-4 font-mono-code text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
+              title="Открыть профиль и настройки аватарки"
+            >
+              <UserAvatar
+                username={party.user.username}
+                avatarColor={party.user.avatarColor}
+                avatarUrl={party.user.avatarUrl}
+                size="xs"
+              />
+              <span>{party.user.handle}</span>
               <span
-                className={`h-2 w-2 rounded-full ${
+                className={`h-1.5 w-1.5 rounded-full ${
                   party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'
                 }`}
               />
-              <span>{party.user.handle}</span>
-            </div>
+            </button>
           )}
         </div>
       </header>
@@ -141,6 +162,17 @@ export function App() {
         <AgentWorkspace />
         <RightPanel />
       </div>
+
+      {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}
+
+      {streamPiPMode && remoteVideoStream && (
+        <FloatingStreamPiP
+          stream={remoteVideoStream}
+          title={watchingStreamTitle ?? 'Трансляция'}
+          onExpandToTab={() => setStreamPiPMode(false)}
+          onClose={stopWatchingStream}
+        />
+      )}
     </div>
   );
 }

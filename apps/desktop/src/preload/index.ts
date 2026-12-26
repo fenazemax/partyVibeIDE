@@ -5,6 +5,7 @@ import type {
   AgentUsageSummary,
   BrowserState,
   CanvasStroke,
+  DesktopCaptureSource,
   DetectedAgent,
   FileDiffDetail,
   DiffFileStatus,
@@ -16,6 +17,8 @@ import type {
   RemoteExecRequest,
   SharedPort,
   SpannerCgStatus,
+  StreamInfo,
+  WatcherActivity,
   WorktreeInfo,
   WorktreeVisibility,
 } from '@partyvibe/shared';
@@ -130,9 +133,20 @@ export interface PartyVibeAPI {
   getBrowserState: () => Promise<BrowserState | undefined>;
   onBrowserState: (cb: (state: BrowserState) => void) => () => void;
 
-  // Party Online v0.2
+  // Party Online v0.2 - v0.5
   partyGetSnapshot: () => Promise<PartySessionSnapshot>;
-  partyLogin: (serverUrl: string, username: string) => Promise<PartySessionSnapshot>;
+  partyLogin: (
+    serverUrl: string,
+    username: string,
+    password?: string,
+  ) => Promise<PartySessionSnapshot>;
+  partyUpdateProfile: (patch: {
+    username?: string;
+    statusText?: string;
+    avatarColor?: string;
+    password?: string;
+    avatarDataUrl?: string | null;
+  }) => Promise<PartySessionSnapshot>;
   partyLogout: () => Promise<PartySessionSnapshot>;
   partySetActiveSpace: (spaceId: string | null) => Promise<PartySessionSnapshot>;
   partySendFriendRequest: (handle: string) => Promise<void>;
@@ -141,7 +155,9 @@ export interface PartyVibeAPI {
   partyJoinSpace: (inviteCode: string) => Promise<string>;
   partyInviteFriend: (spaceId: string, friendUserId: string) => Promise<void>;
   partyPublishWorktrees: () => Promise<void>;
-  partyWatchWorktree: (worktreeId: string | null) => Promise<{ ok: boolean }>;
+  partyWatchWorktree: (
+    payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null,
+  ) => Promise<{ ok: boolean }>;
   partySendChat: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
   partySendSideComment: (opts: {
     worktreeId: string;
@@ -189,6 +205,16 @@ export interface PartyVibeAPI {
   partyVoiceSignal: (opts: {
     spaceId: string;
     targetUserId: string;
+    signalType: 'offer' | 'answer' | 'ice';
+    payload: unknown;
+  }) => void;
+  desktopListSources: () => Promise<DesktopCaptureSource[]>;
+  partyStreamStatus: (localWorktreeId: string, streamInfo: StreamInfo | null) => void;
+  partyStreamWatch: (targetWorktreeId: string) => void;
+  partyStreamUnwatch: (targetWorktreeId: string) => void;
+  partyStreamSignal: (opts: {
+    targetUserId: string;
+    worktreeId: string;
     signalType: 'offer' | 'answer' | 'ice';
     payload: unknown;
   }) => void;
@@ -290,7 +316,9 @@ const api: PartyVibeAPI = {
   },
 
   partyGetSnapshot: () => ipcRenderer.invoke('party:getSnapshot'),
-  partyLogin: (serverUrl, username) => ipcRenderer.invoke('party:login', { serverUrl, username }),
+  partyLogin: (serverUrl, username, password) =>
+    ipcRenderer.invoke('party:login', { serverUrl, username, password }),
+  partyUpdateProfile: (patch) => ipcRenderer.invoke('party:updateProfile', patch),
   partyLogout: () => ipcRenderer.invoke('party:logout'),
   partySetActiveSpace: (spaceId) => ipcRenderer.invoke('party:setActiveSpace', spaceId),
   partySendFriendRequest: (handle) => ipcRenderer.invoke('party:sendFriendRequest', handle),
@@ -335,6 +363,13 @@ const api: PartyVibeAPI = {
   partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
   partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),
   partyVoiceSignal: (opts) => ipcRenderer.send('party:voiceSignal', opts),
+  desktopListSources: () => ipcRenderer.invoke('desktop:listSources'),
+  partyStreamStatus: (localWorktreeId, streamInfo) =>
+    ipcRenderer.send('party:streamStatus', { localWorktreeId, streamInfo }),
+  partyStreamWatch: (targetWorktreeId) => ipcRenderer.send('party:streamWatch', targetWorktreeId),
+  partyStreamUnwatch: (targetWorktreeId) =>
+    ipcRenderer.send('party:streamUnwatch', targetWorktreeId),
+  partyStreamSignal: (opts) => ipcRenderer.send('party:streamSignal', opts),
   onPartySnapshot: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snapshot: PartySessionSnapshot) =>
       cb(snapshot);

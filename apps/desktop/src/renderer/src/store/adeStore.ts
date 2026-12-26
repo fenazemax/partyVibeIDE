@@ -19,13 +19,17 @@ import type {
   SharedPort,
   SideComment,
   SpannerCgStatus,
+  StreamInfo,
+  StreamQuality,
   VoiceParticipant,
+  WatcherActivity,
   WorktreeInfo,
   WorktreeVisibility,
 } from '@partyvibe/shared';
+import { streamManager } from '../services/streamManager';
 import { voiceManager } from '../services/voiceManager';
 
-export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party';
+export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
 export type CenterMode = 'chat' | 'pty';
 
 interface AdeState {
@@ -55,6 +59,14 @@ interface AdeState {
   voiceMuted: boolean;
   voiceDeafened: boolean;
   voicePeersBySpace: Record<string, VoiceParticipant[]>;
+
+  // v0.5 Window Stream state
+  broadcastingWorktreeId: string | null;
+  broadcastingInfo: StreamInfo | null;
+  watchingStreamWorktreeId: string | null;
+  watchingStreamTitle: string | null;
+  remoteVideoStream: MediaStream | null;
+  streamPiPMode: boolean;
 
   diffSummary: DiffFileSummary[];
   selectedDiffFile: DiffFileSummary | null;
@@ -91,7 +103,14 @@ interface AdeState {
   selectWorktree: (wt: WorktreeInfo | null) => Promise<void>;
   selectRemoteWorktree: (rwt: RemoteWorktree) => Promise<void>;
 
-  partyLogin: (serverUrl: string, username: string) => Promise<void>;
+  partyLogin: (serverUrl: string, username: string, password?: string) => Promise<void>;
+  partyUpdateProfile: (patch: {
+    username?: string;
+    statusText?: string;
+    avatarColor?: string;
+    password?: string;
+    avatarDataUrl?: string | null;
+  }) => Promise<void>;
   partyLogout: () => Promise<void>;
   partySetActiveSpace: (spaceId: string) => Promise<void>;
   partySendFriendRequest: (handle: string) => Promise<void>;
@@ -120,6 +139,17 @@ interface AdeState {
   leaveVoice: () => void;
   toggleVoiceMute: () => void;
   toggleVoiceDeafen: () => void;
+  startWindowStream: (opts: {
+    sourceId: string;
+    title: string;
+    quality: StreamQuality;
+    hasAudio: boolean;
+  }) => Promise<void>;
+  stopWindowStream: () => void;
+  watchRemoteStream: (worktreeId: string, title: string, asPiP?: boolean) => void;
+  stopWatchingStream: () => void;
+  setStreamPiPMode: (pip: boolean) => void;
+  updateWatcherActivity: (activity: WatcherActivity) => void;
 
   refreshDiffAndFiles: () => Promise<void>;
   selectDiffFile: (file: DiffFileSummary | null) => Promise<void>;
@@ -159,6 +189,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   voiceMuted: false,
   voiceDeafened: false,
   voicePeersBySpace: {},
+
+  broadcastingWorktreeId: null,
+  broadcastingInfo: null,
+  watchingStreamWorktreeId: null,
+  watchingStreamTitle: null,
+  remoteVideoStream: null,
+  streamPiPMode: false,
 
   diffSummary: [],
   selectedDiffFile: null,
@@ -359,6 +396,26 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     if (msg.type === 'voice.signal') {
       void voiceManager.handleSignal(msg.spaceId, msg.fromUserId, msg.signalType, msg.payload);
+      return;
+    }
+
+    if (msg.type === 'watcher.joined') {
+      get().setToast(`${msg.watcher.handle.split('#')[0]} зашёл посмотреть "${msg.worktreeName}"`);
+      return;
+    }
+
+    if (msg.type === 'stream.watch') {
+      void streamManager.handleWatcherJoined(msg.worktreeId, msg.watcherUserId);
+      return;
+    }
+
+    if (msg.type === 'stream.unwatch') {
+      streamManager.handleWatcherLeft(msg.watcherUserId);
+      return;
+    }
+
+    if (msg.type === 'stream.signal') {
+      void streamManager.handleSignal(msg.fromUserId, msg.worktreeId, msg.signalType, msg.payload);
       return;
     }
 
@@ -581,13 +638,23 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  partyLogin: async (serverUrl, username) => {
+  partyLogin: async (serverUrl, username, password) => {
     try {
-      const snap = await window.partyvibe.partyLogin(serverUrl, username);
+      const snap = await window.partyvibe.partyLogin(serverUrl, username, password);
       set({ party: snap });
       get().setToast(`Подключён как ${snap.user?.handle ?? username}`);
     } catch (err: unknown) {
       get().setToast(`Ошибка входа: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  partyUpdateProfile: async (patch) => {
+    try {
+      const snap = await window.partyvibe.partyUpdateProfile(patch);
+      set({ party: snap });
+      get().setToast('Профиль обновлён');
+    } catch (err: unknown) {
+      get().setToast(`Ошибка профиля: ${err instanceof Error ? err.message : String(err)}`);
     }
   },
 
@@ -832,6 +899,64 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const next = !get().voiceDeafened;
     voiceManager.setDeafened(next);
     set({ voiceDeafened: next });
+  },
+
+  startWindowStream: async (opts) => {
+    const wt = get().activeWorktree;
+    if (!wt) return;
+    try {
+      await streamManager.startBroadcast({ localWorktreeId: wt.id, ...opts });
+      set({
+        broadcastingWorktreeId: wt.id,
+        broadcastingInfo: {
+          active: true,
+          title: opts.title,
+          quality: opts.quality,
+          hasAudio: opts.hasAudio,
+        },
+      });
+      get().setToast(`Стрим запущен: ${opts.title}`);
+    } catch (err: unknown) {
+      get().setToast(`Ошибка захвата окна: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  stopWindowStream: () => {
+    streamManager.stopBroadcast();
+    set({ broadcastingWorktreeId: null, broadcastingInfo: null });
+    get().setToast('Стрим остановлен');
+  },
+
+  watchRemoteStream: (worktreeId, title, asPiP = false) => {
+    set({
+      watchingStreamWorktreeId: worktreeId,
+      watchingStreamTitle: title,
+      streamPiPMode: asPiP,
+      ...(asPiP ? {} : { rightTab: 'stream' }),
+    });
+    streamManager.startWatching(worktreeId, (stream) => {
+      set({ remoteVideoStream: stream });
+    });
+  },
+
+  stopWatchingStream: () => {
+    streamManager.stopWatching();
+    set({
+      watchingStreamWorktreeId: null,
+      watchingStreamTitle: null,
+      remoteVideoStream: null,
+      streamPiPMode: false,
+    });
+  },
+
+  setStreamPiPMode: (pip) => {
+    set({ streamPiPMode: pip, ...(!pip ? { rightTab: 'stream' } : {}) });
+  },
+
+  updateWatcherActivity: (activity) => {
+    const remote = get().activeRemoteWorktree;
+    if (!remote) return;
+    void window.partyvibe.partyWatchWorktree({ worktreeId: remote.id, activity });
   },
 
   refreshDiffAndFiles: async () => {

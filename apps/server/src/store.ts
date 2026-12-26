@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
@@ -14,7 +14,10 @@ import type {
   RemoteWorktree,
   SharedPort,
   SideComment,
+  StreamInfo,
+  WatcherActivity,
   WorktreeVisibility,
+  WorktreeWatcher,
 } from '@partyvibe/shared';
 
 interface StoredUser {
@@ -22,6 +25,10 @@ interface StoredUser {
   username: string;
   tag: string;
   avatarColor: string;
+  avatarVersion?: number;
+  avatarMime?: string;
+  statusText?: string;
+  passwordHash?: string;
   createdAt: number;
 }
 
@@ -117,12 +124,29 @@ export function verifyToken(token: string): string | null {
   }
 }
 
+function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString('hex');
+  const hash = scryptSync(password, salt, 32).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const [salt, expectedHex] = stored.split(':');
+  if (!salt || !expectedHex) return false;
+  const actual = scryptSync(password, salt, 32);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (actual.length !== expected.length) return false;
+  return timingSafeEqual(actual, expected);
+}
+
 export class PartyServerStore {
   private readonly filePath: string;
+  private readonly avatarsDir: string;
   private db: DbSchema;
 
   constructor(dataDir: string) {
     this.filePath = join(dataDir, 'partyvibe-server.json');
+    this.avatarsDir = join(dataDir, 'avatars');
     this.db = this.load();
   }
 
@@ -168,9 +192,77 @@ export class PartyServerStore {
       tag: u.tag,
       handle: `${u.username}#${u.tag}`,
       avatarColor: u.avatarColor,
+      avatarUrl: u.avatarVersion ? `/avatars/${u.id}?v=${u.avatarVersion}` : null,
+      statusText: u.statusText ?? null,
+      hasPassword: Boolean(u.passwordHash),
       online: onlineUserIds.has(u.id),
       activeWorktreeId: activeWorktreeByUser.get(u.id) ?? null,
     };
+  }
+
+  getAvatarFile(userId: string): { buffer: Buffer; mime: string } | null {
+    const user = this.getUserById(userId);
+    if (!user || !user.avatarVersion) return null;
+    const p = join(this.avatarsDir, `${userId}.bin`);
+    if (!existsSync(p)) return null;
+    return {
+      buffer: readFileSync(p),
+      mime: user.avatarMime || 'image/webp',
+    };
+  }
+
+  updateProfile(
+    userId: string,
+    patch: {
+      username?: string;
+      statusText?: string;
+      avatarColor?: string;
+      password?: string;
+      avatarDataUrl?: string | null;
+    },
+  ): { ok: boolean; error?: string } {
+    const user = this.getUserById(userId);
+    if (!user) return { ok: false, error: 'Пользователь не найден' };
+
+    if (typeof patch.username === 'string' && patch.username.trim()) {
+      const cleanName = patch.username
+        .trim()
+        .replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]+/g, '')
+        .slice(0, 24);
+      if (cleanName) user.username = cleanName;
+    }
+
+    if (typeof patch.statusText === 'string') {
+      user.statusText = patch.statusText.trim().slice(0, 80);
+    }
+
+    if (typeof patch.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(patch.avatarColor)) {
+      user.avatarColor = patch.avatarColor;
+    }
+
+    if (typeof patch.password === 'string' && patch.password.trim().length > 0) {
+      user.passwordHash = hashPassword(patch.password.trim());
+    }
+
+    if (patch.avatarDataUrl === null) {
+      user.avatarVersion = undefined;
+      user.avatarMime = undefined;
+    } else if (typeof patch.avatarDataUrl === 'string' && patch.avatarDataUrl.startsWith('data:image/')) {
+      const m = patch.avatarDataUrl.match(/^data:(image\/(?:webp|png|jpeg|jpg));base64,(.+)$/);
+      if (!m) return { ok: false, error: 'Неподдерживаемый формат аватарки' };
+      const mime = m[1] === 'image/jpg' ? 'image/jpeg' : m[1]!;
+      const buf = Buffer.from(m[2]!, 'base64');
+      if (buf.length > 100 * 1024) {
+        return { ok: false, error: 'Аватарка слишком большая (макс. 100 КБ)' };
+      }
+      mkdirSync(this.avatarsDir, { recursive: true });
+      writeFileSync(join(this.avatarsDir, `${userId}.bin`), buf);
+      user.avatarMime = mime;
+      user.avatarVersion = (user.avatarVersion ?? 0) + 1;
+    }
+
+    this.save();
+    return { ok: true };
   }
 
   getUserById(userId: string): StoredUser | null {
@@ -184,7 +276,10 @@ export class PartyServerStore {
     );
   }
 
-  loginOrRegister(username: string): { user: StoredUser; token: string } {
+  loginOrRegister(
+    username: string,
+    password?: string,
+  ): { ok: true; user: StoredUser; token: string } | { ok: false; error: string } {
     const cleanName =
       username
         .trim()
@@ -195,8 +290,14 @@ export class PartyServerStore {
     if (username.includes('#')) {
       const existing = this.findUserByHandle(username);
       if (existing) {
-        return { user: existing, token: signToken(existing.id) };
+        if (existing.passwordHash) {
+          if (!password || !verifyPassword(password.trim(), existing.passwordHash)) {
+            return { ok: false, error: 'Неверный пароль для этого аккаунта' };
+          }
+        }
+        return { ok: true, user: existing, token: signToken(existing.id) };
       }
+      return { ok: false, error: `Аккаунт "${username}" не найден` };
     }
 
     let tag = '';
@@ -214,11 +315,12 @@ export class PartyServerStore {
       username: cleanName,
       tag,
       avatarColor: AVATAR_COLORS[this.db.users.length % AVATAR_COLORS.length]!,
+      passwordHash: password?.trim() ? hashPassword(password.trim()) : undefined,
       createdAt: Date.now(),
     };
     this.db.users.push(user);
 
-    // Create a default personal/party space for quick start if none exists
+    // Create a default personal/party space for quick start
     const defaultSpace: StoredSpace = {
       id: makeId('spc'),
       name: `${cleanName}'s Party`,
@@ -230,7 +332,7 @@ export class PartyServerStore {
     this.db.spaces.push(defaultSpace);
     this.save();
 
-    return { user, token: signToken(user.id) };
+    return { ok: true, user, token: signToken(user.id) };
   }
 
   sendFriendRequest(fromUserId: string, handle: string): { ok: boolean; error?: string; targetUserId?: string } {
@@ -518,6 +620,8 @@ export class PartyServerStore {
     onlineUserIds: Set<string>,
     activeWorktreeByUser: Map<string, string | null>,
     watchersByWorktree: Map<string, Set<string>>,
+    watcherActivityByUser?: Map<string, WatcherActivity>,
+    streamByWorktree?: Map<string, StreamInfo>,
   ) {
     const me = this.getUserById(userId);
     if (!me) return null;
@@ -563,9 +667,16 @@ export class PartyServerStore {
           .map((w) => {
             const owner = this.getUserById(w.ownerId);
             const watcherSet = watchersByWorktree.get(w.id) ?? new Set<string>();
-            const watchers = Array.from(watcherSet)
-              .map((wid) => pub(wid))
-              .filter((u): u is PartyUser => Boolean(u));
+            const watchers: WorktreeWatcher[] = Array.from(watcherSet)
+              .map((wid) => {
+                const u = pub(wid);
+                if (!u) return null;
+                return {
+                  ...u,
+                  activity: watcherActivityByUser?.get(wid) ?? 'chat',
+                };
+              })
+              .filter((u): u is WorktreeWatcher => Boolean(u));
             return {
               id: w.id,
               localId: w.localId,
@@ -583,6 +694,7 @@ export class PartyServerStore {
               diffSummary: onlineUserIds.has(w.ownerId) ? w.diffSummary : [],
               sharedPorts: onlineUserIds.has(w.ownerId) ? w.sharedPorts ?? [] : [],
               whitelistedScripts: onlineUserIds.has(w.ownerId) ? w.whitelistedScripts ?? [] : [],
+              streamInfo: onlineUserIds.has(w.ownerId) ? streamByWorktree?.get(w.id) ?? null : null,
               watchers,
               lastSeenAt: w.lastSeenAt,
             };

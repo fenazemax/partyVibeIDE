@@ -14,6 +14,7 @@ import {
   MicOff,
   PhoneOff,
   Plus,
+  Radio,
   RefreshCw,
   Trash2,
   UserPlus,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { WorktreeVisibility } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { UserAvatar } from './UserAvatar';
 
 const VISIBILITY_CYCLE: WorktreeVisibility[] = ['party', 'diff_only', 'private'];
 
@@ -81,6 +83,7 @@ export function Sidebar() {
   // Party form states
   const [serverUrl, setServerUrl] = useState(party?.serverUrl || 'http://127.0.0.1:4780');
   const [username, setUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [friendHandle, setFriendHandle] = useState('');
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
@@ -434,7 +437,7 @@ export function Sidebar() {
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!username.trim()) return;
-                void partyLogin(serverUrl, username);
+                void partyLogin(serverUrl, username, loginPassword || undefined);
               }}
               className="space-y-3 p-4"
             >
@@ -454,6 +457,13 @@ export function Sidebar() {
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="Никнейм или nick#1234"
                   className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                <input
+                  type="password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="Пароль (опционально)"
+                  className="w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <input
                   type="text"
@@ -635,17 +645,77 @@ export function Sidebar() {
                               {!rwt.isOnline && <span>· офлайн</span>}
                             </div>
                           </div>
-                          {rwt.diffSummary.length > 0 && (
-                            <span className="tabular text-[12px] text-[var(--accent)]">
-                              {rwt.diffSummary.length}
-                            </span>
-                          )}
+                          <div className="flex items-center gap-1.5">
+                            {rwt.streamInfo?.active && (
+                              <span
+                                title={`Идёт трансляция: ${rwt.streamInfo.title}`}
+                                className="inline-flex items-center justify-center rounded-full bg-[var(--accent)]/20 p-1 text-[var(--accent)] opacity-80"
+                              >
+                                <Radio className="h-3 w-3 animate-pulse" />
+                              </span>
+                            )}
+                            {rwt.diffSummary.length > 0 && (
+                              <span className="tabular text-[12px] text-[var(--accent)]">
+                                {rwt.diffSummary.length}
+                              </span>
+                            )}
+                          </div>
                         </button>
                       );
                     })}
                   </div>
                 )}
               </div>
+
+              {/* Space Members — 1-click "+ в друзья" */}
+              {activeSpace && activeSpace.members.length > 1 && (
+                <div className="space-y-1.5 px-4 py-3">
+                  <span className="text-[13px] font-medium text-[var(--text-secondary)]">
+                    В комнате ({activeSpace.members.length})
+                  </span>
+                  <div className="space-y-1.5">
+                    {activeSpace.members
+                      .filter((m) => m.id !== party.user?.id)
+                      .map((m) => {
+                        const isFriend = party.friends.some((f) => f.id === m.id);
+                        return (
+                          <div
+                            key={m.id}
+                            className="flex items-center justify-between gap-2 text-[13px]"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <UserAvatar
+                                username={m.username}
+                                avatarColor={m.avatarColor}
+                                avatarUrl={m.avatarUrl}
+                                size="xs"
+                              />
+                              <div className="min-w-0">
+                                <div className="truncate text-[13px] text-[var(--text-primary)]">
+                                  {m.handle}
+                                </div>
+                                {m.statusText && (
+                                  <div className="truncate text-[11px] text-[var(--text-muted)]">
+                                    {m.statusText}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            {!isFriend && (
+                              <button
+                                type="button"
+                                onClick={() => void partySendFriendRequest(m.handle)}
+                                className="shrink-0 text-[12px] text-[var(--accent)] hover:underline"
+                              >
+                                + друг
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
 
               {/* Friends & Requests */}
               <div className="space-y-2.5 px-4 py-3">

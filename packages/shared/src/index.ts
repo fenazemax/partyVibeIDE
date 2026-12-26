@@ -181,8 +181,33 @@ export interface PartyUser {
   tag: string;
   handle: string; // e.g. "max#4821"
   avatarColor: string;
+  avatarUrl?: string | null;
+  statusText?: string | null;
+  hasPassword?: boolean;
   online: boolean;
   activeWorktreeId?: string | null;
+}
+
+export type WatcherActivity = 'chat' | 'diff' | 'files' | 'stream' | 'drawing';
+
+export interface WorktreeWatcher extends PartyUser {
+  activity: WatcherActivity;
+}
+
+export type StreamQuality = '720p30' | '1080p60';
+
+export interface StreamInfo {
+  active: boolean;
+  title: string;
+  quality: StreamQuality;
+  hasAudio: boolean;
+}
+
+export interface DesktopCaptureSource {
+  id: string;
+  name: string;
+  thumbnailDataUrl: string;
+  isScreen: boolean;
 }
 
 export interface FriendRequestItem {
@@ -273,7 +298,8 @@ export interface RemoteWorktree {
   diffSummary: DiffFileSummary[];
   sharedPorts: SharedPort[];
   whitelistedScripts: string[];
-  watchers: PartyUser[];
+  streamInfo?: StreamInfo | null;
+  watchers: WorktreeWatcher[];
   lastSeenAt: number;
 }
 
@@ -347,7 +373,7 @@ export interface PublishedWorktreePayload {
 export type PartyWsClientMsg =
   | { type: 'ping'; ts: number }
   | { type: 'worktree.publish'; spaceId: string; worktrees: PublishedWorktreePayload[] }
-  | { type: 'worktree.watch'; worktreeId: string | null }
+  | { type: 'worktree.watch'; worktreeId: string | null; activity?: WatcherActivity }
   | { type: 'agent.event'; spaceId: string; localWorktreeId: string; event: AgentEvent }
   | { type: 'diff.update'; spaceId: string; localWorktreeId: string; diffSummary: DiffFileSummary[] }
   | { type: 'party.chat'; spaceId: string; text: string }
@@ -371,6 +397,21 @@ export type PartyWsClientMsg =
       type: 'voice.signal';
       spaceId: string;
       targetUserId: string;
+      signalType: 'offer' | 'answer' | 'ice';
+      payload: unknown;
+    }
+  | {
+      type: 'stream.status';
+      spaceId: string;
+      localWorktreeId: string;
+      streamInfo: StreamInfo | null;
+    }
+  | { type: 'stream.watch'; targetWorktreeId: string }
+  | { type: 'stream.unwatch'; targetWorktreeId: string }
+  | {
+      type: 'stream.signal';
+      targetUserId: string;
+      worktreeId: string;
       signalType: 'offer' | 'answer' | 'ice';
       payload: unknown;
     }
@@ -451,6 +492,30 @@ export type PartyWsServerMsg =
       type: 'voice.signal';
       spaceId: string;
       fromUserId: string;
+      signalType: 'offer' | 'answer' | 'ice';
+      payload: unknown;
+    }
+  | {
+      type: 'watcher.joined';
+      worktreeId: string;
+      worktreeName: string;
+      watcher: PartyUser;
+    }
+  | {
+      type: 'stream.watch';
+      worktreeId: string;
+      localWorktreeId: string;
+      watcherUserId: string;
+    }
+  | {
+      type: 'stream.unwatch';
+      worktreeId: string;
+      watcherUserId: string;
+    }
+  | {
+      type: 'stream.signal';
+      fromUserId: string;
+      worktreeId: string;
       signalType: 'offer' | 'answer' | 'ice';
       payload: unknown;
     }

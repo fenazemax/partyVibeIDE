@@ -8,7 +8,9 @@ import type {
   CanvasStroke,
   PartyWsClientMsg,
   PartyWsServerMsg,
+  StreamInfo,
   VoiceParticipant,
+  WatcherActivity,
 } from '@partyvibe/shared';
 import { PartyServerStore, verifyToken } from './store.js';
 
@@ -21,10 +23,12 @@ const store = new PartyServerStore(DATA_DIR);
 // Live presence & routing maps (bounded in-memory caches)
 const socketsByUser = new Map<string, Set<WebSocket>>();
 const activeWorktreeByUser = new Map<string, string | null>();
+const watcherActivityByUser = new Map<string, WatcherActivity>();
 const watchersByWorktree = new Map<string, Set<string>>();
 const canvasStrokesByWorktree = new Map<string, CanvasStroke[]>();
 const canvasPinsByWorktree = new Map<string, CanvasPin[]>();
 const voiceBySpace = new Map<string, Map<string, VoiceParticipant>>();
+const streamByWorktree = new Map<string, StreamInfo>();
 
 function broadcastVoicePeers(spaceId: string): void {
   const space = store.getSpaceById(spaceId);
@@ -72,6 +76,8 @@ function broadcastStateToUsers(userIds: Iterable<string>): void {
       online,
       activeWorktreeByUser,
       watchersByWorktree,
+      watcherActivityByUser,
+      streamByWorktree,
     );
     if (snapshot) {
       for (const sp of snapshot.spaces) {
@@ -82,8 +88,13 @@ function broadcastStateToUsers(userIds: Iterable<string>): void {
   }
 }
 
-function setUserWatching(userId: string, worktreeId: string | null): void {
+function setUserWatching(
+  userId: string,
+  worktreeId: string | null,
+  activity: WatcherActivity = 'chat',
+): boolean {
   const prev = activeWorktreeByUser.get(userId);
+  const changedWorktree = prev !== worktreeId;
   if (prev && watchersByWorktree.has(prev)) {
     watchersByWorktree.get(prev)!.delete(userId);
     if (watchersByWorktree.get(prev)!.size === 0) {
@@ -91,12 +102,14 @@ function setUserWatching(userId: string, worktreeId: string | null): void {
     }
   }
   activeWorktreeByUser.set(userId, worktreeId);
+  watcherActivityByUser.set(userId, activity);
   if (worktreeId) {
     if (!watchersByWorktree.has(worktreeId)) {
       watchersByWorktree.set(worktreeId, new Set());
     }
     watchersByWorktree.get(worktreeId)!.add(userId);
   }
+  return changedWorktree;
 }
 
 function extractAuthUserId(authHeader?: string): string | null {
@@ -116,19 +129,24 @@ app.get('/health', async () => ({
   ts: Date.now(),
 }));
 
-app.post<{ Body: { username?: string } }>('/auth/login', async (req, reply) => {
+app.post<{ Body: { username?: string; password?: string } }>('/auth/login', async (req, reply) => {
   const username = req.body?.username?.trim();
   if (!username) {
     return reply.code(400).send({ error: 'Укажи никнейм' });
   }
-  const { user, token } = store.loginOrRegister(username);
+  const result = store.loginOrRegister(username, req.body?.password);
+  if (!result.ok) {
+    return reply.code(401).send({ error: result.error });
+  }
   const snapshot = store.buildSnapshotForUser(
-    user.id,
+    result.user.id,
     getOnlineUsers(),
     activeWorktreeByUser,
     watchersByWorktree,
+    watcherActivityByUser,
+    streamByWorktree,
   );
-  return { token, snapshot };
+  return { token: result.token, snapshot };
 });
 
 app.get('/me', async (req, reply) => {
@@ -139,9 +157,45 @@ app.get('/me', async (req, reply) => {
     getOnlineUsers(),
     activeWorktreeByUser,
     watchersByWorktree,
+    watcherActivityByUser,
+    streamByWorktree,
   );
   if (!snapshot) return reply.code(404).send({ error: 'User not found' });
   return { snapshot };
+});
+
+app.patch<{
+  Body: {
+    username?: string;
+    statusText?: string;
+    avatarColor?: string;
+    password?: string;
+    avatarDataUrl?: string | null;
+  };
+}>('/me/profile', async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+  const res = store.updateProfile(userId, req.body ?? {});
+  if (!res.ok) return reply.code(400).send({ error: res.error });
+  broadcastStateToUsers(store.getRelatedUserIds(userId));
+  const snapshot = store.buildSnapshotForUser(
+    userId,
+    getOnlineUsers(),
+    activeWorktreeByUser,
+    watchersByWorktree,
+    watcherActivityByUser,
+    streamByWorktree,
+  );
+  return { snapshot };
+});
+
+app.get<{ Params: { userId: string } }>('/avatars/:userId', async (req, reply) => {
+  const file = store.getAvatarFile(req.params.userId);
+  if (!file) return reply.code(404).send({ error: 'Not found' });
+  return reply
+    .header('Content-Type', file.mime)
+    .header('Cache-Control', 'public, max-age=86400')
+    .send(file.buffer);
 });
 
 app.post<{ Body: { handle?: string } }>('/friends/request', async (req, reply) => {
@@ -246,20 +300,38 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'worktree.watch') {
-      setUserWatching(userId, msg.worktreeId);
+      const changed = setUserWatching(userId, msg.worktreeId, msg.activity ?? 'chat');
       if (msg.worktreeId) {
         const wt = store.getWorktreeById(msg.worktreeId);
         if (wt) {
           const space = store.getSpaceById(wt.spaceId);
           if (space && space.memberIds.includes(userId)) {
-            sendToUser(userId, {
-              type: 'worktree.history',
-              worktreeId: wt.id,
-              events: wt.visibility === 'party' ? wt.cachedEvents : [],
-              comments: store.getSideComments(wt.id),
-              strokes: canvasStrokesByWorktree.get(wt.id) ?? [],
-              pins: canvasPinsByWorktree.get(wt.id) ?? [],
-            });
+            if (changed) {
+              sendToUser(userId, {
+                type: 'worktree.history',
+                worktreeId: wt.id,
+                events: wt.visibility === 'party' ? wt.cachedEvents : [],
+                comments: store.getSideComments(wt.id),
+                strokes: canvasStrokesByWorktree.get(wt.id) ?? [],
+                pins: canvasPinsByWorktree.get(wt.id) ?? [],
+              });
+              // Notify owner when a friend enters their worktree
+              if (wt.ownerId !== userId) {
+                const watcherStored = store.getUserById(userId);
+                if (watcherStored) {
+                  sendToUser(wt.ownerId, {
+                    type: 'watcher.joined',
+                    worktreeId: wt.id,
+                    worktreeName: wt.name,
+                    watcher: store.toPublicUser(
+                      watcherStored,
+                      getOnlineUsers(),
+                      activeWorktreeByUser,
+                    ),
+                  });
+                }
+              }
+            }
             broadcastStateToUsers(space.memberIds);
           }
         }
@@ -593,6 +665,56 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       return;
     }
 
+    if (msg.type === 'stream.status') {
+      const globalId = `wt:${userId}:${msg.localWorktreeId}`;
+      const wt = store.getWorktreeById(globalId);
+      if (!wt) return;
+      if (msg.streamInfo && msg.streamInfo.active) {
+        streamByWorktree.set(globalId, msg.streamInfo);
+      } else {
+        streamByWorktree.delete(globalId);
+      }
+      const space = store.getSpaceById(wt.spaceId);
+      if (space) broadcastStateToUsers(space.memberIds);
+      return;
+    }
+
+    if (msg.type === 'stream.watch') {
+      const wt = store.getWorktreeById(msg.targetWorktreeId);
+      if (!wt || !streamByWorktree.has(wt.id)) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      sendToUser(wt.ownerId, {
+        type: 'stream.watch',
+        worktreeId: wt.id,
+        localWorktreeId: wt.localId,
+        watcherUserId: userId,
+      });
+      return;
+    }
+
+    if (msg.type === 'stream.unwatch') {
+      const wt = store.getWorktreeById(msg.targetWorktreeId);
+      if (!wt) return;
+      sendToUser(wt.ownerId, {
+        type: 'stream.unwatch',
+        worktreeId: wt.id,
+        watcherUserId: userId,
+      });
+      return;
+    }
+
+    if (msg.type === 'stream.signal') {
+      sendToUser(msg.targetUserId, {
+        type: 'stream.signal',
+        fromUserId: userId,
+        worktreeId: msg.worktreeId,
+        signalType: msg.signalType,
+        payload: msg.payload,
+      });
+      return;
+    }
+
     if (msg.type === 'rpc.request') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
       if (!wt || wt.visibility === 'private') {
@@ -653,6 +775,11 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         socketsByUser.delete(userId);
         setUserWatching(userId, null);
         removeUserFromAllVoiceRooms(userId);
+        for (const key of Array.from(streamByWorktree.keys())) {
+          if (key.startsWith(`wt:${userId}:`)) {
+            streamByWorktree.delete(key);
+          }
+        }
       }
     }
     broadcastStateToUsers(store.getRelatedUserIds(userId));

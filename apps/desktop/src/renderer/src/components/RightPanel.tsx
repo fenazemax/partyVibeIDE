@@ -7,10 +7,16 @@ import {
   FileCode2,
   Folder,
   Lock,
+  Maximize2,
+  PictureInPicture2,
+  Radio,
   RefreshCw,
   Save,
   Send,
+  Volume2,
+  VolumeX,
   Wrench,
+  X,
 } from 'lucide-react';
 import type { BrowserState, FileTreeEntry } from '@partyvibe/shared';
 import { useAdeStore, type RightTab } from '../store/adeStore';
@@ -103,6 +109,13 @@ export function RightPanel() {
     openFileDirty,
     remoteFileError,
     remoteExecOutputByWorktree,
+    remoteVideoStream,
+    watchingStreamTitle,
+    streamPiPMode,
+    setStreamPiPMode,
+    stopWatchingStream,
+    watchRemoteStream,
+    updateWatcherActivity,
     openFile,
     setOpenFileContent,
     saveOpenFile,
@@ -111,6 +124,8 @@ export function RightPanel() {
 
   const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
   const [chatInput, setChatInput] = useState('');
+  const [streamMuted, setStreamMuted] = useState(false);
+  const streamVideoRef = useRef<HTMLVideoElement | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>({
     url: 'http://localhost:5173',
     title: 'Browser',
@@ -130,6 +145,15 @@ export function RightPanel() {
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeSpace?.chatMessages.length]);
+
+  useEffect(() => {
+    if (rightTab === 'stream' && !streamPiPMode && streamVideoRef.current) {
+      streamVideoRef.current.srcObject = remoteVideoStream;
+      if (remoteVideoStream) {
+        void streamVideoRef.current.play().catch(() => {});
+      }
+    }
+  }, [rightTab, streamPiPMode, remoteVideoStream]);
 
   useEffect(() => {
     void window.partyvibe.getBrowserState().then((st) => {
@@ -185,11 +209,13 @@ export function RightPanel() {
     };
   }, [rightTab, activeWorktree?.id, activeRemoteWorktree?.id]);
 
-  const tabs: { id: RightTab; label: string; count?: number }[] = [
+  const hasLiveStream = Boolean(remoteVideoStream || activeRemoteWorktree?.streamInfo?.active);
+  const tabs: { id: RightTab; label: string; count?: number; pulse?: boolean }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
     { id: 'browser', label: 'Браузер' },
     { id: 'terminal', label: 'Терминал' },
+    { id: 'stream', label: 'Стрим', pulse: hasLiveStream },
     { id: 'party', label: 'Пати', count: activeSpace?.chatMessages.length },
   ];
 
@@ -206,7 +232,14 @@ export function RightPanel() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setRightTab(t.id)}
+                onClick={() => {
+                  setRightTab(t.id);
+                  if (t.id === 'diff' || t.id === 'files' || t.id === 'stream') {
+                    updateWatcherActivity(t.id);
+                  } else {
+                    updateWatcherActivity('chat');
+                  }
+                }}
                 className={`relative py-3 text-[13px] font-medium transition-colors duration-150 ${
                   active
                     ? 'text-[var(--text-primary)]'
@@ -214,6 +247,7 @@ export function RightPanel() {
                 }`}
               >
                 <span className="inline-flex items-center gap-1.5">
+                  {t.pulse && <Radio className="h-3 w-3 animate-pulse text-[var(--accent)]" />}
                   {t.label}
                   {t.count !== undefined && t.count > 0 && (
                     <span className="tabular text-[12px] text-[var(--accent)]">{t.count}</span>
@@ -519,6 +553,120 @@ export function RightPanel() {
           ) : (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               Выбери свой worktree для запуска терминала.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STREAM TAB */}
+      {rightTab === 'stream' && (
+        <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+          {remoteVideoStream && !streamPiPMode ? (
+            <>
+              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[12px]">
+                <span className="flex items-center gap-2 truncate font-medium text-[var(--text-primary)]">
+                  <Radio className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
+                  <span className="truncate">{watchingStreamTitle ?? 'Трансляция'}</span>
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setStreamMuted((m) => !m)}
+                    className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    title={streamMuted ? 'Включить звук' : 'Выключить звук'}
+                  >
+                    {streamMuted ? (
+                      <VolumeX className="h-3.5 w-3.5" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStreamPiPMode(true)}
+                    className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    title="Свернуть в плавающее мини-окно (PiP)"
+                  >
+                    <PictureInPicture2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void streamVideoRef.current?.requestFullscreen?.()}
+                    className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    title="На весь экран"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopWatchingStream}
+                    className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                    title="Отключиться от стрима"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
+                <video
+                  ref={streamVideoRef}
+                  autoPlay
+                  playsInline
+                  muted={streamMuted}
+                  className="max-h-full max-w-full object-contain"
+                />
+              </div>
+            </>
+          ) : remoteVideoStream && streamPiPMode ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
+              <p>Стрим открыт в плавающем мини-окне (PiP).</p>
+              <button
+                type="button"
+                onClick={() => setStreamPiPMode(false)}
+                className="rounded-md bg-[var(--bg-elevated)] px-3 py-1.5 text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                Вернуть во вкладку
+              </button>
+            </div>
+          ) : activeRemoteWorktree?.streamInfo?.active ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
+              <Radio className="h-7 w-7 animate-pulse text-[var(--accent)]" />
+              <div className="text-[14px] font-medium text-[var(--text-primary)]">
+                {activeRemoteWorktree.ownerHandle} стримит: {activeRemoteWorktree.streamInfo.title}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    watchRemoteStream(
+                      activeRemoteWorktree.id,
+                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
+                      false,
+                    )
+                  }
+                  className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                >
+                  Смотреть здесь
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    watchRemoteStream(
+                      activeRemoteWorktree.id,
+                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
+                      true,
+                    )
+                  }
+                  className="rounded-md border border-[var(--border-strong)] px-3.5 py-1.5 text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
+                >
+                  Открыть в PiP
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="p-5 text-[13px] text-[var(--text-secondary)]">
+              Активной трансляции нет. Нажми «Стрим» в шапке своего worktree, чтобы показать окно
+              Godot, игры или браузера друзьям.
             </div>
           )}
         </div>

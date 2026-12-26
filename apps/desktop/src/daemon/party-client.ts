@@ -15,6 +15,8 @@ import {
   type RemoteExecRequest,
   type RpcMethod,
   type SharedPort,
+  type StreamInfo,
+  type WatcherActivity,
 } from '@partyvibe/shared';
 import { listFileTree, readWorktreeFile } from './fs-service';
 import {
@@ -114,7 +116,11 @@ export class PartyNetworkClient {
     }
   }
 
-  async login(serverUrl: string, username: string): Promise<PartySessionSnapshot> {
+  async login(
+    serverUrl: string,
+    username: string,
+    password?: string,
+  ): Promise<PartySessionSnapshot> {
     const cleanUrl = serverUrl.trim().replace(/\/+$/, '') || 'http://127.0.0.1:4780';
     this.stateStore.setPartyConfig({ serverUrl: cleanUrl });
     this.snapshot.serverUrl = cleanUrl;
@@ -124,7 +130,7 @@ export class PartyNetworkClient {
       snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'>;
     }>('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username }),
+      body: JSON.stringify({ username, password }),
     });
 
     const firstSpaceId = snapshot.spaces[0]?.id ?? null;
@@ -132,6 +138,23 @@ export class PartyNetworkClient {
     this.snapshot.activeSpaceId = firstSpaceId;
     this.applyServerSnapshot(snapshot);
     this.connectWs();
+    return this.getSnapshot();
+  }
+
+  async updateProfile(patch: {
+    username?: string;
+    statusText?: string;
+    avatarColor?: string;
+    password?: string;
+    avatarDataUrl?: string | null;
+  }): Promise<PartySessionSnapshot> {
+    const { snapshot } = await this.apiFetch<{
+      snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'>;
+    }>('/me/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    this.applyServerSnapshot(snapshot);
     return this.getSnapshot();
   }
 
@@ -596,8 +619,31 @@ export class PartyNetworkClient {
     }
   }
 
-  watchRemoteWorktree(worktreeId: string | null): void {
-    this.sendWs({ type: 'worktree.watch', worktreeId });
+  watchRemoteWorktree(worktreeId: string | null, activity?: WatcherActivity): void {
+    this.sendWs({ type: 'worktree.watch', worktreeId, activity });
+  }
+
+  sendStreamStatus(localWorktreeId: string, streamInfo: StreamInfo | null): void {
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected) return;
+    this.sendWs({ type: 'stream.status', spaceId, localWorktreeId, streamInfo });
+  }
+
+  watchStream(targetWorktreeId: string): void {
+    this.sendWs({ type: 'stream.watch', targetWorktreeId });
+  }
+
+  unwatchStream(targetWorktreeId: string): void {
+    this.sendWs({ type: 'stream.unwatch', targetWorktreeId });
+  }
+
+  sendStreamSignal(
+    targetUserId: string,
+    worktreeId: string,
+    signalType: 'offer' | 'answer' | 'ice',
+    payload: unknown,
+  ): void {
+    this.sendWs({ type: 'stream.signal', targetUserId, worktreeId, signalType, payload });
   }
 
   sendPartyChat(spaceId: string, text: string): void {

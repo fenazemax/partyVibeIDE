@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, shell } from 'electron';
 import { execFile } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -6,9 +6,12 @@ import { detectInstalledAgents, getAgentDescriptor } from '@partyvibe/agent-adap
 import type {
   AgentType,
   CanvasStroke,
+  DesktopCaptureSource,
   DiffFileStatus,
   ProjectRecord,
   RemoteExecRequest,
+  StreamInfo,
+  WatcherActivity,
   WorktreeSnapshot,
   WorktreeVisibility,
 } from '@partyvibe/shared';
@@ -440,8 +443,23 @@ function registerIpcHandlers(): void {
 
   // --- Party Online v0.2 ---
   ipcMain.handle('party:getSnapshot', () => partyClient.getSnapshot());
-  ipcMain.handle('party:login', (_e, opts: { serverUrl: string; username: string }) =>
-    partyClient.login(opts.serverUrl, opts.username),
+  ipcMain.handle(
+    'party:login',
+    (_e, opts: { serverUrl: string; username: string; password?: string }) =>
+      partyClient.login(opts.serverUrl, opts.username, opts.password),
+  );
+  ipcMain.handle(
+    'party:updateProfile',
+    (
+      _e,
+      patch: {
+        username?: string;
+        statusText?: string;
+        avatarColor?: string;
+        password?: string;
+        avatarDataUrl?: string | null;
+      },
+    ) => partyClient.updateProfile(patch),
   );
   ipcMain.handle('party:logout', () => partyClient.logout());
   ipcMain.handle('party:setActiveSpace', (_e, spaceId: string | null) =>
@@ -463,10 +481,17 @@ function registerIpcHandlers(): void {
       partyClient.inviteFriendToSpace(opts.spaceId, opts.friendUserId),
   );
   ipcMain.handle('party:publishWorktrees', () => partyClient.publishAllLocalWorktrees());
-  ipcMain.handle('party:watchWorktree', (_e, worktreeId: string | null) => {
-    partyClient.watchRemoteWorktree(worktreeId);
-    return { ok: true };
-  });
+  ipcMain.handle(
+    'party:watchWorktree',
+    (_e, payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null) => {
+      if (typeof payload === 'string' || payload === null) {
+        partyClient.watchRemoteWorktree(payload);
+      } else {
+        partyClient.watchRemoteWorktree(payload.worktreeId, payload.activity);
+      }
+      return { ok: true };
+    },
+  );
   ipcMain.handle('party:sendChat', (_e, opts: { spaceId: string; text: string }) => {
     partyClient.sendPartyChat(opts.spaceId, opts.text);
     return { ok: true };
@@ -620,6 +645,47 @@ function registerIpcHandlers(): void {
       },
     ) => {
       partyClient.voiceSignal(opts.spaceId, opts.targetUserId, opts.signalType, opts.payload);
+    },
+  );
+
+  // --- Party v0.5: Desktop Capturer & WebRTC Window Stream ---
+  ipcMain.handle('desktop:listSources', async (): Promise<DesktopCaptureSource[]> => {
+    const sources = await desktopCapturer.getSources({
+      types: ['window', 'screen'],
+      thumbnailSize: { width: 320, height: 180 },
+      fetchWindowIcons: false,
+    });
+    return sources.map((s) => ({
+      id: s.id,
+      name: s.name,
+      thumbnailDataUrl: s.thumbnail.toDataURL(),
+      isScreen: s.id.startsWith('screen:'),
+    }));
+  });
+  ipcMain.on(
+    'party:streamStatus',
+    (_e, opts: { localWorktreeId: string; streamInfo: StreamInfo | null }) => {
+      partyClient.sendStreamStatus(opts.localWorktreeId, opts.streamInfo);
+    },
+  );
+  ipcMain.on('party:streamWatch', (_e, targetWorktreeId: string) => {
+    partyClient.watchStream(targetWorktreeId);
+  });
+  ipcMain.on('party:streamUnwatch', (_e, targetWorktreeId: string) => {
+    partyClient.unwatchStream(targetWorktreeId);
+  });
+  ipcMain.on(
+    'party:streamSignal',
+    (
+      _e,
+      opts: {
+        targetUserId: string;
+        worktreeId: string;
+        signalType: 'offer' | 'answer' | 'ice';
+        payload: unknown;
+      },
+    ) => {
+      partyClient.sendStreamSignal(opts.targetUserId, opts.worktreeId, opts.signalType, opts.payload);
     },
   );
 }

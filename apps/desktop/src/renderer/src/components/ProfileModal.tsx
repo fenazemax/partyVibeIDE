@@ -1,0 +1,214 @@
+import { useRef, useState } from 'react';
+import { Copy, Upload, X } from 'lucide-react';
+import { useAdeStore } from '../store/adeStore';
+import { UserAvatar } from './UserAvatar';
+
+const COLOR_SWATCHES = ['#e85d2a', '#38c172', '#3b82f6', '#d9a036', '#ec4899', '#14b8a6'];
+
+async function compressAvatarFile(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const minSide = Math.min(bitmap.width, bitmap.height);
+  const sx = (bitmap.width - minSide) / 2;
+  const sy = (bitmap.height - minSide) / 2;
+  ctx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, size, size);
+  bitmap.close();
+  return canvas.toDataURL('image/webp', 0.82);
+}
+
+export function ProfileModal({ onClose }: { onClose: () => void }) {
+  const { party, partyUpdateProfile, setToast } = useAdeStore();
+  const user = party?.user;
+
+  const [username, setUsername] = useState(user?.username ?? '');
+  const [statusText, setStatusText] = useState(user?.statusText ?? '');
+  const [avatarColor, setAvatarColor] = useState(user?.avatarColor ?? '#e85d2a');
+  const [password, setPassword] = useState('');
+  const [previewDataUrl, setPreviewDataUrl] = useState<string | null | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
+  if (!user) return null;
+
+  const handlePickFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressAvatarFile(file);
+      setPreviewDataUrl(compressed);
+    } catch {
+      setToast('Не удалось обработать изображение');
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await partyUpdateProfile({
+        username: username.trim() || user.username,
+        statusText,
+        avatarColor,
+        ...(password.trim() ? { password: password.trim() } : {}),
+        ...(previewDataUrl !== undefined ? { avatarDataUrl: previewDataUrl } : {}),
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-5 shadow-2xl"
+      >
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Профиль</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
+          <div className="flex items-center gap-4">
+            {previewDataUrl ? (
+              <img
+                src={previewDataUrl}
+                alt="preview"
+                className="h-14 w-14 rounded-full object-cover ring-2 ring-[var(--border-strong)]"
+              />
+            ) : (
+              <UserAvatar
+                username={username || user.username}
+                avatarColor={avatarColor}
+                avatarUrl={previewDataUrl === null ? null : user.avatarUrl}
+                size="lg"
+              />
+            )}
+
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Загрузить фото
+                </button>
+                {(user.avatarUrl || previewDataUrl) && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDataUrl(null)}
+                    className="text-[12px] text-[var(--text-muted)] hover:text-[var(--sem-del)]"
+                  >
+                    Убрать
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(user.handle);
+                  setToast(`Скопировано: ${user.handle}`);
+                }}
+                className="inline-flex items-center gap-1.5 font-mono-code text-[12px] text-[var(--text-secondary)] hover:text-[var(--accent)]"
+              >
+                <span>{user.handle}</span>
+                <Copy className="h-3 w-3" />
+              </button>
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={(e) => void handlePickFile(e)}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[13px] text-[var(--text-secondary)]">Отображаемый ник</label>
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[13px] text-[var(--text-secondary)]">Статус</label>
+            <input
+              type="text"
+              value={statusText}
+              onChange={(e) => setStatusText(e.target.value)}
+              placeholder="Например: Вайбкожу платформер в Godot"
+              className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[13px] text-[var(--text-secondary)]">Цвет акцента</label>
+            <div className="flex items-center gap-2">
+              {COLOR_SWATCHES.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setAvatarColor(c)}
+                  style={{ backgroundColor: c }}
+                  className={`h-6 w-6 rounded-full transition-transform duration-150 ${
+                    avatarColor === c ? 'scale-110 ring-2 ring-white' : 'opacity-70 hover:opacity-100'
+                  }`}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[13px] text-[var(--text-secondary)]">
+              Пароль / PIN (опционально, для входа с другого ПК по {user.handle})
+            </label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder={user.hasPassword ? '•••••••• (установлен)' : 'Задать пароль...'}
+              className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] pt-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md px-3.5 py-1.5 text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              Отмена
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+            >
+              {saving ? 'Сохраняю...' : 'Сохранить'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

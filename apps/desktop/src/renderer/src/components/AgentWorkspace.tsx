@@ -24,10 +24,20 @@ import {
 import type { AgentType } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
+import { StreamPickerModal } from './StreamPickerModal';
 import { TerminalView } from './TerminalView';
+import { UserAvatar } from './UserAvatar';
 
 const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
 const CANVAS_COLORS = ['#e85d2a', '#f3f1ea', '#38c172', '#d9a036'];
+
+const ACTIVITY_LABELS: Record<string, string> = {
+  chat: 'смотрит чат',
+  diff: 'смотрит Diff',
+  files: 'смотрит файлы',
+  stream: 'смотрит стрим',
+  drawing: 'рисует на холсте',
+};
 
 export function AgentWorkspace() {
   const {
@@ -47,6 +57,8 @@ export function AgentWorkspace() {
     canvasPinsByWorktree,
     sharedPortsByLocalId,
     pendingExecRequests,
+    broadcastingWorktreeId,
+    broadcastingInfo,
     sendPrompt,
     stopAgent,
     addProject,
@@ -63,6 +75,10 @@ export function AgentWorkspace() {
     checkoutRemoteSnapshot,
     requestRemoteExec,
     respondRemoteExec,
+    startWindowStream,
+    stopWindowStream,
+    watchRemoteStream,
+    updateWatcherActivity,
   } = useAdeStore();
 
   const [prompt, setPrompt] = useState('');
@@ -74,6 +90,7 @@ export function AgentWorkspace() {
   const [drawColor, setDrawColor] = useState(CANVAS_COLORS[0]!);
   const [hideDrawings, setHideDrawings] = useState(false);
   const [showPortForm, setShowPortForm] = useState(false);
+  const [showStreamPicker, setShowStreamPicker] = useState(false);
   const [portInput, setPortInput] = useState('5173');
   const [selectedScript, setSelectedScript] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -84,6 +101,18 @@ export function AgentWorkspace() {
     : activeWorktree && party?.user
       ? `wt:${party.user.id}:${activeWorktree.id}`
       : activeWorktree?.id ?? null;
+  const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+  const myPublishedWorktree =
+    activeWorktree && party?.user
+      ? activeSpace?.worktrees.find((w) => w.id === `wt:${party.user!.id}:${activeWorktree.id}`) ??
+        null
+      : null;
+  const liveWatchers = activeRemoteWorktree
+    ? activeRemoteWorktree.watchers
+    : myPublishedWorktree?.watchers ?? [];
+  const isBroadcastingThisWt = Boolean(
+    activeWorktree && broadcastingWorktreeId === activeWorktree.id && broadcastingInfo?.active,
+  );
   const events = currentWorktreeId ? chatEventsByWorktree[currentWorktreeId] ?? [] : [];
   const comments = currentWorktreeId ? sideCommentsByWorktree[currentWorktreeId] ?? [] : [];
   const canvasStrokes = globalCanvasWorktreeId
@@ -244,6 +273,40 @@ export function AgentWorkspace() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {activeRemoteWorktree.isOnline && activeRemoteWorktree.streamInfo?.active && (
+              <div className="inline-flex items-center overflow-hidden rounded-md bg-[var(--accent)]/20 ring-1 ring-[var(--accent)]/40">
+                <button
+                  type="button"
+                  onClick={() =>
+                    watchRemoteStream(
+                      activeRemoteWorktree.id,
+                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
+                      false,
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent)]/30"
+                  title={`Смотреть стрим: ${activeRemoteWorktree.streamInfo.title}`}
+                >
+                  <Radio className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
+                  <span>Стрим</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    watchRemoteStream(
+                      activeRemoteWorktree.id,
+                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
+                      true,
+                    )
+                  }
+                  className="border-l border-[var(--accent)]/30 px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--accent)]/30 hover:text-[var(--text-primary)]"
+                  title="Открыть в плавающем мини-окне (PiP)"
+                >
+                  PiP
+                </button>
+              </div>
+            )}
+
             {activeRemoteWorktree.isOnline &&
               activeRemoteWorktree.sharedPorts.map((sp) => (
                 <button
@@ -362,6 +425,27 @@ export function AgentWorkspace() {
             </div>
 
             <div className="flex items-center gap-1 border-l border-[var(--border-hairline)] pl-3">
+              {isBroadcastingThisWt ? (
+                <button
+                  type="button"
+                  onClick={stopWindowStream}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)]/20 px-2 py-1 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/30"
+                  title={`Остановить стрим (${broadcastingInfo?.title})`}
+                >
+                  <Radio className="h-3.5 w-3.5 animate-pulse" />
+                  <span>Стоп</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowStreamPicker(true)}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="Запустить WebRTC стрим окна (Godot, игра, сайт, экран)"
+                >
+                  <Radio className="h-3.5 w-3.5" />
+                  <span>Стрим</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowPortForm((v) => !v)}
@@ -484,7 +568,10 @@ export function AgentWorkspace() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDrawTool('pen')}
+                  onClick={() => {
+                  setDrawTool('pen');
+                  updateWatcherActivity('drawing');
+                }}
                   className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
                     drawTool === 'pen'
                       ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -538,7 +625,31 @@ export function AgentWorkspace() {
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-3">
+              {/* Google Docs-style Live Watchers Stack */}
+              {liveWatchers.length > 0 && (
+                <div className="flex items-center gap-1.5 border-r border-[var(--border-hairline)] pr-3">
+                  <div className="flex -space-x-1.5">
+                    {liveWatchers.slice(0, 5).map((w) => (
+                      <UserAvatar
+                        key={w.id}
+                        username={w.username}
+                        avatarColor={w.avatarColor}
+                        avatarUrl={w.avatarUrl}
+                        size="xs"
+                        ring
+                        title={`${w.handle} · ${ACTIVITY_LABELS[w.activity] ?? 'смотрит'}`}
+                      />
+                    ))}
+                  </div>
+                  {liveWatchers.length > 5 && (
+                    <span className="tabular text-[11px] text-[var(--text-muted)]">
+                      +{liveWatchers.length - 5}
+                    </span>
+                  )}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => setHideDrawings((v) => !v)}
@@ -779,6 +890,16 @@ export function AgentWorkspace() {
             </div>
           </div>
         </>
+      )}
+
+      {showStreamPicker && (
+        <StreamPickerModal
+          onSelect={(opts) => {
+            setShowStreamPicker(false);
+            void startWindowStream(opts);
+          }}
+          onClose={() => setShowStreamPicker(false)}
+        />
       )}
     </section>
   );
