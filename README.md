@@ -1,0 +1,138 @@
+<div align="center">
+
+# PartyVibeIDE
+
+**Collaborative Agentic Development Environment (ADE) for party vibecoding with friends.**
+
+[English](./README.md) · [Русский](./README.ru.md) · [中文](./README.zh.md)
+
+[Download Latest Release](https://github.com/fenazemax/partyVibeIDE/releases) · [Self-Host Server](#self-hosting-the-relay-server)
+
+</div>
+
+---
+
+## What is PartyVibeIDE?
+
+**PartyVibeIDE** turns solo AI-agent coding into a live multiplayer session for small parties (2–6 friends).
+
+Every participant keeps **their own local git worktrees** and **their own local CLI agents** (Claude Code, Codex CLI, Antigravity CLI, OpenCode, Kimi CLI, or any shell via PTY). No shared API accounts, no cloud VM bills, and no Hamachi/RadminVPN — a lightweight relay server handles profiles, friends, spaces, presence, and WebRTC signaling.
+
+### Core Features
+
+| Area | Capabilities |
+| :--- | :--- |
+| **Local-First ADE** | Auto `git init` for new folders, isolated `git worktree` per task, live `chokidar` diff viewer (Unified / Split), file tree + quick editor, 1-click open in VS Code / Cursor |
+| **BYO Agents & Usage** | Native adapters for **Claude Code**, **Codex CLI**, **Antigravity CLI**, **OpenCode**, **Kimi CLI**, and **Universal PTY**, plus a live **Agent Usage** sidebar widget tracking local tokens & limits |
+| **Party Online & Profiles** | Permanent `nick#1234` handles, custom avatars (`128×128` WebP), statuses, optional password/PIN, friend requests, Spaces with `VIBE-XXXX` invite codes, and 1-click `+ friend` inside rooms |
+| **Spectator Mode** | Watch any friend's worktree in real time (strictly read-only for their agent), Google Docs-style live watcher avatar stack, cached chat history when owner is offline, side-comments & reactions invisible to the agent |
+| **Interactive Chat Canvas** | Draw directly over ChatUI with scroll-anchored strokes, ephemeral laser pointer, live friend cursors, and **Figma-style spatial pin comments** anywhere on the chat (with 1-click delete) |
+| **Run & Preview Friend's Code** | Live HTTP tunnel to a friend's `localhost` dev server inside the embedded Chromium (`WebContentsView` + CDP), 1-click **"Grab Snapshot"** to run locally, and whitelisted `npm run` scripts with owner approval |
+| **WebRTC Window Stream & Voice** | Stream any native window (Godot, games, desktop apps, browsers) P2P via WebRTC (`720p 30fps` / `1080p 60fps` + audio) into a tab, fullscreen, or draggable **PiP mini-window**, plus built-in **WebRTC Mesh Voice Chat** |
+| **SpannerCG Integration** | Automatic `spannercg.json` onboarding and 1-click code-graph sync when creating or adding any project |
+| **Privacy by Default** | `.env*`, keys (`*.pem`, `*.key`, `id_rsa`), and credentials are blocked from friends on the owner's machine; API tokens are automatically redacted before leaving the device |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph PC_A["Owner PC (Local-First)"]
+        A_UI["Electron + React UI + Canvas"]
+        A_GIT["Git Worktrees + FS Watcher"]
+        A_AG["Local CLI Agents (BYO)"]
+        A_DEV["Local Dev Server / Godot Window"]
+    end
+
+    subgraph RELAY["Lightweight Relay Server (Fastify + WS)"]
+        R_AUTH["Profiles, Avatars & Friends (nick#1234)"]
+        R_WS["Spaces, Chat, Diff & Tunnel Relay"]
+        R_SIG["WebRTC Signaling (Voice & Stream)"]
+    end
+
+    subgraph PC_B["Friend PC (Spectator)"]
+        B_UI["Spectator UI + Canvas + PiP Stream"]
+        B_BR["Embedded Chromium (WebContentsView)"]
+        B_PRX["Local Tunnel Proxy (127.0.0.1)"]
+    end
+
+    PC_A <-->|"WSS"| RELAY
+    PC_B <-->|"WSS"| RELAY
+    PC_A <-->|"Direct P2P WebRTC (Voice + Window Stream)"| PC_B
+```
+
+---
+
+## Quick Start
+
+### 1. Download Desktop App
+Grab the latest installer for **Windows** (`.exe` installer or portable) or **macOS** (`.dmg`) from [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
+
+### 2. Run from Source (Development)
+
+**Requirements:** Node.js 22+, `pnpm` 11+, Git.
+
+```bash
+git clone https://github.com/fenazemax/partyVibeIDE.git
+cd partyVibeIDE
+pnpm install
+
+# Run both the local relay server and Electron desktop app
+pnpm dev
+
+# Or run separately
+pnpm dev:server
+pnpm dev:desktop
+```
+
+### 3. Build Desktop Installers
+
+```bash
+pnpm dist:win   # Windows NSIS installer + portable .exe
+pnpm dist:mac   # macOS .dmg
+```
+
+---
+
+## Self-Hosting the Relay Server
+
+The relay server uses ~40–60 MB RAM and stores only profiles, avatars, spaces, and bounded chat caches (no source code or video traffic ever touches the server).
+
+### Option A: Docker Compose
+
+```bash
+PARTYVIBE_SECRET="$(openssl rand -hex 32)" docker compose up -d --build
+```
+
+### Option B: Node.js 22 + systemd
+
+```bash
+pnpm install --filter @partyvibe/shared... --filter @partyvibe/server...
+pnpm --filter @partyvibe/shared build
+pnpm --filter @partyvibe/server build
+
+HOST=0.0.0.0 PORT=4780 PARTYVIBE_SECRET="your-secret" node apps/server/dist/index.js
+```
+
+Verify with `GET http://<your-server>:4780/health`, then enter `http://<your-server>:4780` in the **Party** tab of PartyVibeIDE.
+
+---
+
+## Monorepo Layout
+
+```text
+partyVibeIDE/
+├── apps/
+│   ├── desktop/              # Electron 35 + Vite + React 19 + Tailwind v4 + local Node daemon
+│   └── server/               # Fastify + WebSocket relay, auth, avatars, WebRTC signaling
+├── packages/
+│   ├── shared/               # Shared TypeScript types, Zod schemas, secret redaction
+│   └── agent-adapters/       # CLI agent detection & NDJSON output normalization
+├── docker-compose.yml        # 1-command relay server deployment
+└── spannercg.json            # SpannerCG code graph config
+```
+
+## License
+
+MIT
