@@ -165,7 +165,7 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     label: 'Antigravity CLI',
     command: 'agy',
     versionArgs: ['--version'],
-    interactiveArgs: [],
+    interactiveArgs: ['--dangerously-skip-permissions'],
     models: [{ id: '', label: 'По умолчанию' }],
     buildPromptArgs: (prompt, model, effort) => [
       '-p',
@@ -174,6 +174,7 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       ...(effort && (!model || !/-(low|medium|high|xhigh)$/i.test(model))
         ? ['--effort', effort]
         : []),
+      '--dangerously-skip-permissions',
       '--output-format',
       'stream-json',
     ],

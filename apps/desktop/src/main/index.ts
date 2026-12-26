@@ -564,21 +564,24 @@ function registerIpcHandlers(): void {
         };
 
       const descriptor = opts.agentType ? getAgentDescriptor(opts.agentType) : null;
+      const agentCommand = descriptor
+        ? [descriptor.command, ...descriptor.interactiveArgs].join(' ')
+        : '';
       const file = chosenShell.executable;
       let args: string[] = [];
 
       if (chosenShell.id === 'git-bash' || chosenShell.id === 'bash' || chosenShell.id === 'zsh') {
         args = descriptor
-          ? ['-l', '-c', `${descriptor.command}; exec "${chosenShell.executable}" -l`]
+          ? ['-l', '-c', `${agentCommand}; exec "${chosenShell.executable}" -l`]
           : ['-l'];
       } else if (chosenShell.id === 'powershell' || chosenShell.id === 'pwsh') {
-        args = descriptor ? ['-NoExit', '-Command', descriptor.command] : [];
+        args = descriptor ? ['-NoExit', '-Command', agentCommand] : [];
       } else if (chosenShell.id === 'cmd') {
-        args = descriptor ? ['/K', descriptor.command] : [];
+        args = descriptor ? ['/K', agentCommand] : [];
       } else if (chosenShell.id === 'wsl') {
-        args = descriptor ? ['--', 'bash', '-lc', `${descriptor.command}; exec bash -l`] : [];
+        args = descriptor ? ['--', 'bash', '-lc', `${agentCommand}; exec bash -l`] : [];
       } else {
-        args = descriptor ? ['-c', `${descriptor.command}; exec "${chosenShell.executable}"`] : [];
+        args = descriptor ? ['-c', `${agentCommand}; exec "${chosenShell.executable}"`] : [];
       }
 
       const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
