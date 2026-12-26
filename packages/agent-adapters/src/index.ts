@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentEvent, AgentType, DetectedAgent } from '@partyvibe/shared';
 
@@ -7,6 +10,30 @@ const execFileAsync = promisify(execFile);
 export interface AgentModelOption {
   id: string;
   label: string;
+}
+
+export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+    if (command === 'agy') {
+      const candidates = [
+        join(localAppData, 'agy', 'bin', 'agy.exe'),
+        join(homedir(), 'bin', 'agy.exe'),
+      ];
+      const direct = candidates.find((p) => existsSync(p));
+      if (direct) return { file: direct, useShell: false };
+    }
+    if (command === 'opencode') {
+      const candidates = [
+        join(homedir(), '.opencode', 'bin', 'opencode.exe'),
+        join(localAppData, 'opencode', 'opencode.exe'),
+      ];
+      const direct = candidates.find((p) => existsSync(p));
+      if (direct) return { file: direct, useShell: false };
+    }
+    return { file: command, useShell: true };
+  }
+  return { file: command, useShell: false };
 }
 
 export interface AgentDescriptor {
@@ -26,17 +53,13 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'agy',
     versionArgs: ['--version'],
     interactiveArgs: [],
-    models: [
-      { id: '', label: 'По умолчанию' },
-      { id: 'gemini-neon', label: 'Gemini Neon' },
-      { id: 'gemini-helium', label: 'Gemini Helium' },
-      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-    ],
+    models: [{ id: '', label: 'По умолчанию' }],
     buildPromptArgs: (prompt, model) => [
-      'run',
-      ...(model ? ['--model', model] : []),
+      '-p',
       prompt,
+      ...(model ? ['--model', model] : []),
+      '--output-format',
+      'stream-json',
     ],
   },
   {
@@ -119,13 +142,93 @@ export function getAgentDescriptor(type: AgentType): AgentDescriptor | null {
   return REGISTERED_AGENTS.find((a) => a.type === type) ?? null;
 }
 
+const modelsCache = new Map<string, { ts: number; models: AgentModelOption[] }>();
+const MODELS_TTL_MS = 5 * 60_000;
+
+export async function fetchAgentModels(
+  type: AgentType,
+  forceRefresh = false,
+): Promise<AgentModelOption[]> {
+  const descriptor = getAgentDescriptor(type);
+  if (!descriptor) return [];
+
+  const cached = modelsCache.get(type);
+  if (!forceRefresh && cached && Date.now() - cached.ts < MODELS_TTL_MS) {
+    return cached.models;
+  }
+
+  const base: AgentModelOption[] = [{ id: '', label: 'По умолчанию' }];
+
+  if (type === 'agy') {
+    try {
+      const resolved = resolveAgentExecutable(descriptor.command);
+      const { stdout } = await execFileAsync(resolved.file, ['models'], {
+        timeout: 12_000,
+        shell: resolved.useShell,
+        windowsHide: true,
+      });
+      const parsed: AgentModelOption[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('Fetching')) continue;
+        const tabIdx = line.indexOf('\t');
+        if (tabIdx > 0) {
+          const id = line.slice(0, tabIdx).trim();
+          const label = line.slice(tabIdx + 1).trim();
+          if (id) parsed.push({ id, label: label || id });
+        } else if (/^[a-z0-9][a-z0-9._:/-]+$/i.test(line)) {
+          parsed.push({ id: line, label: line });
+        }
+      }
+      if (parsed.length > 0) {
+        const result = [...base, ...parsed];
+        modelsCache.set(type, { ts: Date.now(), models: result });
+        return result;
+      }
+    } catch {
+      // fall through to fallback
+    }
+  }
+
+  if (type === 'opencode') {
+    try {
+      const resolved = resolveAgentExecutable(descriptor.command);
+      const { stdout } = await execFileAsync(resolved.file, ['models'], {
+        timeout: 12_000,
+        shell: resolved.useShell,
+        windowsHide: true,
+      });
+      const parsed: AgentModelOption[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('Fetching') || line.includes(' ')) continue;
+        if (line.includes('/')) {
+          parsed.push({ id: line, label: line });
+        }
+      }
+      if (parsed.length > 0) {
+        const result = [...base, ...parsed];
+        modelsCache.set(type, { ts: Date.now(), models: result });
+        return result;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const fallback = descriptor.models.length > 0 ? [...descriptor.models] : base;
+  modelsCache.set(type, { ts: Date.now(), models: fallback });
+  return fallback;
+}
+
 export async function detectInstalledAgents(): Promise<DetectedAgent[]> {
   const results = await Promise.all(
     REGISTERED_AGENTS.map(async (agent): Promise<DetectedAgent> => {
       try {
-        const { stdout } = await execFileAsync(agent.command, agent.versionArgs, {
+        const resolved = resolveAgentExecutable(agent.command);
+        const { stdout } = await execFileAsync(resolved.file, agent.versionArgs, {
           timeout: 3000,
-          shell: process.platform === 'win32',
+          shell: resolved.useShell,
           windowsHide: true,
         });
         const firstLine = stdout.trim().split(/\r?\n/)[0]?.trim();

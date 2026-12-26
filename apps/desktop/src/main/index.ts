@@ -2,7 +2,11 @@ import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, shell } fro
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { detectInstalledAgents, getAgentDescriptor } from '@partyvibe/agent-adapters';
+import {
+  detectInstalledAgents,
+  fetchAgentModels,
+  getAgentDescriptor,
+} from '@partyvibe/agent-adapters';
 import type {
   AgentType,
   CanvasStroke,
@@ -331,6 +335,11 @@ function registerIpcHandlers(): void {
   // --- Agents ---
   ipcMain.handle('agents:detect', async () => detectInstalledAgents());
   ipcMain.handle('agents:usage', async () => getAgentsUsage());
+  ipcMain.handle(
+    'agents:models',
+    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean }) =>
+      fetchAgentModels(opts.agentType, opts.forceRefresh),
+  );
 
   ipcMain.handle(
     'agents:runPrompt',

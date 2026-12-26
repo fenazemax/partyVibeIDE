@@ -1,5 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { getAgentDescriptor, parseAgentOutputLine } from '@partyvibe/agent-adapters';
+import {
+  getAgentDescriptor,
+  parseAgentOutputLine,
+  resolveAgentExecutable,
+} from '@partyvibe/agent-adapters';
 import type { AgentEvent, AgentType } from '@partyvibe/shared';
 
 function makeId(): string {
@@ -49,9 +53,10 @@ export class AgentSessionManager {
     });
 
     const args = descriptor.buildPromptArgs(prompt, model);
-    const child = spawn(descriptor.command, args, {
+    const resolved = resolveAgentExecutable(descriptor.command);
+    const child = spawn(resolved.file, args, {
       cwd,
-      shell: process.platform === 'win32',
+      shell: resolved.useShell,
       windowsHide: true,
       env: process.env,
     });

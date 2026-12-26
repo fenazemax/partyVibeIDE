@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,108 @@ import type { AgentUsageSummary } from '@partyvibe/shared';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
+
+function formatResetCountdown(isoOrEpochMs: string | number | null | undefined): string | null {
+  if (!isoOrEpochMs) return null;
+  const targetMs =
+    typeof isoOrEpochMs === 'number' ? isoOrEpochMs : Date.parse(isoOrEpochMs);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMin = Math.max(0, Math.round((targetMs - Date.now()) / 60_000));
+  if (diffMin >= 60) {
+    const h = Math.floor(diffMin / 60);
+    const m = diffMin % 60;
+    return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
+  }
+  return `${diffMin} мин`;
+}
+
+function resolveClaudeProxyUrl(): string | null {
+  try {
+    const launcherPath = join(homedir(), '.claude-vps', 'launcher.cjs');
+    if (existsSync(launcherPath)) {
+      const content = readFileSync(launcherPath, 'utf8');
+      const m = content.match(/\bproxy\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
+      if (m?.[1]) return m[1];
+    }
+  } catch {
+    // ignore
+  }
+  const envProxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY;
+  return envProxy?.trim() || null;
+}
+
+function curlGetJson(url: string, headers: string[], proxyUrl: string | null): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const curlBin =
+      process.platform === 'win32'
+        ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'curl.exe')
+        : 'curl';
+    const args = ['--disable', '--silent', '--show-error', '--fail', '--connect-timeout', '4', '--max-time', '8'];
+    if (proxyUrl) {
+      args.push('--proxy', proxyUrl, '--noproxy', '');
+    }
+    args.push('--config', '-', url);
+    const child = spawn(curlBin, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (c: string) => {
+      stdout += c;
+    });
+    child.stderr.on('data', (c: string) => {
+      stderr += c;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(stderr.trim() || `curl ${code}`));
+    });
+    const cfg = headers.map((h) => `header = "${h.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join('\n');
+    child.stdin.end(`${cfg}\n`);
+  });
+}
+
+async function fetchClaudeOAuthUsage(): Promise<{
+  limitPercent: number | null;
+  secondaryPercent: number | null;
+  resetLabel: string | null;
+} | null> {
+  try {
+    const credsPath = join(homedir(), '.claude', '.credentials.json');
+    if (!existsSync(credsPath)) return null;
+    const creds = JSON.parse(readFileSync(credsPath, 'utf8')) as {
+      claudeAiOauth?: { accessToken?: string };
+    };
+    const token = creds.claudeAiOauth?.accessToken;
+    if (!token) return null;
+
+    const proxyUrl = resolveClaudeProxyUrl();
+    const raw = await curlGetJson(
+      'https://api.anthropic.com/api/oauth/usage',
+      [
+        `Authorization: Bearer ${token}`,
+        'anthropic-beta: oauth-2025-04-20',
+        'Accept: application/json',
+        'User-Agent: partyvibe-ide',
+      ],
+      proxyUrl,
+    );
+    const data = JSON.parse(raw) as {
+      five_hour?: { utilization?: number; resets_at?: string | null } | null;
+      seven_day?: { utilization?: number; resets_at?: string | null } | null;
+    };
+    const five = data.five_hour;
+    const seven = data.seven_day;
+    const limitPercent = typeof five?.utilization === 'number' ? Math.round(five.utilization) : null;
+    const secondaryPercent =
+      typeof seven?.utilization === 'number' ? Math.round(seven.utilization) : null;
+    const resetLabel = formatResetCountdown(five?.resets_at ?? seven?.resets_at);
+    return { limitPercent, secondaryPercent, resetLabel };
+  } catch {
+    return null;
+  }
+}
 
 function collectRecentJsonl(
   rootDir: string,
@@ -156,28 +259,42 @@ function scanCodexUsage(): {
 }
 
 export async function getAgentsUsage(): Promise<AgentUsageSummary[]> {
-  const detected = await detectInstalledAgents();
+  const [detected, claudeOAuth] = await Promise.all([
+    detectInstalledAgents(),
+    fetchClaudeOAuthUsage(),
+  ]);
   const byType = new Map(detected.map((d) => [d.type, d]));
 
   const claude = scanClaudeUsage();
   const codex = scanCodexUsage();
 
+  const claudeLimit = claudeOAuth?.limitPercent ?? null;
+  const claudeSecondary = claudeOAuth?.secondaryPercent ?? null;
+  const claudeReset = claudeOAuth?.resetLabel ?? null;
+
   const list: AgentUsageSummary[] = [
     {
       type: 'claude',
       label: 'Claude Code',
-      available: Boolean(byType.get('claude')?.available || claude.weekTokens > 0),
+      available: Boolean(
+        byType.get('claude')?.available || claude.weekTokens > 0 || claudeLimit !== null,
+      ),
       todayTokens: claude.todayTokens,
       weekTokens: claude.weekTokens,
       sessionsToday: claude.sessionsToday,
-      limitPercent: null,
-      resetLabel: null,
+      limitPercent: claudeLimit,
+      secondaryPercent: claudeSecondary,
+      resetLabel: claudeReset,
       detail:
-        claude.todayTokens > 0
-          ? `${claude.sessionsToday} сес. за 24ч`
-          : byType.get('claude')?.available
-            ? 'Нет токенов за 24ч'
-            : 'CLI не установлен',
+        claudeLimit !== null
+          ? claudeReset
+            ? `Сброс через ${claudeReset}`
+            : 'OAuth квота'
+          : claude.todayTokens > 0
+            ? `${claude.sessionsToday} сес. за 24ч`
+            : byType.get('claude')?.available
+              ? 'Нет токенов за 24ч'
+              : 'CLI не установлен',
     },
     {
       type: 'codex',

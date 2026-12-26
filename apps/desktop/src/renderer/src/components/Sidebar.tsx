@@ -411,6 +411,7 @@ export function Sidebar() {
                       : n >= 1_000
                         ? `${Math.round(n / 1_000)}K`
                         : `${n}`;
+                  const hasRateLimits = u.limitPercent !== null || u.secondaryPercent !== null;
                   const rightLabel =
                     u.limitPercent !== null
                       ? `${u.limitPercent}%`
@@ -418,7 +419,7 @@ export function Sidebar() {
                         ? `${fmtTok(u.todayTokens)} tok`
                         : u.sessionsToday > 0
                           ? `${u.sessionsToday} сес.`
-                          : '0';
+                          : '—';
                   const barPct =
                     u.limitPercent !== null
                       ? u.limitPercent
@@ -427,35 +428,85 @@ export function Sidebar() {
                         : u.sessionsToday > 0
                           ? 18
                           : 0;
-                  const barColor =
-                    barPct >= 80
+                  const getBarColor = (pct: number) =>
+                    pct >= 80
                       ? 'var(--sem-del)'
-                      : barPct >= 50
+                      : pct >= 50
                         ? 'var(--accent)'
                         : 'var(--sem-add)';
 
                   return (
-                    <div key={u.type} className="space-y-1" title={u.detail}>
-                      <div className="flex items-baseline justify-between text-[13px]">
+                    <div key={u.type} className="space-y-1.5" title={u.detail}>
+                      <div className="flex items-baseline justify-between gap-2 text-[13px]">
                         <span className="truncate font-medium text-[var(--text-primary)]">
                           {u.label}
                         </span>
-                        <span className="tabular font-mono-code text-[13px] text-[var(--text-secondary)]">
-                          {rightLabel}
-                        </span>
-                      </div>
-                      <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]">
-                        <div
-                          className="h-full rounded-full transition-[width] duration-300"
-                          style={{ width: `${barPct}%`, backgroundColor: barColor }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[13px] text-[var(--text-muted)]">
-                        <span className="truncate">{u.detail}</span>
-                        {u.weekTokens > 0 && (
-                          <span className="tabular shrink-0">7д: {fmtTok(u.weekTokens)}</span>
+                        {u.resetLabel ? (
+                          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                            Сброс {u.resetLabel}
+                          </span>
+                        ) : (
+                          <span className="tabular shrink-0 font-mono-code text-[12px] text-[var(--text-secondary)]">
+                            {rightLabel}
+                          </span>
                         )}
                       </div>
+
+                      {hasRateLimits ? (
+                        <div className="flex items-center gap-3 text-[12px]">
+                          {u.limitPercent !== null && (
+                            <div className="flex flex-1 items-center gap-1.5">
+                              <span className="text-[11px] text-[var(--text-muted)]">5h</span>
+                              <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                                <div
+                                  className="h-full rounded-full transition-[width] duration-300"
+                                  style={{
+                                    width: `${u.limitPercent}%`,
+                                    backgroundColor: getBarColor(u.limitPercent),
+                                  }}
+                                />
+                              </div>
+                              <span className="tabular font-mono-code text-[11px] text-[var(--text-primary)]">
+                                {u.limitPercent}%
+                              </span>
+                            </div>
+                          )}
+                          {u.secondaryPercent !== null && u.secondaryPercent !== undefined && (
+                            <div className="flex flex-1 items-center gap-1.5">
+                              <span className="text-[11px] text-[var(--text-muted)]">нед.</span>
+                              <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                                <div
+                                  className="h-full rounded-full transition-[width] duration-300"
+                                  style={{
+                                    width: `${u.secondaryPercent}%`,
+                                    backgroundColor: getBarColor(u.secondaryPercent),
+                                  }}
+                                />
+                              </div>
+                              <span className="tabular font-mono-code text-[11px] text-[var(--text-primary)]">
+                                {u.secondaryPercent}%
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          {barPct > 0 && (
+                            <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                              <div
+                                className="h-full rounded-full transition-[width] duration-300"
+                                style={{ width: `${barPct}%`, backgroundColor: getBarColor(barPct) }}
+                              />
+                            </div>
+                          )}
+                          <div className="flex items-center justify-between text-[12px] text-[var(--text-muted)]">
+                            <span className="truncate">{u.detail}</span>
+                            {u.weekTokens > 0 && (
+                              <span className="tabular shrink-0">7д: {fmtTok(u.weekTokens)}</span>
+                            )}
+                          </div>
+                        </>
+                      )}
                     </div>
                   );
                 })}

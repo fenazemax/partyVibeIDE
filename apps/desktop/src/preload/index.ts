@@ -94,6 +94,10 @@ export interface PartyVibeAPI {
   // Agents
   detectAgents: () => Promise<DetectedAgent[]>;
   getAgentsUsage: () => Promise<AgentUsageSummary[]>;
+  fetchAgentModels: (
+    agentType: AgentType,
+    forceRefresh?: boolean,
+  ) => Promise<Array<{ id: string; label: string }>>;
   runAgentPrompt: (opts: {
     worktreeId: string;
     cwd: string;
@@ -278,6 +282,8 @@ const api: PartyVibeAPI = {
 
   detectAgents: () => ipcRenderer.invoke('agents:detect'),
   getAgentsUsage: () => ipcRenderer.invoke('agents:usage'),
+  fetchAgentModels: (agentType, forceRefresh) =>
+    ipcRenderer.invoke('agents:models', { agentType, forceRefresh }),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
   stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
   onAgentEvent: (cb) => {

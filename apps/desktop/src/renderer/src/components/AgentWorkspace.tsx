@@ -15,6 +15,7 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
   Send,
   Sparkles,
   Square,
@@ -39,33 +40,9 @@ const ACTIVITY_LABELS: Record<string, string> = {
   drawing: 'рисует на холсте',
 };
 
-const MODELS_BY_AGENT: Record<AgentType, Array<{ id: string; label: string }>> = {
-  agy: [
-    { id: '', label: 'Модель: по умолчанию' },
-    { id: 'gemini-neon', label: 'Gemini Neon' },
-    { id: 'gemini-helium', label: 'Gemini Helium' },
-    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-  ],
-  claude: [
-    { id: '', label: 'Модель: по умолчанию' },
-    { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
-    { id: 'claude-opus-4-1', label: 'Claude Opus 4.1' },
-    { id: 'claude-haiku-3-5', label: 'Claude Haiku 3.5' },
-  ],
-  codex: [
-    { id: '', label: 'Модель: по умолчанию' },
-    { id: 'gpt-5-codex', label: 'GPT-5 Codex' },
-    { id: 'o3', label: 'o3' },
-    { id: 'o4-mini', label: 'o4-mini' },
-  ],
-  opencode: [{ id: '', label: 'Модель: по умолчанию' }],
-  kimi: [
-    { id: '', label: 'Модель: по умолчанию' },
-    { id: 'kimi-k2', label: 'Kimi K2' },
-  ],
-  pty: [],
-};
+const DEFAULT_MODELS: Array<{ id: string; label: string }> = [
+  { id: '', label: 'Модель: по умолчанию' },
+];
 
 export function AgentWorkspace() {
   const {
@@ -123,7 +100,36 @@ export function AgentWorkspace() {
   const [showStreamPicker, setShowStreamPicker] = useState(false);
   const [portInput, setPortInput] = useState('5173');
   const [selectedScript, setSelectedScript] = useState('');
+  const [modelsByAgent, setModelsByAgent] = useState<
+    Partial<Record<AgentType, Array<{ id: string; label: string }>>>
+  >({});
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [customModelMode, setCustomModelMode] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const loadModels = (agent: AgentType, forceRefresh = false) => {
+    if (agent === 'pty') return;
+    setLoadingModels(true);
+    void window.partyvibe
+      .fetchAgentModels(agent, forceRefresh)
+      .then((list) => {
+        if (list.length > 0) {
+          setModelsByAgent((prev) => ({ ...prev, [agent]: list }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoadingModels(false));
+  };
+
+  useEffect(() => {
+    if (selectedAgent === 'pty') return;
+    setCustomModelMode(false);
+    if (!modelsByAgent[selectedAgent]) {
+      loadModels(selectedAgent, false);
+    }
+  }, [selectedAgent]);
+
+  const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
 
   const currentWorktreeId = activeRemoteWorktree?.id ?? activeWorktree?.id ?? null;
   const globalCanvasWorktreeId = activeRemoteWorktree
@@ -900,34 +906,53 @@ export function AgentWorkspace() {
               />
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
                 {!isSpectator && selectedAgent !== 'pty' ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <select
                       value={
-                        MODELS_BY_AGENT[selectedAgent].some((m) => m.id === selectedModel)
-                          ? selectedModel
-                          : '__custom__'
+                        customModelMode
+                          ? '__custom__'
+                          : availableModels.some((m) => m.id === selectedModel)
+                            ? selectedModel
+                            : '__custom__'
                       }
                       onChange={(e) => {
-                        if (e.target.value !== '__custom__') setSelectedModel(e.target.value);
+                        if (e.target.value === '__custom__') {
+                          setCustomModelMode(true);
+                        } else {
+                          setCustomModelMode(false);
+                          setSelectedModel(e.target.value);
+                        }
                       }}
                       aria-label="Выбор модели"
-                      className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      className="max-w-[230px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                     >
-                      {MODELS_BY_AGENT[selectedAgent].map((m) => (
+                      {availableModels.map((m) => (
                         <option key={m.id || 'default'} value={m.id}>
                           {m.label}
                         </option>
                       ))}
                       <option value="__custom__">Своя модель...</option>
                     </select>
-                    {(!MODELS_BY_AGENT[selectedAgent].some((m) => m.id === selectedModel) ||
-                      selectedModel === '__custom__') && (
+                    <button
+                      type="button"
+                      onClick={() => loadModels(selectedAgent, true)}
+                      disabled={loadingModels}
+                      className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      title="Обновить список моделей у провайдера"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${loadingModels ? 'animate-spin text-[var(--accent)]' : ''}`}
+                      />
+                    </button>
+                    {(customModelMode ||
+                      (!availableModels.some((m) => m.id === selectedModel) &&
+                        selectedModel !== '')) && (
                       <input
                         type="text"
-                        value={selectedModel === '__custom__' ? '' : selectedModel}
+                        value={selectedModel}
                         onChange={(e) => setSelectedModel(e.target.value)}
                         placeholder="model-id"
-                        className="w-36 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                       />
                     )}
                   </div>
