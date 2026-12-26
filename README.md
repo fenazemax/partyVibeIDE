@@ -67,7 +67,14 @@ flowchart LR
 ## Quick Start
 
 ### 1. Download Desktop App
-Grab the latest installer for **Windows** (`.exe` installer or portable) or **macOS** (`.dmg`) from [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
+Grab the latest installer for **Windows** (`.exe` installer or portable) or **macOS** (`.dmg`, Apple Silicon native) from [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
+
+> **First-launch note (unsigned builds):**
+> - **Windows:** If SmartScreen shows a warning, click **More info → Run anyway** (once).
+> - **macOS (M1–M4):** Drag `PartyVibeIDE.app` into **Applications**, then run once in Terminal to clear the quarantine flag:
+>   ```bash
+>   xattr -cr /Applications/PartyVibeIDE.app
+>   ```
 
 ### 2. Run from Source (Development)
 

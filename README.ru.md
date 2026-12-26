@@ -67,7 +67,14 @@ flowchart LR
 ## Быстрый старт
 
 ### 1. Скачать готовое приложение
-Скачай установщик для **Windows** (`.exe` setup или portable) или **macOS** (`.dmg`) со страницы [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
+Скачай установщик для **Windows** (`.exe` setup или portable) или **macOS** (`.dmg`, нативно под Apple Silicon M1–M4) со страницы [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
+
+> **Важно при первом запуске (сборки без платной подписи):**
+> - **Windows:** если SmartScreen покажет предупреждение, нажми **«Подробнее» → «Выполнить в любом случае»** (один раз).
+> - **macOS (M1–M4):** перетащи `PartyVibeIDE.app` в папку **Applications**, затем **один раз** выполни в Терминале:
+>   ```bash
+>   xattr -cr /Applications/PartyVibeIDE.app
+>   ```
 
 ### 2. Запуск из исходников (разработка)
 

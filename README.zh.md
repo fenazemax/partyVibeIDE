@@ -67,7 +67,14 @@ flowchart LR
 ## 快速开始
 
 ### 1. 下载桌面客户端
-前往 [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases) 下载 **Windows**（`.exe` 安装包或便携版）或 **macOS**（`.dmg`）安装包。
+前往 [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases) 下载 **Windows**（`.exe` 安装包或便携版）或 **macOS**（`.dmg`，原生支持 Apple Silicon M1–M4）安装包。
+
+> **首次启动说明（未签名构建）：**
+> - **Windows：** 若 SmartScreen 弹出提示，点击 **“更多信息” → “仍要运行”**（仅首次）。
+> - **macOS（M1–M4）：** 将 `PartyVibeIDE.app` 拖入 **Applications** 后，在终端执行一次以下命令解除隔离：
+>   ```bash
+>   xattr -cr /Applications/PartyVibeIDE.app
+>   ```
 
 ### 2. 从源码运行（开发模式）
 
