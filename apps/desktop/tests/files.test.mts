@@ -42,7 +42,7 @@ test('tree, editor, diff and export ignore links and protect private files', {
     assert.throws(() => writeWorktreeFile(root, name, 'change'));
     await assert.rejects(getFileDiff(root, name, '?'));
   }
-  for (const name of ['.env', '.npmrc', 'auth.json', '.git-credentials', 'partyvibe-state.json',
+  for (const name of ['.env', '.npmrc', 'auth.json', 'agents.local.json', '.git-credentials', 'partyvibe-state.json',
     'partyvibe-server.json', 'partyvibe-server.json.1234.tmp', 'partyvibe-server.key.1234.tmp']) {
     writeFileSync(join(root, name), 'private');
   }
