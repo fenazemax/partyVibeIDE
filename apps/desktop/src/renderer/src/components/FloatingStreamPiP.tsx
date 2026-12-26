@@ -55,7 +55,7 @@ export function FloatingStreamPiP({
         onPointerUp={() => {
           dragRef.current = null;
         }}
-        className="flex cursor-move items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-3 py-1.5 text-[12px]"
+        className="flex cursor-move items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-3 py-2 text-[13px]"
       >
         <span className="truncate font-medium text-[var(--text-primary)]">{title}</span>
         <div className="flex items-center gap-1">

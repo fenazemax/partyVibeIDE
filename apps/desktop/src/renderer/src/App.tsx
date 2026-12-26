@@ -137,7 +137,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setProfileOpen(true)}
-              className="flex items-center gap-2 border-l border-[var(--border-hairline)] pl-4 font-mono-code text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
+              className="flex items-center gap-2 border-l border-[var(--border-hairline)] pl-4 font-mono-code text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
               title="Открыть профиль и настройки аватарки"
             >
               <UserAvatar
@@ -148,7 +148,7 @@ export function App() {
               />
               <span>{party.user.handle}</span>
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
+                className={`h-2 w-2 rounded-full ${
                   party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'
                 }`}
               />

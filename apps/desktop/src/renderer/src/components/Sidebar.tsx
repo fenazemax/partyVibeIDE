@@ -400,7 +400,7 @@ export function Sidebar() {
                         <span className="truncate font-medium text-[var(--text-primary)]">
                           {u.label}
                         </span>
-                        <span className="tabular font-mono-code text-[12px] text-[var(--text-secondary)]">
+                        <span className="tabular font-mono-code text-[13px] text-[var(--text-secondary)]">
                           {rightLabel}
                         </span>
                       </div>
@@ -410,7 +410,7 @@ export function Sidebar() {
                           style={{ width: `${barPct}%`, backgroundColor: barColor }}
                         />
                       </div>
-                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                      <div className="flex items-center justify-between text-[13px] text-[var(--text-muted)]">
                         <span className="truncate">{u.detail}</span>
                         {u.weekTokens > 0 && (
                           <span className="tabular shrink-0">7д: {fmtTok(u.weekTokens)}</span>
@@ -518,13 +518,13 @@ export function Sidebar() {
                   <span className="text-[13px] font-medium text-[var(--text-secondary)]">
                     Пространство
                   </span>
-                  <div className="flex items-center gap-2 text-[12px]">
+                  <div className="flex items-center gap-2 text-[13px]">
                     <button
                       type="button"
                       onClick={() =>
                         setSpaceInputMode(spaceInputMode === 'create' ? 'none' : 'create')
                       }
-                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      className="text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
                     >
                       + Создать
                     </button>
@@ -533,7 +533,7 @@ export function Sidebar() {
                       onClick={() =>
                         setSpaceInputMode(spaceInputMode === 'join' ? 'none' : 'join')
                       }
-                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      className="text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
                     >
                       Войти
                     </button>
@@ -587,13 +587,13 @@ export function Sidebar() {
                   <button
                     type="button"
                     onClick={() => copyText(activeSpace.inviteCode, activeSpace.inviteCode)}
-                    className="flex w-full items-center justify-between rounded-md bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    className="flex w-full items-center justify-between rounded-md bg-[var(--bg-canvas)] px-2.5 py-2 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
                     title="Скопировать инвайт-код пространства"
                   >
                     <span>Инвайт-код</span>
                     <span className="flex items-center gap-1.5 font-mono-code text-[var(--text-primary)]">
                       {activeSpace.inviteCode}
-                      <Copy className="h-3 w-3 text-[var(--text-muted)]" />
+                      <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                     </span>
                   </button>
                 )}
@@ -847,7 +847,7 @@ export function Sidebar() {
 
                   {voiceSpaceId === activeSpace.id ? (
                     <div className="flex items-center justify-between rounded-md bg-[var(--bg-elevated)] px-2.5 py-1.5">
-                      <span className="text-[12px] font-medium text-[var(--sem-add)]">
+                      <span className="text-[13px] font-medium text-[var(--sem-add)]">
                         В голосе
                       </span>
                       <div className="flex items-center gap-1">

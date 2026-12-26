@@ -23,7 +23,7 @@ jobs:
           - os: windows-latest
             platform: win
             ext: exe
-          - os: macos-latest
+          - os: macos-14
             platform: mac
             ext: dmg
 

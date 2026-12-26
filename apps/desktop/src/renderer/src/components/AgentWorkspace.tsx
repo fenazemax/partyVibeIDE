@@ -259,87 +259,85 @@ export function AgentWorkspace() {
         </div>
       )}
 
-      {/* Spectator banner with Tunnel Preview, Checkout Snapshot & Whitelisted Exec */}
+      {/* Spectator banner with calm grouped actions */}
       {activeRemoteWorktree && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-5 py-2 text-[13px]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--accent)]/25 bg-[var(--accent-soft)] px-5 py-2.5 text-[13px]">
           <div className="flex items-center gap-2 text-[var(--text-primary)]">
-            <Eye className="h-4 w-4 text-[var(--accent)]" />
+            <Eye className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             <span>
-              Наблюдение за <b>{activeRemoteWorktree.ownerHandle}</b> · Только чтение
+              Наблюдение за <b>{activeRemoteWorktree.ownerHandle}</b>
             </span>
-            {!activeRemoteWorktree.isOnline && (
-              <span className="text-[var(--text-secondary)]">(офлайн, показан кеш чата)</span>
-            )}
+            <span className="text-[var(--text-secondary)]">
+              {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн, показан кеш чата'}
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {activeRemoteWorktree.isOnline && activeRemoteWorktree.streamInfo?.active && (
-              <div className="inline-flex items-center overflow-hidden rounded-md bg-[var(--accent)]/20 ring-1 ring-[var(--accent)]/40">
-                <button
-                  type="button"
-                  onClick={() =>
-                    watchRemoteStream(
-                      activeRemoteWorktree.id,
-                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
-                      false,
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent)]/30"
-                  title={`Смотреть стрим: ${activeRemoteWorktree.streamInfo.title}`}
-                >
-                  <Radio className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
-                  <span>Стрим</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    watchRemoteStream(
-                      activeRemoteWorktree.id,
-                      `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
-                      true,
-                    )
-                  }
-                  className="border-l border-[var(--accent)]/30 px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--accent)]/30 hover:text-[var(--text-primary)]"
-                  title="Открыть в плавающем мини-окне (PiP)"
-                >
-                  PiP
-                </button>
-              </div>
-            )}
+          {activeRemoteWorktree.isOnline && (
+            <div className="flex flex-wrap items-center gap-3">
+              {activeRemoteWorktree.streamInfo?.active && (
+                <div className="inline-flex items-center overflow-hidden rounded-md bg-[var(--bg-elevated)] ring-1 ring-[var(--accent)]/50">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      watchRemoteStream(
+                        activeRemoteWorktree.id,
+                        `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
+                        false,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[13px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                    title={`Смотреть стрим: ${activeRemoteWorktree.streamInfo.title}`}
+                  >
+                    <Radio className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
+                    <span>Стрим</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      watchRemoteStream(
+                        activeRemoteWorktree.id,
+                        `${activeRemoteWorktree.ownerHandle.split('#')[0]} · ${activeRemoteWorktree.streamInfo!.title}`,
+                        true,
+                      )
+                    }
+                    className="border-l border-[var(--border-hairline)] px-2 py-1 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    title="Открыть в плавающем мини-окне (PiP)"
+                  >
+                    PiP
+                  </button>
+                </div>
+              )}
 
-            {activeRemoteWorktree.isOnline &&
-              activeRemoteWorktree.sharedPorts.map((sp) => (
+              {activeRemoteWorktree.sharedPorts.map((sp) => (
                 <button
                   key={sp.port}
                   type="button"
                   onClick={() => void openFriendTunnel(sp.port)}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] hover:border-[var(--accent)]"
+                  className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:text-[var(--accent)]"
                   title="Открыть dev-сервер друга во встроенном браузере"
                 >
                   <Globe className="h-3.5 w-3.5 text-[var(--sem-add)]" />
-                  Открыть {sp.label}
+                  <span>{sp.label}</span>
                 </button>
               ))}
 
-            {activeRemoteWorktree.isOnline && (
               <button
                 type="button"
                 onClick={() => void checkoutRemoteSnapshot()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:text-[var(--accent)]"
                 title="Скачать текущее состояние worktree друга к себе и запустить локально"
               >
                 <Download className="h-3.5 w-3.5 text-[var(--accent)]" />
-                Забрать к себе
+                <span>Забрать к себе</span>
               </button>
-            )}
 
-            {activeRemoteWorktree.isOnline &&
-              activeRemoteWorktree.whitelistedScripts.length > 0 && (
-                <div className="flex items-center gap-1">
+              {activeRemoteWorktree.whitelistedScripts.length > 0 && (
+                <div className="flex items-center gap-1.5 border-l border-[var(--border-hairline)] pl-3">
                   <select
                     value={selectedScript || activeRemoteWorktree.whitelistedScripts[0] || ''}
                     onChange={(e) => setSelectedScript(e.target.value)}
-                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[12px] text-[var(--text-primary)] focus:outline-none"
+                    aria-label="Скрипт для запуска"
+                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                   >
                     {activeRemoteWorktree.whitelistedScripts.map((sc) => (
                       <option key={sc} value={sc}>
@@ -354,14 +352,15 @@ export function AgentWorkspace() {
                         selectedScript || activeRemoteWorktree.whitelistedScripts[0]!,
                       )
                     }
-                    className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2 py-1 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
                     title="Запросить запуск скрипта у владельца"
                   >
-                    <Play className="h-3 w-3" />
+                    <Play className="h-3.5 w-3.5" />
                   </button>
                 </div>
               )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -429,7 +428,7 @@ export function AgentWorkspace() {
                 <button
                   type="button"
                   onClick={stopWindowStream}
-                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)]/20 px-2 py-1 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/30"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)]/20 px-2.5 py-1 text-[13px] font-medium text-[var(--accent)] transition-colors duration-150 hover:bg-[var(--accent)]/30"
                   title={`Остановить стрим (${broadcastingInfo?.title})`}
                 >
                   <Radio className="h-3.5 w-3.5 animate-pulse" />
@@ -439,7 +438,7 @@ export function AgentWorkspace() {
                 <button
                   type="button"
                   onClick={() => setShowStreamPicker(true)}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   title="Запустить WebRTC стрим окна (Godot, игра, сайт, экран)"
                 >
                   <Radio className="h-3.5 w-3.5" />
@@ -449,15 +448,15 @@ export function AgentWorkspace() {
               <button
                 type="button"
                 onClick={() => setShowPortForm((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] transition-colors duration-150 ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
                   mySharedPorts.length > 0
                     ? 'text-[var(--sem-add)] hover:bg-[var(--bg-hover)]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
                 title="Расшарить локальный порт dev-сервера в пати"
               >
-                <Radio className="h-3.5 w-3.5" />
-                <span>
+                <Globe className="h-3.5 w-3.5" />
+                <span className="tabular">
                   {mySharedPorts.length > 0
                     ? mySharedPorts.map((p) => `:${p.port}`).join(', ')
                     : 'Порт'}
@@ -548,8 +547,8 @@ export function AgentWorkspace() {
         </div>
       ) : (
         <>
-          {/* Compact Canvas toolbar */}
-          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-1.5 text-[12px] text-[var(--text-secondary)]">
+          {/* Clean Canvas toolbar (13px discipline) */}
+          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-2 text-[13px] text-[var(--text-secondary)]">
             <div className="flex items-center gap-2">
               <div
                 role="tablist"

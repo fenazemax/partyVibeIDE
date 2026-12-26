@@ -563,7 +563,7 @@ export function RightPanel() {
         <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
           {remoteVideoStream && !streamPiPMode ? (
             <>
-              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[12px]">
+              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px]">
                 <span className="flex items-center gap-2 truncate font-medium text-[var(--text-primary)]">
                   <Radio className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
                   <span className="truncate">{watchingStreamTitle ?? 'Трансляция'}</span>
