@@ -13,6 +13,7 @@ const PARTITION = 'persist:opencode';
 const CACHE_TTL_MS = 5 * 60_000;
 
 let cachedResult: { ts: number; data: OpenCodeGoUsageResult } | null = null;
+let lastConsoleUrl: string | null = null;
 let inFlight: Promise<OpenCodeGoUsageResult> | null = null;
 
 function parseQuotaFromText(rawText: string): {
@@ -67,6 +68,22 @@ function parseQuotaFromText(rawText: string): {
   return { fiveHour, weekly, monthly, resetLabel };
 }
 
+function buildResultFromParsed(parsed: ReturnType<typeof parseQuotaFromText>): OpenCodeGoUsageResult {
+  const hasAny = parsed.fiveHour !== null || parsed.weekly !== null || parsed.monthly !== null;
+  return {
+    connected: true,
+    fiveHourPercent: parsed.fiveHour,
+    weeklyPercent: parsed.weekly,
+    monthlyPercent: parsed.monthly,
+    resetLabel: parsed.resetLabel,
+    detail: hasAny
+      ? parsed.resetLabel
+        ? `Сброс через ${parsed.resetLabel}`
+        : 'OpenCode Go подключён'
+      : 'Подключён — открой «Войти» и перейди в Go subscription',
+  };
+}
+
 async function hasOpenCodeSession(): Promise<boolean> {
   try {
     const ses = session.fromPartition(PARTITION);
@@ -75,6 +92,28 @@ async function hasOpenCodeSession(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function waitForQuotaText(win: BrowserWindow, timeoutMs = 10_000): Promise<ReturnType<typeof parseQuotaFromText>> {
+  const deadline = Date.now() + timeoutMs;
+  let lastParsed = { fiveHour: null, weekly: null, monthly: null, resetLabel: null } as ReturnType<
+    typeof parseQuotaFromText
+  >;
+
+  while (Date.now() < deadline && !win.isDestroyed()) {
+    const text = String(
+      await win.webContents
+        .executeJavaScript('document.body ? document.body.innerText : ""', true)
+        .catch(() => ''),
+    );
+    const parsed = parseQuotaFromText(text);
+    lastParsed = parsed;
+    if (parsed.fiveHour !== null || parsed.weekly !== null || parsed.monthly !== null) {
+      return parsed;
+    }
+    await new Promise((r) => setTimeout(r, 600));
+  }
+  return lastParsed;
 }
 
 async function scrapeFromHiddenWindow(): Promise<OpenCodeGoUsageResult> {
@@ -91,8 +130,8 @@ async function scrapeFromHiddenWindow(): Promise<OpenCodeGoUsageResult> {
   }
 
   const win = new BrowserWindow({
-    width: 1100,
-    height: 760,
+    width: 1180,
+    height: 800,
     show: false,
     webPreferences: {
       partition: PARTITION,
@@ -102,22 +141,10 @@ async function scrapeFromHiddenWindow(): Promise<OpenCodeGoUsageResult> {
   });
 
   try {
-    const loadPage = (url: string) =>
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 7000);
-        win.webContents.once('did-finish-load', () => {
-          setTimeout(() => {
-            clearTimeout(timer);
-            resolve();
-          }, 2200);
-        });
-        void win.loadURL(url).catch(() => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+    const targetUrl = lastConsoleUrl || 'https://opencode.ai/zen';
+    void win.loadURL(targetUrl).catch(() => {});
 
-    await loadPage('https://opencode.ai/zen');
+    let parsed = await waitForQuotaText(win, 9000);
 
     const currentUrl = win.webContents.getURL();
     if (/\/(login|auth|sign-in)/i.test(currentUrl)) {
@@ -131,51 +158,30 @@ async function scrapeFromHiddenWindow(): Promise<OpenCodeGoUsageResult> {
       };
     }
 
-    // Try clicking or navigating to Go/Usage tab if present in workspace console
-    const firstText = String(
-      await win.webContents
-        .executeJavaScript('document.body ? document.body.innerText : ""', true)
-        .catch(() => ''),
-    );
-    let parsed = parseQuotaFromText(firstText);
+    if (currentUrl.includes('/workspace/')) {
+      lastConsoleUrl = currentUrl;
+    }
 
     if (parsed.fiveHour === null && parsed.weekly === null && parsed.monthly === null) {
       const goLink = await win.webContents
         .executeJavaScript(
           `(() => {
             const links = Array.from(document.querySelectorAll('a[href]'));
-            const match = links.find(a => /\\/(go|billing|usage)/i.test(a.getAttribute('href') || ''));
+            const match = links.find(a => /\\/(go|billing|usage|workspace)/i.test(a.getAttribute('href') || ''));
             return match ? match.href : null;
           })()`,
           true,
         )
         .catch(() => null);
       if (typeof goLink === 'string' && goLink.startsWith('https://opencode.ai')) {
-        await loadPage(goLink);
-        const secondText = String(
-          await win.webContents
-            .executeJavaScript('document.body ? document.body.innerText : ""', true)
-            .catch(() => ''),
-        );
-        parsed = parseQuotaFromText(secondText);
+        void win.loadURL(goLink).catch(() => {});
+        parsed = await waitForQuotaText(win, 7000);
+        const afterUrl = win.webContents.getURL();
+        if (afterUrl.includes('/workspace/')) lastConsoleUrl = afterUrl;
       }
     }
 
-    const hasAny =
-      parsed.fiveHour !== null || parsed.weekly !== null || parsed.monthly !== null;
-
-    return {
-      connected: true,
-      fiveHourPercent: parsed.fiveHour,
-      weeklyPercent: parsed.weekly,
-      monthlyPercent: parsed.monthly,
-      resetLabel: parsed.resetLabel,
-      detail: hasAny
-        ? parsed.resetLabel
-          ? `Сброс через ${parsed.resetLabel}`
-          : 'OpenCode Go подключён'
-        : 'Подключён (нет активной подписки Go или страница изменилась)',
-    };
+    return buildResultFromParsed(parsed);
   } finally {
     if (!win.isDestroyed()) win.destroy();
   }
@@ -207,14 +213,18 @@ export async function fetchOpenCodeGoUsage(forceRefresh = false): Promise<OpenCo
   return inFlight;
 }
 
-export function openOpenCodeLoginWindow(parent: BrowserWindow | null): Promise<OpenCodeGoUsageResult> {
+export function openOpenCodeLoginWindow(
+  parent: BrowserWindow | null,
+): Promise<OpenCodeGoUsageResult> {
   return new Promise((resolve) => {
+    let capturedBeforeClose: OpenCodeGoUsageResult | null = null;
+
     const win = new BrowserWindow({
-      width: 980,
-      height: 720,
+      width: 1020,
+      height: 740,
       parent: parent ?? undefined,
       modal: false,
-      title: 'Вход в OpenCode Go — закрой окно после входа',
+      title: 'OpenCode Console — войди и закрой окно',
       backgroundColor: '#111210',
       autoHideMenuBar: true,
       webPreferences: {
@@ -224,17 +234,42 @@ export function openOpenCodeLoginWindow(parent: BrowserWindow | null): Promise<O
       },
     });
 
-    void win.loadURL('https://opencode.ai/zen');
+    void win.loadURL(lastConsoleUrl || 'https://opencode.ai/zen');
+
+    // Periodically capture quota directly from the visible window while user is on Console
+    const poll = setInterval(() => {
+      if (win.isDestroyed()) return;
+      const url = win.webContents.getURL();
+      if (url.includes('/workspace/')) {
+        lastConsoleUrl = url;
+      }
+      void win.webContents
+        .executeJavaScript('document.body ? document.body.innerText : ""', true)
+        .then((txt) => {
+          const parsed = parseQuotaFromText(String(txt || ''));
+          if (parsed.fiveHour !== null || parsed.weekly !== null || parsed.monthly !== null) {
+            capturedBeforeClose = buildResultFromParsed(parsed);
+            cachedResult = { ts: Date.now(), data: capturedBeforeClose };
+          }
+        })
+        .catch(() => {});
+    }, 1500);
 
     win.on('closed', () => {
-      cachedResult = null;
-      void fetchOpenCodeGoUsage(true).then(resolve);
+      clearInterval(poll);
+      if (capturedBeforeClose) {
+        resolve(capturedBeforeClose);
+      } else {
+        cachedResult = null;
+        void fetchOpenCodeGoUsage(true).then(resolve);
+      }
     });
   });
 }
 
 export async function disconnectOpenCode(): Promise<void> {
   cachedResult = null;
+  lastConsoleUrl = null;
   const ses = session.fromPartition(PARTITION);
   await ses.clearStorageData();
 }
