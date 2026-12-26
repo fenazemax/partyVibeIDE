@@ -1,5 +1,8 @@
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
+  renameSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
   AgentEvent,
@@ -86,7 +89,63 @@ const AVATAR_COLORS = [
   '#f97316',
 ];
 
-const SERVER_SECRET = process.env.PARTYVIBE_SECRET ?? 'partyvibe-local-dev-secret-change-in-prod';
+function writePrivateFile(path: string, contents: string, mode: 'replace' | 'create'): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = `${path}.${randomBytes(8).toString('hex')}.tmp`;
+  const fd = openSync(temp, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, contents, 'utf8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (mode === 'create') {
+      // Publish a complete key without replacing one created by a concurrent startup.
+      linkSync(temp, path);
+      unlinkSync(temp);
+    } else {
+      renameSync(temp, path);
+    }
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Preserve the original write/publication failure.
+    }
+    throw error;
+  }
+}
+
+function loadServerSecret(dataDir: string): string {
+  const configured = process.env.PARTYVIBE_SECRET;
+  if (configured?.trim()) return configured;
+
+  const path = join(dataDir, 'partyvibe-server.key');
+  let file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file) {
+    try {
+      writePrivateFile(path, randomBytes(32).toString('hex'), 'create');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    file = lstatSync(path);
+  }
+  if (!file.isFile() || (process.platform !== 'win32' && (file.mode & 0o077) !== 0)) {
+    throw new Error(`Expected a private regular file (mode 0600) at ${path}`);
+  }
+  const key = readFileSync(path, 'utf8');
+  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error(`Invalid relay signing key at ${path}`);
+  return key;
+}
+
+// The relay constructs one store before using the standalone HTTP/WS token helpers.
+let activeSecret: string | undefined;
+
+function tokenSecret(): string {
+  activeSecret ??= loadServerSecret(process.env.PARTYVIBE_DATA_DIR ?? join(process.cwd(), 'data'));
+  return activeSecret;
+}
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
@@ -102,8 +161,12 @@ function makeInviteCode(): string {
 }
 
 export function signToken(userId: string): string {
+  return signWithSecret(userId, tokenSecret());
+}
+
+function signWithSecret(userId: string, secret: string): string {
   const payload = Buffer.from(JSON.stringify({ uid: userId, iat: Date.now() })).toString('base64url');
-  const sig = createHmac('sha256', SERVER_SECRET).update(payload).digest('base64url');
+  const sig = createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
@@ -112,7 +175,7 @@ export function verifyToken(token: string): string | null {
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
-  const expected = createHmac('sha256', SERVER_SECRET).update(payload).digest('base64url');
+  const expected = createHmac('sha256', tokenSecret()).update(payload).digest('base64url');
   if (sig !== expected) return null;
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
@@ -153,39 +216,32 @@ export class PartyServerStore {
     return this.publishers.has(id);
   }
 
+  publisher(id: string): object | undefined {
+    return this.publishers.get(id);
+  }
+
   private readonly filePath: string;
   private readonly avatarsDir: string;
+  readonly #secret: string;
   private db: DbSchema;
 
   constructor(dataDir: string) {
     this.filePath = join(dataDir, 'partyvibe-server.json');
     this.avatarsDir = join(dataDir, 'avatars');
     this.db = this.load();
+    this.#secret = loadServerSecret(dataDir);
+    activeSecret = this.#secret;
     // Older relays assigned the same id to a worktree shared in several spaces.
     const seen = new Set<string>();
     for (const wt of this.db.worktrees) {
       if (seen.has(wt.id)) wt.id = `wt:${wt.ownerId}:${wt.spaceId}:${wt.localId}`;
       seen.add(wt.id);
+      if (wt.visibility === 'diff_only') wt.cachedEvents = [];
     }
   }
 
   private load(): DbSchema {
-    try {
-      if (existsSync(this.filePath)) {
-        const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<DbSchema>;
-        return {
-          users: parsed.users ?? [],
-          friendRequests: parsed.friendRequests ?? [],
-          spaces: parsed.spaces ?? [],
-          worktrees: parsed.worktrees ?? [],
-          chatMessages: parsed.chatMessages ?? [],
-          sideComments: parsed.sideComments ?? [],
-        };
-      }
-    } catch {
-      // fall through to fresh db
-    }
-    return {
+    const defaults: DbSchema = {
       users: [],
       friendRequests: [],
       spaces: [],
@@ -193,11 +249,51 @@ export class PartyServerStore {
       chatMessages: [],
       sideComments: [],
     };
+    const file = lstatSync(this.filePath, { throwIfNoEntry: false });
+    if (!file) return defaults;
+    if (!file.isFile()) throw new Error(`Expected a regular database file at ${this.filePath}`);
+
+    const bytes = readFileSync(this.filePath);
+    let parsed: Partial<DbSchema>;
+    try {
+      parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    } catch {
+      throw new Error(`Invalid JSON in ${this.filePath}. Repair or move the file before restarting.`);
+    }
+    const tables = Object.keys(defaults) as (keyof DbSchema)[];
+    if (
+      !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      !tables.some((key) => Object.hasOwn(parsed, key))
+    ) {
+      throw new Error(`Invalid database in ${this.filePath}. Repair or move the file before restarting.`);
+    }
+
+    // Older files may omit collections. Never silently reset a malformed one.
+    const db = { ...defaults, ...parsed };
+    for (const key of tables) {
+      const rows = db[key];
+      if (!Array.isArray(rows) || !rows.every((row) => typeof row?.id === 'string')) {
+        throw new Error(`Invalid ${key} in ${this.filePath}. Repair or move the file before restarting.`);
+      }
+    }
+    if (
+      db.users.some((u) =>
+        typeof u.username !== 'string' || typeof u.tag !== 'string' ||
+        (u.passwordHash !== undefined && typeof u.passwordHash !== 'string'),
+      ) ||
+      db.spaces.some((s) =>
+        typeof s.inviteCode !== 'string' || !Array.isArray(s.memberIds) ||
+        !s.memberIds.every((id) => typeof id === 'string'),
+      ) ||
+      db.worktrees.some((w) => !Array.isArray(w.cachedEvents))
+    ) {
+      throw new Error(`Invalid records in ${this.filePath}. Repair or move the file before restarting.`);
+    }
+    return db;
   }
 
   private save(): void {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    writeFileSync(this.filePath, JSON.stringify(this.db, null, 2), 'utf8');
+    writePrivateFile(this.filePath, JSON.stringify(this.db, null, 2), 'replace');
   }
 
   toPublicUser(
@@ -314,7 +410,7 @@ export class PartyServerStore {
             return { ok: false, error: 'Неверный пароль для этого аккаунта' };
           }
         }
-        return { ok: true, user: existing, token: signToken(existing.id) };
+        return { ok: true, user: existing, token: signWithSecret(existing.id, this.#secret) };
       }
       return { ok: false, error: `Аккаунт "${username}" не найден` };
     }
@@ -332,7 +428,7 @@ export class PartyServerStore {
           };
         }
       }
-      return { ok: true, user: existingByName, token: signToken(existingByName.id) };
+      return { ok: true, user: existingByName, token: signWithSecret(existingByName.id, this.#secret) };
     }
 
     let tag = '';
@@ -367,7 +463,7 @@ export class PartyServerStore {
     this.db.spaces.push(defaultSpace);
     this.save();
 
-    return { ok: true, user, token: signToken(user.id) };
+    return { ok: true, user, token: signWithSecret(user.id, this.#secret) };
   }
 
   sendFriendRequest(fromUserId: string, handle: string): { ok: boolean; error?: string; targetUserId?: string } {
@@ -464,6 +560,17 @@ export class PartyServerStore {
     return this.db.spaces.find((s) => s.id === spaceId) ?? null;
   }
 
+  private removeWorktrees(matches: (wt: StoredWorktree) => boolean): Set<string> {
+    const removed = new Set<string>();
+    this.db.worktrees = this.db.worktrees.filter((wt) => {
+      if (!matches(wt)) return true;
+      removed.add(wt.id);
+      this.publishers.delete(wt.id);
+      return false;
+    });
+    return removed;
+  }
+
   deleteSpace(
     userId: string,
     spaceId: string,
@@ -475,11 +582,8 @@ export class PartyServerStore {
       return { ok: false, error: 'Удалить пространство может только его владелец' };
     }
     const affectedUserIds = [...space.memberIds];
-    const removedWtIds = new Set(
-      this.db.worktrees.filter((w) => w.spaceId === spaceId).map((w) => w.id),
-    );
+    const removedWtIds = this.removeWorktrees((w) => w.spaceId === spaceId);
     this.db.spaces.splice(idx, 1);
-    this.db.worktrees = this.db.worktrees.filter((w) => w.spaceId !== spaceId);
     this.db.chatMessages = this.db.chatMessages.filter((m) => m.spaceId !== spaceId);
     this.db.sideComments = this.db.sideComments.filter((c) => !removedWtIds.has(c.worktreeId));
     this.save();
@@ -499,9 +603,7 @@ export class PartyServerStore {
     }
     const affectedUserIds = [...space.memberIds];
     space.memberIds = space.memberIds.filter((id) => id !== userId);
-    this.db.worktrees = this.db.worktrees.filter(
-      (w) => !(w.spaceId === spaceId && w.ownerId === userId),
-    );
+    this.removeWorktrees((w) => w.spaceId === spaceId && w.ownerId === userId);
     this.save();
     return { ok: true, affectedUserIds };
   }
@@ -532,6 +634,7 @@ export class PartyServerStore {
         existing.name = p.name;
         existing.branch = p.branch;
         existing.visibility = p.visibility;
+        if (p.visibility === 'diff_only') existing.cachedEvents = [];
         existing.agentStatus = p.agentStatus;
         existing.agentType = p.agentType;
         existing.diffSummary = p.diffSummary;
@@ -560,8 +663,8 @@ export class PartyServerStore {
     }
 
     // Remove worktrees that owner switched to private or deleted
-    this.db.worktrees = this.db.worktrees.filter(
-      (w) => !(w.ownerId === ownerId && w.spaceId === spaceId && !keptIds.has(w.id)),
+    this.removeWorktrees(
+      (w) => w.ownerId === ownerId && w.spaceId === spaceId && !keptIds.has(w.id),
     );
     this.save();
     return space;
