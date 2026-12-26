@@ -286,16 +286,16 @@ export function AgentTurnBlock({
           </button>
 
           {expanded && turn.steps.length > 0 && (
-            <div className="ml-1 space-y-1.5 border-l border-[var(--border-strong)] pl-3.5">
+            <div className="ml-1.5 space-y-1 border-l border-[var(--border-hairline)] pl-4">
               {turn.steps.map((step) => {
                 if (step.kind === 'thinking') {
                   return (
                     <details key={step.event.id} className="text-[13px] text-[var(--text-secondary)]">
-                      <summary className="flex cursor-pointer list-none items-center gap-2 py-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]">
-                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-1.5 py-1 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         <span>Рассуждения</span>
                       </summary>
-                      <pre className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-2.5 font-mono-code text-[12px] leading-relaxed text-[var(--text-muted)]">
+                      <pre className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-3 font-mono-code text-[13px] leading-relaxed text-[var(--text-muted)]">
                         {step.event.delta}
                       </pre>
                     </details>
@@ -309,7 +309,7 @@ export function AgentTurnBlock({
 
                 return (
                   <details key={ev.id} className="text-[13px]">
-                    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-0.5 hover:text-[var(--text-primary)]">
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md px-1.5 py-1 transition-colors duration-150 hover:bg-[var(--bg-hover)]">
                       <div className="flex min-w-0 items-center gap-2">
                         {ev.status === 'running' ? (
                           <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
@@ -320,16 +320,16 @@ export function AgentTurnBlock({
                         ) : (
                           <Wrench className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         )}
-                        <span className="shrink-0 font-mono-code text-[12.5px] font-medium text-[var(--text-primary)]">
+                        <span className="shrink-0 font-mono-code text-[13px] font-medium text-[var(--text-primary)]">
                           {ev.name}
                         </span>
                         {ev.inputSummary && (
-                          <span className="min-w-0 truncate font-mono-code text-[12.5px] text-[var(--text-secondary)]">
+                          <span className="min-w-0 truncate font-mono-code text-[13px] text-[var(--text-secondary)]">
                             {ev.inputSummary}
                           </span>
                         )}
                       </div>
-                      <div className="flex shrink-0 items-center gap-2 text-[12px] text-[var(--text-muted)]">
+                      <div className="flex shrink-0 items-center gap-2 tabular text-[13px] text-[var(--text-muted)]">
                         {result?.exitCode !== undefined ? (
                           <span
                             className={
@@ -346,7 +346,7 @@ export function AgentTurnBlock({
                       </div>
                     </summary>
                     {hasOutput && (
-                      <pre className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-2.5 font-mono-code text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                      <pre className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-3 font-mono-code text-[13px] leading-relaxed text-[var(--text-secondary)]">
                         {result!.outputSnippet}
                       </pre>
                     )}
@@ -363,11 +363,11 @@ export function AgentTurnBlock({
         <div className="group space-y-2">
           <SimpleMarkdown text={finalText} />
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 pt-0.5">
             <button
               type="button"
               onClick={handleCopy}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] text-[var(--text-muted)] opacity-0 transition-all duration-150 group-hover:opacity-100 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
               title="Копировать ответ"
             >
               {copied ? <Check className="h-3.5 w-3.5 text-[var(--sem-add)]" /> : <Copy className="h-3.5 w-3.5" />}
@@ -381,7 +381,7 @@ export function AgentTurnBlock({
                     key={em}
                     type="button"
                     onClick={() => void onSendSideComment(assistantAnchorId, '', em)}
-                    className="rounded px-1.5 py-0.5 text-[12px] hover:bg-[var(--bg-elevated)]"
+                    className="rounded px-1.5 py-0.5 text-[13px] hover:bg-[var(--bg-elevated)]"
                   >
                     {em}
                   </button>
@@ -393,9 +393,9 @@ export function AgentTurnBlock({
                       commentingAnchor === assistantAnchorId ? null : assistantAnchorId,
                     )
                   }
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
                 >
-                  <MessageSquarePlus className="h-3 w-3" />
+                  <MessageSquarePlus className="h-3.5 w-3.5" />
                   Коммент
                 </button>
               </div>
