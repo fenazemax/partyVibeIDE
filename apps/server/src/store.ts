@@ -12,6 +12,7 @@ import type {
   PartyUser,
   PublishedWorktreePayload,
   RemoteWorktree,
+  SharedPort,
   SideComment,
   WorktreeVisibility,
 } from '@partyvibe/shared';
@@ -53,6 +54,8 @@ interface StoredWorktree {
   agentStatus: AgentStatus;
   agentType?: AgentType;
   diffSummary: DiffFileSummary[];
+  sharedPorts?: SharedPort[];
+  whitelistedScripts?: string[];
   cachedEvents: AgentEvent[];
   lastSeenAt: number;
 }
@@ -348,6 +351,8 @@ export class PartyServerStore {
         existing.agentStatus = p.agentStatus;
         existing.agentType = p.agentType;
         existing.diffSummary = p.diffSummary;
+        existing.sharedPorts = p.sharedPorts ?? [];
+        existing.whitelistedScripts = p.whitelistedScripts ?? [];
         existing.lastSeenAt = now;
       } else {
         this.db.worktrees.push({
@@ -362,6 +367,8 @@ export class PartyServerStore {
           agentStatus: p.agentStatus,
           agentType: p.agentType,
           diffSummary: p.diffSummary,
+          sharedPorts: p.sharedPorts ?? [],
+          whitelistedScripts: p.whitelistedScripts ?? [],
           cachedEvents: [],
           lastSeenAt: now,
         });
@@ -574,6 +581,8 @@ export class PartyServerStore {
               agentStatus: onlineUserIds.has(w.ownerId) ? w.agentStatus : 'idle',
               agentType: w.agentType,
               diffSummary: onlineUserIds.has(w.ownerId) ? w.diffSummary : [],
+              sharedPorts: onlineUserIds.has(w.ownerId) ? w.sharedPorts ?? [] : [],
+              whitelistedScripts: onlineUserIds.has(w.ownerId) ? w.whitelistedScripts ?? [] : [],
               watchers,
               lastSeenAt: w.lastSeenAt,
             };

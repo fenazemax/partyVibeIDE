@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
   isSecretFile,
+  redactSecrets,
   type FileDiffDetail,
   type DiffFileStatus,
   type DiffFileSummary,
   type WorktreeInfo,
+  type WorktreeSnapshot,
   type WorktreeVisibility,
 } from '@partyvibe/shared';
 
@@ -293,3 +295,99 @@ export async function getFileDiff(
     isBinary,
   };
 }
+
+export function readPackageScripts(worktreePath: string): string[] {
+  try {
+    const pkgPath = join(worktreePath, 'package.json');
+    if (!existsSync(pkgPath)) return [];
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    return Object.keys(parsed.scripts ?? {}).slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+const SNAPSHOT_IGNORED = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'out',
+  'build',
+  '.next',
+  '.turbo',
+  '.spannercg',
+  'coverage',
+]);
+
+export function exportWorktreeSnapshot(
+  worktreePath: string,
+  meta: { ownerHandle: string; projectName: string; worktreeName: string; branch: string },
+): WorktreeSnapshot {
+  const files: Array<{ path: string; content: string }> = [];
+  let totalBytes = 0;
+  const maxTotalBytes = 2 * 1024 * 1024;
+  const maxFiles = 180;
+  let truncated = false;
+
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 6 || truncated) return;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (SNAPSHOT_IGNORED.has(name) || truncated) continue;
+      const abs = join(dir, name);
+      const rel = relative(worktreePath, abs).replace(/\\/g, '/');
+      try {
+        const st = statSync(abs);
+        if (st.isDirectory()) {
+          walk(abs, depth + 1);
+        } else if (st.isFile() && st.size <= 200 * 1024 && !isSecretFile(rel)) {
+          if (files.length >= maxFiles || totalBytes + st.size > maxTotalBytes) {
+            truncated = true;
+            return;
+          }
+          const buf = readFileSync(abs);
+          if (buf.subarray(0, 4000).includes(0)) continue; // skip binary
+          const content = redactSecrets(buf.toString('utf8'));
+          files.push({ path: rel, content });
+          totalBytes += buf.length;
+        }
+      } catch {
+        // skip unreadable
+      }
+    }
+  };
+
+  walk(worktreePath, 0);
+  return { ...meta, files, truncated };
+}
+
+export function materializeWorktreeSnapshot(snapshot: WorktreeSnapshot): string {
+  const ownerSlug = slugify(snapshot.ownerHandle.split('#')[0] ?? 'friend');
+  const projSlug = slugify(snapshot.projectName);
+  const wtSlug = slugify(snapshot.worktreeName);
+  const targetDir = join(
+    homedir(),
+    '.partyvibe',
+    'snapshots',
+    `${ownerSlug}-${projSlug}-${wtSlug}-${Date.now().toString(36).slice(-4)}`,
+  );
+  mkdirSync(targetDir, { recursive: true });
+
+  for (const file of snapshot.files) {
+    const cleanRel = file.path.replace(/^\/+/, '').replace(/\.\./g, '');
+    const dest = resolve(targetDir, cleanRel);
+    if (!dest.startsWith(resolve(targetDir))) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, file.content, 'utf8');
+  }
+
+  return resolve(targetDir);
+}
+

@@ -2,7 +2,9 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AgentEvent,
   AgentType,
+  AgentUsageSummary,
   BrowserState,
+  CanvasStroke,
   DetectedAgent,
   FileDiffDetail,
   DiffFileStatus,
@@ -11,6 +13,8 @@ import type {
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
+  RemoteExecRequest,
+  SharedPort,
   SpannerCgStatus,
   WorktreeInfo,
   WorktreeVisibility,
@@ -84,6 +88,7 @@ export interface PartyVibeAPI {
 
   // Agents
   detectAgents: () => Promise<DetectedAgent[]>;
+  getAgentsUsage: () => Promise<AgentUsageSummary[]>;
   runAgentPrompt: (opts: {
     worktreeId: string;
     cwd: string;
@@ -155,6 +160,29 @@ export interface PartyVibeAPI {
     relPath: string,
     status: DiffFileStatus,
   ) => Promise<FileDiffDetail>;
+  partyGetSharedPorts: (localWorktreeId: string) => Promise<SharedPort[]>;
+  partySharePort: (localWorktreeId: string, port: number, label?: string) => Promise<SharedPort[]>;
+  partyUnsharePort: (localWorktreeId: string, port: number) => Promise<SharedPort[]>;
+  partyOpenTunnel: (targetWorktreeId: string, port: number) => Promise<{ localUrl: string }>;
+  partyCheckoutRemoteSnapshot: (targetWorktreeId: string) => Promise<{
+    project: ProjectRecord;
+    projects: ProjectRecord[];
+    fileCount: number;
+    truncated: boolean;
+  }>;
+  partyCanvasStroke: (stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'>) => void;
+  partyCanvasCursor: (worktreeId: string, x: number, y: number) => void;
+  partyCanvasClear: (worktreeId: string) => void;
+  partyCanvasPinAdd: (opts: {
+    worktreeId: string;
+    id: string;
+    x: number;
+    y: number;
+    text: string;
+  }) => void;
+  partyCanvasPinDelete: (worktreeId: string, pinId: string) => void;
+  partyRequestExec: (targetWorktreeId: string, scriptName: string) => Promise<{ ok: boolean }>;
+  partyRespondExec: (request: RemoteExecRequest, approved: boolean) => Promise<{ ok: boolean }>;
   onPartySnapshot: (cb: (snapshot: PartySessionSnapshot) => void) => () => void;
   onPartyEvent: (cb: (msg: PartyWsServerMsg) => void) => () => void;
 }
@@ -206,6 +234,7 @@ const api: PartyVibeAPI = {
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
 
   detectAgents: () => ipcRenderer.invoke('agents:detect'),
+  getAgentsUsage: () => ipcRenderer.invoke('agents:usage'),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
   stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
   onAgentEvent: (cb) => {
@@ -272,6 +301,27 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:remoteReadFile', { targetWorktreeId, relPath }),
   partyRemoteFileDiff: (targetWorktreeId, relPath, status) =>
     ipcRenderer.invoke('party:remoteFileDiff', { targetWorktreeId, relPath, status }),
+  partyGetSharedPorts: (localWorktreeId) =>
+    ipcRenderer.invoke('party:getSharedPorts', localWorktreeId),
+  partySharePort: (localWorktreeId, port, label) =>
+    ipcRenderer.invoke('party:sharePort', { localWorktreeId, port, label }),
+  partyUnsharePort: (localWorktreeId, port) =>
+    ipcRenderer.invoke('party:unsharePort', { localWorktreeId, port }),
+  partyOpenTunnel: (targetWorktreeId, port) =>
+    ipcRenderer.invoke('party:openTunnel', { targetWorktreeId, port }),
+  partyCheckoutRemoteSnapshot: (targetWorktreeId) =>
+    ipcRenderer.invoke('party:checkoutRemoteSnapshot', targetWorktreeId),
+  partyCanvasStroke: (stroke) => ipcRenderer.send('party:canvasStroke', stroke),
+  partyCanvasCursor: (worktreeId, x, y) =>
+    ipcRenderer.send('party:canvasCursor', { worktreeId, x, y }),
+  partyCanvasClear: (worktreeId) => ipcRenderer.send('party:canvasClear', worktreeId),
+  partyCanvasPinAdd: (opts) => ipcRenderer.send('party:canvasPinAdd', opts),
+  partyCanvasPinDelete: (worktreeId, pinId) =>
+    ipcRenderer.send('party:canvasPinDelete', { worktreeId, pinId }),
+  partyRequestExec: (targetWorktreeId, scriptName) =>
+    ipcRenderer.invoke('party:requestExec', { targetWorktreeId, scriptName }),
+  partyRespondExec: (request, approved) =>
+    ipcRenderer.invoke('party:respondExec', { request, approved }),
   onPartySnapshot: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snapshot: PartySessionSnapshot) =>
       cb(snapshot);

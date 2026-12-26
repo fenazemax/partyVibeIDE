@@ -1,20 +1,31 @@
+import { spawn } from 'node:child_process';
 import WebSocket from 'ws';
 import {
   isSecretFile,
   redactAgentEvent,
   redactSecrets,
   type AgentEvent,
+  type CanvasStroke,
   type DiffFileStatus,
   type DiffFileSummary,
   type PartySessionSnapshot,
   type PartyWsClientMsg,
   type PartyWsServerMsg,
   type PublishedWorktreePayload,
+  type RemoteExecRequest,
   type RpcMethod,
+  type SharedPort,
 } from '@partyvibe/shared';
 import { listFileTree, readWorktreeFile } from './fs-service';
-import { getDiffSummary, getFileDiff, listWorktrees } from './git-service';
+import {
+  exportWorktreeSnapshot,
+  getDiffSummary,
+  getFileDiff,
+  listWorktrees,
+  readPackageScripts,
+} from './git-service';
 import type { LocalStateStore } from './store';
+import type { TunnelHttpResponse } from './tunnel-proxy';
 
 interface PendingRpc {
   resolve: (data: unknown) => void;
@@ -27,7 +38,15 @@ export class PartyNetworkClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private pendingRpcs = new Map<string, PendingRpc>();
-  private worktreePathByLocalId = new Map<string, string>();
+  private pendingTunnelReqs = new Map<
+    string,
+    { resolve: (res: TunnelHttpResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+  >();
+  private worktreeMetaByLocalId = new Map<
+    string,
+    { path: string; projectName: string; name: string; branch: string }
+  >();
+  private sharedPortsByLocalId = new Map<string, SharedPort[]>();
   private snapshot: PartySessionSnapshot;
 
   constructor(
@@ -239,6 +258,26 @@ export class PartyNetworkClient {
         return;
       }
 
+      if (msg.type === 'tunnel.http.req') {
+        void this.handleIncomingTunnelReq(msg);
+        return;
+      }
+
+      if (msg.type === 'tunnel.http.res') {
+        const pending = this.pendingTunnelReqs.get(msg.reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingTunnelReqs.delete(msg.reqId);
+          pending.resolve({
+            status: msg.status,
+            headers: msg.headers,
+            bodyBase64: msg.bodyBase64,
+            error: msg.error,
+          });
+        }
+        return;
+      }
+
       if (msg.type === 'rpc.response') {
         const pending = this.pendingRpcs.get(msg.reqId);
         if (pending) {
@@ -291,13 +330,36 @@ export class PartyNetworkClient {
     this.snapshot.connected = false;
   }
 
+  getSharedPorts(localWorktreeId: string): SharedPort[] {
+    return this.sharedPortsByLocalId.get(localWorktreeId) ?? [];
+  }
+
+  sharePort(localWorktreeId: string, port: number, label?: string): SharedPort[] {
+    const list = this.sharedPortsByLocalId.get(localWorktreeId) ?? [];
+    if (!list.some((p) => p.port === port)) {
+      list.push({ port, label: label?.trim() || `:${port}` });
+      this.sharedPortsByLocalId.set(localWorktreeId, list);
+      void this.publishAllLocalWorktrees();
+    }
+    return [...list];
+  }
+
+  unsharePort(localWorktreeId: string, port: number): SharedPort[] {
+    const next = (this.sharedPortsByLocalId.get(localWorktreeId) ?? []).filter(
+      (p) => p.port !== port,
+    );
+    this.sharedPortsByLocalId.set(localWorktreeId, next);
+    void this.publishAllLocalWorktrees();
+    return [...next];
+  }
+
   async publishAllLocalWorktrees(): Promise<void> {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
 
     const projects = this.stateStore.getState().projects;
     const payloads: PublishedWorktreePayload[] = [];
-    this.worktreePathByLocalId.clear();
+    this.worktreeMetaByLocalId.clear();
 
     for (const proj of projects) {
       try {
@@ -305,9 +367,15 @@ export class PartyNetworkClient {
           this.stateStore.getWorktreeVisibility(p),
         );
         for (const wt of wts) {
-          this.worktreePathByLocalId.set(wt.id, wt.path);
+          this.worktreeMetaByLocalId.set(wt.id, {
+            path: wt.path,
+            projectName: proj.name,
+            name: wt.name,
+            branch: wt.branch,
+          });
           if (wt.visibility === 'private') continue;
           const diffSummary = await getDiffSummary(wt.path);
+          const whitelistedScripts = readPackageScripts(wt.path);
           payloads.push({
             localId: wt.id,
             projectName: proj.name,
@@ -316,6 +384,8 @@ export class PartyNetworkClient {
             visibility: wt.visibility,
             agentStatus: 'idle',
             diffSummary,
+            sharedPorts: this.sharedPortsByLocalId.get(wt.id) ?? [],
+            whitelistedScripts,
           });
         }
       } catch {
@@ -329,8 +399,8 @@ export class PartyNetworkClient {
   emitLocalAgentEvent(localWorktreeId: string, event: AgentEvent): void {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
-    const wtPath = this.worktreePathByLocalId.get(localWorktreeId);
-    if (wtPath && this.stateStore.getWorktreeVisibility(wtPath) !== 'party') return;
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (meta && this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
 
     this.sendWs({
       type: 'agent.event',
@@ -343,8 +413,8 @@ export class PartyNetworkClient {
   emitLocalDiffUpdate(localWorktreeId: string, diffSummary: DiffFileSummary[]): void {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
-    const wtPath = this.worktreePathByLocalId.get(localWorktreeId);
-    if (wtPath && this.stateStore.getWorktreeVisibility(wtPath) === 'private') return;
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (meta && this.stateStore.getWorktreeVisibility(meta.path) === 'private') return;
 
     this.sendWs({
       type: 'diff.update',
@@ -352,6 +422,157 @@ export class PartyNetworkClient {
       localWorktreeId,
       diffSummary,
     });
+  }
+
+  sendCanvasStroke(stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'>): void {
+    this.sendWs({ type: 'canvas.stroke', stroke });
+  }
+
+  sendCanvasCursor(worktreeId: string, x: number, y: number): void {
+    this.sendWs({ type: 'canvas.cursor', worktreeId, x, y });
+  }
+
+  sendCanvasClear(worktreeId: string): void {
+    this.sendWs({ type: 'canvas.clear', worktreeId });
+  }
+
+  sendCanvasPinAdd(worktreeId: string, id: string, x: number, y: number, text: string): void {
+    this.sendWs({ type: 'canvas.pin.add', worktreeId, id, x, y, text });
+  }
+
+  sendCanvasPinDelete(worktreeId: string, pinId: string): void {
+    this.sendWs({ type: 'canvas.pin.delete', worktreeId, pinId });
+  }
+
+  requestRemoteExec(targetWorktreeId: string, scriptName: string): void {
+    this.sendWs({ type: 'exec.request', targetWorktreeId, scriptName });
+  }
+
+  respondRemoteExec(request: RemoteExecRequest, approved: boolean): void {
+    this.sendWs({
+      type: 'exec.decision',
+      execId: request.execId,
+      requesterUserId: request.requesterUserId,
+      worktreeId: request.worktreeId,
+      approved,
+    });
+
+    if (!approved) return;
+
+    const meta = this.worktreeMetaByLocalId.get(request.localWorktreeId);
+    if (!meta) return;
+
+    const scripts = readPackageScripts(meta.path);
+    if (!scripts.includes(request.scriptName)) return;
+
+    const child = spawn('npm', ['run', request.scriptName], {
+      cwd: meta.path,
+      shell: process.platform === 'win32',
+      windowsHide: true,
+      env: process.env,
+    });
+
+    const sendChunk = (chunk: string, done = false, exitCode?: number) => {
+      this.sendWs({
+        type: 'exec.output',
+        execId: request.execId,
+        requesterUserId: request.requesterUserId,
+        worktreeId: request.worktreeId,
+        chunk: redactSecrets(chunk),
+        done,
+        exitCode,
+      });
+    };
+
+    sendChunk(`$ npm run ${request.scriptName}\n`);
+    child.stdout?.on('data', (d: Buffer) => sendChunk(d.toString('utf8')));
+    child.stderr?.on('data', (d: Buffer) => sendChunk(d.toString('utf8')));
+    child.on('close', (code) => {
+      sendChunk(`\n[exit code ${code ?? 0}]\n`, true, code ?? 0);
+    });
+    child.on('error', (err) => {
+      sendChunk(`\n[error: ${err.message}]\n`, true, 1);
+    });
+  }
+
+  sendTunnelHttpReq(opts: {
+    targetWorktreeId: string;
+    port: number;
+    method: string;
+    path: string;
+    headers: Record<string, string>;
+    bodyBase64?: string;
+  }): Promise<TunnelHttpResponse> {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        reject(new Error('Нет подключения к PartyVibe серверу'));
+        return;
+      }
+      const reqId = `tun_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const timer = setTimeout(() => {
+        this.pendingTunnelReqs.delete(reqId);
+        reject(new Error('Таймаут ответа от dev-сервера друга'));
+      }, 15_000);
+
+      this.pendingTunnelReqs.set(reqId, { resolve, reject, timer });
+      this.sendWs({ type: 'tunnel.http.req', reqId, ...opts });
+    });
+  }
+
+  private async handleIncomingTunnelReq(
+    msg: Extract<PartyWsServerMsg, { type: 'tunnel.http.req' }>,
+  ): Promise<void> {
+    const allowed = (this.sharedPortsByLocalId.get(msg.localWorktreeId) ?? []).some(
+      (p) => p.port === msg.port,
+    );
+    if (!allowed) {
+      this.sendWs({
+        type: 'tunnel.http.res',
+        reqId: msg.reqId,
+        requesterUserId: msg.requesterUserId,
+        status: 403,
+        headers: { 'content-type': 'text/plain' },
+        bodyBase64: Buffer.from('Port not shared').toString('base64'),
+      });
+      return;
+    }
+
+    try {
+      const targetUrl = `http://127.0.0.1:${msg.port}${msg.path.startsWith('/') ? msg.path : `/${msg.path}`}`;
+      const res = await fetch(targetUrl, {
+        method: msg.method,
+        headers: msg.headers,
+        body:
+          msg.bodyBase64 && msg.method !== 'GET' && msg.method !== 'HEAD'
+            ? Buffer.from(msg.bodyBase64, 'base64')
+            : undefined,
+      });
+      const buf = Buffer.from(await res.arrayBuffer());
+      const capped = buf.subarray(0, 6 * 1024 * 1024);
+      const headers: Record<string, string> = {};
+      res.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+      this.sendWs({
+        type: 'tunnel.http.res',
+        reqId: msg.reqId,
+        requesterUserId: msg.requesterUserId,
+        status: res.status,
+        headers,
+        bodyBase64: capped.toString('base64'),
+      });
+    } catch (err: unknown) {
+      this.sendWs({
+        type: 'tunnel.http.res',
+        reqId: msg.reqId,
+        requesterUserId: msg.requesterUserId,
+        status: 502,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+        bodyBase64: Buffer.from(
+          `Не удалось подключиться к локальному порту :${msg.port} (${err instanceof Error ? err.message : String(err)})`,
+        ).toString('base64'),
+      });
+    }
   }
 
   watchRemoteWorktree(worktreeId: string | null): void {
@@ -408,8 +629,8 @@ export class PartyNetworkClient {
   private async handleIncomingRpc(
     msg: Extract<PartyWsServerMsg, { type: 'rpc.request' }>,
   ): Promise<void> {
-    const wtPath = this.worktreePathByLocalId.get(msg.localWorktreeId);
-    if (!wtPath || this.stateStore.getWorktreeVisibility(wtPath) === 'private') {
+    const meta = this.worktreeMetaByLocalId.get(msg.localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) === 'private') {
       this.sendWs({
         type: 'rpc.response',
         reqId: msg.reqId,
@@ -419,8 +640,26 @@ export class PartyNetworkClient {
       });
       return;
     }
+    const wtPath = meta.path;
 
     try {
+      if (msg.method === 'git.exportSnapshot') {
+        const snapshot = exportWorktreeSnapshot(wtPath, {
+          ownerHandle: this.snapshot.user?.handle ?? 'friend',
+          projectName: meta.projectName,
+          worktreeName: meta.name,
+          branch: meta.branch,
+        });
+        this.sendWs({
+          type: 'rpc.response',
+          reqId: msg.reqId,
+          requesterUserId: msg.requesterUserId,
+          ok: true,
+          data: snapshot,
+        });
+        return;
+      }
+
       if (msg.method === 'fs.tree') {
         const tree = listFileTree(wtPath);
         this.sendWs({

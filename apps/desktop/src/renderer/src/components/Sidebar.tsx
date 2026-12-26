@@ -35,7 +35,7 @@ export function Sidebar() {
     worktreesByProject,
     activeWorktree,
     activeRemoteWorktree,
-    agents,
+    agentUsage,
     agentStatusByWorktree,
     party,
     addProject,
@@ -331,40 +331,82 @@ export function Sidebar() {
           </div>
 
           <div className="border-t border-[var(--border-hairline)] px-4 py-3">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2.5 flex items-center justify-between">
               <span className="text-[13px] font-medium text-[var(--text-secondary)]">
-                Локальные агенты
+                Usage агентов
               </span>
               <button
                 type="button"
                 onClick={() => void refreshAgents()}
                 className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                title="Пересканировать CLI"
+                title="Обновить usage"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
             </div>
-            <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[13px]">
-              {agents.map((a) => (
-                <div
-                  key={a.type}
-                  className="flex items-center gap-2 truncate"
-                  title={a.version ?? a.command}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      a.available ? 'bg-[var(--sem-add)]' : 'bg-[var(--border-strong)]'
-                    }`}
-                  />
-                  <span
-                    className={`truncate ${
-                      a.available ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {a.label.replace(' CLI', '').replace(' Shell', '')}
-                  </span>
+            <div className="space-y-2.5">
+              {agentUsage
+                .filter((u) => u.available || u.weekTokens > 0)
+                .map((u) => {
+                  const fmtTok = (n: number) =>
+                    n >= 1_000_000
+                      ? `${(n / 1_000_000).toFixed(1)}M`
+                      : n >= 1_000
+                        ? `${Math.round(n / 1_000)}K`
+                        : `${n}`;
+                  const rightLabel =
+                    u.limitPercent !== null
+                      ? `${u.limitPercent}%`
+                      : u.todayTokens > 0
+                        ? `${fmtTok(u.todayTokens)} tok`
+                        : u.sessionsToday > 0
+                          ? `${u.sessionsToday} сес.`
+                          : '0';
+                  const barPct =
+                    u.limitPercent !== null
+                      ? u.limitPercent
+                      : u.todayTokens > 0
+                        ? Math.min(100, Math.max(8, Math.round((u.todayTokens / 1_500_000) * 100)))
+                        : u.sessionsToday > 0
+                          ? 18
+                          : 0;
+                  const barColor =
+                    barPct >= 80
+                      ? 'var(--sem-del)'
+                      : barPct >= 50
+                        ? 'var(--accent)'
+                        : 'var(--sem-add)';
+
+                  return (
+                    <div key={u.type} className="space-y-1" title={u.detail}>
+                      <div className="flex items-baseline justify-between text-[13px]">
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          {u.label}
+                        </span>
+                        <span className="tabular font-mono-code text-[12px] text-[var(--text-secondary)]">
+                          {rightLabel}
+                        </span>
+                      </div>
+                      <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                        <div
+                          className="h-full rounded-full transition-[width] duration-300"
+                          style={{ width: `${barPct}%`, backgroundColor: barColor }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                        <span className="truncate">{u.detail}</span>
+                        {u.weekTokens > 0 && (
+                          <span className="tabular shrink-0">7д: {fmtTok(u.weekTokens)}</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              {agentUsage.filter((u) => u.available || u.weekTokens > 0).length === 0 && (
+                <div className="text-[12px] text-[var(--text-muted)]">
+                  Локальные CLI-агенты пока не найдены.
                 </div>
-              ))}
+              )}
             </div>
           </div>
         </>

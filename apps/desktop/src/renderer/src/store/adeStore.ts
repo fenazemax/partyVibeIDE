@@ -3,6 +3,10 @@ import type {
   AgentEvent,
   AgentStatus,
   AgentType,
+  AgentUsageSummary,
+  CanvasCursor,
+  CanvasPin,
+  CanvasStroke,
   DetectedAgent,
   DiffFileSummary,
   FileDiffDetail,
@@ -10,7 +14,9 @@ import type {
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
+  RemoteExecRequest,
   RemoteWorktree,
+  SharedPort,
   SideComment,
   SpannerCgStatus,
   WorktreeInfo,
@@ -26,6 +32,7 @@ interface AdeState {
   activeWorktree: WorktreeInfo | null;
   activeRemoteWorktree: RemoteWorktree | null;
   agents: DetectedAgent[];
+  agentUsage: AgentUsageSummary[];
   selectedAgent: AgentType;
   centerMode: CenterMode;
   rightTab: RightTab;
@@ -33,6 +40,12 @@ interface AdeState {
   chatEventsByWorktree: Record<string, AgentEvent[]>;
   agentStatusByWorktree: Record<string, AgentStatus>;
   sideCommentsByWorktree: Record<string, SideComment[]>;
+  canvasStrokesByWorktree: Record<string, CanvasStroke[]>;
+  canvasCursorsByWorktree: Record<string, CanvasCursor[]>;
+  canvasPinsByWorktree: Record<string, CanvasPin[]>;
+  sharedPortsByLocalId: Record<string, SharedPort[]>;
+  pendingExecRequests: RemoteExecRequest[];
+  remoteExecOutputByWorktree: Record<string, string>;
   spannerByProjectRoot: Record<string, SpannerCgStatus>;
 
   party: PartySessionSnapshot | null;
@@ -87,6 +100,16 @@ interface AdeState {
     text: string,
     emoji?: string,
   ) => Promise<void>;
+  commitCanvasStroke: (stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'>) => void;
+  clearCanvas: (worktreeId: string) => void;
+  addCanvasPin: (worktreeId: string, x: number, y: number, text: string) => void;
+  deleteCanvasPin: (worktreeId: string, pinId: string) => void;
+  shareLocalPort: (port: number, label?: string) => Promise<void>;
+  unshareLocalPort: (port: number) => Promise<void>;
+  openFriendTunnel: (port: number) => Promise<void>;
+  checkoutRemoteSnapshot: () => Promise<void>;
+  requestRemoteExec: (scriptName: string) => Promise<void>;
+  respondRemoteExec: (request: RemoteExecRequest, approved: boolean) => Promise<void>;
 
   refreshDiffAndFiles: () => Promise<void>;
   selectDiffFile: (file: DiffFileSummary | null) => Promise<void>;
@@ -105,6 +128,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   activeWorktree: null,
   activeRemoteWorktree: null,
   agents: [],
+  agentUsage: [],
   selectedAgent: 'claude',
   centerMode: 'chat',
   rightTab: 'diff',
@@ -112,6 +136,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   chatEventsByWorktree: {},
   agentStatusByWorktree: {},
   sideCommentsByWorktree: {},
+  canvasStrokesByWorktree: {},
+  canvasCursorsByWorktree: {},
+  canvasPinsByWorktree: {},
+  sharedPortsByLocalId: {},
+  pendingExecRequests: [],
+  remoteExecOutputByWorktree: {},
   spannerByProjectRoot: {},
 
   party: null,
@@ -171,7 +201,101 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       set((s) => ({
         chatEventsByWorktree: { ...s.chatEventsByWorktree, [msg.worktreeId]: msg.events },
         sideCommentsByWorktree: { ...s.sideCommentsByWorktree, [msg.worktreeId]: msg.comments },
+        canvasStrokesByWorktree: { ...s.canvasStrokesByWorktree, [msg.worktreeId]: msg.strokes },
+        canvasPinsByWorktree: { ...s.canvasPinsByWorktree, [msg.worktreeId]: msg.pins ?? [] },
       }));
+      return;
+    }
+
+    if (msg.type === 'canvas.pin.add') {
+      set((s) => {
+        const prev = (s.canvasPinsByWorktree[msg.pin.worktreeId] ?? []).filter(
+          (p) => p.id !== msg.pin.id,
+        );
+        return {
+          canvasPinsByWorktree: {
+            ...s.canvasPinsByWorktree,
+            [msg.pin.worktreeId]: [...prev, msg.pin],
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'canvas.pin.delete') {
+      set((s) => ({
+        canvasPinsByWorktree: {
+          ...s.canvasPinsByWorktree,
+          [msg.worktreeId]: (s.canvasPinsByWorktree[msg.worktreeId] ?? []).filter(
+            (p) => p.id !== msg.pinId,
+          ),
+        },
+      }));
+      return;
+    }
+
+    if (msg.type === 'canvas.stroke') {
+      set((s) => {
+        const prev = s.canvasStrokesByWorktree[msg.stroke.worktreeId] ?? [];
+        return {
+          canvasStrokesByWorktree: {
+            ...s.canvasStrokesByWorktree,
+            [msg.stroke.worktreeId]: [...prev.slice(-60), msg.stroke],
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'canvas.cursor') {
+      set((s) => {
+        const prev = (s.canvasCursorsByWorktree[msg.cursor.worktreeId] ?? []).filter(
+          (c) => c.userId !== msg.cursor.userId,
+        );
+        return {
+          canvasCursorsByWorktree: {
+            ...s.canvasCursorsByWorktree,
+            [msg.cursor.worktreeId]: [...prev, msg.cursor],
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'canvas.clear') {
+      set((s) => ({
+        canvasStrokesByWorktree: { ...s.canvasStrokesByWorktree, [msg.worktreeId]: [] },
+      }));
+      return;
+    }
+
+    if (msg.type === 'exec.request') {
+      set((s) => ({
+        pendingExecRequests: [...s.pendingExecRequests, msg.request],
+      }));
+      get().setToast(
+        `${msg.request.requesterHandle} просит запустить npm run ${msg.request.scriptName}`,
+      );
+      return;
+    }
+
+    if (msg.type === 'exec.decision') {
+      get().setToast(
+        msg.approved ? 'Владелец одобрил запуск команды' : 'Владелец отклонил запуск команды',
+      );
+      return;
+    }
+
+    if (msg.type === 'exec.output') {
+      set((s) => {
+        const prev = s.remoteExecOutputByWorktree[msg.worktreeId] ?? '';
+        return {
+          remoteExecOutputByWorktree: {
+            ...s.remoteExecOutputByWorktree,
+            [msg.worktreeId]: (prev + msg.chunk).slice(-24_000),
+          },
+        };
+      });
       return;
     }
 
@@ -218,14 +342,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   loadInitial: async () => {
-    const [projects, agents, party] = await Promise.all([
+    const [projects, agents, agentUsage, party] = await Promise.all([
       window.partyvibe.listProjects(),
       window.partyvibe.detectAgents(),
+      window.partyvibe.getAgentsUsage(),
       window.partyvibe.partyGetSnapshot(),
     ]);
 
     const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
-    set({ projects, agents, selectedAgent: firstAvailable, party });
+    set({ projects, agents, agentUsage, selectedAgent: firstAvailable, party });
 
     const wtMap: Record<string, WorktreeInfo[]> = {};
     let firstWt: WorktreeInfo | null = null;
@@ -248,8 +373,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   refreshAgents: async () => {
-    const agents = await window.partyvibe.detectAgents();
-    set({ agents });
+    const [agents, agentUsage] = await Promise.all([
+      window.partyvibe.detectAgents(),
+      window.partyvibe.getAgentsUsage(),
+    ]);
+    set({ agents, agentUsage });
   },
 
   addProject: async () => {
@@ -501,6 +629,143 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       text,
       emoji,
     });
+  },
+
+  commitCanvasStroke: (stroke) => {
+    const me = get().party?.user;
+    const localStroke: CanvasStroke = {
+      ...stroke,
+      authorId: me?.id ?? 'local',
+      authorHandle: me?.handle ?? 'me',
+    };
+    set((s) => {
+      const prev = s.canvasStrokesByWorktree[stroke.worktreeId] ?? [];
+      return {
+        canvasStrokesByWorktree: {
+          ...s.canvasStrokesByWorktree,
+          [stroke.worktreeId]: [...prev.slice(-60), localStroke],
+        },
+      };
+    });
+    if (get().party?.connected) {
+      window.partyvibe.partyCanvasStroke(stroke);
+    }
+  },
+
+  clearCanvas: (worktreeId) => {
+    set((s) => ({
+      canvasStrokesByWorktree: { ...s.canvasStrokesByWorktree, [worktreeId]: [] },
+    }));
+    if (get().party?.connected) {
+      window.partyvibe.partyCanvasClear(worktreeId);
+    }
+  },
+
+  addCanvasPin: (worktreeId, x, y, text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const me = get().party?.user;
+    const id = `pin_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const pin: CanvasPin = {
+      id,
+      worktreeId,
+      authorId: me?.id ?? 'local',
+      authorHandle: me?.handle ?? 'me',
+      authorColor: me?.avatarColor ?? '#e85d2a',
+      x,
+      y,
+      text: trimmed,
+      createdAt: Date.now(),
+    };
+    set((s) => ({
+      canvasPinsByWorktree: {
+        ...s.canvasPinsByWorktree,
+        [worktreeId]: [...(s.canvasPinsByWorktree[worktreeId] ?? []), pin],
+      },
+    }));
+    if (get().party?.connected) {
+      window.partyvibe.partyCanvasPinAdd({ worktreeId, id, x, y, text: trimmed });
+    }
+  },
+
+  deleteCanvasPin: (worktreeId, pinId) => {
+    set((s) => ({
+      canvasPinsByWorktree: {
+        ...s.canvasPinsByWorktree,
+        [worktreeId]: (s.canvasPinsByWorktree[worktreeId] ?? []).filter((p) => p.id !== pinId),
+      },
+    }));
+    if (get().party?.connected) {
+      window.partyvibe.partyCanvasPinDelete(worktreeId, pinId);
+    }
+  },
+
+  shareLocalPort: async (port, label) => {
+    const wt = get().activeWorktree;
+    if (!wt || !Number.isFinite(port) || port < 1 || port > 65535) return;
+    const ports = await window.partyvibe.partySharePort(wt.id, port, label);
+    set((s) => ({
+      sharedPortsByLocalId: { ...s.sharedPortsByLocalId, [wt.id]: ports },
+    }));
+    get().setToast(`Порт :${port} расшарен в пати`);
+  },
+
+  unshareLocalPort: async (port) => {
+    const wt = get().activeWorktree;
+    if (!wt) return;
+    const ports = await window.partyvibe.partyUnsharePort(wt.id, port);
+    set((s) => ({
+      sharedPortsByLocalId: { ...s.sharedPortsByLocalId, [wt.id]: ports },
+    }));
+    get().setToast(`Порт :${port} закрыт`);
+  },
+
+  openFriendTunnel: async (port) => {
+    const remote = get().activeRemoteWorktree;
+    if (!remote) return;
+    try {
+      const { localUrl } = await window.partyvibe.partyOpenTunnel(remote.id, port);
+      set({ rightTab: 'browser' });
+      await window.partyvibe.navigateBrowser(localUrl);
+      get().setToast(`Туннель к ${remote.ownerHandle} :${port} открыт (${localUrl})`);
+    } catch (err: unknown) {
+      get().setToast(`Ошибка туннеля: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  checkoutRemoteSnapshot: async () => {
+    const remote = get().activeRemoteWorktree;
+    if (!remote) return;
+    try {
+      get().setToast(`Скачиваю снапшот ${remote.ownerHandle}...`);
+      const res = await window.partyvibe.partyCheckoutRemoteSnapshot(remote.id);
+      set({ projects: res.projects });
+      const wts = await get().refreshWorktrees(res.project.id);
+      if (wts[0]) {
+        await get().selectWorktree(wts[0]);
+      }
+      get().setToast(
+        `Снапшот забран (${res.fileCount} файлов${res.truncated ? ', обрезан по лимиту' : ''})`,
+      );
+    } catch (err: unknown) {
+      get().setToast(`Ошибка снапшота: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  requestRemoteExec: async (scriptName) => {
+    const remote = get().activeRemoteWorktree;
+    if (!remote || !scriptName) return;
+    await window.partyvibe.partyRequestExec(remote.id, scriptName);
+    set({ rightTab: 'terminal' });
+    get().setToast(`Запрос на запуск "npm run ${scriptName}" отправлен владельцу`);
+  },
+
+  respondRemoteExec: async (request, approved) => {
+    await window.partyvibe.partyRespondExec(request, approved);
+    set((s) => ({
+      pendingExecRequests: s.pendingExecRequests.filter((r) => r.execId !== request.execId),
+    }));
+    get().setToast(approved ? `Запущено: npm run ${request.scriptName}` : 'Запрос отклонён');
   },
 
   refreshDiffAndFiles: async () => {

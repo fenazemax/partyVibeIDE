@@ -5,12 +5,16 @@ import { basename, join } from 'node:path';
 import { detectInstalledAgents, getAgentDescriptor } from '@partyvibe/agent-adapters';
 import type {
   AgentType,
+  CanvasStroke,
   DiffFileStatus,
   ProjectRecord,
+  RemoteExecRequest,
+  WorktreeSnapshot,
   WorktreeVisibility,
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
   listFileTree,
   readWorktreeFile,
@@ -23,6 +27,7 @@ import {
   getDiffSummary,
   getFileDiff,
   listWorktrees,
+  materializeWorktreeSnapshot,
   removeWorktree,
 } from '../daemon/git-service';
 import {
@@ -32,6 +37,7 @@ import {
 } from '../daemon/spannercg-service';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
+import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 
 const CDP_PORT = Number(process.env.PARTYVIBE_CDP_PORT ?? 9333);
@@ -44,6 +50,7 @@ let partyClient: PartyNetworkClient;
 let activeWatchedWorktreeId: string | null = null;
 const worktreeWatcher = new WorktreeWatcher();
 const agentManager = new AgentSessionManager();
+const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 
 function createWindow(): void {
@@ -98,6 +105,7 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     worktreeWatcher.stop();
     agentManager.stopAll();
+    tunnelProxy.closeAll();
     partyClient?.disconnectWs();
     browserManager?.destroy();
     browserManager = null;
@@ -305,6 +313,7 @@ function registerIpcHandlers(): void {
 
   // --- Agents ---
   ipcMain.handle('agents:detect', async () => detectInstalledAgents());
+  ipcMain.handle('agents:usage', async () => getAgentsUsage());
 
   ipcMain.handle(
     'agents:runPrompt',
@@ -499,6 +508,94 @@ function registerIpcHandlers(): void {
         relPath: opts.relPath,
         status: opts.status,
       }),
+  );
+
+  // --- Party v0.3: Canvas, Tunnels, Snapshot Checkout, Remote Exec ---
+  ipcMain.handle('party:getSharedPorts', (_e, localWorktreeId: string) =>
+    partyClient.getSharedPorts(localWorktreeId),
+  );
+  ipcMain.handle(
+    'party:sharePort',
+    (_e, opts: { localWorktreeId: string; port: number; label?: string }) =>
+      partyClient.sharePort(opts.localWorktreeId, opts.port, opts.label),
+  );
+  ipcMain.handle(
+    'party:unsharePort',
+    (_e, opts: { localWorktreeId: string; port: number }) =>
+      partyClient.unsharePort(opts.localWorktreeId, opts.port),
+  );
+  ipcMain.handle(
+    'party:openTunnel',
+    async (_e, opts: { targetWorktreeId: string; port: number }) => {
+      const localUrl = await tunnelProxy.openTunnel(
+        opts.targetWorktreeId,
+        opts.port,
+        (req) => partyClient.sendTunnelHttpReq(req),
+      );
+      return { localUrl };
+    },
+  );
+  ipcMain.handle('party:checkoutRemoteSnapshot', async (_e, targetWorktreeId: string) => {
+    const snapshot = await partyClient.callRpc<WorktreeSnapshot>(
+      targetWorktreeId,
+      'git.exportSnapshot',
+      {},
+    );
+    const folderPath = materializeWorktreeSnapshot(snapshot);
+    const { rootPath, remoteUrl, autoInitializedGit } = await ensureGitRepo(folderPath);
+    const spanner = ensureProjectSpannerCgConfig(rootPath, remoteUrl);
+    const project: ProjectRecord = {
+      id: `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name: `${snapshot.ownerHandle.split('#')[0]}-${snapshot.projectName}`,
+      rootPath,
+      remoteUrl,
+      autoInitializedGit,
+      spannerCgRepoId: spanner.repoId,
+      addedAt: Date.now(),
+    };
+    const projects = stateStore.upsertProject(project);
+    return { project, projects, fileCount: snapshot.files.length, truncated: snapshot.truncated };
+  });
+  ipcMain.on(
+    'party:canvasStroke',
+    (_e, stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'>) => {
+      partyClient.sendCanvasStroke(stroke);
+    },
+  );
+  ipcMain.on(
+    'party:canvasCursor',
+    (_e, opts: { worktreeId: string; x: number; y: number }) => {
+      partyClient.sendCanvasCursor(opts.worktreeId, opts.x, opts.y);
+    },
+  );
+  ipcMain.on('party:canvasClear', (_e, worktreeId: string) => {
+    partyClient.sendCanvasClear(worktreeId);
+  });
+  ipcMain.on(
+    'party:canvasPinAdd',
+    (_e, opts: { worktreeId: string; id: string; x: number; y: number; text: string }) => {
+      partyClient.sendCanvasPinAdd(opts.worktreeId, opts.id, opts.x, opts.y, opts.text);
+    },
+  );
+  ipcMain.on(
+    'party:canvasPinDelete',
+    (_e, opts: { worktreeId: string; pinId: string }) => {
+      partyClient.sendCanvasPinDelete(opts.worktreeId, opts.pinId);
+    },
+  );
+  ipcMain.handle(
+    'party:requestExec',
+    (_e, opts: { targetWorktreeId: string; scriptName: string }) => {
+      partyClient.requestRemoteExec(opts.targetWorktreeId, opts.scriptName);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:respondExec',
+    (_e, opts: { request: RemoteExecRequest; approved: boolean }) => {
+      partyClient.respondRemoteExec(opts.request, opts.approved);
+      return { ok: true };
+    },
   );
 }
 

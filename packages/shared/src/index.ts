@@ -91,6 +91,18 @@ export interface DetectedAgent {
   version?: string;
 }
 
+export interface AgentUsageSummary {
+  type: Exclude<AgentType, 'pty'>;
+  label: string;
+  available: boolean;
+  todayTokens: number;
+  weekTokens: number;
+  sessionsToday: number;
+  limitPercent: number | null;
+  resetLabel: string | null;
+  detail: string;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -181,6 +193,69 @@ export interface FriendRequestItem {
   createdAt: number;
 }
 
+export interface SharedPort {
+  port: number;
+  label: string;
+}
+
+export interface CanvasPoint {
+  x: number; // normalized 0..1 of container width
+  y: number; // px from top of scrollable chat content
+}
+
+export interface CanvasStroke {
+  id: string;
+  worktreeId: string;
+  authorId: string;
+  authorHandle: string;
+  color: string;
+  width: number;
+  mode: 'pen' | 'laser';
+  points: CanvasPoint[];
+  createdAt: number;
+}
+
+export interface CanvasCursor {
+  worktreeId: string;
+  userId: string;
+  handle: string;
+  color: string;
+  x: number;
+  y: number;
+  ts: number;
+}
+
+export interface CanvasPin {
+  id: string;
+  worktreeId: string;
+  authorId: string;
+  authorHandle: string;
+  authorColor: string;
+  x: number; // normalized 0..1
+  y: number; // px from top of chat content
+  text: string;
+  createdAt: number;
+}
+
+export interface WorktreeSnapshot {
+  ownerHandle: string;
+  projectName: string;
+  worktreeName: string;
+  branch: string;
+  files: Array<{ path: string; content: string }>;
+  truncated: boolean;
+}
+
+export interface RemoteExecRequest {
+  execId: string;
+  worktreeId: string;
+  localWorktreeId: string;
+  requesterUserId: string;
+  requesterHandle: string;
+  scriptName: string;
+  createdAt: number;
+}
+
 export interface RemoteWorktree {
   id: string; // global unique worktree key (ownerId + localId)
   localId: string;
@@ -196,6 +271,8 @@ export interface RemoteWorktree {
   agentStatus: AgentStatus;
   agentType?: AgentType;
   diffSummary: DiffFileSummary[];
+  sharedPorts: SharedPort[];
+  whitelistedScripts: string[];
   watchers: PartyUser[];
   lastSeenAt: number;
 }
@@ -244,7 +321,7 @@ export interface PartySessionSnapshot {
   activeSpaceId: string | null;
 }
 
-export type RpcMethod = 'fs.tree' | 'fs.read' | 'git.fileDiff';
+export type RpcMethod = 'fs.tree' | 'fs.read' | 'git.fileDiff' | 'git.exportSnapshot';
 
 export interface PublishedWorktreePayload {
   localId: string;
@@ -255,6 +332,8 @@ export interface PublishedWorktreePayload {
   agentStatus: AgentStatus;
   agentType?: AgentType;
   diffSummary: DiffFileSummary[];
+  sharedPorts: SharedPort[];
+  whitelistedScripts: string[];
 }
 
 export type PartyWsClientMsg =
@@ -271,6 +350,47 @@ export type PartyWsClientMsg =
       anchorId: string;
       text: string;
       emoji?: string;
+    }
+  | { type: 'canvas.stroke'; stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'> }
+  | { type: 'canvas.cursor'; worktreeId: string; x: number; y: number }
+  | { type: 'canvas.clear'; worktreeId: string }
+  | { type: 'canvas.pin.add'; worktreeId: string; id: string; x: number; y: number; text: string }
+  | { type: 'canvas.pin.delete'; worktreeId: string; pinId: string }
+  | {
+      type: 'tunnel.http.req';
+      reqId: string;
+      targetWorktreeId: string;
+      port: number;
+      method: string;
+      path: string;
+      headers: Record<string, string>;
+      bodyBase64?: string;
+    }
+  | {
+      type: 'tunnel.http.res';
+      reqId: string;
+      requesterUserId: string;
+      status: number;
+      headers: Record<string, string>;
+      bodyBase64: string;
+      error?: string;
+    }
+  | { type: 'exec.request'; targetWorktreeId: string; scriptName: string }
+  | {
+      type: 'exec.decision';
+      execId: string;
+      requesterUserId: string;
+      worktreeId: string;
+      approved: boolean;
+    }
+  | {
+      type: 'exec.output';
+      execId: string;
+      requesterUserId: string;
+      worktreeId: string;
+      chunk: string;
+      done?: boolean;
+      exitCode?: number;
     }
   | {
       type: 'rpc.request';
@@ -291,11 +411,57 @@ export type PartyWsClientMsg =
 export type PartyWsServerMsg =
   | { type: 'pong'; ts: number }
   | { type: 'state.sync'; snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'> }
-  | { type: 'worktree.history'; worktreeId: string; events: AgentEvent[]; comments: SideComment[] }
+  | {
+      type: 'worktree.history';
+      worktreeId: string;
+      events: AgentEvent[];
+      comments: SideComment[];
+      strokes: CanvasStroke[];
+      pins: CanvasPin[];
+    }
   | { type: 'agent.event'; worktreeId: string; event: AgentEvent }
   | { type: 'diff.update'; worktreeId: string; diffSummary: DiffFileSummary[] }
   | { type: 'party.chat'; message: PartyChatMessage }
   | { type: 'side.comment'; comment: SideComment }
+  | { type: 'canvas.stroke'; stroke: CanvasStroke }
+  | { type: 'canvas.cursor'; cursor: CanvasCursor }
+  | { type: 'canvas.clear'; worktreeId: string }
+  | { type: 'canvas.pin.add'; pin: CanvasPin }
+  | { type: 'canvas.pin.delete'; worktreeId: string; pinId: string }
+  | {
+      type: 'tunnel.http.req';
+      reqId: string;
+      requesterUserId: string;
+      localWorktreeId: string;
+      port: number;
+      method: string;
+      path: string;
+      headers: Record<string, string>;
+      bodyBase64?: string;
+    }
+  | {
+      type: 'tunnel.http.res';
+      reqId: string;
+      status: number;
+      headers: Record<string, string>;
+      bodyBase64: string;
+      error?: string;
+    }
+  | { type: 'exec.request'; request: RemoteExecRequest }
+  | {
+      type: 'exec.decision';
+      execId: string;
+      worktreeId: string;
+      approved: boolean;
+    }
+  | {
+      type: 'exec.output';
+      execId: string;
+      worktreeId: string;
+      chunk: string;
+      done?: boolean;
+      exitCode?: number;
+    }
   | {
       type: 'rpc.request';
       reqId: string;

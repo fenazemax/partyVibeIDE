@@ -1,26 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   Code2,
+  Download,
+  Eraser,
   Eye,
+  EyeOff,
   FolderOpen,
   FolderPlus,
   GitBranch,
+  Globe,
   MessageSquarePlus,
+  Pencil,
+  Play,
   Plus,
+  Radio,
   Send,
+  Sparkles,
   Square,
   Wrench,
+  X,
 } from 'lucide-react';
 import type { AgentType } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { TerminalView } from './TerminalView';
 
 const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
+const CANVAS_COLORS = ['#e85d2a', '#f3f1ea', '#38c172', '#d9a036'];
 
 export function AgentWorkspace() {
   const {
     activeWorktree,
     activeRemoteWorktree,
+    party,
     agents,
     selectedAgent,
     setSelectedAgent,
@@ -29,12 +42,27 @@ export function AgentWorkspace() {
     chatEventsByWorktree,
     agentStatusByWorktree,
     sideCommentsByWorktree,
+    canvasStrokesByWorktree,
+    canvasCursorsByWorktree,
+    canvasPinsByWorktree,
+    sharedPortsByLocalId,
+    pendingExecRequests,
     sendPrompt,
     stopAgent,
     addProject,
     createNewProject,
     partySendChat,
     partySendSideComment,
+    commitCanvasStroke,
+    clearCanvas,
+    addCanvasPin,
+    deleteCanvasPin,
+    shareLocalPort,
+    unshareLocalPort,
+    openFriendTunnel,
+    checkoutRemoteSnapshot,
+    requestRemoteExec,
+    respondRemoteExec,
   } = useAdeStore();
 
   const [prompt, setPrompt] = useState('');
@@ -42,11 +70,32 @@ export function AgentWorkspace() {
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [commentingAnchor, setCommentingAnchor] = useState<string | null>(null);
   const [commentText, setCommentText] = useState('');
+  const [drawTool, setDrawTool] = useState<DrawTool>('off');
+  const [drawColor, setDrawColor] = useState(CANVAS_COLORS[0]!);
+  const [hideDrawings, setHideDrawings] = useState(false);
+  const [showPortForm, setShowPortForm] = useState(false);
+  const [portInput, setPortInput] = useState('5173');
+  const [selectedScript, setSelectedScript] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const currentWorktreeId = activeRemoteWorktree?.id ?? activeWorktree?.id ?? null;
+  const globalCanvasWorktreeId = activeRemoteWorktree
+    ? activeRemoteWorktree.id
+    : activeWorktree && party?.user
+      ? `wt:${party.user.id}:${activeWorktree.id}`
+      : activeWorktree?.id ?? null;
   const events = currentWorktreeId ? chatEventsByWorktree[currentWorktreeId] ?? [] : [];
   const comments = currentWorktreeId ? sideCommentsByWorktree[currentWorktreeId] ?? [] : [];
+  const canvasStrokes = globalCanvasWorktreeId
+    ? canvasStrokesByWorktree[globalCanvasWorktreeId] ?? []
+    : [];
+  const canvasCursors = globalCanvasWorktreeId
+    ? canvasCursorsByWorktree[globalCanvasWorktreeId] ?? []
+    : [];
+  const canvasPins = globalCanvasWorktreeId
+    ? canvasPinsByWorktree[globalCanvasWorktreeId] ?? []
+    : [];
+  const mySharedPorts = activeWorktree ? sharedPortsByLocalId[activeWorktree.id] ?? [] : [];
   const status = currentWorktreeId
     ? activeRemoteWorktree
       ? activeRemoteWorktree.agentStatus
@@ -146,9 +195,44 @@ export function AgentWorkspace() {
 
   return (
     <section className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
-      {/* Spectator banner */}
+      {/* Incoming Remote Exec Approval Banner (for owner) */}
+      {!isSpectator && pendingExecRequests.length > 0 && (
+        <div className="divide-y divide-[var(--border-hairline)] border-b border-[var(--accent)]/30 bg-[var(--accent-soft)]">
+          {pendingExecRequests.map((req) => (
+            <div
+              key={req.execId}
+              className="flex items-center justify-between gap-3 px-5 py-2 text-[13px]"
+            >
+              <span>
+                <b>{req.requesterHandle}</b> просит запустить{' '}
+                <code className="font-mono-code text-[var(--accent)]">npm run {req.scriptName}</code>
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void respondRemoteExec(req, true)}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--sem-add)] px-2.5 py-1 text-[12px] font-medium text-[#111210]"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Разрешить
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void respondRemoteExec(req, false)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Отклонить
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Spectator banner with Tunnel Preview, Checkout Snapshot & Whitelisted Exec */}
       {activeRemoteWorktree && (
-        <div className="flex items-center justify-between border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-5 py-2 text-[13px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-5 py-2 text-[13px]">
           <div className="flex items-center gap-2 text-[var(--text-primary)]">
             <Eye className="h-4 w-4 text-[var(--accent)]" />
             <span>
@@ -158,21 +242,63 @@ export function AgentWorkspace() {
               <span className="text-[var(--text-secondary)]">(офлайн, показан кеш чата)</span>
             )}
           </div>
-          {activeRemoteWorktree.watchers.length > 0 && (
-            <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
-              <span>Смотрят:</span>
-              {activeRemoteWorktree.watchers.map((w) => (
-                <span
-                  key={w.id}
-                  className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold text-white"
-                  style={{ backgroundColor: w.avatarColor }}
-                  title={w.handle}
+
+          <div className="flex flex-wrap items-center gap-2">
+            {activeRemoteWorktree.isOnline &&
+              activeRemoteWorktree.sharedPorts.map((sp) => (
+                <button
+                  key={sp.port}
+                  type="button"
+                  onClick={() => void openFriendTunnel(sp.port)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] hover:border-[var(--accent)]"
+                  title="Открыть dev-сервер друга во встроенном браузере"
                 >
-                  {w.username.slice(0, 1).toUpperCase()}
-                </span>
+                  <Globe className="h-3.5 w-3.5 text-[var(--sem-add)]" />
+                  Открыть {sp.label}
+                </button>
               ))}
-            </div>
-          )}
+
+            {activeRemoteWorktree.isOnline && (
+              <button
+                type="button"
+                onClick={() => void checkoutRemoteSnapshot()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                title="Скачать текущее состояние worktree друга к себе и запустить локально"
+              >
+                <Download className="h-3.5 w-3.5 text-[var(--accent)]" />
+                Забрать к себе
+              </button>
+            )}
+
+            {activeRemoteWorktree.isOnline &&
+              activeRemoteWorktree.whitelistedScripts.length > 0 && (
+                <div className="flex items-center gap-1">
+                  <select
+                    value={selectedScript || activeRemoteWorktree.whitelistedScripts[0] || ''}
+                    onChange={(e) => setSelectedScript(e.target.value)}
+                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[12px] text-[var(--text-primary)] focus:outline-none"
+                  >
+                    {activeRemoteWorktree.whitelistedScripts.map((sc) => (
+                      <option key={sc} value={sc}>
+                        npm run {sc}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void requestRemoteExec(
+                        selectedScript || activeRemoteWorktree.whitelistedScripts[0]!,
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2 py-1 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                    title="Запросить запуск скрипта у владельца"
+                  >
+                    <Play className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
+          </div>
         </div>
       )}
 
@@ -238,6 +364,23 @@ export function AgentWorkspace() {
             <div className="flex items-center gap-1 border-l border-[var(--border-hairline)] pl-3">
               <button
                 type="button"
+                onClick={() => setShowPortForm((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] transition-colors duration-150 ${
+                  mySharedPorts.length > 0
+                    ? 'text-[var(--sem-add)] hover:bg-[var(--bg-hover)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+                title="Расшарить локальный порт dev-сервера в пати"
+              >
+                <Radio className="h-3.5 w-3.5" />
+                <span>
+                  {mySharedPorts.length > 0
+                    ? mySharedPorts.map((p) => `:${p.port}`).join(', ')
+                    : 'Порт'}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => void window.partyvibe.openInEditor(activeWorktree.path, 'code')}
                 className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 title="Открыть в VS Code"
@@ -257,6 +400,57 @@ export function AgentWorkspace() {
         )}
       </div>
 
+      {/* Share local port bar */}
+      {!isSpectator && showPortForm && activeWorktree && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-5 py-2 text-[13px]">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const num = Number.parseInt(portInput, 10);
+              if (num > 0 && num <= 65535) {
+                void shareLocalPort(num);
+              }
+            }}
+            className="flex items-center gap-2"
+          >
+            <span className="text-[var(--text-secondary)]">Расшарить localhost:</span>
+            <input
+              type="number"
+              value={portInput}
+              onChange={(e) => setPortInput(e.target.value)}
+              className="w-20 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono-code text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded bg-[var(--accent)] px-2.5 py-0.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)]"
+            >
+              Расшарить
+            </button>
+          </form>
+
+          {mySharedPorts.length > 0 && (
+            <div className="flex items-center gap-2">
+              {mySharedPorts.map((p) => (
+                <span
+                  key={p.port}
+                  className="inline-flex items-center gap-1.5 font-mono-code text-[12px] text-[var(--sem-add)]"
+                >
+                  :{p.port}
+                  <button
+                    type="button"
+                    onClick={() => void unshareLocalPort(p.port)}
+                    className="text-[var(--text-muted)] hover:text-[var(--sem-del)]"
+                    title="Закрыть порт"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Body */}
       {!isSpectator && centerMode === 'pty' && activeWorktree ? (
         <div className="min-h-0 flex-1">
@@ -270,8 +464,131 @@ export function AgentWorkspace() {
         </div>
       ) : (
         <>
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
-            <div className="mx-auto max-w-[70ch] space-y-5">
+          {/* Compact Canvas toolbar */}
+          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-1.5 text-[12px] text-[var(--text-secondary)]">
+            <div className="flex items-center gap-2">
+              <div
+                role="tablist"
+                className="inline-flex rounded border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => setDrawTool('off')}
+                  className={`rounded px-2 py-0.5 ${
+                    drawTool === 'off'
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                      : 'hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Курсор
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawTool('pen')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
+                    drawTool === 'pen'
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                      : 'hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Pencil className="h-3 w-3" />
+                  Кисть
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawTool('laser')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
+                    drawTool === 'laser'
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                      : 'hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  Лазер
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawTool('pin')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
+                    drawTool === 'pin'
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                      : 'hover:text-[var(--text-primary)]'
+                  }`}
+                  title="Тыкни в любое место чата, чтобы оставить пин-комментарий (как в Figma)"
+                >
+                  <MessageSquarePlus className="h-3 w-3" />
+                  Коммент
+                </button>
+              </div>
+
+              {(drawTool === 'pen' || drawTool === 'laser') && (
+                <div className="flex items-center gap-1.5 pl-1">
+                  {CANVAS_COLORS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setDrawColor(c)}
+                      style={{ backgroundColor: c }}
+                      className={`h-3.5 w-3.5 rounded-full transition-transform duration-150 ${
+                        drawColor === c ? 'scale-125 ring-2 ring-white/80' : 'opacity-70 hover:opacity-100'
+                      }`}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setHideDrawings((v) => !v)}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                title={hideDrawings ? 'Показать рисунки' : 'Скрыть рисунки'}
+              >
+                {hideDrawings ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                <span>{hideDrawings ? 'Скрыто' : 'Холст'}</span>
+              </button>
+              {canvasStrokes.length > 0 && globalCanvasWorktreeId && (
+                <button
+                  type="button"
+                  onClick={() => clearCanvas(globalCanvasWorktreeId)}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--sem-del)]"
+                  title="Очистить все рисунки"
+                >
+                  <Eraser className="h-3.5 w-3.5" />
+                  Очистить
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="relative min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="relative mx-auto min-h-full max-w-[70ch] space-y-5">
+              <ChatCanvasOverlay
+                globalWorktreeId={globalCanvasWorktreeId}
+                tool={drawTool}
+                color={drawColor}
+                hidden={hideDrawings}
+                strokes={canvasStrokes}
+                cursors={canvasCursors}
+                pins={canvasPins}
+                onCommitStroke={commitCanvasStroke}
+                onMoveCursor={(x, y) => {
+                  if (globalCanvasWorktreeId && party?.connected) {
+                    window.partyvibe.partyCanvasCursor(globalCanvasWorktreeId, x, y);
+                  }
+                }}
+                onAddPin={(x, y, text) => {
+                  if (globalCanvasWorktreeId) {
+                    addCanvasPin(globalCanvasWorktreeId, x, y, text);
+                  }
+                }}
+                onDeletePin={(pinId) => {
+                  if (globalCanvasWorktreeId) {
+                    deleteCanvasPin(globalCanvasWorktreeId, pinId);
+                  }
+                }}
+              />
               {activeRemoteWorktree && activeRemoteWorktree.visibility === 'diff_only' ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">
                   Владелец открыл этот worktree в режиме <b>Только Diff</b>. Чат агента скрыт, но ты

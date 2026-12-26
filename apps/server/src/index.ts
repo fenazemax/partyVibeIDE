@@ -3,7 +3,7 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import { join } from 'node:path';
 import type { WebSocket } from 'ws';
-import type { PartyWsClientMsg, PartyWsServerMsg } from '@partyvibe/shared';
+import type { CanvasPin, CanvasStroke, PartyWsClientMsg, PartyWsServerMsg } from '@partyvibe/shared';
 import { PartyServerStore, verifyToken } from './store.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
@@ -12,10 +12,12 @@ const DATA_DIR = process.env.PARTYVIBE_DATA_DIR ?? join(process.cwd(), 'data');
 
 const store = new PartyServerStore(DATA_DIR);
 
-// Live presence & routing maps
+// Live presence & routing maps (bounded in-memory caches)
 const socketsByUser = new Map<string, Set<WebSocket>>();
 const activeWorktreeByUser = new Map<string, string | null>();
 const watchersByWorktree = new Map<string, Set<string>>();
+const canvasStrokesByWorktree = new Map<string, CanvasStroke[]>();
+const canvasPinsByWorktree = new Map<string, CanvasPin[]>();
 
 function getOnlineUsers(): Set<string> {
   const set = new Set<string>();
@@ -227,6 +229,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
               worktreeId: wt.id,
               events: wt.visibility === 'party' ? wt.cachedEvents : [],
               comments: store.getSideComments(wt.id),
+              strokes: canvasStrokesByWorktree.get(wt.id) ?? [],
+              pins: canvasPinsByWorktree.get(wt.id) ?? [],
             });
             broadcastStateToUsers(space.memberIds);
           }
@@ -300,6 +304,213 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       for (const memberId of space.memberIds) {
         sendToUser(memberId, { type: 'side.comment', comment });
       }
+      return;
+    }
+
+    if (msg.type === 'canvas.stroke') {
+      const wt = store.getWorktreeById(msg.stroke.worktreeId);
+      const author = store.getUserById(userId);
+      if (!wt || !author) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+
+      const fullStroke: CanvasStroke = {
+        ...msg.stroke,
+        authorId: userId,
+        authorHandle: `${author.username}#${author.tag}`,
+      };
+      if (fullStroke.mode === 'pen') {
+        const list = canvasStrokesByWorktree.get(wt.id) ?? [];
+        list.push(fullStroke);
+        if (list.length > 60) list.splice(0, list.length - 60);
+        canvasStrokesByWorktree.set(wt.id, list);
+      }
+      for (const memberId of space.memberIds) {
+        if (memberId === userId) continue;
+        sendToUser(memberId, { type: 'canvas.stroke', stroke: fullStroke });
+      }
+      return;
+    }
+
+    if (msg.type === 'canvas.cursor') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      const author = store.getUserById(userId);
+      if (!wt || !author) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+
+      for (const memberId of space.memberIds) {
+        if (memberId === userId) continue;
+        sendToUser(memberId, {
+          type: 'canvas.cursor',
+          cursor: {
+            worktreeId: wt.id,
+            userId,
+            handle: `${author.username}#${author.tag}`,
+            color: author.avatarColor,
+            x: msg.x,
+            y: msg.y,
+            ts: Date.now(),
+          },
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'canvas.clear') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      canvasStrokesByWorktree.delete(wt.id);
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, { type: 'canvas.clear', worktreeId: wt.id });
+      }
+      return;
+    }
+
+    if (msg.type === 'canvas.pin.add') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      const author = store.getUserById(userId);
+      if (!wt || !author || !msg.text.trim()) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+
+      const pin: CanvasPin = {
+        id: msg.id,
+        worktreeId: wt.id,
+        authorId: userId,
+        authorHandle: `${author.username}#${author.tag}`,
+        authorColor: author.avatarColor,
+        x: msg.x,
+        y: msg.y,
+        text: msg.text.trim().slice(0, 800),
+        createdAt: Date.now(),
+      };
+      const list = canvasPinsByWorktree.get(wt.id) ?? [];
+      list.push(pin);
+      if (list.length > 50) list.splice(0, list.length - 50);
+      canvasPinsByWorktree.set(wt.id, list);
+
+      for (const memberId of space.memberIds) {
+        if (memberId === userId) continue;
+        sendToUser(memberId, { type: 'canvas.pin.add', pin });
+      }
+      return;
+    }
+
+    if (msg.type === 'canvas.pin.delete') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+
+      const list = (canvasPinsByWorktree.get(wt.id) ?? []).filter((p) => p.id !== msg.pinId);
+      canvasPinsByWorktree.set(wt.id, list);
+
+      for (const memberId of space.memberIds) {
+        if (memberId === userId) continue;
+        sendToUser(memberId, { type: 'canvas.pin.delete', worktreeId: wt.id, pinId: msg.pinId });
+      }
+      return;
+    }
+
+    if (msg.type === 'tunnel.http.req') {
+      const wt = store.getWorktreeById(msg.targetWorktreeId);
+      if (!wt || wt.visibility === 'private' || !getOnlineUsers().has(wt.ownerId)) {
+        sendToUser(userId, {
+          type: 'tunnel.http.res',
+          reqId: msg.reqId,
+          status: 502,
+          headers: { 'content-type': 'text/plain' },
+          bodyBase64: Buffer.from('Target worktree is offline').toString('base64'),
+          error: 'Target worktree is offline',
+        });
+        return;
+      }
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const portAllowed = (wt.sharedPorts ?? []).some((p) => p.port === msg.port);
+      if (!portAllowed) {
+        sendToUser(userId, {
+          type: 'tunnel.http.res',
+          reqId: msg.reqId,
+          status: 403,
+          headers: { 'content-type': 'text/plain' },
+          bodyBase64: Buffer.from('Port is not shared by owner').toString('base64'),
+          error: 'Port not shared',
+        });
+        return;
+      }
+      sendToUser(wt.ownerId, {
+        type: 'tunnel.http.req',
+        reqId: msg.reqId,
+        requesterUserId: userId,
+        localWorktreeId: wt.localId,
+        port: msg.port,
+        method: msg.method,
+        path: msg.path,
+        headers: msg.headers,
+        bodyBase64: msg.bodyBase64,
+      });
+      return;
+    }
+
+    if (msg.type === 'tunnel.http.res') {
+      sendToUser(msg.requesterUserId, {
+        type: 'tunnel.http.res',
+        reqId: msg.reqId,
+        status: msg.status,
+        headers: msg.headers,
+        bodyBase64: msg.bodyBase64,
+        error: msg.error,
+      });
+      return;
+    }
+
+    if (msg.type === 'exec.request') {
+      const wt = store.getWorktreeById(msg.targetWorktreeId);
+      const requester = store.getUserById(userId);
+      if (!wt || !requester || !getOnlineUsers().has(wt.ownerId)) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      if (!(wt.whitelistedScripts ?? []).includes(msg.scriptName)) return;
+
+      const execId = `exec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      sendToUser(wt.ownerId, {
+        type: 'exec.request',
+        request: {
+          execId,
+          worktreeId: wt.id,
+          localWorktreeId: wt.localId,
+          requesterUserId: userId,
+          requesterHandle: `${requester.username}#${requester.tag}`,
+          scriptName: msg.scriptName,
+          createdAt: Date.now(),
+        },
+      });
+      return;
+    }
+
+    if (msg.type === 'exec.decision') {
+      sendToUser(msg.requesterUserId, {
+        type: 'exec.decision',
+        execId: msg.execId,
+        worktreeId: msg.worktreeId,
+        approved: msg.approved,
+      });
+      return;
+    }
+
+    if (msg.type === 'exec.output') {
+      sendToUser(msg.requesterUserId, {
+        type: 'exec.output',
+        execId: msg.execId,
+        worktreeId: msg.worktreeId,
+        chunk: msg.chunk,
+        done: msg.done,
+        exitCode: msg.exitCode,
+      });
       return;
     }
 
