@@ -7,6 +7,7 @@ dist/
 out/
 build/
 .turbo/
+*.tsbuildinfo
 
 # Electron
 release/
@@ -22,6 +23,7 @@ release/
 *.db
 *.sqlite
 *.sqlite3
+.spannercg/
 
 # OS & Editor
 .DS_Store

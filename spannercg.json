@@ -1,0 +1,12 @@
+{
+  "repoId": "partyvibe-ide",
+  "exclude": [
+    "node_modules/**",
+    "dist/**",
+    "out/**",
+    "build/**",
+    ".turbo/**",
+    ".spannercg/**",
+    "release/**"
+  ]
+}

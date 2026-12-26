@@ -115,8 +115,76 @@ export interface DetectedAgent {
   version?: string;
 }
 
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  rootPath: string;
+  remoteUrl: string | null;
+  autoInitializedGit: boolean;
+  spannerCgRepoId?: string | null;
+  addedAt: number;
+}
+
+export interface SpannerCgStatus {
+  hasProjectConfig: boolean;
+  repoId: string | null;
+  cliInstalled: boolean;
+  machineConfigured: boolean;
+  backend: 'cloud' | 'omni' | null;
+  endpoint: string | null;
+  syncState: 'idle' | 'syncing' | 'synced' | 'needs_setup' | 'error';
+  lastMessage?: string;
+}
+
+export interface WorktreeInfo {
+  id: string;
+  projectId: string;
+  name: string;
+  path: string;
+  branch: string;
+  head: string;
+  isMain: boolean;
+  visibility: WorktreeVisibility;
+}
+
+export type DiffFileStatus = 'M' | 'A' | 'D' | 'R' | '?';
+
+export interface DiffFileSummary {
+  path: string;
+  status: DiffFileStatus;
+  additions: number;
+  deletions: number;
+  isSecret: boolean;
+}
+
+export interface FileDiffDetail {
+  path: string;
+  status: DiffFileStatus;
+  unifiedDiff: string;
+  oldContent: string;
+  newContent: string;
+  isBinary: boolean;
+}
+
+export interface FileTreeEntry {
+  name: string;
+  path: string; // relative posix path
+  type: 'file' | 'dir';
+  isSecret: boolean;
+  children?: FileTreeEntry[];
+}
+
+export interface BrowserState {
+  url: string;
+  title: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  cdpPort: number;
+}
+
 export const SECRET_FILE_DENYLIST = [
-  /^\.env($|\.(?!example$|sample$).*)/i,
+  /(^|[\\/])\.env($|\.(?!example$|sample$).*)/i,
   /\.(pem|key|p12|pfx)$/i,
   /(^|[\\/])id_(rsa|ed25519)(\.pub)?$/i,
   /credentials.*\.json$/i,

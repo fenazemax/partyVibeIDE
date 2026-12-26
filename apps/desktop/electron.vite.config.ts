@@ -11,6 +11,9 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin({ exclude: ['@partyvibe/shared'] })],
   },
   renderer: {
+    server: {
+      host: '127.0.0.1',
+    },
     resolve: {
       alias: {
         '@renderer': resolve('src/renderer/src'),

@@ -8,7 +8,12 @@
     "dev:server": "pnpm --filter @partyvibe/server dev",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
-    "clean": "turbo run clean"
+    "clean": "turbo run clean",
+    "spannercg:census": "npx -y @google-cloud/spannercg census --yes",
+    "spannercg:index": "npx -y @google-cloud/spannercg index --store-source",
+    "spannercg:sync": "npx -y @google-cloud/spannercg sync",
+    "spannercg:status": "npx -y @google-cloud/spannercg status",
+    "spannercg:dashboard": "npx -y @google-cloud/spannercg status --dashboard"
   },
   "devDependencies": {
     "turbo": "^2.5.0",
