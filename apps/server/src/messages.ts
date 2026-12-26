@@ -1,0 +1,151 @@
+import {
+  AgentEventSchema,
+  AgentStatusSchema,
+  AgentTypeSchema,
+  WorktreeVisibilitySchema,
+  type PartyWsClientMsg,
+} from '@partyvibe/shared';
+import { z } from 'zod';
+
+const KiB = 1024;
+const MiB = 1024 * KiB;
+const id = z.string().max(256).regex(/\S/);
+// Local IDs contain the project ID and absolute path; global IDs add the owner and space.
+const localWorktreeId = z.string().max(8192).regex(/\S/);
+const worktreeId = z.string().max(9216).regex(/\S/);
+const local = { spaceId: id, localWorktreeId };
+const target = { targetWorktreeId: worktreeId };
+const reply = { reqId: id, requesterUserId: id };
+const exec = { execId: id, requesterUserId: id, worktreeId };
+const scriptName = z.string().max(256).regex(/^[\w][\w:.-]*$/);
+const error = z.string().max(8192).optional();
+const port = z.number().int().min(1).max(65535);
+const count = z.number().int().safe().nonnegative();
+
+// Check length before asking Zod to parse every entry in an untrusted array.
+function list<T extends z.ZodTypeAny>(item: T, max: number) {
+  return z.unknown().refine((v) => Array.isArray(v) && v.length <= max).pipe(z.array(item));
+}
+
+// Opaque JSON still needs to be present, bounded and safe to re-serialize for peers.
+function payload(max: number) {
+  return z.unknown().refine((value): value is {} | null => {
+    try {
+      return value !== undefined && JSON.stringify(value).length <= max;
+    } catch {
+      return false;
+    }
+  });
+}
+
+const diffSummary = list(z.object({
+  path: z.string().min(1).max(8192),
+  status: z.enum(['M', 'A', 'D', 'R', '?']),
+  additions: count,
+  deletions: count,
+  isSecret: z.boolean(),
+}), 10_000);
+
+const published = z.object({
+  localId: localWorktreeId,
+  projectName: z.string().max(512),
+  name: z.string().max(512),
+  branch: z.string().max(4096),
+  visibility: WorktreeVisibilitySchema,
+  agentStatus: AgentStatusSchema,
+  agentType: AgentTypeSchema.optional(),
+  diffSummary,
+  sharedPorts: list(z.object({ port, label: z.string().max(256) }), 64),
+  whitelistedScripts: list(scriptName, 128),
+});
+
+const event = payload(512 * KiB).pipe(AgentEventSchema).refine((e) =>
+  Number.isFinite(e.ts) &&
+  (e.type !== 'tool_result' || e.exitCode === undefined || Number.isSafeInteger(e.exitCode)));
+const point = { x: z.number().min(0).max(1), y: z.number().finite().nonnegative() };
+const stroke = z.object({
+  id, worktreeId,
+  color: z.string().min(1).max(64),
+  width: z.number().positive().max(100),
+  mode: z.enum(['pen', 'laser']),
+  points: list(z.object(point), 4096).refine((points) => points.length > 0),
+  createdAt: count,
+});
+const signal = {
+  targetUserId: id,
+  signalType: z.enum(['offer', 'answer', 'ice']),
+  payload: payload(128 * KiB),
+};
+const streamInfo = z.object({
+  active: z.boolean(),
+  title: z.string().max(1024),
+  quality: z.enum(['720p30', '1080p60']),
+  hasAudio: z.boolean(),
+}).nullable();
+
+const headers = payload(64 * KiB).pipe(z.record(
+  z.string().max(256).regex(/^[!#$%&'*+.^_`|~\w-]+$/),
+  z.string().max(16 * KiB).regex(/^[^\r\n\0]*$/),
+));
+
+// Match the desktop preview proxy's decoded request and response limits.
+function body(maxBytes: number) {
+  return z.string().max(Math.ceil(maxBytes / 3) * 4).refine((s) =>
+    s.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(s) && Buffer.byteLength(s, 'base64') <= maxBytes);
+}
+
+const clientMessage = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('ping'), ts: z.number().finite() }),
+  z.object({ type: z.literal('worktree.publish'), spaceId: id, worktrees: list(published, 256) }),
+  z.object({
+    type: z.literal('worktree.watch'), worktreeId: worktreeId.nullable(),
+    activity: z.enum(['chat', 'diff', 'files', 'stream', 'drawing']).optional(),
+  }),
+  z.object({ type: z.literal('agent.event'), ...local, event }),
+  z.object({ type: z.literal('diff.update'), ...local, diffSummary }),
+  z.object({ type: z.literal('party.chat'), spaceId: id, text: z.string().max(2000).regex(/\S/) }),
+  z.object({
+    type: z.literal('side.comment'), worktreeId, anchorType: z.enum(['message', 'diff_line']),
+    anchorId: z.string().min(1).max(8192), text: z.string().max(1000), emoji: z.string().max(64).optional(),
+  }),
+  z.object({ type: z.literal('canvas.stroke'), stroke }),
+  z.object({ type: z.literal('canvas.cursor'), worktreeId, ...point }),
+  z.object({ type: z.literal('canvas.clear'), worktreeId }),
+  z.object({ type: z.literal('canvas.pin.add'), worktreeId, id, ...point, text: z.string().max(800).regex(/\S/) }),
+  z.object({ type: z.literal('canvas.pin.delete'), worktreeId, pinId: id }),
+  z.object({ type: z.literal('voice.join'), spaceId: id, muted: z.boolean().optional() }),
+  z.object({ type: z.literal('voice.leave'), spaceId: id }),
+  z.object({ type: z.literal('voice.mute'), spaceId: id, muted: z.boolean() }),
+  z.object({ type: z.literal('voice.signal'), spaceId: id, ...signal }),
+  z.object({ type: z.literal('stream.status'), ...local, streamInfo }),
+  z.object({ type: z.literal('stream.watch'), ...target }),
+  z.object({ type: z.literal('stream.unwatch'), ...target }),
+  z.object({ type: z.literal('stream.signal'), worktreeId, ...signal }),
+  z.object({
+    type: z.literal('tunnel.http.req'), reqId: id, ...target, port, headers,
+    method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']),
+    path: z.string().max(16 * KiB).regex(/^\/(?!\/)[\x21-\x7e]*$/).refine((p) => !/[\\#]/.test(p)),
+    bodyBase64: body(MiB).optional(),
+  }),
+  z.object({
+    type: z.literal('tunnel.http.res'), ...reply, status: z.number().int().min(200).max(599),
+    headers, bodyBase64: body(6 * MiB), error,
+  }),
+  z.object({ type: z.literal('exec.request'), ...target, scriptName }),
+  z.object({ type: z.literal('exec.decision'), ...exec, approved: z.boolean() }),
+  z.object({
+    type: z.literal('exec.output'), ...exec, chunk: z.string().max(MiB),
+    done: z.boolean().optional(), exitCode: z.number().int().safe().optional(),
+  }),
+  z.object({
+    type: z.literal('rpc.request'), reqId: id, ...target,
+    method: z.enum(['fs.tree', 'fs.read', 'git.fileDiff', 'git.exportSnapshot']),
+    params: payload(32 * KiB).pipe(z.record(z.unknown())),
+  }),
+  z.object({ type: z.literal('rpc.response'), ...reply, ok: z.boolean(), data: payload(8 * MiB).optional(), error }),
+]);
+
+export function parseClientMessage(input: unknown): PartyWsClientMsg | null {
+  const result = clientMessage.safeParse(input);
+  return result.success ? result.data : null;
+}

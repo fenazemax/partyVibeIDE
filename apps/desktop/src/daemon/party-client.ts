@@ -6,7 +6,6 @@ import {
   redactSecrets,
   type AgentEvent,
   type CanvasStroke,
-  type DiffFileStatus,
   type DiffFileSummary,
   type IceServerConfig,
   type PartySessionSnapshot,
@@ -28,7 +27,7 @@ import {
   readPackageScripts,
 } from './git-service';
 import type { LocalStateStore } from './store';
-import type { TunnelHttpResponse } from './tunnel-proxy';
+import { forwardPreviewRequest, type TunnelHttpResponse } from './tunnel-proxy';
 
 interface PendingRpc {
   resolve: (data: unknown) => void;
@@ -53,6 +52,7 @@ export class PartyNetworkClient {
     { path: string; projectName: string; name: string; branch: string }
   >();
   private sharedPortsByLocalId = new Map<string, SharedPort[]>();
+  private readonly agentStatus = new Map<string, Extract<AgentEvent, { type: 'status' }>['state']>();
   private snapshot: PartySessionSnapshot;
 
   constructor(
@@ -177,7 +177,11 @@ export class PartyNetworkClient {
   }
 
   setActiveSpace(spaceId: string | null): PartySessionSnapshot {
-    if (spaceId !== this.snapshot.activeSpaceId) this.watchRemoteWorktree(null);
+    if (spaceId !== this.snapshot.activeSpaceId) {
+      this.watchRemoteWorktree(null);
+      this.sharedPortsByLocalId.clear();
+      this.worktreeMetaByLocalId.clear();
+    }
     this.stateStore.setPartyConfig({ activeSpaceId: spaceId });
     this.snapshot.activeSpaceId = spaceId;
     this.emitSnapshot();
@@ -257,6 +261,11 @@ export class PartyNetworkClient {
     let activeSpaceId = this.snapshot.activeSpaceId;
     if (!activeSpaceId || !data.spaces.some((s) => s.id === activeSpaceId)) {
       activeSpaceId = data.spaces[0]?.id ?? null;
+      if (activeSpaceId !== this.snapshot.activeSpaceId) {
+        this.sharedPortsByLocalId.clear();
+        this.worktreeMetaByLocalId.clear();
+        this.watching = null;
+      }
       this.stateStore.setPartyConfig({ activeSpaceId });
     }
     this.snapshot = {
@@ -291,10 +300,13 @@ export class PartyNetworkClient {
     this.snapshot.connectionState = this.retry ? 'retrying' : 'connecting';
     this.emitSnapshot();
 
-    const wsUrl = this.getBaseUrl().replace(/^http/i, 'ws') + `/ws?token=${encodeURIComponent(token)}`;
+    const wsUrl = this.getBaseUrl().replace(/^http/i, 'ws') + '/ws';
     let ws: WebSocket;
     try {
-      ws = new WebSocket(wsUrl, { handshakeTimeout: 10_000 });
+      ws = new WebSocket(wsUrl, {
+        handshakeTimeout: 10_000,
+        headers: { Authorization: `Bearer ${token}` },
+      });
     } catch {
       this.scheduleReconnect();
       return;
@@ -447,6 +459,11 @@ export class PartyNetworkClient {
   }
 
   sharePort(localWorktreeId: string, port: number, label?: string): SharedPort[] {
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party' ||
+        !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Порт можно открыть только для опубликованного worktree');
+    }
     const list = this.sharedPortsByLocalId.get(localWorktreeId) ?? [];
     if (!list.some((p) => p.port === port)) {
       list.push({ port, label: label?.trim() || `:${port}` });
@@ -480,6 +497,7 @@ export class PartyNetworkClient {
           this.stateStore.getWorktreeVisibility(p),
         );
         for (const wt of wts) {
+          if (wt.visibility !== 'party') this.sharedPortsByLocalId.delete(wt.id);
           if (wt.visibility === 'private') continue;
           metadata.set(wt.id, {
             path: wt.path,
@@ -488,16 +506,16 @@ export class PartyNetworkClient {
             branch: wt.branch,
           });
           const diffSummary = await getDiffSummary(wt.path);
-          const whitelistedScripts = readPackageScripts(wt.path);
+          const whitelistedScripts = wt.visibility === 'party' ? readPackageScripts(wt.path) : [];
           payloads.push({
             localId: wt.id,
             projectName: proj.name,
             name: wt.name,
             branch: wt.branch,
             visibility: wt.visibility,
-            agentStatus: 'idle',
-            diffSummary,
-            sharedPorts: this.sharedPortsByLocalId.get(wt.id) ?? [],
+            agentStatus: wt.visibility === 'party' ? this.agentStatus.get(wt.id) ?? 'idle' : 'idle',
+            diffSummary: diffSummary.filter((file) => !file.isSecret),
+            sharedPorts: wt.visibility === 'party' ? this.sharedPortsByLocalId.get(wt.id) ?? [] : [],
             whitelistedScripts,
           });
         }
@@ -512,6 +530,7 @@ export class PartyNetworkClient {
   }
 
   emitLocalAgentEvent(localWorktreeId: string, event: AgentEvent): void {
+    if (event.type === 'status') this.agentStatus.set(localWorktreeId, event.state);
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
     const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
@@ -535,7 +554,7 @@ export class PartyNetworkClient {
       type: 'diff.update',
       spaceId,
       localWorktreeId,
-      diffSummary,
+      diffSummary: diffSummary.filter((file) => !file.isSecret),
     });
   }
 
@@ -585,6 +604,14 @@ export class PartyNetworkClient {
   }
 
   respondRemoteExec(request: RemoteExecRequest, approved: boolean): void {
+    const meta = this.worktreeMetaByLocalId.get(request.localWorktreeId);
+    const space = this.snapshot.spaces.find((s) => s.id === this.snapshot.activeSpaceId);
+    const allowed = () => this.snapshot.connected && space?.id === this.snapshot.activeSpaceId &&
+      this.snapshot.spaces.find((s) => s.id === space?.id)?.worktrees.some((wt) =>
+        wt.id === request.worktreeId && wt.ownerId === this.snapshot.user?.id &&
+        wt.localId === request.localWorktreeId && wt.isOnline) &&
+      meta && this.stateStore.getWorktreeVisibility(meta.path) === 'party';
+    approved = Boolean(approved && meta && allowed() && readPackageScripts(meta.path).includes(request.scriptName));
     this.sendWs({
       type: 'exec.decision',
       execId: request.execId,
@@ -593,13 +620,7 @@ export class PartyNetworkClient {
       approved,
     });
 
-    if (!approved) return;
-
-    const meta = this.worktreeMetaByLocalId.get(request.localWorktreeId);
-    if (!meta) return;
-
-    const scripts = readPackageScripts(meta.path);
-    if (!scripts.includes(request.scriptName)) return;
+    if (!approved || !meta) return;
 
     const child = spawn('npm', ['run', request.scriptName], {
       cwd: meta.path,
@@ -609,6 +630,7 @@ export class PartyNetworkClient {
     });
 
     const sendChunk = (chunk: string, done = false, exitCode?: number) => {
+      if (!allowed()) return;
       this.sendWs({
         type: 'exec.output',
         execId: request.execId,
@@ -644,7 +666,7 @@ export class PartyNetworkClient {
         reject(new Error('Нет подключения к PartyVibe серверу'));
         return;
       }
-      const reqId = `tun_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const reqId = `tun_${crypto.randomUUID()}`;
       const timer = setTimeout(() => {
         this.pendingTunnelReqs.delete(reqId);
         reject(new Error('Таймаут ответа от dev-сервера друга'));
@@ -658,10 +680,15 @@ export class PartyNetworkClient {
   private async handleIncomingTunnelReq(
     msg: Extract<PartyWsServerMsg, { type: 'tunnel.http.req' }>,
   ): Promise<void> {
-    const allowed = (this.sharedPortsByLocalId.get(msg.localWorktreeId) ?? []).some(
-      (p) => p.port === msg.port,
-    );
-    if (!allowed) {
+    const socket = this.ws;
+    const spaceId = this.snapshot.activeSpaceId;
+    const allowed = () => {
+      const meta = this.worktreeMetaByLocalId.get(msg.localWorktreeId);
+      return socket === this.ws && spaceId === this.snapshot.activeSpaceId && meta &&
+        this.stateStore.getWorktreeVisibility(meta.path) === 'party' &&
+        this.getSharedPorts(msg.localWorktreeId).some((p) => p.port === msg.port);
+    };
+    if (!allowed()) {
       this.sendWs({
         type: 'tunnel.http.res',
         reqId: msg.reqId,
@@ -674,30 +701,16 @@ export class PartyNetworkClient {
     }
 
     try {
-      const targetUrl = `http://127.0.0.1:${msg.port}${msg.path.startsWith('/') ? msg.path : `/${msg.path}`}`;
-      const res = await fetch(targetUrl, {
-        method: msg.method,
-        headers: msg.headers,
-        body:
-          msg.bodyBase64 && msg.method !== 'GET' && msg.method !== 'HEAD'
-            ? Buffer.from(msg.bodyBase64, 'base64')
-            : undefined,
-      });
-      const buf = Buffer.from(await res.arrayBuffer());
-      const capped = buf.subarray(0, 6 * 1024 * 1024);
-      const headers: Record<string, string> = {};
-      res.headers.forEach((v, k) => {
-        headers[k] = v;
-      });
+      const response = await forwardPreviewRequest(msg);
+      if (!allowed()) return;
       this.sendWs({
         type: 'tunnel.http.res',
         reqId: msg.reqId,
         requesterUserId: msg.requesterUserId,
-        status: res.status,
-        headers,
-        bodyBase64: capped.toString('base64'),
+        ...response,
       });
-    } catch (err: unknown) {
+    } catch {
+      if (!allowed()) return;
       this.sendWs({
         type: 'tunnel.http.res',
         reqId: msg.reqId,
@@ -705,7 +718,7 @@ export class PartyNetworkClient {
         status: 502,
         headers: { 'content-type': 'text/plain; charset=utf-8' },
         bodyBase64: Buffer.from(
-          `Не удалось подключиться к локальному порту :${msg.port} (${err instanceof Error ? err.message : String(err)})`,
+          `Не удалось подключиться к локальному порту :${msg.port}`,
         ).toString('base64'),
       });
     }
@@ -766,7 +779,7 @@ export class PartyNetworkClient {
         reject(new Error('Нет подключения к PartyVibe серверу'));
         return;
       }
-      const reqId = `rpc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const reqId = `rpc_${crypto.randomUUID()}`;
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(reqId);
         reject(new Error('Таймаут ответа от владельца worktree'));
@@ -792,7 +805,10 @@ export class PartyNetworkClient {
     msg: Extract<PartyWsServerMsg, { type: 'rpc.request' }>,
   ): Promise<void> {
     const meta = this.worktreeMetaByLocalId.get(msg.localWorktreeId);
-    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) === 'private') {
+    const socket = this.ws;
+    const spaceId = this.snapshot.activeSpaceId;
+    const visibility = meta && this.stateStore.getWorktreeVisibility(meta.path);
+    if (!meta || (visibility !== 'party' && !(visibility === 'diff_only' && msg.method === 'git.fileDiff'))) {
       this.sendWs({
         type: 'rpc.response',
         reqId: msg.reqId,
@@ -862,7 +878,6 @@ export class PartyNetworkClient {
 
       if (msg.method === 'git.fileDiff') {
         const relPath = String(msg.params.relPath ?? '');
-        const status = (msg.params.status as DiffFileStatus) ?? 'M';
         if (isSecretFile(relPath)) {
           this.sendWs({
             type: 'rpc.response',
@@ -873,7 +888,13 @@ export class PartyNetworkClient {
           });
           return;
         }
-        const detail = await getFileDiff(wtPath, relPath, status);
+        // Never let a peer classify an unchanged file as newly added.
+        const changed = (await getDiffSummary(wtPath)).find((file) => file.path === relPath);
+        if (!changed || changed.isSecret) throw new Error('Diff недоступен');
+        const detail = await getFileDiff(wtPath, relPath, changed.status);
+        if (this.ws !== socket || this.snapshot.activeSpaceId !== spaceId ||
+            this.worktreeMetaByLocalId.get(msg.localWorktreeId)?.path !== wtPath ||
+            visibility !== this.stateStore.getWorktreeVisibility(wtPath)) return;
         this.sendWs({
           type: 'rpc.response',
           reqId: msg.reqId,
@@ -882,18 +903,19 @@ export class PartyNetworkClient {
           data: {
             ...detail,
             unifiedDiff: redactSecrets(detail.unifiedDiff),
-            oldContent: redactSecrets(detail.oldContent),
-            newContent: redactSecrets(detail.newContent),
+            oldContent: visibility === 'party' ? redactSecrets(detail.oldContent) : '',
+            newContent: visibility === 'party' ? redactSecrets(detail.newContent) : '',
           },
         });
       }
-    } catch (err: unknown) {
+    } catch {
+      if (this.ws !== socket || this.snapshot.activeSpaceId !== spaceId) return;
       this.sendWs({
         type: 'rpc.response',
         reqId: msg.reqId,
         requesterUserId: msg.requesterUserId,
         ok: false,
-        error: err instanceof Error ? err.message : 'Ошибка выполнения RPC',
+        error: 'Файл или diff недоступен',
       });
     }
   }
