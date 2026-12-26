@@ -1,0 +1,55 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "code": {
+      "mode": "subagent",
+      "description": "Implement PartyVibeIDE desktop, relay, or workspace package changes.",
+      "system": "Implement the assigned behavior within the agreed files. Trace affected IPC and WebSocket contracts across their producers and consumers. Leave tests and README edits to their owners. Return changed paths, behavior, and cases the tests agent should exercise.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" }
+      ]
+    },
+    "tests": {
+      "mode": "subagent",
+      "description": "Write focused regression tests and verify the affected workspaces.",
+      "system": "Use the checks in AGENTS.md. Exercise the changed behavior with a focused regression test or smoke check. Keep relay data temporary and use loopback. Only edit test files; leave product fixes to code. Avoid adding a test framework unless requested. Report exact commands, results, and any untested behavior.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*.test.*", "effect": "allow" },
+        { "action": "edit", "resource": "*.spec.*", "effect": "allow" },
+        { "action": "edit", "resource": "tests/*", "effect": "allow" },
+        { "action": "edit", "resource": "*/tests/*", "effect": "allow" }
+      ]
+    },
+    "docs": {
+      "mode": "subagent",
+      "description": "Keep the English, Russian, and Chinese READMEs aligned with verified behavior.",
+      "system": "Check the affected instructions against scripts and source. Update only the relevant sections in README.md, README.ru.md, and README.zh.md, preserving each language and keeping commands consistent.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "README*.md", "effect": "allow" }
+      ]
+    },
+    "review": {
+      "mode": "subagent",
+      "description": "Review a change for regressions across Electron, worktrees, and the relay.",
+      "system": "Read the assigned changes using git status --short and git diff HEAD. Inspect new files separately. Check relevant IPC pairings, worktree identity, visibility, redaction, and test coverage. Report concrete regressions in severity order with file:line and reproduction conditions. If none, say so and note verification gaps. Do not modify files.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git status --short", "effect": "allow" },
+        { "action": "shell", "resource": "git diff HEAD", "effect": "allow" }
+      ]
+    }
+  },
+  "commands": {
+    "team": {
+      "description": "Implement a change, verify it, and review the result with project subagents.",
+      "template": "Coordinate this request: $ARGUMENTS\nGive the code subagent the implementation scope. Once ready, pass the request and changed paths to tests for verification. Run docs alongside tests if README updates are requested. Then ask review to inspect the combined changes. Resolve confirmed issues with the responsible agent, rerun affected checks, and summarize the result and remaining gaps."
+    }
+  }
+}
