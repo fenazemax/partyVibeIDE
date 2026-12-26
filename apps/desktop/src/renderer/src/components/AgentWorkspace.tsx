@@ -39,6 +39,34 @@ const ACTIVITY_LABELS: Record<string, string> = {
   drawing: 'рисует на холсте',
 };
 
+const MODELS_BY_AGENT: Record<AgentType, Array<{ id: string; label: string }>> = {
+  agy: [
+    { id: '', label: 'Модель: по умолчанию' },
+    { id: 'gemini-neon', label: 'Gemini Neon' },
+    { id: 'gemini-helium', label: 'Gemini Helium' },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+  ],
+  claude: [
+    { id: '', label: 'Модель: по умолчанию' },
+    { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
+    { id: 'claude-opus-4-1', label: 'Claude Opus 4.1' },
+    { id: 'claude-haiku-3-5', label: 'Claude Haiku 3.5' },
+  ],
+  codex: [
+    { id: '', label: 'Модель: по умолчанию' },
+    { id: 'gpt-5-codex', label: 'GPT-5 Codex' },
+    { id: 'o3', label: 'o3' },
+    { id: 'o4-mini', label: 'o4-mini' },
+  ],
+  opencode: [{ id: '', label: 'Модель: по умолчанию' }],
+  kimi: [
+    { id: '', label: 'Модель: по умолчанию' },
+    { id: 'kimi-k2', label: 'Kimi K2' },
+  ],
+  pty: [],
+};
+
 export function AgentWorkspace() {
   const {
     activeWorktree,
@@ -46,7 +74,9 @@ export function AgentWorkspace() {
     party,
     agents,
     selectedAgent,
+    selectedModel,
     setSelectedAgent,
+    setSelectedModel,
     centerMode,
     setCenterMode,
     chatEventsByWorktree,
@@ -672,33 +702,34 @@ export function AgentWorkspace() {
             </div>
           </div>
 
+          {/* Full-width scrollable ChatUI with full-width Canvas & Figma Pins overlay */}
           <div className="relative min-h-0 flex-1 overflow-y-auto px-6 py-6">
-            <div className="relative mx-auto min-h-full max-w-[70ch] space-y-5">
-              <ChatCanvasOverlay
-                globalWorktreeId={globalCanvasWorktreeId}
-                tool={drawTool}
-                color={drawColor}
-                hidden={hideDrawings}
-                strokes={canvasStrokes}
-                cursors={canvasCursors}
-                pins={canvasPins}
-                onCommitStroke={commitCanvasStroke}
-                onMoveCursor={(x, y) => {
-                  if (globalCanvasWorktreeId && party?.connected) {
-                    window.partyvibe.partyCanvasCursor(globalCanvasWorktreeId, x, y);
-                  }
-                }}
-                onAddPin={(x, y, text) => {
-                  if (globalCanvasWorktreeId) {
-                    addCanvasPin(globalCanvasWorktreeId, x, y, text);
-                  }
-                }}
-                onDeletePin={(pinId) => {
-                  if (globalCanvasWorktreeId) {
-                    deleteCanvasPin(globalCanvasWorktreeId, pinId);
-                  }
-                }}
-              />
+            <ChatCanvasOverlay
+              globalWorktreeId={globalCanvasWorktreeId}
+              tool={drawTool}
+              color={drawColor}
+              hidden={hideDrawings}
+              strokes={canvasStrokes}
+              cursors={canvasCursors}
+              pins={canvasPins}
+              onCommitStroke={commitCanvasStroke}
+              onMoveCursor={(x, y) => {
+                if (globalCanvasWorktreeId && party?.connected) {
+                  window.partyvibe.partyCanvasCursor(globalCanvasWorktreeId, x, y);
+                }
+              }}
+              onAddPin={(x, y, text) => {
+                if (globalCanvasWorktreeId) {
+                  addCanvasPin(globalCanvasWorktreeId, x, y, text);
+                }
+              }}
+              onDeletePin={(pinId) => {
+                if (globalCanvasWorktreeId) {
+                  deleteCanvasPin(globalCanvasWorktreeId, pinId);
+                }
+              }}
+            />
+            <div className="relative z-10 mx-auto max-w-[70ch] space-y-5">
               {activeRemoteWorktree && activeRemoteWorktree.visibility === 'diff_only' ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">
                   Владелец открыл этот worktree в режиме <b>Только Diff</b>. Чат агента скрыт, но ты
@@ -846,9 +877,9 @@ export function AgentWorkspace() {
             </div>
           </div>
 
-          {/* Composer (Owner: prompt agent | Spectator: write to Party Chat) */}
+          {/* Composer with Model selector */}
           <div className="border-t border-[var(--border-hairline)] px-6 py-4">
-            <div className="mx-auto flex max-w-[70ch] items-end gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)]">
+            <div className="mx-auto max-w-[70ch] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)]">
               <textarea
                 rows={2}
                 value={prompt}
@@ -862,30 +893,70 @@ export function AgentWorkspace() {
                 placeholder={
                   isSpectator
                     ? 'Написать в общий пати-чат комнаты (агент друга это не видит)...'
-                    : `Задача для ${selectedAgent}...`
+                    : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
                 }
-                className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="max-h-40 min-h-[42px] w-full resize-none bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
-              {!isSpectator && isRunning ? (
-                <button
-                  type="button"
-                  onClick={() => void stopAgent()}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--sem-del)] text-white transition-opacity duration-150 hover:opacity-90"
-                  title="Остановить"
-                >
-                  <Square className="h-3.5 w-3.5 fill-current" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleSubmit()}
-                  disabled={!prompt.trim()}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
-                  title="Отправить (Enter)"
-                >
-                  <Send className="h-4 w-4" />
-                </button>
-              )}
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+                {!isSpectator && selectedAgent !== 'pty' ? (
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={
+                        MODELS_BY_AGENT[selectedAgent].some((m) => m.id === selectedModel)
+                          ? selectedModel
+                          : '__custom__'
+                      }
+                      onChange={(e) => {
+                        if (e.target.value !== '__custom__') setSelectedModel(e.target.value);
+                      }}
+                      aria-label="Выбор модели"
+                      className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      {MODELS_BY_AGENT[selectedAgent].map((m) => (
+                        <option key={m.id || 'default'} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                      <option value="__custom__">Своя модель...</option>
+                    </select>
+                    {(!MODELS_BY_AGENT[selectedAgent].some((m) => m.id === selectedModel) ||
+                      selectedModel === '__custom__') && (
+                      <input
+                        type="text"
+                        value={selectedModel === '__custom__' ? '' : selectedModel}
+                        onChange={(e) => setSelectedModel(e.target.value)}
+                        placeholder="model-id"
+                        className="w-36 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-[13px] text-[var(--text-muted)]">
+                    {isSpectator ? 'Сообщение уйдёт в пати-чат' : 'Enter — отправить'}
+                  </span>
+                )}
+
+                {!isSpectator && isRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => void stopAgent()}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--sem-del)] text-white transition-opacity duration-150 hover:opacity-90"
+                    title="Остановить"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleSubmit()}
+                    disabled={!prompt.trim()}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                    title="Отправить (Enter)"
+                  >
+                    <Send className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </>

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
 import { execFile } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -57,13 +57,26 @@ const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 
 function createWindow(): void {
+  Menu.setApplicationMenu(null);
+
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
     minWidth: 1024,
     minHeight: 640,
-    backgroundColor: '#0b0d12',
+    backgroundColor: '#111210',
     title: 'PartyVibeIDE',
+    autoHideMenuBar: true,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    ...(process.platform !== 'darwin'
+      ? {
+          titleBarOverlay: {
+            color: '#111210',
+            symbolColor: '#f3f1ea',
+            height: 48,
+          },
+        }
+      : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -322,14 +335,27 @@ function registerIpcHandlers(): void {
     'agents:runPrompt',
     (
       _e,
-      opts: { worktreeId: string; cwd: string; agentType: AgentType; prompt: string },
+      opts: {
+        worktreeId: string;
+        cwd: string;
+        agentType: AgentType;
+        prompt: string;
+        model?: string;
+      },
     ) => {
-      agentManager.runPrompt(opts.worktreeId, opts.cwd, opts.agentType, opts.prompt, (wtId, ev) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('agents:event', { worktreeId: wtId, event: ev });
-        }
-        partyClient?.emitLocalAgentEvent(wtId, ev);
-      });
+      agentManager.runPrompt(
+        opts.worktreeId,
+        opts.cwd,
+        opts.agentType,
+        opts.prompt,
+        (wtId, ev) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('agents:event', { worktreeId: wtId, event: ev });
+          }
+          partyClient?.emitLocalAgentEvent(wtId, ev);
+        },
+        opts.model,
+      );
       return { ok: true };
     },
   );
@@ -443,6 +469,7 @@ function registerIpcHandlers(): void {
 
   // --- Party Online v0.2 ---
   ipcMain.handle('party:getSnapshot', () => partyClient.getSnapshot());
+  ipcMain.handle('party:getIceServers', () => partyClient.getIceServers());
   ipcMain.handle(
     'party:login',
     (_e, opts: { serverUrl: string; username: string; password?: string }) =>

@@ -99,8 +99,15 @@ export interface AgentUsageSummary {
   weekTokens: number;
   sessionsToday: number;
   limitPercent: number | null;
+  secondaryPercent?: number | null;
   resetLabel: string | null;
   detail: string;
+}
+
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
 }
 
 export interface ProjectRecord {

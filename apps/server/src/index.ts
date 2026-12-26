@@ -126,8 +126,33 @@ app.get('/health', async () => ({
   status: 'ok',
   service: 'partyvibe-relay',
   onlineUsers: getOnlineUsers().size,
+  turnEnabled: Boolean(process.env.TURN_HOST && process.env.TURN_PASS),
   ts: Date.now(),
 }));
+
+app.get('/ice-servers', async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+
+  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+
+  const turnHost = process.env.TURN_HOST;
+  const turnPort = process.env.TURN_PORT ?? '3478';
+  const turnUser = process.env.TURN_USER;
+  const turnPass = process.env.TURN_PASS;
+  if (turnHost && turnUser && turnPass) {
+    iceServers.push({
+      urls: [`turn:${turnHost}:${turnPort}?transport=udp`, `turn:${turnHost}:${turnPort}?transport=tcp`],
+      username: turnUser,
+      credential: turnPass,
+    });
+  }
+
+  return { iceServers };
+});
 
 app.post<{ Body: { username?: string; password?: string } }>('/auth/login', async (req, reply) => {
   const username = req.body?.username?.trim();

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
@@ -16,13 +16,15 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Settings2,
   Trash2,
   UserPlus,
   Users,
   Volume2,
   X,
 } from 'lucide-react';
-import type { WorktreeVisibility } from '@partyvibe/shared';
+import type { RemoteWorktree, WorktreeVisibility } from '@partyvibe/shared';
+import { voiceManager } from '../services/voiceManager';
 import { useAdeStore } from '../store/adeStore';
 import { UserAvatar } from './UserAvatar';
 
@@ -50,6 +52,7 @@ export function Sidebar() {
     voiceMuted,
     voiceDeafened,
     voicePeersBySpace,
+    voiceSpeakingUserIds,
     addProject,
     createNewProject,
     removeProject,
@@ -87,10 +90,39 @@ export function Sidebar() {
   const [friendHandle, setFriendHandle] = useState('');
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
+  const [showAudioSettings, setShowAudioSettings] = useState(false);
+  const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
+  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState('');
+  const [selectedSpeakerId, setSelectedSpeakerId] = useState('');
+
+  const loadAudioDevices = async () => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setAudioInputs(devices.filter((d) => d.kind === 'audioinput'));
+      setAudioOutputs(devices.filter((d) => d.kind === 'audiooutput'));
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (showAudioSettings || voiceSpaceId) {
+      void loadAudioDevices();
+    }
+  }, [showAudioSettings, voiceSpaceId]);
 
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
   const friendWorktrees =
     activeSpace?.worktrees.filter((w) => w.ownerId !== party?.user?.id) ?? [];
+  const friendProjectsMap = new Map<string, RemoteWorktree[]>();
+  for (const rwt of friendWorktrees) {
+    const key = rwt.projectName || 'Без проекта';
+    const list = friendProjectsMap.get(key) ?? [];
+    list.push(rwt);
+    friendProjectsMap.set(key, list);
+  }
+  const friendProjectGroups = Array.from(friendProjectsMap.entries());
   const incomingCount = party?.incomingRequests.length ?? 0;
 
   const handleCreateWorktree = async (projectId: string) => {
@@ -599,70 +631,81 @@ export function Sidebar() {
                 )}
               </div>
 
-              {/* Friend Worktrees */}
-              <div className="space-y-2 px-3 py-3">
+              {/* Friend Projects & Worktrees (grouped by project like OrcaIDE) */}
+              <div className="space-y-3 px-3 py-3">
                 <div className="px-1 text-[13px] font-medium text-[var(--text-secondary)]">
-                  Worktrees друзей ({friendWorktrees.length})
+                  Проекты друзей ({friendProjectGroups.length})
                 </div>
-                {friendWorktrees.length === 0 ? (
+                {friendProjectGroups.length === 0 ? (
                   <div className="px-1 text-[13px] text-[var(--text-muted)]">
                     Пока никого нет. Поделись кодом комнаты с другом.
                   </div>
                 ) : (
-                  <div className="space-y-1">
-                    {friendWorktrees.map((rwt) => {
-                      const active = activeRemoteWorktree?.id === rwt.id;
-                      return (
-                        <button
-                          key={rwt.id}
-                          type="button"
-                          onClick={() => void selectRemoteWorktree(rwt)}
-                          className={`flex w-full items-start justify-between rounded-md px-2.5 py-2 text-left transition-colors duration-150 ${
-                            active
-                              ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className="h-2 w-2 shrink-0 rounded-full"
-                                style={{
-                                  backgroundColor: rwt.isOnline
-                                    ? rwt.agentStatus === 'thinking' ||
-                                      rwt.agentStatus === 'tool_running'
-                                      ? 'var(--accent)'
-                                      : 'var(--sem-add)'
-                                    : 'var(--border-strong)',
-                                }}
-                              />
-                              <span className="truncate text-[13px] font-medium">
-                                {rwt.ownerHandle.split('#')[0]} / {rwt.name}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-2 pl-3.5 font-mono-code text-[12px] text-[var(--text-muted)]">
-                              <span className="truncate">{rwt.branch}</span>
-                              {!rwt.isOnline && <span>· офлайн</span>}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            {rwt.streamInfo?.active && (
-                              <span
-                                title={`Идёт трансляция: ${rwt.streamInfo.title}`}
-                                className="inline-flex items-center justify-center rounded-full bg-[var(--accent)]/20 p-1 text-[var(--accent)] opacity-80"
+                  <div className="space-y-3">
+                    {friendProjectGroups.map(([projName, wts]) => (
+                      <div key={projName} className="space-y-1">
+                        <div className="flex items-center gap-1.5 px-1 text-[13px] font-semibold text-[var(--text-primary)]">
+                          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                          <span className="truncate">{projName}</span>
+                        </div>
+                        <div className="space-y-0.5 pl-1">
+                          {wts.map((rwt) => {
+                            const active = activeRemoteWorktree?.id === rwt.id;
+                            return (
+                              <button
+                                key={rwt.id}
+                                type="button"
+                                onClick={() => void selectRemoteWorktree(rwt)}
+                                className={`flex w-full items-start justify-between rounded-md px-2.5 py-2 text-left transition-colors duration-150 ${
+                                  active
+                                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                }`}
                               >
-                                <Radio className="h-3 w-3 animate-pulse" />
-                              </span>
-                            )}
-                            {rwt.diffSummary.length > 0 && (
-                              <span className="tabular text-[12px] text-[var(--accent)]">
-                                {rwt.diffSummary.length}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className="h-2 w-2 shrink-0 rounded-full"
+                                      style={{
+                                        backgroundColor: rwt.isOnline
+                                          ? rwt.agentStatus === 'thinking' ||
+                                            rwt.agentStatus === 'tool_running'
+                                            ? 'var(--accent)'
+                                            : 'var(--sem-add)'
+                                          : 'var(--border-strong)',
+                                      }}
+                                    />
+                                    <span className="truncate text-[13px] font-medium">
+                                      {rwt.ownerHandle.split('#')[0]} · {rwt.name}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 flex items-center gap-2 pl-3.5 font-mono-code text-[12px] text-[var(--text-muted)]">
+                                    <GitBranch className="h-3 w-3 shrink-0" />
+                                    <span className="truncate">{rwt.branch}</span>
+                                    {!rwt.isOnline && <span>офлайн</span>}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  {rwt.streamInfo?.active && (
+                                    <span
+                                      title={`Идёт трансляция: ${rwt.streamInfo.title}`}
+                                      className="inline-flex items-center justify-center rounded-full bg-[var(--accent)]/20 p-1 text-[var(--accent)] opacity-80"
+                                    >
+                                      <Radio className="h-3 w-3 animate-pulse" />
+                                    </span>
+                                  )}
+                                  {rwt.diffSummary.length > 0 && (
+                                    <span className="tabular text-[12px] text-[var(--accent)]">
+                                      {rwt.diffSummary.length}
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -808,7 +851,7 @@ export function Sidebar() {
                 </div>
               </div>
 
-              {/* WebRTC Voice Room Dock */}
+              {/* WebRTC Voice Room Dock with Mic/Speaker selector & Discord speaking ring */}
               {activeSpace && (
                 <div className="space-y-2.5 px-4 py-3">
                   <div className="flex items-center justify-between">
@@ -816,32 +859,103 @@ export function Sidebar() {
                       <Volume2 className="h-3.5 w-3.5 text-[var(--sem-add)]" />
                       Голосовой канал
                     </span>
-                    <span className="tabular text-[12px] text-[var(--text-muted)]">
-                      {(voicePeersBySpace[activeSpace.id] ?? []).length}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="tabular text-[13px] text-[var(--text-muted)]">
+                        {(voicePeersBySpace[activeSpace.id] ?? []).length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAudioSettings((v) => !v)}
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        title="Выбор микрофона и динамиков"
+                      >
+                        <Settings2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
 
-                  {(voicePeersBySpace[activeSpace.id] ?? []).length > 0 && (
-                    <div className="space-y-1">
-                      {(voicePeersBySpace[activeSpace.id] ?? []).map((vp) => (
-                        <div
-                          key={vp.userId}
-                          className="flex items-center justify-between text-[13px]"
+                  {showAudioSettings && (
+                    <div className="space-y-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 text-[12px]">
+                      <div className="space-y-1">
+                        <label className="text-[var(--text-muted)]">Микрофон</label>
+                        <select
+                          value={selectedMicId}
+                          onChange={(e) => {
+                            setSelectedMicId(e.target.value);
+                            void voiceManager.switchInputDevice(e.target.value);
+                          }}
+                          className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[12px] text-[var(--text-primary)] focus:outline-none"
                         >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span
-                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
-                              style={{ backgroundColor: vp.avatarColor }}
-                            >
-                              {vp.handle.slice(0, 1).toUpperCase()}
-                            </span>
-                            <span className="truncate text-[var(--text-primary)]">
-                              {vp.handle.split('#')[0]}
-                            </span>
-                          </div>
-                          {vp.muted && <MicOff className="h-3 w-3 text-[var(--sem-del)]" />}
+                          <option value="">По умолчанию</option>
+                          {audioInputs.map((d, idx) => (
+                            <option key={d.deviceId} value={d.deviceId}>
+                              {d.label || `Микрофон ${idx + 1}`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {audioOutputs.length > 0 && (
+                        <div className="space-y-1">
+                          <label className="text-[var(--text-muted)]">Вывод звука</label>
+                          <select
+                            value={selectedSpeakerId}
+                            onChange={(e) => {
+                              setSelectedSpeakerId(e.target.value);
+                              void voiceManager.switchOutputDevice(e.target.value);
+                            }}
+                            className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[12px] text-[var(--text-primary)] focus:outline-none"
+                          >
+                            <option value="">По умолчанию</option>
+                            {audioOutputs.map((d, idx) => (
+                              <option key={d.deviceId} value={d.deviceId}>
+                                {d.label || `Динамики ${idx + 1}`}
+                              </option>
+                            ))}
+                          </select>
                         </div>
-                      ))}
+                      )}
+                    </div>
+                  )}
+
+                  {(voicePeersBySpace[activeSpace.id] ?? []).length > 0 && (
+                    <div className="space-y-1.5">
+                      {(voicePeersBySpace[activeSpace.id] ?? []).map((vp) => {
+                        const isSpeaking = voiceSpeakingUserIds.includes(vp.userId) && !vp.muted;
+                        const member = activeSpace.members.find((m) => m.id === vp.userId);
+                        return (
+                          <div
+                            key={vp.userId}
+                            className="flex items-center justify-between text-[13px]"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span
+                                className={`rounded-full p-[1.5px] transition-shadow duration-150 ${
+                                  isSpeaking
+                                    ? 'ring-2 ring-[var(--sem-add)] shadow-[0_0_8px_rgba(56,193,114,0.6)]'
+                                    : ''
+                                }`}
+                              >
+                                <UserAvatar
+                                  username={vp.handle}
+                                  avatarColor={vp.avatarColor}
+                                  avatarUrl={member?.avatarUrl}
+                                  size="xs"
+                                />
+                              </span>
+                              <span
+                                className={`truncate ${
+                                  isSpeaking
+                                    ? 'font-medium text-[var(--sem-add)]'
+                                    : 'text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {vp.handle.split('#')[0]}
+                              </span>
+                            </div>
+                            {vp.muted && <MicOff className="h-3.5 w-3.5 text-[var(--sem-del)]" />}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

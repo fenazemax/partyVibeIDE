@@ -1,21 +1,21 @@
-import type { StreamQuality } from '@partyvibe/shared';
+import type { IceServerConfig, StreamQuality } from '@partyvibe/shared';
 
-const ICE_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ],
-};
+const FALLBACK_ICE: IceServerConfig[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
 
 class WindowStreamManager {
   // Broadcaster state
   private localStream: MediaStream | null = null;
   private broadcastingLocalWtId: string | null = null;
   private viewerPeers = new Map<string, RTCPeerConnection>();
+  private iceServers: IceServerConfig[] = FALLBACK_ICE;
 
   // Viewer state
   private watchingWorktreeId: string | null = null;
   private viewerPc: RTCPeerConnection | null = null;
+  private viewerPendingIce: RTCIceCandidateInit[] = [];
   private onRemoteStreamCb: ((stream: MediaStream | null) => void) | null = null;
 
   async startBroadcast(opts: {
@@ -99,7 +99,8 @@ class WindowStreamManager {
       this.viewerPeers.delete(watcherUserId);
     }
 
-    const pc = new RTCPeerConnection(ICE_CONFIG);
+    this.iceServers = await window.partyvibe.partyGetIceServers().catch(() => FALLBACK_ICE);
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     this.viewerPeers.set(watcherUserId, pc);
 
     for (const track of this.localStream.getTracks()) {
@@ -154,6 +155,7 @@ class WindowStreamManager {
       window.partyvibe.partyStreamUnwatch(this.watchingWorktreeId);
       this.watchingWorktreeId = null;
     }
+    this.viewerPendingIce = [];
     if (this.viewerPc) {
       try {
         this.viewerPc.close();
@@ -190,7 +192,8 @@ class WindowStreamManager {
     // Viewer receiving offer / ice from broadcaster
     if (this.watchingWorktreeId !== worktreeId) return;
     if (!this.viewerPc) {
-      const pc = new RTCPeerConnection(ICE_CONFIG);
+      this.iceServers = await window.partyvibe.partyGetIceServers().catch(() => FALLBACK_ICE);
+      const pc = new RTCPeerConnection({ iceServers: this.iceServers });
       this.viewerPc = pc;
       pc.onicecandidate = (ev) => {
         if (ev.candidate) {
@@ -213,6 +216,10 @@ class WindowStreamManager {
         await this.viewerPc.setRemoteDescription(
           new RTCSessionDescription(payload as RTCSessionDescriptionInit),
         );
+        for (const cand of this.viewerPendingIce) {
+          await this.viewerPc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
+        this.viewerPendingIce = [];
         const answer = await this.viewerPc.createAnswer();
         await this.viewerPc.setLocalDescription(answer);
         window.partyvibe.partyStreamSignal({
@@ -222,7 +229,12 @@ class WindowStreamManager {
           payload: answer,
         });
       } else if (signalType === 'ice') {
-        await this.viewerPc.addIceCandidate(new RTCIceCandidate(payload as RTCIceCandidateInit));
+        const cand = payload as RTCIceCandidateInit;
+        if (!this.viewerPc.remoteDescription) {
+          this.viewerPendingIce.push(cand);
+        } else {
+          await this.viewerPc.addIceCandidate(new RTCIceCandidate(cand));
+        }
       }
     } catch {
       // ignore

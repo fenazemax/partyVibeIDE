@@ -15,6 +15,7 @@ export class AgentSessionManager {
     agentType: AgentType,
     prompt: string,
     emit: (worktreeId: string, event: AgentEvent) => void,
+    model?: string,
   ): void {
     this.stop(worktreeId);
 
@@ -47,7 +48,7 @@ export class AgentSessionManager {
       state: 'thinking',
     });
 
-    const args = descriptor.buildPromptArgs(prompt);
+    const args = descriptor.buildPromptArgs(prompt, model);
     const child = spawn(descriptor.command, args, {
       cwd,
       shell: process.platform === 'win32',

@@ -6,6 +6,7 @@ import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { UserAvatar } from './components/UserAvatar';
+import { voiceManager } from './services/voiceManager';
 import { useAdeStore } from './store/adeStore';
 
 export function App() {
@@ -27,13 +28,16 @@ export function App() {
     streamPiPMode,
     setStreamPiPMode,
     stopWatchingStream,
+    setVoiceSpeakingUserIds,
     toast,
   } = useAdeStore();
 
   const [profileOpen, setProfileOpen] = useState(false);
+  const [platform, setPlatform] = useState<string>('win32');
 
   useEffect(() => {
     void loadInitial();
+    void window.partyvibe.getSystemInfo().then((info) => setPlatform(info.platform));
 
     const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, event }) => {
       pushAgentEvent(worktreeId, event);
@@ -50,6 +54,9 @@ export function App() {
     const offPartyEv = window.partyvibe.onPartyEvent((msg) => {
       handlePartyEvent(msg);
     });
+    const offSpeaking = voiceManager.onSpeakingChange((ids) => {
+      setVoiceSpeakingUserIds(ids);
+    });
 
     return () => {
       offAgent();
@@ -57,6 +64,7 @@ export function App() {
       offSpanner();
       offPartySnap();
       offPartyEv();
+      offSpeaking();
     };
   }, [
     loadInitial,
@@ -65,6 +73,7 @@ export function App() {
     setSpannerStatus,
     setPartySnapshot,
     handlePartyEvent,
+    setVoiceSpeakingUserIds,
   ]);
 
   const activeProject = activeWorktree
@@ -76,7 +85,11 @@ export function App() {
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-4">
+      <header
+        className={`app-drag flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] ${
+          platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4 pr-36'
+        }`}
+      >
         <div className="flex items-center gap-3">
           <svg
             width="20"
@@ -103,7 +116,7 @@ export function App() {
           )}
         </div>
 
-        <div className="flex items-center gap-4 text-[13px]">
+        <div className="app-no-drag flex items-center gap-4 text-[13px]">
           {toast && <span className="text-[13px] text-[var(--sem-add)]">{toast}</span>}
 
           {activeSpanner && (

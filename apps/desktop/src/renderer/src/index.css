@@ -47,6 +47,14 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
 /* Subtle architectural scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

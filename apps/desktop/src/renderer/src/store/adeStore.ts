@@ -40,6 +40,7 @@ interface AdeState {
   agents: DetectedAgent[];
   agentUsage: AgentUsageSummary[];
   selectedAgent: AgentType;
+  selectedModel: string;
   centerMode: CenterMode;
   rightTab: RightTab;
 
@@ -59,6 +60,7 @@ interface AdeState {
   voiceMuted: boolean;
   voiceDeafened: boolean;
   voicePeersBySpace: Record<string, VoiceParticipant[]>;
+  voiceSpeakingUserIds: string[];
 
   // v0.5 Window Stream state
   broadcastingWorktreeId: string | null;
@@ -86,6 +88,8 @@ interface AdeState {
   setCenterMode: (mode: CenterMode) => void;
   setRightTab: (tab: RightTab) => void;
   setSelectedAgent: (agent: AgentType) => void;
+  setSelectedModel: (model: string) => void;
+  setVoiceSpeakingUserIds: (ids: string[]) => void;
   setSpannerStatus: (projectRoot: string, status: SpannerCgStatus) => void;
   setPartySnapshot: (snapshot: PartySessionSnapshot) => void;
   handlePartyEvent: (msg: PartyWsServerMsg) => void;
@@ -169,7 +173,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   activeRemoteWorktree: null,
   agents: [],
   agentUsage: [],
-  selectedAgent: 'claude',
+  selectedAgent: 'agy',
+  selectedModel: '',
   centerMode: 'chat',
   rightTab: 'diff',
 
@@ -189,6 +194,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   voiceMuted: false,
   voiceDeafened: false,
   voicePeersBySpace: {},
+  voiceSpeakingUserIds: [],
 
   broadcastingWorktreeId: null,
   broadcastingInfo: null,
@@ -222,7 +228,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   setCenterMode: (centerMode) => set({ centerMode }),
   setRightTab: (rightTab) => set({ rightTab }),
-  setSelectedAgent: (selectedAgent) => set({ selectedAgent }),
+  setSelectedAgent: (selectedAgent) => set({ selectedAgent, selectedModel: '' }),
+  setSelectedModel: (selectedModel) => set({ selectedModel }),
+  setVoiceSpeakingUserIds: (voiceSpeakingUserIds) => set({ voiceSpeakingUserIds }),
   setSpannerStatus: (projectRoot, status) =>
     set((s) => ({
       spannerByProjectRoot: { ...s.spannerByProjectRoot, [projectRoot]: status },
@@ -1122,13 +1130,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   sendPrompt: async (prompt) => {
-    const { activeWorktree, selectedAgent } = get();
+    const { activeWorktree, selectedAgent, selectedModel } = get();
     if (!activeWorktree || !prompt.trim()) return;
     await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
       cwd: activeWorktree.path,
       agentType: selectedAgent,
       prompt: prompt.trim(),
+      model: selectedModel.trim() || undefined,
     });
   },
 

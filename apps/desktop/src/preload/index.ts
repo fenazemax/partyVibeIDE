@@ -11,6 +11,7 @@ import type {
   DiffFileStatus,
   DiffFileSummary,
   FileTreeEntry,
+  IceServerConfig,
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
@@ -97,6 +98,7 @@ export interface PartyVibeAPI {
     cwd: string;
     agentType: AgentType;
     prompt: string;
+    model?: string;
   }) => Promise<{ ok: boolean }>;
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
@@ -135,6 +137,7 @@ export interface PartyVibeAPI {
 
   // Party Online v0.2 - v0.5
   partyGetSnapshot: () => Promise<PartySessionSnapshot>;
+  partyGetIceServers: () => Promise<IceServerConfig[]>;
   partyLogin: (
     serverUrl: string,
     username: string,
@@ -316,6 +319,7 @@ const api: PartyVibeAPI = {
   },
 
   partyGetSnapshot: () => ipcRenderer.invoke('party:getSnapshot'),
+  partyGetIceServers: () => ipcRenderer.invoke('party:getIceServers'),
   partyLogin: (serverUrl, username, password) =>
     ipcRenderer.invoke('party:login', { serverUrl, username, password }),
   partyUpdateProfile: (patch) => ipcRenderer.invoke('party:updateProfile', patch),

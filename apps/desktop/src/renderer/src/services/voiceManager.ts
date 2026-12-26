@@ -1,31 +1,119 @@
-import type { VoiceParticipant } from '@partyvibe/shared';
+import type { IceServerConfig, VoiceParticipant } from '@partyvibe/shared';
 
-const ICE_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ],
-};
+const FALLBACK_ICE: IceServerConfig[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
 
 class VoiceMeshManager {
   private spaceId: string | null = null;
   private myUserId: string | null = null;
   private localStream: MediaStream | null = null;
+  private iceServers: IceServerConfig[] = FALLBACK_ICE;
   private peers = new Map<string, RTCPeerConnection>();
+  private pendingIce = new Map<string, RTCIceCandidateInit[]>();
   private audioEls = new Map<string, HTMLAudioElement>();
   private muted = false;
   private deafened = false;
+  private inputDeviceId: string | null = null;
+  private outputDeviceId: string | null = null;
 
-  async join(spaceId: string, myUserId: string): Promise<void> {
+  // Speaking detection (Discord-style avatar glow)
+  private audioCtx: AudioContext | null = null;
+  private analysers = new Map<string, { analyser: AnalyserNode; data: Uint8Array<ArrayBuffer> }>();
+  private speakingTimer: number | null = null;
+  private speakingListeners = new Set<(speakingIds: string[]) => void>();
+  private lastSpeakingKey = '';
+
+  onSpeakingChange(cb: (speakingIds: string[]) => void): () => void {
+    this.speakingListeners.add(cb);
+    return () => this.speakingListeners.delete(cb);
+  }
+
+  private ensureAudioContext(): AudioContext {
+    if (!this.audioCtx || this.audioCtx.state === 'closed') {
+      this.audioCtx = new AudioContext();
+    }
+    if (this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume().catch(() => {});
+    }
+    return this.audioCtx;
+  }
+
+  private attachAnalyser(userId: string, stream: MediaStream): void {
+    try {
+      const ctx = this.ensureAudioContext();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      this.analysers.set(userId, { analyser, data });
+      this.startSpeakingLoop();
+    } catch {
+      // ignore if audio context unavailable
+    }
+  }
+
+  private startSpeakingLoop(): void {
+    if (this.speakingTimer !== null) return;
+    this.speakingTimer = window.setInterval(() => {
+      const speaking: string[] = [];
+      for (const [uid, { analyser, data }] of this.analysers.entries()) {
+        if (uid === this.myUserId && this.muted) continue;
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i]! - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        if (rms > 0.025) {
+          speaking.push(uid);
+        }
+      }
+      const key = speaking.sort().join(',');
+      if (key !== this.lastSpeakingKey) {
+        this.lastSpeakingKey = key;
+        for (const cb of this.speakingListeners) {
+          cb(speaking);
+        }
+      }
+    }, 120);
+  }
+
+  private stopSpeakingLoop(): void {
+    if (this.speakingTimer !== null) {
+      clearInterval(this.speakingTimer);
+      this.speakingTimer = null;
+    }
+    this.analysers.clear();
+    if (this.audioCtx && this.audioCtx.state !== 'closed') {
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
+    if (this.lastSpeakingKey !== '') {
+      this.lastSpeakingKey = '';
+      for (const cb of this.speakingListeners) cb([]);
+    }
+  }
+
+  async join(spaceId: string, myUserId: string, inputDeviceId?: string): Promise<void> {
     if (this.spaceId === spaceId && this.localStream) return;
     this.leave();
 
+    this.iceServers = await window.partyvibe.partyGetIceServers().catch(() => FALLBACK_ICE);
+    if (inputDeviceId) this.inputDeviceId = inputDeviceId;
+
+    const audioConstraints: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      ...(this.inputDeviceId ? { deviceId: { exact: this.inputDeviceId } } : {}),
+    };
+
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
+      audio: audioConstraints,
       video: false,
     });
 
@@ -35,7 +123,48 @@ class VoiceMeshManager {
     this.muted = false;
     this.deafened = false;
 
+    this.attachAnalyser(myUserId, stream);
     window.partyvibe.partyVoiceJoin(spaceId, false);
+  }
+
+  async switchInputDevice(deviceId: string): Promise<void> {
+    this.inputDeviceId = deviceId || null;
+    if (!this.localStream || !this.myUserId) return;
+
+    const newStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        ...(this.inputDeviceId ? { deviceId: { exact: this.inputDeviceId } } : {}),
+      },
+      video: false,
+    });
+
+    const newTrack = newStream.getAudioTracks()[0];
+    if (!newTrack) return;
+    newTrack.enabled = !this.muted;
+
+    for (const pc of this.peers.values()) {
+      const sender = pc.getSenders().find((s) => s.track?.kind === 'audio');
+      if (sender) {
+        await sender.replaceTrack(newTrack).catch(() => {});
+      }
+    }
+
+    for (const t of this.localStream.getTracks()) t.stop();
+    this.localStream = newStream;
+    this.attachAnalyser(this.myUserId, newStream);
+  }
+
+  async switchOutputDevice(deviceId: string): Promise<void> {
+    this.outputDeviceId = deviceId || null;
+    for (const el of this.audioEls.values()) {
+      const sinkEl = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (sinkEl.setSinkId && this.outputDeviceId) {
+        await sinkEl.setSinkId(this.outputDeviceId).catch(() => {});
+      }
+    }
   }
 
   leave(): void {
@@ -50,6 +179,7 @@ class VoiceMeshManager {
       }
     }
     this.peers.clear();
+    this.pendingIce.clear();
 
     for (const el of this.audioEls.values()) {
       el.srcObject = null;
@@ -64,6 +194,7 @@ class VoiceMeshManager {
       this.localStream = null;
     }
 
+    this.stopSpeakingLoop();
     this.spaceId = null;
     this.myUserId = null;
   }
@@ -91,7 +222,7 @@ class VoiceMeshManager {
     const existing = this.peers.get(peerUserId);
     if (existing) return existing;
 
-    const pc = new RTCPeerConnection(ICE_CONFIG);
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     this.peers.set(peerUserId, pc);
 
     if (this.localStream) {
@@ -112,8 +243,7 @@ class VoiceMeshManager {
     };
 
     pc.ontrack = (ev) => {
-      const stream = ev.streams[0];
-      if (!stream) return;
+      const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       let audio = this.audioEls.get(peerUserId);
       if (!audio) {
         audio = document.createElement('audio');
@@ -124,10 +254,28 @@ class VoiceMeshManager {
         this.audioEls.set(peerUserId, audio);
       }
       audio.srcObject = stream;
+      const sinkEl = audio as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (sinkEl.setSinkId && this.outputDeviceId) {
+        void sinkEl.setSinkId(this.outputDeviceId).catch(() => {});
+      }
       void audio.play().catch(() => {});
+      this.attachAnalyser(peerUserId, stream);
     };
 
     return pc;
+  }
+
+  private async flushPendingIce(peerUserId: string, pc: RTCPeerConnection): Promise<void> {
+    const queued = this.pendingIce.get(peerUserId);
+    if (!queued || queued.length === 0) return;
+    this.pendingIce.delete(peerUserId);
+    for (const cand of queued) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch {
+        // ignore stale candidate
+      }
+    }
   }
 
   async syncPeers(spaceId: string, participants: VoiceParticipant[]): Promise<void> {
@@ -135,11 +283,12 @@ class VoiceMeshManager {
 
     const activeIds = new Set(participants.map((p) => p.userId));
 
-    // Close connections for peers who left
     for (const [uid, pc] of this.peers.entries()) {
       if (!activeIds.has(uid)) {
         pc.close();
         this.peers.delete(uid);
+        this.pendingIce.delete(uid);
+        this.analysers.delete(uid);
         const el = this.audioEls.get(uid);
         if (el) {
           el.srcObject = null;
@@ -149,7 +298,6 @@ class VoiceMeshManager {
       }
     }
 
-    // Create connections for new peers; lower userId initiates offer to avoid glare
     for (const p of participants) {
       if (p.userId === this.myUserId) continue;
       if (this.peers.has(p.userId)) continue;
@@ -166,7 +314,7 @@ class VoiceMeshManager {
             payload: offer,
           });
         } catch {
-          // ignore transient WebRTC setup error
+          // ignore
         }
       }
     }
@@ -184,6 +332,7 @@ class VoiceMeshManager {
     try {
       if (signalType === 'offer') {
         await pc.setRemoteDescription(new RTCSessionDescription(payload as RTCSessionDescriptionInit));
+        await this.flushPendingIce(fromUserId, pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         window.partyvibe.partyVoiceSignal({
@@ -194,11 +343,19 @@ class VoiceMeshManager {
         });
       } else if (signalType === 'answer') {
         await pc.setRemoteDescription(new RTCSessionDescription(payload as RTCSessionDescriptionInit));
+        await this.flushPendingIce(fromUserId, pc);
       } else if (signalType === 'ice') {
-        await pc.addIceCandidate(new RTCIceCandidate(payload as RTCIceCandidateInit));
+        const cand = payload as RTCIceCandidateInit;
+        if (!pc.remoteDescription) {
+          const q = this.pendingIce.get(fromUserId) ?? [];
+          q.push(cand);
+          this.pendingIce.set(fromUserId, q);
+        } else {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        }
       }
     } catch {
-      // ignore out-of-order ICE / renegotiation error
+      // ignore transient WebRTC error
     }
   }
 }

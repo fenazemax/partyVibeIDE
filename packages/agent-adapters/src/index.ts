@@ -4,23 +4,61 @@ import type { AgentEvent, AgentType, DetectedAgent } from '@partyvibe/shared';
 
 const execFileAsync = promisify(execFile);
 
+export interface AgentModelOption {
+  id: string;
+  label: string;
+}
+
 export interface AgentDescriptor {
   type: Exclude<AgentType, 'pty'>;
   label: string;
   command: string;
   versionArgs: string[];
   interactiveArgs: string[];
-  buildPromptArgs: (prompt: string) => string[];
+  models: AgentModelOption[];
+  buildPromptArgs: (prompt: string, model?: string) => string[];
 }
 
 export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
+  {
+    type: 'agy',
+    label: 'Antigravity CLI',
+    command: 'agy',
+    versionArgs: ['--version'],
+    interactiveArgs: [],
+    models: [
+      { id: '', label: 'По умолчанию' },
+      { id: 'gemini-neon', label: 'Gemini Neon' },
+      { id: 'gemini-helium', label: 'Gemini Helium' },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+    ],
+    buildPromptArgs: (prompt, model) => [
+      'run',
+      ...(model ? ['--model', model] : []),
+      prompt,
+    ],
+  },
   {
     type: 'claude',
     label: 'Claude Code',
     command: 'claude',
     versionArgs: ['--version'],
     interactiveArgs: [],
-    buildPromptArgs: (prompt) => ['-p', prompt, '--output-format', 'stream-json', '--verbose'],
+    models: [
+      { id: '', label: 'По умолчанию' },
+      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
+      { id: 'claude-opus-4-1', label: 'Claude Opus 4.1' },
+      { id: 'claude-haiku-3-5', label: 'Claude Haiku 3.5' },
+    ],
+    buildPromptArgs: (prompt, model) => [
+      '-p',
+      prompt,
+      ...(model ? ['--model', model] : []),
+      '--output-format',
+      'stream-json',
+      '--verbose',
+    ],
   },
   {
     type: 'codex',
@@ -28,15 +66,18 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'codex',
     versionArgs: ['--version'],
     interactiveArgs: [],
-    buildPromptArgs: (prompt) => ['exec', '--json', prompt],
-  },
-  {
-    type: 'agy',
-    label: 'Antigravity CLI',
-    command: 'agy',
-    versionArgs: ['--version'],
-    interactiveArgs: [],
-    buildPromptArgs: (prompt) => ['run', prompt],
+    models: [
+      { id: '', label: 'По умолчанию' },
+      { id: 'gpt-5-codex', label: 'GPT-5 Codex' },
+      { id: 'o3', label: 'o3' },
+      { id: 'o4-mini', label: 'o4-mini' },
+    ],
+    buildPromptArgs: (prompt, model) => [
+      'exec',
+      '--json',
+      ...(model ? ['--model', model] : []),
+      prompt,
+    ],
   },
   {
     type: 'opencode',
@@ -44,7 +85,16 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'opencode',
     versionArgs: ['--version'],
     interactiveArgs: [],
-    buildPromptArgs: (prompt) => ['run', '--format', 'json', prompt],
+    models: [
+      { id: '', label: 'По умолчанию' },
+    ],
+    buildPromptArgs: (prompt, model) => [
+      'run',
+      '--format',
+      'json',
+      ...(model ? ['--model', model] : []),
+      prompt,
+    ],
   },
   {
     type: 'kimi',
@@ -52,7 +102,15 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'kimi',
     versionArgs: ['--version'],
     interactiveArgs: [],
-    buildPromptArgs: (prompt) => ['-p', prompt],
+    models: [
+      { id: '', label: 'По умолчанию' },
+      { id: 'kimi-k2', label: 'Kimi K2' },
+    ],
+    buildPromptArgs: (prompt, model) => [
+      ...(model ? ['--model', model] : []),
+      '-p',
+      prompt,
+    ],
   },
 ] as const;
 

@@ -8,6 +8,7 @@ import {
   type CanvasStroke,
   type DiffFileStatus,
   type DiffFileSummary,
+  type IceServerConfig,
   type PartySessionSnapshot,
   type PartyWsClientMsg,
   type PartyWsServerMsg,
@@ -220,6 +221,21 @@ export class PartyNetworkClient {
       method: 'POST',
       body: JSON.stringify({ friendUserId }),
     });
+  }
+
+  async getIceServers(): Promise<IceServerConfig[]> {
+    try {
+      const res = await this.apiFetch<{ iceServers: IceServerConfig[] }>('/ice-servers');
+      if (Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+        return res.iceServers;
+      }
+    } catch {
+      // fallback to STUN
+    }
+    return [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ];
   }
 
   private applyServerSnapshot(
