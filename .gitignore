@@ -25,6 +25,7 @@ release/
 *.sqlite3
 .spannercg/
 apps/server/data/
+/data/
 artifacts/
 grill-me/
 

@@ -4,12 +4,14 @@
   "private": true,
   "main": "./out/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "postinstall": "node scripts/prepare-pty.cjs",
+    "dev": "node scripts/prepare-pty.cjs && electron-vite dev",
+    "build": "node scripts/prepare-pty.cjs && electron-vite build",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
   },
   "dependencies": {
+    "@opencode/client": "2.6.6",
     "@partyvibe/agent-adapters": "workspace:*",
     "@partyvibe/shared": "workspace:*",
     "@xterm/addon-fit": "^0.10.0",

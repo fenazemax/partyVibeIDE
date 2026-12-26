@@ -1,5 +1,4 @@
-import Fastify from 'fastify';
-import cors from '@fastify/cors';
+import Fastify, { LogController } from 'fastify';
 import websocket from '@fastify/websocket';
 import { join } from 'node:path';
 import type { WebSocket } from 'ws';
@@ -13,6 +12,7 @@ import type {
   WatcherActivity,
 } from '@partyvibe/shared';
 import { PartyServerStore, verifyToken } from './store.js';
+import { parseClientMessage } from './messages.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -29,6 +29,47 @@ const canvasStrokesByWorktree = new Map<string, CanvasStroke[]>();
 const canvasPinsByWorktree = new Map<string, CanvasPin[]>();
 const voiceBySpace = new Map<string, Map<string, VoiceParticipant>>();
 const streamByWorktree = new Map<string, StreamInfo>();
+const routes = new Map<string, {
+  type: 'rpc.response' | 'tunnel.http.res';
+  requester: WebSocket;
+  userId: string;
+  worktreeId: string;
+  timer: NodeJS.Timeout;
+}>();
+
+function sendToPublisher(worktreeId: string, msg: PartyWsServerMsg): void {
+  const ws = store.publisher(worktreeId) as WebSocket | undefined;
+  if (ws?.readyState === 1) ws.send(JSON.stringify(msg));
+}
+
+function dropRoute(id: string): void {
+  const route = routes.get(id);
+  if (route) clearTimeout(route.timer);
+  routes.delete(id);
+}
+
+function routeRequest(requester: WebSocket, userId: string, worktreeId: string,
+  msg: Extract<PartyWsServerMsg, { type: 'rpc.request' | 'tunnel.http.req' }>): void {
+  if (routes.has(msg.reqId) || routes.size >= 4096) return;
+  routes.set(msg.reqId, {
+    type: msg.type === 'rpc.request' ? 'rpc.response' : 'tunnel.http.res',
+    requester, userId, worktreeId,
+    timer: setTimeout(() => dropRoute(msg.reqId), 16_000),
+  });
+  sendToPublisher(worktreeId, msg);
+}
+
+function routeReply(sender: WebSocket, msg: Extract<PartyWsClientMsg,
+  { type: 'rpc.response' | 'tunnel.http.res' }>): void {
+  const route = routes.get(msg.reqId);
+  if (!route || route.type !== msg.type || route.userId !== msg.requesterUserId ||
+      store.publisher(route.worktreeId) !== sender) return;
+  dropRoute(msg.reqId);
+  const wt = store.getWorktreeById(route.worktreeId);
+  if (!wt || !store.getSpaceById(wt.spaceId)?.memberIds.includes(route.userId)) return;
+  const { requesterUserId, ...reply } = msg;
+  if (route.requester.readyState === 1) route.requester.send(JSON.stringify(reply));
+}
 
 function broadcastVoicePeers(spaceId: string): void {
   const space = store.getSpaceById(spaceId);
@@ -117,10 +158,10 @@ function extractAuthUserId(authHeader?: string): string | null {
   return verifyToken(authHeader.slice(7).trim());
 }
 
-const app = Fastify({ logger: true });
+// Older desktops include credentials in the WebSocket request URL.
+const app = Fastify({ logger: true, logController: new LogController({ disableRequestLogging: true }) });
 
-await app.register(cors, { origin: true });
-await app.register(websocket);
+await app.register(websocket, { options: { maxPayload: 12 * 1024 * 1024 } });
 
 app.get('/health', async () => ({
   status: 'ok',
@@ -295,6 +336,7 @@ app.delete<{ Params: { spaceId: string } }>('/spaces/:spaceId', async (req, repl
   if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
   const res = store.deleteSpace(userId, req.params.spaceId);
   if (!res.ok) return reply.code(400).send({ error: res.error });
+  voiceBySpace.delete(req.params.spaceId);
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
   return { ok: true };
 });
@@ -304,13 +346,17 @@ app.post<{ Params: { spaceId: string } }>('/spaces/:spaceId/leave', async (req, 
   if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
   const res = store.leaveSpace(userId, req.params.spaceId);
   if (!res.ok) return reply.code(400).send({ error: res.error });
+  const watched = activeWorktreeByUser.get(userId);
+  if (watched && store.getWorktreeById(watched)?.spaceId === req.params.spaceId) setUserWatching(userId, null);
+  if (voiceBySpace.get(req.params.spaceId)?.delete(userId)) broadcastVoicePeers(req.params.spaceId);
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
   return { ok: true };
 });
 
 app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket, req) => {
   const token = req.query?.token;
-  const userId = token ? verifyToken(token) : null;
+  const userId = extractAuthUserId(req.headers.authorization) ??
+    (typeof token === 'string' ? verifyToken(token) : null);
   if (!userId || !store.getUserById(userId)) {
     socket.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
     socket.close();
@@ -326,7 +372,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
   socket.on('message', (raw) => {
     let msg: PartyWsClientMsg;
     try {
-      msg = JSON.parse(raw.toString()) as PartyWsClientMsg;
+      const parsed = parseClientMessage(JSON.parse(raw.toString()));
+      if (!parsed) return;
+      msg = parsed;
     } catch {
       return;
     }
@@ -337,18 +385,23 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'worktree.publish') {
-      const space = store.publishWorktrees(userId, msg.spaceId, msg.worktrees);
-      if (space) broadcastStateToUsers(space.memberIds);
+      const space = store.publishWorktrees(userId, msg.spaceId, msg.worktrees, socket);
+      for (const id of streamByWorktree.keys()) {
+        if (!store.isPublished(id) || store.getWorktreeById(id)?.visibility !== 'party') {
+          streamByWorktree.delete(id);
+        }
+      }
+      if (space) broadcastStateToUsers(store.getRelatedUserIds(userId));
       return;
     }
 
     if (msg.type === 'worktree.watch') {
-      const changed = setUserWatching(userId, msg.worktreeId, msg.activity ?? 'chat');
       if (msg.worktreeId) {
         const wt = store.getWorktreeById(msg.worktreeId);
         if (wt) {
           const space = store.getSpaceById(wt.spaceId);
           if (space && space.memberIds.includes(userId)) {
+            const changed = setUserWatching(userId, msg.worktreeId, msg.activity ?? 'chat');
             if (changed) {
               sendToUser(userId, {
                 type: 'worktree.history',
@@ -379,12 +432,15 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           }
         }
       } else {
+        setUserWatching(userId, null);
         broadcastStateToUsers(store.getRelatedUserIds(userId));
       }
       return;
     }
 
     if (msg.type === 'agent.event') {
+      const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!source || store.publisher(source.id) !== socket) return;
       const wt = store.recordAgentEvent(userId, msg.spaceId, msg.localWorktreeId, msg.event);
       if (!wt) return;
       const space = store.getSpaceById(wt.spaceId);
@@ -404,6 +460,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'diff.update') {
+      const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!source || store.publisher(source.id) !== socket) return;
       const wt = store.updateDiffSummary(userId, msg.spaceId, msg.localWorktreeId, msg.diffSummary);
       if (!wt) return;
       const space = store.getSpaceById(wt.spaceId);
@@ -560,7 +618,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
 
     if (msg.type === 'tunnel.http.req') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
-      if (!wt || wt.visibility === 'private' || !getOnlineUsers().has(wt.ownerId)) {
+      if (!wt || wt.visibility !== 'party' || !store.isPublished(wt.id)) {
         sendToUser(userId, {
           type: 'tunnel.http.res',
           reqId: msg.reqId,
@@ -585,7 +643,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         });
         return;
       }
-      sendToUser(wt.ownerId, {
+      routeRequest(socket, userId, wt.id, {
         type: 'tunnel.http.req',
         reqId: msg.reqId,
         requesterUserId: userId,
@@ -599,28 +657,21 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       return;
     }
 
-    if (msg.type === 'tunnel.http.res') {
-      sendToUser(msg.requesterUserId, {
-        type: 'tunnel.http.res',
-        reqId: msg.reqId,
-        status: msg.status,
-        headers: msg.headers,
-        bodyBase64: msg.bodyBase64,
-        error: msg.error,
-      });
+    if (msg.type === 'tunnel.http.res' || msg.type === 'rpc.response') {
+      routeReply(socket, msg);
       return;
     }
 
     if (msg.type === 'exec.request') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
       const requester = store.getUserById(userId);
-      if (!wt || !requester || !getOnlineUsers().has(wt.ownerId)) return;
+      if (!wt || !requester || wt.visibility !== 'party' || !store.isPublished(wt.id)) return;
       const space = store.getSpaceById(wt.spaceId);
       if (!space || !space.memberIds.includes(userId)) return;
       if (!(wt.whitelistedScripts ?? []).includes(msg.scriptName)) return;
 
       const execId = `exec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      sendToUser(wt.ownerId, {
+      sendToPublisher(wt.id, {
         type: 'exec.request',
         request: {
           execId,
@@ -635,6 +686,11 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       return;
     }
 
+    if (msg.type === 'exec.decision' || msg.type === 'exec.output') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt || wt.visibility !== 'party' || store.publisher(wt.id) !== socket ||
+          !store.getSpaceById(wt.spaceId)?.memberIds.includes(msg.requesterUserId)) return;
+    }
     if (msg.type === 'exec.decision') {
       sendToUser(msg.requesterUserId, {
         type: 'exec.decision',
@@ -694,6 +750,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'voice.signal') {
+      const room = voiceBySpace.get(msg.spaceId);
+      if (!room?.has(userId) || !room.has(msg.targetUserId)) return;
       const space = store.getSpaceById(msg.spaceId);
       if (!space || !space.memberIds.includes(userId) || !space.memberIds.includes(msg.targetUserId)) {
         return;
@@ -709,9 +767,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'stream.status') {
-      const globalId = `wt:${userId}:${msg.localWorktreeId}`;
-      const wt = store.getWorktreeById(globalId);
-      if (!wt) return;
+      const wt = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!wt || wt.visibility !== 'party' || store.publisher(wt.id) !== socket) return;
+      const globalId = wt.id;
       if (msg.streamInfo && msg.streamInfo.active) {
         streamByWorktree.set(globalId, msg.streamInfo);
       } else {
@@ -724,10 +782,10 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
 
     if (msg.type === 'stream.watch') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
-      if (!wt || !streamByWorktree.has(wt.id)) return;
+      if (!wt || wt.visibility !== 'party' || !streamByWorktree.has(wt.id)) return;
       const space = store.getSpaceById(wt.spaceId);
       if (!space || !space.memberIds.includes(userId)) return;
-      sendToUser(wt.ownerId, {
+      sendToPublisher(wt.id, {
         type: 'stream.watch',
         worktreeId: wt.id,
         localWorktreeId: wt.localId,
@@ -738,8 +796,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
 
     if (msg.type === 'stream.unwatch') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
-      if (!wt) return;
-      sendToUser(wt.ownerId, {
+      if (!wt || !store.getSpaceById(wt.spaceId)?.memberIds.includes(userId)) return;
+      sendToPublisher(wt.id, {
         type: 'stream.unwatch',
         worktreeId: wt.id,
         watcherUserId: userId,
@@ -748,6 +806,11 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'stream.signal') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt || !streamByWorktree.has(wt.id) || wt.visibility !== 'party') return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space?.memberIds.includes(userId) || !space.memberIds.includes(msg.targetUserId) ||
+          (wt.ownerId !== userId && wt.ownerId !== msg.targetUserId)) return;
       sendToUser(msg.targetUserId, {
         type: 'stream.signal',
         fromUserId: userId,
@@ -760,7 +823,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
 
     if (msg.type === 'rpc.request') {
       const wt = store.getWorktreeById(msg.targetWorktreeId);
-      if (!wt || wt.visibility === 'private') {
+      if (!wt || wt.visibility === 'private' ||
+          (wt.visibility === 'diff_only' && msg.method !== 'git.fileDiff')) {
         sendToUser(userId, {
           type: 'rpc.response',
           reqId: msg.reqId,
@@ -779,7 +843,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         });
         return;
       }
-      if (!getOnlineUsers().has(wt.ownerId)) {
+      if (!store.isPublished(wt.id)) {
         sendToUser(userId, {
           type: 'rpc.response',
           reqId: msg.reqId,
@@ -788,7 +852,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         });
         return;
       }
-      sendToUser(wt.ownerId, {
+      routeRequest(socket, userId, wt.id, {
         type: 'rpc.request',
         reqId: msg.reqId,
         requesterUserId: userId,
@@ -798,19 +862,13 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       });
       return;
     }
-
-    if (msg.type === 'rpc.response') {
-      sendToUser(msg.requesterUserId, {
-        type: 'rpc.response',
-        reqId: msg.reqId,
-        ok: msg.ok,
-        data: msg.data,
-        error: msg.error,
-      });
-    }
   });
 
   socket.on('close', () => {
+    for (const [id, route] of routes) {
+      if (route.requester === socket || store.publisher(route.worktreeId) === socket) dropRoute(id);
+    }
+    store.unpublish(socket);
     const set = socketsByUser.get(userId);
     if (set) {
       set.delete(socket);

@@ -71,6 +71,8 @@ function savePersistedSessions(data: PersistedSessions): void {
     // Cap stored events per session so localStorage stays lean
     const trimmedEvents: Record<string, AgentEvent[]> = {};
     for (const [sid, evs] of Object.entries(data.chatEventsBySession)) {
+      // The OpenCode service owns its transcripts. Persist only the session index here.
+      if (sid.startsWith('opencode:')) continue;
       trimmedEvents[sid] = evs.slice(-120);
     }
     localStorage.setItem(
@@ -86,8 +88,13 @@ function savePersistedSessions(data: PersistedSessions): void {
   }
 }
 
-function makeSessionId(): string {
-  return `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+export function chatKey(chatId: string, agent?: AgentType): string {
+  return agent === 'opencode' ? `opencode:${chatId}` : chatId;
+}
+
+function sessionAgent(session: AgentChatSession | undefined, agents: DetectedAgent[]) {
+  if (!session || session.title === 'Новая сессия') return;
+  return agents.find((agent) => agent.available && agent.type === session.agentType)?.type;
 }
 
 const initialPersistedSessions = loadPersistedSessions();
@@ -110,6 +117,7 @@ interface AdeState {
   activeSessionIdByWorktree: Record<string, string>;
   chatEventsBySession: Record<string, AgentEvent[]>;
   agentStatusByWorktree: Record<string, AgentStatus>;
+  runningChatByWorktree: Record<string, string | undefined>;
   sideCommentsByWorktree: Record<string, SideComment[]>;
   canvasStrokesByWorktree: Record<string, CanvasStroke[]>;
   canvasCursorsByWorktree: Record<string, CanvasCursor[]>;
@@ -169,7 +177,7 @@ interface AdeState {
   createWorktree: (projectId: string, name: string) => Promise<void>;
   removeWorktree: (projectId: string, worktreePath: string) => Promise<void>;
   setWorktreeVisibility: (wt: WorktreeInfo, visibility: WorktreeVisibility) => Promise<void>;
-  selectWorktree: (wt: WorktreeInfo | null) => Promise<void>;
+  selectWorktree: (wt: WorktreeInfo | null, chat?: 'new' | { id: string }) => Promise<void>;
   createChatSession: (wt: WorktreeInfo) => Promise<void>;
   selectChatSession: (wt: WorktreeInfo, sessionId: string) => Promise<void>;
   deleteChatSession: (worktreeId: string, sessionId: string) => void;
@@ -231,10 +239,20 @@ interface AdeState {
   setOpenFileContent: (content: string) => void;
   saveOpenFile: () => Promise<void>;
 
-  pushAgentEvent: (worktreeId: string, event: AgentEvent) => void;
+  pushAgentEvent: (worktreeId: string, event: AgentEvent, chatId?: string, source?: AgentType) => void;
   sendPrompt: (prompt: string) => Promise<void>;
   stopAgent: () => Promise<void>;
 }
+
+function canDiscardFile(state: AdeState): boolean {
+  return !state.openFileDirty || window.confirm(`Отменить изменения в ${state.openFilePath}?`);
+}
+
+let fileRequest = 0;
+let diffRequest = 0;
+let refreshRequest = 0;
+let voiceRequest = 0;
+let streamRequest = 0;
 
 export const useAdeStore = create<AdeState>((set, get) => ({
   projects: [],
@@ -254,6 +272,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   activeSessionIdByWorktree: initialPersistedSessions.activeSessionIdByWorktree,
   chatEventsBySession: initialPersistedSessions.chatEventsBySession,
   agentStatusByWorktree: {},
+  runningChatByWorktree: {},
   sideCommentsByWorktree: {},
   canvasStrokesByWorktree: {},
   canvasCursorsByWorktree: {},
@@ -302,8 +321,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   setCenterMode: (centerMode) => set({ centerMode }),
   setRightTab: (rightTab) => set({ rightTab }),
-  setSelectedAgent: (selectedAgent) => set({ selectedAgent, selectedModel: '' }),
-  setSelectedModel: (selectedModel) => set({ selectedModel }),
+  setSelectedAgent: (selectedAgent) => {
+    localStorage.setItem('partyvibe:agent', selectedAgent);
+    set({ selectedAgent, selectedModel: selectedAgent === 'opencode'
+      ? localStorage.getItem('partyvibe:openCodeModel') ?? '' : '',
+      ...(selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) });
+  },
+  setSelectedModel: (selectedModel) => {
+    if (get().selectedAgent === 'opencode') localStorage.setItem('partyvibe:openCodeModel', selectedModel);
+    set({ selectedModel });
+  },
   setSelectedEffort: (selectedEffort) => set({ selectedEffort }),
   setVoiceSpeakingUserIds: (voiceSpeakingUserIds) => set({ voiceSpeakingUserIds }),
   setSpannerStatus: (projectRoot, status) =>
@@ -312,18 +339,26 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     })),
 
   setPartySnapshot: (snapshot) => {
-    const currentRemote = get().activeRemoteWorktree;
-    let updatedRemote = currentRemote;
-    if (currentRemote) {
-      for (const sp of snapshot.spaces) {
-        const found = sp.worktrees.find((w) => w.id === currentRemote.id);
-        if (found) {
-          updatedRemote = found;
-          break;
-        }
-      }
+    const state = get();
+    const currentRemote = state.activeRemoteWorktree;
+    const space = snapshot.spaces.find((s) => s.id === snapshot.activeSpaceId);
+    const updatedRemote = space?.worktrees.find((w) => w.id === currentRemote?.id) ?? null;
+    const roomChanged = snapshot.activeSpaceId !== state.party?.activeSpaceId ||
+      snapshot.user?.id !== state.party?.user?.id || snapshot.serverUrl !== state.party?.serverUrl;
+    const reset = !snapshot.connected || roomChanged;
+    const clearRemote = currentRemote && (!updatedRemote?.isOnline ||
+      updatedRemote.visibility !== currentRemote.visibility);
+    if (clearRemote) {
+      ++fileRequest;
+      ++diffRequest;
+      ++refreshRequest;
     }
-    const voiceMap: Record<string, VoiceParticipant[]> = { ...get().voicePeersBySpace };
+    if (reset) {
+      state.leaveVoice();
+      state.stopWindowStream();
+      if (state.watchingStreamWorktreeId) state.stopWatchingStream();
+    }
+    const voiceMap: Record<string, VoiceParticipant[]> = {};
     for (const sp of snapshot.spaces) {
       if (sp.voiceParticipants) {
         voiceMap[sp.id] = sp.voiceParticipants;
@@ -333,8 +368,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       party: snapshot,
       voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
-      ...(updatedRemote ? { diffSummary: updatedRemote.diffSummary } : {}),
+      pendingExecRequests: reset ? [] : state.pendingExecRequests.filter((req) =>
+        space?.members.some((m) => m.id === req.requesterUserId) &&
+        space.worktrees.some((w) => w.id === req.worktreeId && w.isOnline &&
+          w.visibility === 'party' && w.whitelistedScripts.includes(req.scriptName))),
+      ...(roomChanged ? { sharedPortsByLocalId: {} } : {}),
+      ...(clearRemote ? {
+        fileTree: [], diffSummary: [], fileDiffDetail: null, selectedDiffFile: null,
+        openFilePath: null, openFileContent: '', remoteDiffError: null, remoteFileError: null,
+      } : {}),
+      ...(updatedRemote?.isOnline ? { diffSummary: updatedRemote.diffSummary } : {}),
     });
+    if (currentRemote && !updatedRemote) void window.partyvibe.partyWatchWorktree(null);
+    if (updatedRemote?.isOnline && (!currentRemote?.isOnline || clearRemote)) void get().refreshDiffAndFiles();
   },
 
   handlePartyEvent: (msg) => {
@@ -446,8 +492,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'diff.update') {
-      if (get().activeRemoteWorktree?.id === msg.worktreeId) {
-        set({ diffSummary: msg.diffSummary });
+      set((s) => s.party ? {
+        party: {
+          ...s.party,
+          spaces: s.party.spaces.map((sp) => ({
+            ...sp,
+            worktrees: sp.worktrees.map((wt) =>
+              wt.id === msg.worktreeId ? { ...wt, diffSummary: msg.diffSummary } : wt),
+          })),
+        },
+      } : s);
+      const remote = get().activeRemoteWorktree;
+      if (remote?.id === msg.worktreeId) {
+        set({ diffSummary: msg.diffSummary, activeRemoteWorktree: { ...remote, diffSummary: msg.diffSummary } });
+        void get().refreshDiffAndFiles();
       }
       return;
     }
@@ -459,8 +517,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           party: {
             ...s.party,
             spaces: s.party.spaces.map((sp) =>
-              sp.id === msg.message.spaceId
-                ? { ...sp, chatMessages: [...sp.chatMessages, msg.message] }
+              sp.id === msg.message.spaceId && !sp.chatMessages.some((m) => m.id === msg.message.id)
+                ? { ...sp, chatMessages: [...sp.chatMessages, msg.message].slice(-200) }
                 : sp,
             ),
           },
@@ -488,6 +546,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'stream.watch') {
+      if (get().broadcastingWorktreeId !== msg.localWorktreeId) return;
       void streamManager.handleWatcherJoined(msg.worktreeId, msg.watcherUserId);
       return;
     }
@@ -516,15 +575,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   loadInitial: async () => {
-    const [projects, agents, agentUsage, party] = await Promise.all([
-      window.partyvibe.listProjects(),
-      window.partyvibe.detectAgents(),
-      window.partyvibe.getAgentsUsage(),
-      window.partyvibe.partyGetSnapshot(),
-    ]);
-
-    const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
-    set({ projects, agents, agentUsage, selectedAgent: firstAvailable, party });
+    // A slow CLI or quota lookup must never overwrite a newer live snapshot.
+    void window.partyvibe.partyGetSnapshot().then((snapshot) => {
+      if (!get().party) get().setPartySnapshot(snapshot);
+    }).catch((err) => get().setToast(String(err)));
+    void window.partyvibe.getAgentsUsage().then((agentUsage) => set({ agentUsage })).catch(() => {});
+    void window.partyvibe.detectAgents().then((agents) => {
+      const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
+      const saved = agents.find((a) => a.available && a.type === localStorage.getItem('partyvibe:agent'));
+      // Discovery may finish after the last worktree and chat have been restored.
+      const { activeWorktree, activeSessionIdByWorktree, sessionsByWorktree } = get();
+      const id = activeWorktree?.id;
+      const session = id ? sessionsByWorktree[id]?.find((item) => item.id === activeSessionIdByWorktree[id]) : undefined;
+      set({ agents });
+      get().setSelectedAgent(sessionAgent(session, agents) ?? saved?.type ?? firstAvailable);
+    }).catch((err) => {
+      set({ agents: [{ type: 'pty', command: '', label: 'Universal PTY Shell', available: true }] });
+      get().setSelectedAgent('pty');
+      get().setToast(String(err));
+    });
+    const projects = await window.partyvibe.listProjects();
+    set({ projects });
 
     const wtMap: Record<string, WorktreeInfo[]> = {};
     let firstWt: WorktreeInfo | null = null;
@@ -541,8 +612,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
     }
     set({ worktreesByProject: wtMap });
-    if (firstWt) {
-      await get().selectWorktree(firstWt);
+    if (firstWt && !get().activeWorktree && !get().activeRemoteWorktree) {
+      const lastId = localStorage.getItem('partyvibe:lastWorktree');
+      await get().selectWorktree(Object.values(wtMap).flat().find((w) => w.id === lastId) ?? firstWt);
     }
   },
 
@@ -595,11 +667,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   removeProject: async (projectId) => {
+    if (get().activeWorktree?.projectId === projectId && !canDiscardFile(get())) return;
     const projects = await window.partyvibe.removeProject(projectId);
     const active = get().activeWorktree;
     set({ projects });
     void window.partyvibe.partyPublishWorktrees();
     if (active && active.projectId === projectId) {
+      set({ openFileDirty: false });
       await get().selectWorktree(null);
     }
   },
@@ -629,13 +703,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   createWorktree: async (projectId, name) => {
     const trimmed = name.trim();
     if (!trimmed) return;
+    const previous = new Set(get().worktreesByProject[projectId]?.map((w) => w.id));
     try {
       const wts = await window.partyvibe.createWorktree(projectId, trimmed);
       set((s) => ({
         worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
       }));
       void window.partyvibe.partyPublishWorktrees();
-      const created = wts[wts.length - 1];
+      const created = wts.find((w) => !w.isMain && !previous.has(w.id));
       if (created) {
         await get().createChatSession(created);
         get().setToast(`Создан worktree "${created.name}" (${created.branch})`);
@@ -648,7 +723,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   removeWorktree: async (projectId, worktreePath) => {
-    const wts = await window.partyvibe.removeWorktree(projectId, worktreePath, true);
+    if (get().activeWorktree?.path === worktreePath && get().openFileDirty) {
+      get().setToast('Сначала сохрани изменения в редакторе');
+      return;
+    }
+    if (!window.confirm(`Удалить worktree ${worktreePath}? Ветка останется в Git.`)) return;
+    let wts: WorktreeInfo[];
+    try {
+      wts = await window.partyvibe.removeWorktree(projectId, worktreePath, false);
+    } catch (err) {
+      get().setToast(`Удаление отменено: ${String(err)}`);
+      return;
+    }
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
     }));
@@ -661,9 +747,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   setWorktreeVisibility: async (wt, visibility) => {
     await window.partyvibe.setWorktreeVisibility(wt.path, visibility);
+    if (visibility !== 'party' && get().broadcastingWorktreeId === wt.id) get().stopWindowStream();
     const updated = { ...wt, visibility };
     set((s) => ({
       activeWorktree: s.activeWorktree?.id === wt.id ? updated : s.activeWorktree,
+      ...(visibility !== 'party' ? { sharedPortsByLocalId: { ...s.sharedPortsByLocalId, [wt.id]: [] } } : {}),
       worktreesByProject: {
         ...s.worktreesByProject,
         [wt.projectId]: (s.worktreesByProject[wt.projectId] ?? []).map((item) =>
@@ -673,116 +761,86 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }));
   },
 
-  selectWorktree: async (wt) => {
-    set((s) => {
-      let nextChatEvents = s.chatEventsByWorktree;
-      let nextSessions = s.sessionsByWorktree;
-      let nextActiveSession = s.activeSessionIdByWorktree;
+  selectWorktree: async (wt, chat) => {
+    const state = get();
+    const sameWorktree = wt && state.activeWorktree?.id === wt.id;
+    if (sameWorktree && !chat) return;
+    if (!sameWorktree && !canDiscardFile(state)) return;
 
-      if (wt) {
-        const existingSessions = s.sessionsByWorktree[wt.id] ?? [];
-        let sid = s.activeSessionIdByWorktree[wt.id];
-        if (!sid || !existingSessions.some((item) => item.id === sid)) {
-          if (existingSessions.length > 0) {
-            sid = existingSessions[0]!.id;
-          } else {
-            const fresh: AgentChatSession = {
-              id: makeSessionId(),
-              worktreeId: wt.id,
-              title: 'Новая сессия',
-              agentType: s.selectedAgent,
-              createdAt: Date.now(),
-              updatedAt: Date.now(),
-            };
-            sid = fresh.id;
-            nextSessions = { ...s.sessionsByWorktree, [wt.id]: [fresh] };
-          }
-          nextActiveSession = { ...s.activeSessionIdByWorktree, [wt.id]: sid };
-        }
-        if (s.chatEventsBySession[sid] && !s.chatEventsByWorktree[wt.id]) {
-          nextChatEvents = {
-            ...s.chatEventsByWorktree,
-            [wt.id]: s.chatEventsBySession[sid] ?? [],
-          };
-        }
+    let sessionsByWorktree = state.sessionsByWorktree;
+    let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
+    if (wt) {
+      const list = sessionsByWorktree[wt.id] ?? [];
+      const wanted = chat === 'new' ? undefined : chat?.id ?? activeSessionIdByWorktree[wt.id];
+      let session = list.find((item) => item.id === wanted);
+      if (chat && chat !== 'new' && !session) return;
+      if (!session && chat !== 'new') session = list[0];
+      if (!session) {
+        const now = Date.now();
+        session = {
+          // The first chat keeps the OpenCode mapping used before multi-session support.
+          id: list.length ? `sess_${crypto.randomUUID()}` : wt.id,
+          worktreeId: wt.id, title: 'Новая сессия', agentType: state.selectedAgent,
+          createdAt: now, updatedAt: now,
+        };
+        sessionsByWorktree = { ...sessionsByWorktree, [wt.id]: [session, ...list] };
+      } else if (chat || state.centerMode === 'chat') {
+        const agent = sessionAgent(session, state.agents);
+        if (agent && agent !== state.selectedAgent) state.setSelectedAgent(agent);
       }
-
-      return {
-        activeWorktree: wt,
-        activeRemoteWorktree: null,
-        sessionsByWorktree: nextSessions,
-        activeSessionIdByWorktree: nextActiveSession,
-        chatEventsByWorktree: nextChatEvents,
-        selectedDiffFile: null,
-        fileDiffDetail: null,
-        remoteDiffError: null,
-        openFilePath: null,
-        openFileContent: '',
-        openFileDirty: false,
-        remoteFileError: null,
-      };
+      if (activeSessionIdByWorktree[wt.id] !== session.id) {
+        activeSessionIdByWorktree = { ...activeSessionIdByWorktree, [wt.id]: session.id };
+        savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
+      }
+    }
+    const selection = { sessionsByWorktree, activeSessionIdByWorktree, ...(chat ? { centerMode: 'chat' as const } : {}) };
+    if (sameWorktree) {
+      // Changing chats must not close the editor, restart file watches or discard edits.
+      set(selection);
+      return;
+    }
+    fileRequest++;
+    diffRequest++;
+    refreshRequest++;
+    if (wt) localStorage.setItem('partyvibe:lastWorktree', wt.id);
+    set({
+      ...selection,
+      activeWorktree: wt,
+      activeRemoteWorktree: null,
+      diffSummary: [],
+      fileTree: [],
+      selectedDiffFile: null,
+      fileDiffDetail: null,
+      remoteDiffError: null,
+      openFilePath: null,
+      openFileContent: '',
+      openFileDirty: false,
+      remoteFileError: null,
     });
     void window.partyvibe.partyWatchWorktree(null);
     await window.partyvibe.watchWorktree(
       wt ? { worktreePath: wt.path, worktreeId: wt.id } : null,
     );
-    if (wt) {
-      await get().refreshDiffAndFiles();
-    } else {
-      set({ diffSummary: [], fileTree: [] });
-    }
+    if (wt && get().activeWorktree?.id === wt.id) await get().refreshDiffAndFiles();
   },
 
-  createChatSession: async (wt) => {
-    const now = Date.now();
-    const fresh: AgentChatSession = {
-      id: makeSessionId(),
-      worktreeId: wt.id,
-      title: 'Новая сессия',
-      agentType: get().selectedAgent,
-      createdAt: now,
-      updatedAt: now,
-    };
-    set((s) => {
-      const nextSessions = {
-        ...s.sessionsByWorktree,
-        [wt.id]: [fresh, ...(s.sessionsByWorktree[wt.id] ?? [])],
-      };
-      const nextActive = { ...s.activeSessionIdByWorktree, [wt.id]: fresh.id };
-      const nextBySession = { ...s.chatEventsBySession, [fresh.id]: [] };
-      savePersistedSessions({
-        sessionsByWorktree: nextSessions,
-        activeSessionIdByWorktree: nextActive,
-        chatEventsBySession: nextBySession,
-      });
-      return {
-        sessionsByWorktree: nextSessions,
-        activeSessionIdByWorktree: nextActive,
-        chatEventsBySession: nextBySession,
-        chatEventsByWorktree: { ...s.chatEventsByWorktree, [wt.id]: [] },
-        centerMode: 'chat',
-      };
-    });
-    await get().selectWorktree(wt);
-  },
-
-  selectChatSession: async (wt, sessionId) => {
-    set((s) => ({
-      activeSessionIdByWorktree: { ...s.activeSessionIdByWorktree, [wt.id]: sessionId },
-      chatEventsByWorktree: {
-        ...s.chatEventsByWorktree,
-        [wt.id]: s.chatEventsBySession[sessionId] ?? [],
-      },
-      centerMode: 'chat',
-    }));
-    await get().selectWorktree(wt);
-  },
+  createChatSession: (wt) => get().selectWorktree(wt, 'new'),
+  selectChatSession: (wt, id) => get().selectWorktree(wt, { id }),
 
   deleteChatSession: (worktreeId, sessionId) => {
+    if (get().runningChatByWorktree[worktreeId] === sessionId) {
+      get().setToast('Сначала останови агента');
+      return;
+    }
+    const sessions = get().sessionsByWorktree[worktreeId];
+    if (!sessions?.some((session) => session.id === sessionId) || sessions.length < 2) return;
+    const active = get().activeWorktree?.id === worktreeId && get().activeSessionIdByWorktree[worktreeId] === sessionId;
+    void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(String(err)));
     set((s) => {
       const remaining = (s.sessionsByWorktree[worktreeId] ?? []).filter((x) => x.id !== sessionId);
       const nextBySession = { ...s.chatEventsBySession };
       delete nextBySession[sessionId];
+      delete nextBySession[chatKey(sessionId, 'opencode')];
       let nextActiveId = s.activeSessionIdByWorktree[worktreeId];
       if (nextActiveId === sessionId) {
         nextActiveId = remaining[0]?.id ?? '';
@@ -798,20 +856,23 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         sessionsByWorktree: nextSessions,
         activeSessionIdByWorktree: nextActive,
         chatEventsBySession: nextBySession,
-        chatEventsByWorktree: {
-          ...s.chatEventsByWorktree,
-          [worktreeId]: nextActiveId ? nextBySession[nextActiveId] ?? [] : [],
-        },
       };
     });
+    if (active && get().centerMode === 'chat') {
+      const agent = sessionAgent(get().sessionsByWorktree[worktreeId]?.[0], get().agents);
+      if (agent && agent !== get().selectedAgent) get().setSelectedAgent(agent);
+    }
   },
 
   selectRemoteWorktree: async (rwt) => {
+    if (!canDiscardFile(get())) return;
+    fileRequest++;
+    diffRequest++;
+    refreshRequest++;
     set({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
-      centerMode: 'chat',
-      diffSummary: rwt.diffSummary,
+      diffSummary: rwt.isOnline ? rwt.diffSummary : [],
       selectedDiffFile: null,
       fileDiffDetail: null,
       remoteDiffError: null,
@@ -822,26 +883,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       remoteFileError: null,
     });
     await window.partyvibe.watchWorktree(null);
+    if (get().activeRemoteWorktree?.id !== rwt.id) return;
     await window.partyvibe.partyWatchWorktree(rwt.id);
 
-    if (rwt.isOnline) {
-      try {
-        const tree = await window.partyvibe.partyRemoteFileTree(rwt.id);
-        set({ fileTree: tree });
-      } catch (err: unknown) {
-        set({ remoteFileError: err instanceof Error ? err.message : String(err) });
-      }
-      if (rwt.diffSummary.length > 0) {
-        await get().selectDiffFile(rwt.diffSummary[0]!);
-      }
-    }
+    if (rwt.isOnline && get().activeRemoteWorktree?.id === rwt.id) await get().refreshDiffAndFiles();
   },
 
   partyLogin: async (serverUrl, username, password) => {
     try {
-      const snap = await window.partyvibe.partyLogin(serverUrl, username, password);
-      set({ party: snap });
-      get().setToast(`Подключён как ${snap.user?.handle ?? username}`);
+      await window.partyvibe.partyLogin(serverUrl, username, password);
     } catch (err: unknown) {
       get().setToast(`Ошибка входа: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -849,8 +899,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   partyUpdateProfile: async (patch) => {
     try {
-      const snap = await window.partyvibe.partyUpdateProfile(patch);
-      set({ party: snap });
+      await window.partyvibe.partyUpdateProfile(patch);
       get().setToast('Профиль обновлён');
     } catch (err: unknown) {
       get().setToast(`Ошибка профиля: ${err instanceof Error ? err.message : String(err)}`);
@@ -858,14 +907,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   partyLogout: async () => {
-    const snap = await window.partyvibe.partyLogout();
-    set({ party: snap, activeRemoteWorktree: null });
+    await window.partyvibe.partyLogout();
     get().setToast('Вышел из пати');
   },
 
   partySetActiveSpace: async (spaceId) => {
-    const snap = await window.partyvibe.partySetActiveSpace(spaceId);
-    set({ party: snap });
+    await window.partyvibe.partySetActiveSpace(spaceId);
   },
 
   partySendFriendRequest: async (handle) => {
@@ -932,6 +979,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   partySendChat: async (text) => {
+    if (!get().party?.connected) throw new Error('Пати недоступна. Дождись подключения.');
+    if (text.length > 2000) throw new Error('Сообщение в пати ограничено 2000 символами');
     const spaceId = get().party?.activeSpaceId;
     if (!spaceId || !text.trim()) return;
     await window.partyvibe.partySendChat(spaceId, text);
@@ -1021,7 +1070,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   shareLocalPort: async (port, label) => {
     const wt = get().activeWorktree;
     if (!wt || !Number.isFinite(port) || port < 1 || port > 65535) return;
-    const ports = await window.partyvibe.partySharePort(wt.id, port, label);
+    const ports = await window.partyvibe.partySharePort(wt.id, port, label).catch((err) => {
+      get().setToast(String(err));
+      return null;
+    });
+    if (!ports) return;
     set((s) => ({
       sharedPortsByLocalId: { ...s.sharedPortsByLocalId, [wt.id]: ports },
     }));
@@ -1079,22 +1132,26 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   respondRemoteExec: async (request, approved) => {
-    await window.partyvibe.partyRespondExec(request, approved);
+    const result = await window.partyvibe.partyRespondExec(request.execId, approved);
     set((s) => ({
       pendingExecRequests: s.pendingExecRequests.filter((r) => r.execId !== request.execId),
     }));
-    get().setToast(approved ? `Запущено: npm run ${request.scriptName}` : 'Запрос отклонён');
+    get().setToast(!approved ? 'Запрос отклонён' : result.ok
+      ? `Запуск: npm run ${request.scriptName}` : 'Запрос больше недоступен');
   },
 
   joinVoice: async () => {
     const spaceId = get().party?.activeSpaceId;
     const myUserId = get().party?.user?.id;
-    if (!spaceId || !myUserId) return;
+    if (!spaceId || !myUserId || !get().party?.connected) return;
+    const request = ++voiceRequest;
     try {
       await voiceManager.join(spaceId, myUserId);
+      if (request !== voiceRequest || get().party?.activeSpaceId !== spaceId || !get().party?.connected) return;
       set({ voiceSpaceId: spaceId, voiceMuted: false, voiceDeafened: false });
       get().setToast('Подключён к голосовому каналу (WebRTC)');
     } catch (err: unknown) {
+      if (request !== voiceRequest) return;
       get().setToast(
         `Нет доступа к микрофону: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -1102,6 +1159,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   leaveVoice: () => {
+    ++voiceRequest;
     voiceManager.leave();
     set({ voiceSpaceId: null, voiceMuted: false, voiceDeafened: false });
   },
@@ -1120,9 +1178,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   startWindowStream: async (opts) => {
     const wt = get().activeWorktree;
-    if (!wt) return;
+    if (wt?.visibility !== 'party' || !get().party?.connected) return;
+    const request = ++streamRequest;
     try {
       await streamManager.startBroadcast({ localWorktreeId: wt.id, ...opts });
+      if (request !== streamRequest) return;
+      if (get().activeWorktree?.id !== wt.id || get().activeWorktree?.visibility !== 'party') {
+        get().stopWindowStream();
+        return;
+      }
       set({
         broadcastingWorktreeId: wt.id,
         broadcastingInfo: {
@@ -1134,12 +1198,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       });
       get().setToast(`Стрим запущен: ${opts.title}`);
     } catch (err: unknown) {
+      if (request !== streamRequest) return;
       get().setToast(`Ошибка захвата окна: ${err instanceof Error ? err.message : String(err)}`);
     }
   },
 
   stopWindowStream: () => {
+    ++streamRequest;
     streamManager.stopBroadcast();
+    if (!get().broadcastingWorktreeId) return;
     set({ broadcastingWorktreeId: null, broadcastingInfo: null });
     get().setToast('Стрим остановлен');
   },
@@ -1177,16 +1244,25 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   refreshDiffAndFiles: async () => {
+    const request = ++refreshRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {
-      if (remote.isOnline) {
+      if (!remote.isOnline) return;
+      const selected = get().selectedDiffFile;
+      const file = remote.diffSummary.find((f) => f.path === selected?.path) ?? remote.diffSummary[0];
+      const diff = get().selectDiffFile(file ?? null);
+      if (remote.visibility === 'party') {
         try {
           const tree = await window.partyvibe.partyRemoteFileTree(remote.id);
-          set({ fileTree: tree, remoteFileError: null });
+          if (request === refreshRequest && get().activeRemoteWorktree?.id === remote.id) {
+            set({ fileTree: tree, remoteFileError: null });
+          }
         } catch (err: unknown) {
+          if (request !== refreshRequest || get().activeRemoteWorktree?.id !== remote.id) return;
           set({ remoteFileError: err instanceof Error ? err.message : String(err) });
         }
       }
+      await diff;
       return;
     }
 
@@ -1196,6 +1272,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       window.partyvibe.getDiffSummary(wt.path),
       window.partyvibe.getFileTree(wt.path),
     ]);
+    if (request !== refreshRequest || get().activeWorktree?.id !== wt.id) return;
     set({ diffSummary, fileTree });
 
     const currentSelected = get().selectedDiffFile;
@@ -1212,6 +1289,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   selectDiffFile: async (file) => {
+    const request = ++diffRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {
       if (!file) {
@@ -1225,8 +1303,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
       try {
         const detail = await window.partyvibe.partyRemoteFileDiff(remote.id, file.path, file.status);
+        if (request !== diffRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({ fileDiffDetail: detail, remoteDiffError: null });
       } catch (err: unknown) {
+        if (request !== diffRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({
           fileDiffDetail: null,
           remoteDiffError: err instanceof Error ? err.message : String(err),
@@ -1241,18 +1321,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
     set({ selectedDiffFile: file, remoteDiffError: null });
-    const detail = await window.partyvibe.getFileDiff(wt.path, file.path, file.status);
-    set({ fileDiffDetail: detail });
+    try {
+      const detail = await window.partyvibe.getFileDiff(wt.path, file.path, file.status);
+      if (request === diffRequest) set({ fileDiffDetail: detail });
+    } catch (err) {
+      if (request === diffRequest) set({ fileDiffDetail: null, remoteDiffError: String(err) });
+    }
   },
 
   openFile: async (relPath) => {
+    if (get().openFilePath === relPath && get().openFileDirty) return;
+    if (!canDiscardFile(get())) return;
+    const request = ++fileRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {
-      set({ openFilePath: relPath, openFileDirty: false, remoteFileError: null });
+      set({ openFilePath: relPath, openFileContent: '', openFileDirty: false, remoteFileError: null });
       try {
         const res = await window.partyvibe.partyRemoteReadFile(remote.id, relPath);
+        if (request !== fileRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({ openFileContent: res.content, openFileBinary: res.isBinary });
       } catch (err: unknown) {
+        if (request !== fileRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({
           openFileContent: '',
           openFileBinary: false,
@@ -1264,7 +1353,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     const wt = get().activeWorktree;
     if (!wt) return;
-    const res = await window.partyvibe.readFile(wt.path, relPath);
+    const res = await window.partyvibe.readFile(wt.path, relPath).catch((err) => {
+      if (request === fileRequest) get().setToast(String(err));
+      return null;
+    });
+    if (!res || request !== fileRequest) return;
     set({
       openFilePath: relPath,
       openFileContent: res.content,
@@ -1274,21 +1367,38 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
   },
 
-  setOpenFileContent: (content) => set({ openFileContent: content, openFileDirty: true }),
+  setOpenFileContent: (content) => {
+    ++fileRequest;
+    set({ openFileContent: content, openFileDirty: true });
+  },
 
   saveOpenFile: async () => {
     const { activeWorktree, openFilePath, openFileContent } = get();
-    if (!activeWorktree || !openFilePath) return;
-    await window.partyvibe.writeFile(activeWorktree.path, openFilePath, openFileContent);
+    if (!activeWorktree || !openFilePath || get().openFileBinary || !get().openFileDirty) return;
+    try {
+      await window.partyvibe.writeFile(activeWorktree.path, openFilePath, openFileContent);
+    } catch (err) {
+      get().setToast(`Не удалось сохранить: ${String(err)}`);
+      return;
+    }
+    if (get().activeWorktree?.id !== activeWorktree.id || get().openFilePath !== openFilePath ||
+        get().openFileContent !== openFileContent) return;
     set({ openFileDirty: false });
     get().setToast(`Сохранено: ${openFilePath}`);
     await get().refreshDiffAndFiles();
   },
 
-  pushAgentEvent: (worktreeId, event) => {
+  pushAgentEvent: (worktreeId, event, chatId, source) => {
     set((state) => {
+      // Local replies stay with the chat that sent the prompt, even if the user
+      // switched cards mid-turn. Spectator events only have a remote worktree ID.
+      if (chatId && !state.sessionsByWorktree[worktreeId]?.some((s) => s.id === chatId)) return state;
       if (event.type === 'status') {
         return {
+          ...(chatId ? { runningChatByWorktree: {
+            ...state.runningChatByWorktree,
+            [worktreeId]: event.state === 'idle' || event.state === 'error' ? undefined : chatId,
+          } } : {}),
           agentStatusByWorktree: {
             ...state.agentStatusByWorktree,
             [worktreeId]: event.state,
@@ -1296,7 +1406,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         };
       }
 
-      const prev = state.chatEventsByWorktree[worktreeId] ?? [];
+      const key = chatId ? chatKey(chatId, source) : worktreeId;
+      const prev = (chatId ? state.chatEventsBySession : state.chatEventsByWorktree)[key] ?? [];
       let next: AgentEvent[] | null = null;
 
       if (event.type === 'assistant_text') {
@@ -1348,87 +1459,47 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
 
       const finalList = next ?? [...prev, event];
-      const sid = state.activeSessionIdByWorktree[worktreeId];
-      const nextBySession = sid
-        ? { ...state.chatEventsBySession, [sid]: finalList }
-        : state.chatEventsBySession;
-
-      if (
-        sid &&
-        (event.type === 'user_message' ||
-          event.type === 'tool_result' ||
-          (event.type === 'assistant_text' && event.done))
-      ) {
-        savePersistedSessions({
-          sessionsByWorktree: state.sessionsByWorktree,
-          activeSessionIdByWorktree: state.activeSessionIdByWorktree,
-          chatEventsBySession: nextBySession,
-        });
+      if (!chatId) {
+        return { chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: finalList } };
       }
 
-      return {
-        chatEventsByWorktree: {
-          ...state.chatEventsByWorktree,
-          [worktreeId]: finalList,
-        },
-        chatEventsBySession: nextBySession,
-      };
+      const chatEventsBySession = { ...state.chatEventsBySession, [key]: finalList };
+      let sessionsByWorktree = state.sessionsByWorktree;
+      if (event.type === 'user_message') {
+        sessionsByWorktree = {
+          ...sessionsByWorktree,
+          [worktreeId]: sessionsByWorktree[worktreeId]!.map((item) => item.id === chatId ? {
+            ...item,
+            title: item.title === 'Новая сессия' ? event.text.slice(0, 44) : item.title,
+            agentType: source ?? state.selectedAgent,
+            updatedAt: Date.now(),
+          } : item),
+        };
+      }
+      if (event.type === 'user_message' || event.type === 'tool_result' ||
+          (event.type === 'assistant_text' && event.done)) {
+        savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree: state.activeSessionIdByWorktree,
+          chatEventsBySession });
+      }
+      return { sessionsByWorktree, chatEventsBySession };
     });
   },
 
   sendPrompt: async (prompt) => {
-    const { activeWorktree, selectedAgent, selectedModel, selectedEffort } = get();
+    const { activeWorktree, activeSessionIdByWorktree, selectedAgent, selectedModel, selectedEffort } = get();
     if (!activeWorktree || !prompt.trim()) return;
-    const cleanPrompt = prompt.trim();
-    const now = Date.now();
-    set((s) => {
-      const list = s.sessionsByWorktree[activeWorktree.id] ?? [];
-      let sid = s.activeSessionIdByWorktree[activeWorktree.id];
-      let nextList = list;
-      if (!sid || !list.some((x) => x.id === sid)) {
-        const fresh: AgentChatSession = {
-          id: makeSessionId(),
-          worktreeId: activeWorktree.id,
-          title: cleanPrompt.slice(0, 44),
-          agentType: selectedAgent,
-          createdAt: now,
-          updatedAt: now,
-        };
-        sid = fresh.id;
-        nextList = [fresh, ...list];
-      } else {
-        nextList = list.map((item) =>
-          item.id === sid
-            ? {
-                ...item,
-                title: item.title === 'Новая сессия' ? cleanPrompt.slice(0, 44) : item.title,
-                agentType: selectedAgent,
-                updatedAt: now,
-              }
-            : item,
-        );
-      }
-      const nextSessions = { ...s.sessionsByWorktree, [activeWorktree.id]: nextList };
-      const nextActive = { ...s.activeSessionIdByWorktree, [activeWorktree.id]: sid };
-      savePersistedSessions({
-        sessionsByWorktree: nextSessions,
-        activeSessionIdByWorktree: nextActive,
-        chatEventsBySession: s.chatEventsBySession,
-      });
-      return {
-        sessionsByWorktree: nextSessions,
-        activeSessionIdByWorktree: nextActive,
-      };
-    });
-
-    await window.partyvibe.runAgentPrompt({
+    const chatId = activeSessionIdByWorktree[activeWorktree.id];
+    if (!chatId) throw new Error('Выбери сессию');
+    const result = await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
+      chatId,
       cwd: activeWorktree.path,
       agentType: selectedAgent,
-      prompt: cleanPrompt,
+      prompt: prompt.trim(),
       model: selectedModel.trim() || undefined,
       effort: selectedEffort,
     });
+    if (!result.ok) throw new Error('Отправка отменена');
   },
 
   stopAgent: async () => {
@@ -1436,6 +1507,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (!activeWorktree) return;
     await window.partyvibe.stopAgent(activeWorktree.id);
     set((s) => ({
+      runningChatByWorktree: { ...s.runningChatByWorktree, [activeWorktree.id]: undefined },
       agentStatusByWorktree: { ...s.agentStatusByWorktree, [activeWorktree.id]: 'idle' },
     }));
   },

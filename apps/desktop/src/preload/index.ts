@@ -15,7 +15,6 @@ import type {
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
-  RemoteExecRequest,
   SharedPort,
   ShellOption,
   SpannerCgStatus,
@@ -99,9 +98,13 @@ export interface PartyVibeAPI {
   fetchAgentModels: (
     agentType: AgentType,
     forceRefresh?: boolean,
+    cwd?: string,
   ) => Promise<Array<{ id: string; label: string }>>;
+  openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
+  newOpenCodeSession: (id: string) => Promise<void>;
   runAgentPrompt: (opts: {
     worktreeId: string;
+    chatId: string;
     cwd: string;
     agentType: AgentType;
     prompt: string;
@@ -110,7 +113,7 @@ export interface PartyVibeAPI {
   }) => Promise<{ ok: boolean }>;
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
-    cb: (payload: { worktreeId: string; event: AgentEvent }) => void,
+    cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
   ) => () => void;
 
   // PTY
@@ -213,7 +216,7 @@ export interface PartyVibeAPI {
   }) => void;
   partyCanvasPinDelete: (worktreeId: string, pinId: string) => void;
   partyRequestExec: (targetWorktreeId: string, scriptName: string) => Promise<{ ok: boolean }>;
-  partyRespondExec: (request: RemoteExecRequest, approved: boolean) => Promise<{ ok: boolean }>;
+  partyRespondExec: (execId: string, approved: boolean) => Promise<{ ok: boolean }>;
   partyVoiceJoin: (spaceId: string, muted?: boolean) => void;
   partyVoiceLeave: (spaceId: string) => void;
   partyVoiceMute: (spaceId: string, muted: boolean) => void;
@@ -287,14 +290,16 @@ const api: PartyVibeAPI = {
   getAgentsUsage: (forceRefresh) => ipcRenderer.invoke('agents:usage', forceRefresh),
   openCodeLogin: () => ipcRenderer.invoke('usage:openCodeLogin'),
   openCodeDisconnect: () => ipcRenderer.invoke('usage:openCodeDisconnect'),
-  fetchAgentModels: (agentType, forceRefresh) =>
-    ipcRenderer.invoke('agents:models', { agentType, forceRefresh }),
+  fetchAgentModels: (agentType, forceRefresh, cwd) =>
+    ipcRenderer.invoke('agents:models', { agentType, forceRefresh, cwd }),
+  openCodeHistory: (id, cwd) => ipcRenderer.invoke('opencode:history', id, cwd),
+  newOpenCodeSession: (id) => ipcRenderer.invoke('opencode:new', id),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
   stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
   onAgentEvent: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
-      payload: { worktreeId: string; event: AgentEvent },
+      payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType },
     ) => cb(payload);
     ipcRenderer.on('agents:event', listener);
     return () => ipcRenderer.removeListener('agents:event', listener);
@@ -380,8 +385,8 @@ const api: PartyVibeAPI = {
     ipcRenderer.send('party:canvasPinDelete', { worktreeId, pinId }),
   partyRequestExec: (targetWorktreeId, scriptName) =>
     ipcRenderer.invoke('party:requestExec', { targetWorktreeId, scriptName }),
-  partyRespondExec: (request, approved) =>
-    ipcRenderer.invoke('party:respondExec', { request, approved }),
+  partyRespondExec: (execId, approved) =>
+    ipcRenderer.invoke('party:respondExec', { execId, approved }),
   partyVoiceJoin: (spaceId, muted) => ipcRenderer.send('party:voiceJoin', { spaceId, muted }),
   partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
   partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),

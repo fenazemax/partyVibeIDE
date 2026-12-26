@@ -1,0 +1,280 @@
+import { OpenCode, type ModelRef, type OpenCodeClient, type SessionMessageInfo } from '@opencode/client';
+import { Service } from '@opencode/client/service';
+import { resolveAgentLaunch } from '@partyvibe/agent-adapters';
+import type { AgentEvent, AgentStatus } from '@partyvibe/shared';
+import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { LocalStateStore } from './store';
+
+const REQUEST_TIMEOUT = 20_000;
+const STREAM_IDLE_TIMEOUT = 60_000;
+
+async function localClient(): Promise<OpenCodeClient> {
+  const executable = await resolveAgentLaunch('opencode');
+  const endpoint = await Service.ensure({
+    // Windows npm installs can expose only a .cmd shim. Pass no user input to it.
+    command: executable.useShell
+      ? [process.env.ComSpec || 'cmd.exe', '/d', '/c', executable.file, 'serve', '--service']
+      : [executable.file, 'serve', '--service'],
+    env: Object.fromEntries(Object.entries(executable.env)
+      .filter((entry): entry is [string, string] => entry[1] !== undefined)),
+  });
+  return OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
+}
+
+// Service discovery and the native permission dialog don't take an AbortSignal.
+function waitFor<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+export function modelRef(value: string): ModelRef {
+  const [name, variant, extra] = value.trim().split('#');
+  const slash = name.indexOf('/');
+  if (slash < 1 || !name.slice(slash + 1).trim() || variant?.trim() === '' || extra !== undefined) {
+    throw new Error('Формат модели: provider/model#variant');
+  }
+  return { providerID: name.slice(0, slash), id: name.slice(slash + 1), ...(variant && { variant }) };
+}
+
+export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
+  const events: AgentEvent[] = [];
+  for (const msg of messages) {
+    const ts = msg.time.created;
+    if (msg.type === 'user') events.push({ type: 'user_message', id: msg.id, ts, text: msg.text });
+    if (msg.type !== 'assistant') continue;
+    msg.content.forEach((part, index) => {
+      const id = `${msg.id}:${index}`;
+      if (part.type === 'text') {
+        events.push({ type: 'assistant_text', id, ts, messageId: id, delta: part.text, done: true });
+      } else if (part.type === 'tool') {
+        events.push({ type: 'tool_call', id, ts, callId: part.id, name: part.name, inputSummary: '',
+          status: part.state.status === 'completed' ? 'done' : part.state.status === 'error' ? 'error' : 'running' });
+      }
+    });
+  }
+  return events;
+}
+
+type Run = {
+  controller: AbortController;
+  client?: OpenCodeClient;
+  sessionID?: string;
+  interrupting?: Promise<unknown>;
+};
+
+export class OpenCodeSessions {
+  private readonly runs = new Map<string, Run>();
+
+  constructor(
+    private readonly store: LocalStateStore,
+    private readonly approve: (cwd: string, action: string, resources: string[]) => Promise<boolean>,
+    private readonly connect = localClient,
+  ) {}
+
+  async models(directory: string) {
+    const client = await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT));
+    const signal = AbortSignal.timeout(12_000);
+    const list = async () => {
+      const { data } = await client.model.list({ location: { directory }, types: ['chat'] }, { signal });
+      return data.filter((m) => m.enabled && (!m.type || m.type === 'chat'));
+    };
+    let models = await list();
+    if (!models.length) {
+      // A freshly started local service can reply before its providers are ready.
+      await delay(750, undefined, { signal });
+      models = await list();
+    }
+    if (!models.length) throw new Error('Подключи провайдера в OpenCode и обнови список моделей.');
+    const options = [{ id: '', label: 'OpenCode · по умолчанию' }];
+    for (const m of models) {
+      const id = `${m.providerID}/${m.id}`;
+      options.push({ id, label: id });
+      for (const variant of m.variants) {
+        const key = `${id}#${variant.id}`;
+        options.push({ id: key, label: key });
+      }
+    }
+    return options;
+  }
+
+  private async saved(client: OpenCodeClient, worktreeId: string, cwd: string, signal = AbortSignal.timeout(10_000)) {
+    const sessionID = this.store.getState().openCodeSessions[worktreeId];
+    if (!sessionID) return;
+    const session = await client.session.get({ sessionID }, { signal });
+    if (session.id !== sessionID || resolve(session.location.directory) !== resolve(cwd) || session.time.archived != null) {
+      throw new Error('Сессия перенесена или в архиве. Начни новый чат.');
+    }
+    return session;
+  }
+
+  async history(worktreeId: string, cwd: string) {
+    const sessionID = this.store.getState().openCodeSessions[worktreeId];
+    if (!sessionID) return [];
+    const client = await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT));
+    const session = await this.saved(client, worktreeId, cwd);
+    if (session?.id !== sessionID) return [];
+    const { data } = await client.message.list({ sessionID: session.id, limit: 100, order: 'desc' },
+      { signal: AbortSignal.timeout(10_000) });
+    if (this.store.getState().openCodeSessions[worktreeId] !== session.id) return [];
+    return historyEvents(data.slice().reverse());
+  }
+
+  reset(worktreeId: string): void {
+    if (this.runs.has(worktreeId)) throw new Error('Сначала останови агента');
+    this.store.setOpenCodeSession(worktreeId, null);
+  }
+
+  async run(
+    worktreeId: string, cwd: string, text: string, selected: string | undefined,
+    emit: (event: AgentEvent) => void,
+  ): Promise<void> {
+    if (this.runs.has(worktreeId)) throw new Error('OpenCode уже работает в этом worktree');
+    const run: Run = { controller: new AbortController() };
+    this.runs.set(worktreeId, run);
+    const signal = run.controller.signal;
+    const status = (state: AgentStatus) =>
+      emit({ type: 'status', state, id: crypto.randomUUID(), ts: Date.now() });
+    const request = () => {
+      signal.throwIfAborted();
+      return { signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) };
+    };
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let executing = false;
+    try {
+      status('thinking');
+      const client = await waitFor(this.connect(), request().signal);
+      const location = { directory: cwd };
+      let model: ModelRef;
+      if (selected) {
+        model = modelRef(selected);
+      } else {
+        const { data } = await client.model.default({ location }, request());
+        if (!data || !data.enabled) throw new Error('Выбери доступную модель OpenCode');
+        model = { providerID: data.providerID, id: data.id };
+      }
+      const previous = await this.saved(client, worktreeId, cwd, request().signal);
+      signal.throwIfAborted();
+      const session = previous ?? await client.session.create({ location, model, title: 'PartyVibeIDE' }, request());
+      signal.throwIfAborted();
+      const sessionID = session.id;
+      if (!previous) this.store.setOpenCodeSession(worktreeId, sessionID);
+      else if (session.model?.id !== model.id || session.model.providerID !== model.providerID ||
+        session.model.variant !== model.variant) {
+        await client.session.switchModel({ sessionID, model }, request());
+        signal.throwIfAborted();
+      }
+      const tools = new Map<string, string>();
+      const lengths = new Map<string, number>();
+      // The feed opens on iteration. Bound the handshake, then watch transport
+      // activity (including keepalives), not the duration of a model response.
+      const watch = (ms: number) => {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => run.controller.abort(new Error('Нет связи с OpenCode')), ms);
+      };
+      watch(REQUEST_TIMEOUT);
+      const events = client.event.subscribe({
+        signal,
+        onActivity: () => { if (run.sessionID) watch(STREAM_IDLE_TIMEOUT); },
+        types: [
+          'session.text.delta', 'session.text.ended', 'session.tool.input.started',
+          'session.tool.called', 'session.tool.success', 'session.tool.failed', 'permission.asked',
+          'session.execution.failed', 'session.execution.succeeded', 'session.execution.interrupted',
+        ],
+      });
+      for await (const event of events) {
+        if (signal.aborted) break;
+        if (event.type === 'server.connected') {
+          if (run.sessionID) continue;
+          run.client = client;
+          run.sessionID = sessionID;
+          watch(STREAM_IDLE_TIMEOUT);
+          const message = await client.session.prompt({ sessionID, text }, request());
+          signal.throwIfAborted();
+          executing = true;
+          emit({ type: 'user_message', id: message.id, ts: message.time.created, text });
+          continue;
+        }
+        if (event.data.sessionID !== sessionID || !run.sessionID) continue;
+        const base = { id: event.id, ts: event.created };
+        switch (event.type) {
+          case 'session.text.delta':
+          case 'session.text.ended': {
+            const part = event.data;
+            const messageId = `${part.assistantMessageID}:${part.ordinal}`;
+            const length = lengths.get(messageId) ?? 0;
+            const delta = 'delta' in part ? part.delta : part.text.slice(length);
+            lengths.set(messageId, length + delta.length);
+            emit({ ...base, type: 'assistant_text', messageId, delta, done: 'text' in part });
+            break;
+          }
+          case 'session.tool.input.started':
+            tools.set(event.data.id, event.data.name);
+            break;
+          case 'session.tool.called':
+            status('tool_running');
+            emit({ ...base, type: 'tool_call', callId: event.data.id,
+              name: tools.get(event.data.id) ?? 'tool', inputSummary: '', status: 'running' });
+            break;
+          case 'session.tool.success':
+          case 'session.tool.failed': {
+            const failed = event.type === 'session.tool.failed';
+            emit({ ...base, type: 'tool_result', callId: event.data.id,
+              exitCode: failed ? 1 : 0, outputSnippet: failed ? 'Ошибка инструмента' : 'Готово' });
+            status('thinking');
+            break;
+          }
+          case 'permission.asked': {
+            status('waiting_approval');
+            const approved = await waitFor(this.approve(cwd, event.data.action, event.data.resources), signal);
+            await client.permission.reply({ sessionID, requestID: event.data.id,
+              decision: approved ? 'once' : 'reject' }, request());
+            signal.throwIfAborted();
+            status('thinking');
+            break;
+          }
+          case 'session.execution.failed':
+            executing = false;
+            throw new Error(event.data.error.message);
+          case 'session.execution.interrupted':
+          case 'session.execution.succeeded':
+            return;
+        }
+      }
+      throw new Error('Связь с OpenCode прервана');
+    } catch (error) {
+      // The HTTP client can wrap a local abort in a transport error.
+      if (signal.aborted && signal.reason.name === 'AbortError') return;
+      const failure = signal.aborted ? signal.reason : error;
+      if (executing) this.stop(worktreeId);
+      throw failure;
+    } finally {
+      clearTimeout(watchdog);
+      run.controller.abort();
+      // Don't let a delayed interrupt cancel the next turn in the same session.
+      if (run.interrupting) await run.interrupting;
+      if (this.runs.get(worktreeId) === run) {
+        this.runs.delete(worktreeId);
+        status('idle');
+      }
+    }
+  }
+
+  stop(worktreeId: string): void {
+    const run = this.runs.get(worktreeId);
+    if (!run) return;
+    run.controller.abort();
+    if (run.sessionID && run.client) {
+      run.interrupting ??= run.client.session.interrupt({ sessionID: run.sessionID },
+        { signal: AbortSignal.timeout(5_000) }).catch(() => {});
+    }
+  }
+
+  stopAll(): void {
+    for (const id of this.runs.keys()) this.stop(id);
+  }
+}

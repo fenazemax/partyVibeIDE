@@ -1,11 +1,12 @@
 import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import {
   detectInstalledAgents,
   fetchAgentModels,
   getAgentDescriptor,
+  resolveAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import type {
   AgentType,
@@ -13,7 +14,6 @@ import type {
   DesktopCaptureSource,
   DiffFileStatus,
   ProjectRecord,
-  RemoteExecRequest,
   ShellOption,
   StreamInfo,
   WatcherActivity,
@@ -22,6 +22,7 @@ import type {
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
   disconnectOpenCode,
@@ -53,12 +54,16 @@ import { LocalStateStore } from '../daemon/store';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 
-const CDP_PORT = Number(process.env.PARTYVIBE_CDP_PORT ?? 9333);
-app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
+const requestedPort = Number(process.env.PARTYVIBE_CDP_PORT);
+const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535
+  ? requestedPort : 0;
+if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 
 let mainWindow: BrowserWindow | null = null;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
+let openCode: OpenCodeSessions;
+const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let activeWatchedWorktreeId: string | null = null;
 const worktreeWatcher = new WorktreeWatcher();
@@ -91,10 +96,12 @@ function createWindow(): void {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
   browserManager = new EmbeddedBrowserManager(mainWindow, CDP_PORT, (state) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('browser:state', state);
@@ -113,7 +120,7 @@ function createWindow(): void {
     console.error('[preload-error]', preloadPath, err);
   });
 
-  if (process.env.ELECTRON_RENDERER_URL) {
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
     const devUrl = process.env.ELECTRON_RENDERER_URL.replace('://localhost:', '://127.0.0.1:');
     const loadWithRetry = (attempt = 0): void => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -131,6 +138,7 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     worktreeWatcher.stop();
     agentManager.stopAll();
+    openCode.stopAll();
     tunnelProxy.closeAll();
     partyClient?.disconnectWs();
     browserManager?.destroy();
@@ -140,6 +148,38 @@ function createWindow(): void {
     }
     ptySessions.clear();
     mainWindow = null;
+  });
+  partyClient.initAutoConnect();
+}
+
+function submitOpenCode(worktreeId: string, chatId: string, cwd: string, prompt: string, model?: string) {
+  // Keep the draft until OpenCode accepts this prompt. The live event feed
+  // continues independently, but stop must wait for its final status.
+  return new Promise<{ ok: boolean }>((resolve, reject) => {
+    let submitted = false;
+    const run = openCode.run(chatId, cwd, prompt, model, (event) => {
+      if (event.type === 'user_message') {
+        submitted = true;
+        resolve({ ok: true });
+      }
+      mainWindow?.webContents.send('agents:event', { worktreeId, chatId, event, source: 'opencode' });
+      partyClient.emitLocalAgentEvent(worktreeId, event);
+    }).catch((err: unknown) => {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      const detail = err instanceof Error ? err.message : String(err);
+      if (!submitted) {
+        reject(new Error(`OpenCode: ${detail}`));
+        return;
+      }
+      const id = crypto.randomUUID();
+      mainWindow?.webContents.send('agents:event', { worktreeId, chatId, source: 'opencode',
+        event: { id, ts: Date.now(), type: 'assistant_text', messageId: id, done: true,
+          delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` } });
+    }).finally(() => {
+      resolve({ ok: false });
+      nativeRuns.delete(worktreeId);
+    });
+    nativeRuns.set(worktreeId, { chatId, done: run });
   });
 }
 
@@ -200,6 +240,7 @@ function registerIpcHandlers(): void {
         .trim()
         .replace(/[<>:"/\\|?*]+/g, '-')
         .replace(/^-+|-+$/g, '') || 'new-party-project';
+    if (/^\.+$/.test(safeName)) throw new Error('Укажи имя новой папки');
     const targetDir = join(picked.filePaths[0]!, safeName);
     mkdirSync(targetDir, { recursive: true });
     return registerFolderAsProject(targetDir);
@@ -369,16 +410,21 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(
     'agents:models',
-    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean }) =>
-      fetchAgentModels(opts.agentType, opts.forceRefresh),
+    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) =>
+      opts.agentType === 'opencode' && opts.cwd
+        ? openCode.models(opts.cwd)
+        : fetchAgentModels(opts.agentType, opts.forceRefresh),
   );
+  ipcMain.handle('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
+  ipcMain.handle('opencode:new', (_e, id: string) => openCode.reset(id));
 
   ipcMain.handle(
     'agents:runPrompt',
-    (
+    async (
       _e,
       opts: {
         worktreeId: string;
+        chatId: string;
         cwd: string;
         agentType: AgentType;
         prompt: string;
@@ -386,26 +432,41 @@ function registerIpcHandlers(): void {
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
-      void agentManager.runPrompt(
+      if (nativeRuns.has(opts.worktreeId)) throw new Error('OpenCode ещё работает в этом worktree');
+      if (opts.agentType === 'opencode') {
+        agentManager.stop(opts.worktreeId);
+        return submitOpenCode(opts.worktreeId, opts.chatId, opts.cwd, opts.prompt, opts.model);
+      }
+      const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
         opts.agentType,
         opts.prompt,
         (wtId, ev) => {
           if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('agents:event', { worktreeId: wtId, event: ev });
+            mainWindow.webContents.send('agents:event', {
+              worktreeId: wtId, chatId: opts.chatId, source: opts.agentType, event: ev,
+            });
           }
           partyClient?.emitLocalAgentEvent(wtId, ev);
         },
         opts.model,
         opts.effort,
       );
-      return { ok: true };
+      return { ok };
     },
   );
 
-  ipcMain.handle('agents:stop', (_e, worktreeId: string) => {
-    agentManager.stop(worktreeId);
+  ipcMain.handle('agents:stop', async (_e, worktreeId: string) => {
+    const run = nativeRuns.get(worktreeId);
+    if (run) {
+      openCode.stop(run.chatId);
+      await run.done;
+    } else if (agentManager.stop(worktreeId)) {
+      partyClient.emitLocalAgentEvent(worktreeId, {
+        type: 'status', state: 'idle', id: crypto.randomUUID(), ts: Date.now(),
+      });
+    }
     return { ok: true };
   });
 
@@ -515,23 +576,30 @@ function registerIpcHandlers(): void {
         args = descriptor ? ['-c', `${descriptor.command}; exec "${chosenShell.executable}"`] : [];
       }
 
+      const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+      if (descriptor && chosenShell.id !== 'wsl') {
+        const { file: executable } = resolveAgentExecutable(descriptor.command);
+        if (isAbsolute(executable)) env.PATH = `${dirname(executable)}${delimiter}${env.PATH ?? ''}`;
+      }
       const term = pty.spawn(file, args, {
         name: 'xterm-256color',
         cols: opts.cols ?? 90,
         rows: opts.rows ?? 24,
         cwd: opts.cwd || process.cwd(),
-        env: process.env as Record<string, string>,
+        env,
       });
 
       ptySessions.set(opts.id, term);
 
       term.onData((data) => {
+        if (ptySessions.get(opts.id) !== term) return;
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
       });
 
       term.onExit(({ exitCode }) => {
+        if (ptySessions.get(opts.id) !== term) return;
         ptySessions.delete(opts.id);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:exit', { id: opts.id, exitCode });
@@ -553,7 +621,12 @@ function registerIpcHandlers(): void {
   ipcMain.on(
     'pty:resize',
     (_event, payload: { id: string; cols: number; rows: number }) => {
-      ptySessions.get(payload.id)?.resize(payload.cols, payload.rows);
+      if (!Number.isInteger(payload.cols) || !Number.isInteger(payload.rows) ||
+          payload.cols < 2 || payload.rows < 1 || payload.cols > 4096 || payload.rows > 4096) return;
+      const term = ptySessions.get(payload.id);
+      if (term && (term.cols !== payload.cols || term.rows !== payload.rows)) {
+        term.resize(payload.cols, payload.rows);
+      }
     },
   );
 
@@ -606,7 +679,10 @@ function registerIpcHandlers(): void {
       },
     ) => partyClient.updateProfile(patch),
   );
-  ipcMain.handle('party:logout', () => partyClient.logout());
+  ipcMain.handle('party:logout', () => {
+    tunnelProxy.closeAll();
+    return partyClient.logout();
+  });
   ipcMain.handle('party:setActiveSpace', (_e, spaceId: string | null) =>
     partyClient.setActiveSpace(spaceId),
   );
@@ -725,6 +801,7 @@ function registerIpcHandlers(): void {
       spannerCgRepoId: spanner.repoId,
       addedAt: Date.now(),
     };
+    stateStore.setWorktreeVisibility(rootPath, 'private');
     const projects = stateStore.upsertProject(project);
     return { project, projects, fileCount: snapshot.files.length, truncated: snapshot.truncated };
   });
@@ -764,9 +841,8 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(
     'party:respondExec',
-    (_e, opts: { request: RemoteExecRequest; approved: boolean }) => {
-      partyClient.respondRemoteExec(opts.request, opts.approved);
-      return { ok: true };
+    (_e, opts: { execId: string; approved: boolean }) => {
+      return { ok: partyClient.respondRemoteExec(opts.execId, opts.approved === true) };
     },
   );
 
@@ -839,6 +915,15 @@ function registerIpcHandlers(): void {
 
 app.whenReady().then(() => {
   stateStore = new LocalStateStore(app.getPath('userData'));
+  openCode = new OpenCodeSessions(stateStore, async (cwd, action, resources) => {
+    if (!mainWindow) return false;
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question', title: 'OpenCode', message: `Разрешить действие: ${action}?`,
+      detail: [cwd, ...resources].join('\n'), buttons: ['Отклонить', 'Разрешить один раз'],
+      defaultId: 0, cancelId: 0,
+    });
+    return response === 1;
+  });
   partyClient = new PartyNetworkClient(
     stateStore,
     (msg) => {
@@ -854,13 +939,15 @@ app.whenReady().then(() => {
   );
   registerIpcHandlers();
   createWindow();
-  void partyClient.initAutoConnect();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!mainWindow) {
       createWindow();
     }
   });
+}).catch((error: unknown) => {
+  dialog.showErrorBox('Не удалось запустить PartyVibe', error instanceof Error ? error.message : String(error));
+  app.quit();
 });
 
 app.on('window-all-closed', () => {

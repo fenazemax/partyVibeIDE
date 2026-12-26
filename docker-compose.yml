@@ -11,7 +11,7 @@ services:
       HOST: "0.0.0.0"
       PORT: "4780"
       PARTYVIBE_DATA_DIR: "/data"
-      PARTYVIBE_SECRET: "${PARTYVIBE_SECRET:-change-this-secret-in-prod}"
+      PARTYVIBE_SECRET: "${PARTYVIBE_SECRET:-}"
     volumes:
       - partyvibe_data:/data
 

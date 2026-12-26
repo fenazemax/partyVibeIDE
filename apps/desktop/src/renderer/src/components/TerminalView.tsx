@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, RotateCw, Terminal as TerminalIcon } from 'lucide-react';
+import { ArrowLeft, RotateCw, Terminal as TerminalIcon, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import type { AgentType, ShellOption } from '@partyvibe/shared';
+import { useAdeStore } from '../store/adeStore';
 
 const SHELL_PREF_KEY = 'partyvibe:preferredShell';
 
@@ -12,14 +13,61 @@ interface TerminalViewProps {
   agentType?: AgentType;
   visible?: boolean;
   onBackToChat?: () => void;
+  onClose: () => void;
 }
 
-export function TerminalView({
+// Each open terminal owns its xterm screen and PTY until explicitly closed
+// or its worktree disappears. Changing tabs only changes visibility.
+export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
+  const { activeWorktree, selectedAgent, centerMode, rightTab, projects,
+    worktreesByProject, setCenterMode, setRightTab } = useAdeStore();
+  const [sessions, setSessions] = useState<Array<{ id: string; worktree: string; agent?: AgentType }>>([]);
+  const agent = panel === 'agent' ? selectedAgent : undefined;
+  const visible = panel === 'agent' ? centerMode === 'pty' : rightTab === 'terminal';
+  const worktree = visible ? activeWorktree?.id : undefined;
+  const current = worktree ? `${panel}:${agent ?? 'shell'}:${worktree}` : null;
+  useEffect(() => {
+    if (!current || !worktree) return;
+    setSessions((prev) => prev.some((s) => s.id === current) ? prev
+      : [...prev, { id: current, worktree, agent }]);
+  }, [current, worktree, agent]);
+
+  const worktrees = projects.flatMap((p) => worktreesByProject[p.id] ?? []);
+  useEffect(() => {
+    const ids = new Set(projects.flatMap((p) => worktreesByProject[p.id]?.map((w) => w.id) ?? []));
+    setSessions((prev) => prev.filter((s) => ids.has(s.worktree)));
+  }, [projects, worktreesByProject]);
+
+  return sessions.map((session) => {
+    const wt = worktrees.find((w) => w.id === session.worktree);
+    if (!wt) return null;
+    const show = session.id === current;
+    return (
+      <div key={session.id} className={show ? 'min-h-0 min-w-0 flex-1 overflow-hidden' : 'hidden'}>
+        <TerminalView
+          ptyId={session.id}
+          cwd={wt.path}
+          visible={show}
+          agentType={session.agent}
+          onBackToChat={panel === 'agent' ? () => setCenterMode('chat') : undefined}
+          onClose={() => {
+            if (panel === 'agent') setCenterMode('chat');
+            else setRightTab('diff');
+            setSessions((prev) => prev.filter((s) => s.id !== session.id));
+          }}
+        />
+      </div>
+    );
+  });
+}
+
+function TerminalView({
   ptyId,
   cwd,
   agentType,
   visible = true,
   onBackToChat,
+  onClose,
 }: TerminalViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -89,49 +137,51 @@ export function TerminalView({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(container);
-    fit.fit();
+    if (container.clientWidth && container.clientHeight) fit.fit();
     termRef.current = term;
     fitRef.current = fit;
 
+    const sessionId = `${ptyId}:${crypto.randomUUID()}`;
+    let active = true;
     const offData = window.partyvibe.onPtyData(({ id, data }) => {
-      if (id === ptyId) term.write(data);
+      if (id === sessionId) term.write(data);
     });
     const offExit = window.partyvibe.onPtyExit(({ id, exitCode }) => {
-      if (id === ptyId) setStatus(`Завершён (${exitCode})`);
+      if (id === sessionId) setStatus(`Завершён (${exitCode})`);
     });
     const onInput = term.onData((data) => {
-      window.partyvibe.writePty(ptyId, data);
+      window.partyvibe.writePty(sessionId, data);
     });
+    const onResize = term.onResize(({ cols, rows }) => window.partyvibe.resizePty(sessionId, cols, rows));
 
     setStatus('Запуск...');
     void window.partyvibe
       .spawnPty({
-        id: ptyId,
+        id: sessionId,
         cwd,
         cols: term.cols,
         rows: term.rows,
         agentType,
         shellId: selectedShell || undefined,
       })
-      .then((res) => setStatus(`${res.shell} · PID ${res.pid}`))
-      .catch((err: unknown) => setStatus(`Ошибка: ${String(err)}`));
+      .then((res) => {
+        if (active) setStatus(`${res.shell} · PID ${res.pid}`);
+      })
+      .catch((err: unknown) => { if (active) setStatus(`Ошибка: ${String(err)}`); });
 
     const ro = new ResizeObserver(() => {
-      try {
-        fit.fit();
-        window.partyvibe.resizePty(ptyId, term.cols, term.rows);
-      } catch {
-        // ignore hidden resize
-      }
+      if (container.clientWidth && container.clientHeight) fit.fit();
     });
     ro.observe(container);
 
     return () => {
+      active = false;
       ro.disconnect();
+      onResize.dispose();
       onInput.dispose();
       offData();
       offExit();
-      window.partyvibe.killPty(ptyId);
+      window.partyvibe.killPty(sessionId);
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -139,19 +189,14 @@ export function TerminalView({
   }, [ptyId, cwd, agentType, selectedShell, shellsLoaded, restartTick]);
 
   useEffect(() => {
-    if (visible && fitRef.current && termRef.current) {
-      requestAnimationFrame(() => {
-        try {
-          fitRef.current?.fit();
-          if (termRef.current) {
-            window.partyvibe.resizePty(ptyId, termRef.current.cols, termRef.current.rows);
-          }
-        } catch {
-          // ignore
-        }
-      });
-    }
-  }, [visible, ptyId]);
+    if (!visible || !shellsLoaded) return;
+    const frame = requestAnimationFrame(() => {
+      if (!containerRef.current?.clientWidth) return;
+      fitRef.current?.fit();
+      termRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [visible, shellsLoaded, restartTick, selectedShell]);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -173,7 +218,7 @@ export function TerminalView({
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {shells.length > 0 && (
             <div className="inline-flex items-center gap-1.5">
               <TerminalIcon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -201,10 +246,14 @@ export function TerminalView({
             <RotateCw className="h-3.5 w-3.5" />
           </button>
 
-          <span className="shrink-0 tabular text-[12px] text-[var(--sem-add)]">{status}</span>
+          <span role="status" className={`min-w-0 truncate tabular text-[12px] ${status.startsWith('Ошибка') ? 'text-[var(--sem-del)]' : 'text-[var(--text-secondary)]'}`} title={status}>{status}</span>
+          <button type="button" onClick={onClose} title="Завершить терминал" aria-label="Завершить терминал"
+            className="rounded p-1 hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]">
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
-      <div ref={containerRef} className="min-h-0 min-w-0 flex-1 overflow-hidden px-3 py-2" />
+      <div ref={containerRef} className="mx-3 my-2 min-h-0 min-w-0 flex-1 overflow-hidden" />
     </div>
   );
 }

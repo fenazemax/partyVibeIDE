@@ -114,13 +114,14 @@ export function Sidebar() {
   const [draggingUsage, setDraggingUsage] = useState(false);
 
   const startUsageResize = (startY: number) => {
-    const startH = usageHeight;
+    const maxHeight = Math.min(440, Math.floor(window.innerHeight / 2));
+    const startH = Math.min(usageHeight, maxHeight);
     setDraggingUsage(true);
     document.body.style.cursor = 'row-resize';
     document.body.style.userSelect = 'none';
     const onMove = (ev: MouseEvent) => {
       const dy = startY - ev.clientY;
-      const next = Math.min(440, Math.max(90, startH + dy));
+      const next = Math.min(maxHeight, Math.max(90, startH + dy));
       setUsageHeight(next);
       try {
         localStorage.setItem('partyvibe:usageHeight', String(next));
@@ -134,15 +135,23 @@ export function Sidebar() {
       document.body.style.userSelect = '';
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
   };
 
   // Party form states
   const [serverUrl, setServerUrl] = useState(party?.serverUrl || 'http://127.0.0.1:4780');
   const [username, setUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  useEffect(() => {
+    if (party?.serverUrl) setServerUrl(party.serverUrl);
+  }, [party?.serverUrl]);
+  useEffect(() => {
+    if (party?.user) setLoginPassword('');
+  }, [party?.user?.id]);
   const [friendHandle, setFriendHandle] = useState('');
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
@@ -508,6 +517,7 @@ export function Sidebar() {
             aria-orientation="horizontal"
             aria-label="Изменить высоту блока Usage"
             onMouseDown={(e) => {
+              if (e.button !== 0) return;
               e.preventDefault();
               startUsageResize(e.clientY);
             }}
@@ -519,7 +529,7 @@ export function Sidebar() {
           />
 
           <div
-            style={{ height: `${usageHeight}px` }}
+            style={{ height: usageHeight, maxHeight: '50vh' }}
             className="flex shrink-0 flex-col overflow-hidden px-4 py-3"
           >
             <div className="mb-2.5 flex shrink-0 items-center justify-between">
@@ -591,7 +601,7 @@ export function Sidebar() {
                               }
                               className="shrink-0 text-[11px] font-medium text-[var(--accent)] hover:underline"
                             >
-                              Войти
+                              Квота Go
                             </button>
                           )
                         ) : (
@@ -658,7 +668,7 @@ export function Sidebar() {
                       ) : (
                         <div className="text-[12px] text-[var(--text-muted)]">
                           {u.type === 'opencode' && !u.connectedAccount
-                            ? 'Нажми «Войти», чтобы подключить квоту OpenCode Go'
+                            ? u.available ? 'Локальные модели · Go не обязателен' : 'Установи OpenCode v2'
                             : u.detail || 'Квота % недоступна'}
                         </div>
                       )}
@@ -678,6 +688,13 @@ export function Sidebar() {
       {/* ================= PARTY TAB ================= */}
       {section === 'party' && (
         <div className="min-h-0 flex-1 overflow-y-auto">
+          {party?.connectionState && (
+            <div role="status" className="px-4 py-2 text-[13px] text-[var(--sem-warn)]">
+              {party.connectionState === 'expired' ? 'Сессия истекла. Войди снова.'
+                : party.connectionState === 'retrying' ? 'Нет связи. Переподключение…'
+                : 'Подключение к пати…'}
+            </div>
+          )}
           {!party?.user ? (
             <form
               onSubmit={(e) => {
@@ -711,6 +728,11 @@ export function Sidebar() {
                   placeholder="Пароль (опционально)"
                   className="w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
+                {!loginPassword && (
+                  <p className="text-[12px] text-[var(--sem-warn)]">
+                    Без пароля любой, кто знает ник, может войти в твой аккаунт.
+                  </p>
+                )}
                 <input
                   type="text"
                   value={serverUrl}

@@ -6,6 +6,8 @@ const FALLBACK_ICE: IceServerConfig[] = [
 ];
 
 class VoiceMeshManager {
+  private session = 0;
+  private inputRequest = 0;
   private spaceId: string | null = null;
   private myUserId: string | null = null;
   private localStream: MediaStream | null = null;
@@ -99,24 +101,22 @@ class VoiceMeshManager {
   }
 
   async join(spaceId: string, myUserId: string, inputDeviceId?: string): Promise<void> {
-    if (this.spaceId === spaceId && this.localStream) return;
+    if (this.spaceId === spaceId && this.myUserId === myUserId && this.localStream) return;
     this.leave();
+    const session = this.session;
 
-    this.iceServers = await window.partyvibe.partyGetIceServers().catch(() => FALLBACK_ICE);
+    const iceServers = await window.partyvibe.partyGetIceServers().catch(() => FALLBACK_ICE);
+    if (session !== this.session) return;
     if (inputDeviceId) this.inputDeviceId = inputDeviceId;
 
-    const audioConstraints: MediaTrackConstraints = {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-      ...(this.inputDeviceId ? { deviceId: { exact: this.inputDeviceId } } : {}),
-    };
+    const stream = await this.requestMicrophone();
+    if (!stream) return;
+    if (session !== this.session) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: audioConstraints,
-      video: false,
-    });
-
+    this.iceServers = iceServers;
     this.spaceId = spaceId;
     this.myUserId = myUserId;
     this.localStream = stream;
@@ -127,11 +127,9 @@ class VoiceMeshManager {
     window.partyvibe.partyVoiceJoin(spaceId, false);
   }
 
-  async switchInputDevice(deviceId: string): Promise<void> {
-    this.inputDeviceId = deviceId || null;
-    if (!this.localStream || !this.myUserId) return;
-
-    const newStream = await navigator.mediaDevices.getUserMedia({
+  private requestMicrophone(): Promise<MediaStream | null> {
+    const request = this.inputRequest;
+    return navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
@@ -139,22 +137,40 @@ class VoiceMeshManager {
         ...(this.inputDeviceId ? { deviceId: { exact: this.inputDeviceId } } : {}),
       },
       video: false,
+    }).catch((err) => {
+      if (request !== this.inputRequest) return null;
+      throw err;
     });
+  }
 
+  async switchInputDevice(deviceId: string): Promise<void> {
+    this.inputDeviceId = deviceId || null;
+    if (!this.localStream || !this.myUserId) return;
+
+    const request = ++this.inputRequest;
+    const newStream = await this.requestMicrophone();
+    if (!newStream) return;
     const newTrack = newStream.getAudioTracks()[0];
-    if (!newTrack) return;
+    if (request !== this.inputRequest || !newTrack) {
+      for (const track of newStream.getTracks()) track.stop();
+      return;
+    }
     newTrack.enabled = !this.muted;
 
+    // Transfer ownership before awaiting senders so leave() can always stop the live mic.
+    const previous = this.localStream;
+    this.localStream = newStream;
+    const replacements: Promise<void>[] = [];
     for (const pc of this.peers.values()) {
       const sender = pc.getSenders().find((s) => s.track?.kind === 'audio');
       if (sender) {
-        await sender.replaceTrack(newTrack).catch(() => {});
+        replacements.push(sender.replaceTrack(newTrack).catch(() => {}));
       }
     }
 
-    for (const t of this.localStream.getTracks()) t.stop();
-    this.localStream = newStream;
+    for (const t of previous.getTracks()) t.stop();
     this.attachAnalyser(this.myUserId, newStream);
+    await Promise.all(replacements);
   }
 
   async switchOutputDevice(deviceId: string): Promise<void> {
@@ -168,6 +184,9 @@ class VoiceMeshManager {
   }
 
   leave(): void {
+    // Also invalidate requests that have not acquired any tracks yet.
+    this.session++;
+    this.inputRequest++;
     if (this.spaceId) {
       window.partyvibe.partyVoiceLeave(this.spaceId);
     }
@@ -232,7 +251,7 @@ class VoiceMeshManager {
     }
 
     pc.onicecandidate = (ev) => {
-      if (ev.candidate && this.spaceId) {
+      if (ev.candidate && this.spaceId && this.peers.get(peerUserId) === pc) {
         window.partyvibe.partyVoiceSignal({
           spaceId: this.spaceId,
           targetUserId: peerUserId,
@@ -243,6 +262,7 @@ class VoiceMeshManager {
     };
 
     pc.ontrack = (ev) => {
+      if (this.peers.get(peerUserId) !== pc) return;
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       let audio = this.audioEls.get(peerUserId);
       if (!audio) {
@@ -266,6 +286,7 @@ class VoiceMeshManager {
   }
 
   private async flushPendingIce(peerUserId: string, pc: RTCPeerConnection): Promise<void> {
+    if (this.peers.get(peerUserId) !== pc) return;
     const queued = this.pendingIce.get(peerUserId);
     if (!queued || queued.length === 0) return;
     this.pendingIce.delete(peerUserId);
@@ -280,6 +301,7 @@ class VoiceMeshManager {
 
   async syncPeers(spaceId: string, participants: VoiceParticipant[]): Promise<void> {
     if (this.spaceId !== spaceId || !this.myUserId || !this.localStream) return;
+    const session = this.session;
 
     const activeIds = new Set(participants.map((p) => p.userId));
 
@@ -299,6 +321,7 @@ class VoiceMeshManager {
     }
 
     for (const p of participants) {
+      if (session !== this.session) return;
       if (p.userId === this.myUserId) continue;
       if (this.peers.has(p.userId)) continue;
 
@@ -307,6 +330,7 @@ class VoiceMeshManager {
         try {
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
+          if (this.peers.get(p.userId) !== pc) continue;
           window.partyvibe.partyVoiceSignal({
             spaceId,
             targetUserId: p.userId,
@@ -335,6 +359,7 @@ class VoiceMeshManager {
         await this.flushPendingIce(fromUserId, pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
+        if (this.peers.get(fromUserId) !== pc) return;
         window.partyvibe.partyVoiceSignal({
           spaceId,
           targetUserId: fromUserId,

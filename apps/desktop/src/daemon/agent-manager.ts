@@ -13,6 +13,7 @@ function makeId(): string {
 
 export class AgentSessionManager {
   private activeProcs = new Map<string, ChildProcess>();
+  private preparing = new Map<string, symbol>();
 
   async runPrompt(
     worktreeId: string,
@@ -22,16 +23,8 @@ export class AgentSessionManager {
     emit: (worktreeId: string, event: AgentEvent) => void,
     model?: string,
     effort?: AgentEffort,
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.stop(worktreeId);
-
-    const ts = Date.now();
-    emit(worktreeId, {
-      id: makeId(),
-      ts,
-      type: 'user_message',
-      text: prompt,
-    });
 
     const descriptor = getAgentDescriptor(agentType);
     if (!descriptor) {
@@ -43,7 +36,7 @@ export class AgentSessionManager {
         delta: 'Universal PTY выбран — переключитесь во вкладку «PTY Агента» или выберите CLI-агента для чат-режима.\n',
         done: true,
       });
-      return;
+      return false;
     }
 
     const messageId = makeId();
@@ -55,25 +48,40 @@ export class AgentSessionManager {
     });
 
     const rawArgs = descriptor.buildPromptArgs(prompt, model, effort);
-    const resolved = await resolveAgentLaunch(descriptor.command);
-    const args =
-      resolved.useShell && process.platform === 'win32'
-        ? rawArgs.map((a) =>
-            /[\s"&|<>^()]/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a,
-          )
-        : rawArgs;
-    const child = spawn(resolved.file, args, {
-      cwd,
-      shell: resolved.useShell,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: resolved.env,
-    });
+    // A local prepare hook may still be running when the user stops or replaces this turn.
+    const launch = Symbol();
+    this.preparing.set(worktreeId, launch);
+    let child: ChildProcess;
+    try {
+      const resolved = await resolveAgentLaunch(descriptor.command);
+      if (this.preparing.get(worktreeId) !== launch) return false;
+      const args =
+        resolved.useShell && process.platform === 'win32'
+          ? rawArgs.map((a) =>
+              /[\s"&|<>^()]/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a,
+            )
+          : rawArgs;
+      child = spawn(resolved.file, args, {
+        cwd,
+        shell: resolved.useShell,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: resolved.env,
+      });
+    } catch (error) {
+      if (this.preparing.get(worktreeId) !== launch) return false;
+      emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
+      throw error;
+    } finally {
+      if (this.preparing.get(worktreeId) === launch) this.preparing.delete(worktreeId);
+    }
 
     this.activeProcs.set(worktreeId, child);
+    emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'user_message', text: prompt });
 
     let stdoutBuf = '';
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       stdoutBuf += chunk.toString('utf8');
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? '';
@@ -85,6 +93,7 @@ export class AgentSessionManager {
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       const text = chunk.toString('utf8').trim();
       if (!text) return;
       emit(worktreeId, {
@@ -97,6 +106,7 @@ export class AgentSessionManager {
     });
 
     child.on('error', (err) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       this.activeProcs.delete(worktreeId);
       emit(worktreeId, {
         id: makeId(),
@@ -115,6 +125,7 @@ export class AgentSessionManager {
     });
 
     child.on('close', (code) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       if (stdoutBuf.trim()) {
         for (const ev of parseAgentOutputLine(stdoutBuf, messageId)) {
           emit(worktreeId, ev);
@@ -136,17 +147,22 @@ export class AgentSessionManager {
         state: code === 0 ? 'idle' : 'error',
       });
     });
+    return true;
   }
 
-  stop(worktreeId: string): void {
+  stop(worktreeId: string): boolean {
+    if (this.preparing.delete(worktreeId)) return true;
     const proc = this.activeProcs.get(worktreeId);
     if (proc) {
       proc.kill();
       this.activeProcs.delete(worktreeId);
+      return true;
     }
+    return false;
   }
 
   stopAll(): void {
+    this.preparing.clear();
     for (const proc of this.activeProcs.values()) {
       proc.kill();
     }

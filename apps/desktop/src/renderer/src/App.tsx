@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Network, RefreshCw, X } from 'lucide-react';
+import { Network, PanelLeft, PanelRight, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
 import { RightPanel } from './components/RightPanel';
@@ -8,6 +8,18 @@ import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { UserAvatar } from './components/UserAvatar';
 import { voiceManager } from './services/voiceManager';
 import { useAdeStore } from './store/adeStore';
+
+const SPLITTER_WIDTH = 4;
+const MIN_WORKSPACE_WIDTH = 400;
+
+function savedPaneWidth(key: string, min: number, max: number) {
+  try {
+    const width = Number(localStorage.getItem(key));
+    return width >= min && width <= max ? width : null;
+  } catch {
+    return null;
+  }
+}
 
 export function App() {
   const {
@@ -34,49 +46,50 @@ export function App() {
   } = useAdeStore();
 
   const [profileOpen, setProfileOpen] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
-    try {
-      const n = Number(localStorage.getItem('partyvibe:sidebarWidth'));
-      return Number.isFinite(n) && n >= 200 && n <= 480 ? n : 260;
-    } catch {
-      return 260;
-    }
-  });
-  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
-    try {
-      const n = Number(localStorage.getItem('partyvibe:rightPanelWidth'));
-      return Number.isFinite(n) && n >= 320 && n <= 820 ? n : 490;
-    } catch {
-      return 490;
-    }
-  });
+  const [sidebar, setSidebar] = useState(true);
+  const [panel, setPanel] = useState(true);
+  const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
+  const [sidebarWidth, setSidebarWidth] = useState(() => savedPaneWidth('partyvibe:sidebarWidth', 200, 480));
+  const [rightPanelWidth, setRightPanelWidth] = useState(() => savedPaneWidth('partyvibe:rightPanelWidth', 320, 820));
   const [draggingPane, setDraggingPane] = useState<'left' | 'right' | null>(null);
+  const [platform, setPlatform] = useState<string>('win32');
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Limit the rendered widths, not the saved preferences, when the window shrinks.
+  const leftGrip = sidebar ? SPLITTER_WIDTH : 0;
+  const rightGrip = panel ? SPLITTER_WIDTH : 0;
+  const paneSpace = viewportWidth - MIN_WORKSPACE_WIDTH - leftGrip - rightGrip;
+  const maxLeft = Math.max(200, Math.min(480, paneSpace - (panel ? 320 : 0)));
+  const defaultLeft = Math.max(212, Math.min(260, Math.round(viewportWidth * 0.18)));
+  const leftWidth = sidebar ? Math.min(maxLeft, sidebarWidth ?? defaultLeft) : 0;
+  const maxRight = Math.max(320, Math.min(820, Math.floor(viewportWidth * 0.58), paneSpace - leftWidth));
+  const defaultRight = Math.max(320, Math.min(490, Math.round(viewportWidth * 0.33)));
+  const rightWidth = panel ? Math.min(maxRight, rightPanelWidth ?? defaultRight) : 0;
 
   const startPaneResize = (pane: 'left' | 'right', startX: number) => {
-    const startWidth = pane === 'left' ? sidebarWidth : rightPanelWidth;
+    const left = pane === 'left';
+    const startWidth = left ? leftWidth : rightWidth;
+    const setWidth = left ? setSidebarWidth : setRightPanelWidth;
+    const key = left ? 'partyvibe:sidebarWidth' : 'partyvibe:rightPanelWidth';
     setDraggingPane(pane);
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
     const onMove = (ev: MouseEvent) => {
       const dx = ev.clientX - startX;
-      if (pane === 'left') {
-        const next = Math.min(480, Math.max(200, startWidth + dx));
-        setSidebarWidth(next);
-        try {
-          localStorage.setItem('partyvibe:sidebarWidth', String(next));
-        } catch {
-          // ignore
-        }
-      } else {
-        const maxRight = Math.min(820, Math.floor(window.innerWidth * 0.58));
-        const next = Math.min(maxRight, Math.max(320, startWidth - dx));
-        setRightPanelWidth(next);
-        try {
-          localStorage.setItem('partyvibe:rightPanelWidth', String(next));
-        } catch {
-          // ignore
-        }
+      const next = left
+        ? Math.min(maxLeft, Math.max(200, startWidth + dx))
+        : Math.min(maxRight, Math.max(320, startWidth - dx));
+      setWidth(next);
+      try {
+        localStorage.setItem(key, String(next));
+      } catch {
+        // Keep resizing even if storage is unavailable.
       }
     };
 
@@ -86,19 +99,31 @@ export function App() {
       document.body.style.userSelect = '';
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
     };
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
   };
-  const [platform, setPlatform] = useState<string>('win32');
+
+  useEffect(() => {
+    const onClose = (event: BeforeUnloadEvent) => {
+      if (useAdeStore.getState().openFileDirty && !window.confirm('Закрыть без сохранения изменений?')) {
+        event.preventDefault();
+        event.returnValue = false;
+      }
+    };
+    window.addEventListener('beforeunload', onClose);
+    return () => window.removeEventListener('beforeunload', onClose);
+  }, []);
 
   useEffect(() => {
     void loadInitial();
     void window.partyvibe.getSystemInfo().then((info) => setPlatform(info.platform));
 
-    const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, event }) => {
-      pushAgentEvent(worktreeId, event);
+    const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, chatId, event, source }) => {
+      pushAgentEvent(worktreeId, event, chatId, source);
     });
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();
@@ -148,7 +173,12 @@ export function App() {
           platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4 pr-36'
         }`}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-3 pr-3">
+          <button type="button" aria-label="Панель проектов и пати" aria-expanded={sidebar}
+            title="Панель проектов и пати" onClick={() => setSidebar(!sidebar)}
+            className="app-no-drag rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+            <PanelLeft size={17} />
+          </button>
           <svg
             width="20"
             height="20"
@@ -165,16 +195,16 @@ export function App() {
             PartyVibe
           </span>
           {activeProject && (
-            <span className="text-[13px] text-[var(--text-muted)]">/ {activeProject.name}</span>
+            <span className="truncate text-[13px] text-[var(--text-muted)]">/ {activeProject.name}</span>
           )}
           {activeRemoteWorktree && (
-            <span className="text-[13px] text-[var(--accent)]">
+            <span className="truncate text-[13px] text-[var(--accent)]">
               / {activeRemoteWorktree.ownerHandle} · {activeRemoteWorktree.projectName}
             </span>
           )}
         </div>
 
-        <div className="app-no-drag flex items-center gap-4 text-[13px]">
+        <div className="app-no-drag flex shrink-0 items-center gap-3 text-[13px]">
           {activeSpanner && (
             <button
               type="button"
@@ -196,7 +226,7 @@ export function App() {
                   }`}
                 />
               )}
-              <span>
+              <span className="max-w-[16vw] truncate">
                 SpannerCG{activeSpanner.repoId ? ` · ${activeSpanner.repoId}` : ''}
               </span>
             </button>
@@ -215,7 +245,7 @@ export function App() {
                 avatarUrl={party.user.avatarUrl}
                 size="xs"
               />
-              <span>{party.user.handle}</span>
+              <span className="max-w-[16vw] truncate">{party.user.handle}</span>
               <span
                 className={`h-2 w-2 rounded-full ${
                   party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'
@@ -223,21 +253,30 @@ export function App() {
               />
             </button>
           )}
+          <button type="button" aria-label="Панель инструментов" aria-expanded={panel}
+            title="Панель инструментов" onClick={() => setPanel(!panel)}
+            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+            <PanelRight size={17} />
+          </button>
         </div>
       </header>
 
       <div
         className="grid min-h-0 flex-1 overflow-hidden"
         style={{
-          gridTemplateColumns: `${sidebarWidth}px 4px minmax(0, 1fr) 4px ${rightPanelWidth}px`,
+          gridTemplateColumns: `${leftWidth}px ${leftGrip}px minmax(0, 1fr) ${rightGrip}px ${rightWidth}px`,
         }}
       >
-        <Sidebar />
+        <div className="min-h-0 min-w-0 overflow-hidden" inert={!sidebar}>
+          <Sidebar />
+        </div>
         <div
           role="separator"
+          inert={!sidebar}
           aria-orientation="vertical"
           aria-label="Изменить ширину левой панели"
           onMouseDown={(e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             startPaneResize('left', e.clientX);
           }}
@@ -250,9 +289,11 @@ export function App() {
         <AgentWorkspace />
         <div
           role="separator"
+          inert={!panel}
           aria-orientation="vertical"
           aria-label="Изменить ширину правой панели"
           onMouseDown={(e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             startPaneResize('right', e.clientX);
           }}
@@ -262,7 +303,9 @@ export function App() {
               : 'bg-transparent hover:bg-[var(--accent)]/60'
           }`}
         />
-        <RightPanel />
+        <div className="min-h-0 min-w-0 overflow-hidden" inert={!panel}>
+          <RightPanel visible={panel && !profileOpen} />
+        </div>
       </div>
 
       {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}

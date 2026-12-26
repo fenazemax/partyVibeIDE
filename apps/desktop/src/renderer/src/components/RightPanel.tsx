@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import type { BrowserState, FileTreeEntry } from '@partyvibe/shared';
 import { useAdeStore, type RightTab } from '../store/adeStore';
-import { TerminalView } from './TerminalView';
+import { WorktreeTerminals } from './TerminalView';
 
 function FileTreeNode({
   entry,
@@ -89,7 +89,7 @@ function FileTreeNode({
   );
 }
 
-export function RightPanel() {
+export function RightPanel({ visible }: { visible: boolean }) {
   const {
     activeWorktree,
     activeRemoteWorktree,
@@ -123,7 +123,10 @@ export function RightPanel() {
     partySendChat,
   } = useAdeStore();
 
-  const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
+  const [preferredDiff, setDiffMode] = useState<'unified' | 'split'>('unified');
+  const diffOnly = activeRemoteWorktree?.visibility === 'diff_only';
+  const diffMode = diffOnly ? 'unified' : preferredDiff;
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [diffListHeight, setDiffListHeight] = useState<number>(() => {
     try {
       const n = Number(localStorage.getItem('partyvibe:diffListHeight'));
@@ -135,13 +138,14 @@ export function RightPanel() {
   const [draggingDiffList, setDraggingDiffList] = useState(false);
 
   const startDiffListResize = (startY: number) => {
-    const startH = diffListHeight;
+    const maxHeight = Math.min(440, Math.floor(window.innerHeight / 2));
+    const startH = Math.min(diffListHeight, maxHeight);
     setDraggingDiffList(true);
     document.body.style.cursor = 'row-resize';
     document.body.style.userSelect = 'none';
     const onMove = (ev: MouseEvent) => {
       const dy = ev.clientY - startY;
-      const next = Math.min(440, Math.max(72, startH + dy));
+      const next = Math.min(maxHeight, Math.max(72, startH + dy));
       setDiffListHeight(next);
       try {
         localStorage.setItem('partyvibe:diffListHeight', String(next));
@@ -155,11 +159,13 @@ export function RightPanel() {
       document.body.style.userSelect = '';
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
   };
-  const [chatInput, setChatInput] = useState('');
+
   const [streamMuted, setStreamMuted] = useState(false);
   const streamVideoRef = useRef<HTMLVideoElement | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>({
@@ -168,7 +174,7 @@ export function RightPanel() {
     isLoading: false,
     canGoBack: false,
     canGoForward: false,
-    cdpPort: 9333,
+    cdpPort: 0,
   });
   const [urlInput, setUrlInput] = useState('http://localhost:5173');
   const browserSlotRef = useRef<HTMLDivElement | null>(null);
@@ -177,10 +183,13 @@ export function RightPanel() {
   const isSpectator = Boolean(activeRemoteWorktree);
   const hasAnyWorktree = Boolean(activeWorktree || activeRemoteWorktree);
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+  const room = `${party?.serverUrl}:${party?.user?.id}:${activeSpace?.id}`;
+  const chatInput = chatDrafts[room] ?? '';
+  const setChatInput = (value: string) => setChatDrafts((prev) => ({ ...prev, [room]: value }));
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSpace?.chatMessages.length]);
+  }, [activeSpace?.chatMessages.at(-1)?.id, rightTab]);
 
   useEffect(() => {
     if (rightTab === 'stream' && !streamPiPMode && streamVideoRef.current) {
@@ -207,7 +216,7 @@ export function RightPanel() {
   useEffect(() => {
     const syncBounds = () => {
       const slot = browserSlotRef.current;
-      if (rightTab !== 'browser' || !slot) {
+      if (!visible || rightTab !== 'browser' || !slot) {
         void window.partyvibe.setBrowserBounds({
           x: 0,
           y: 0,
@@ -243,7 +252,7 @@ export function RightPanel() {
         visible: false,
       });
     };
-  }, [rightTab, activeWorktree?.id, activeRemoteWorktree?.id]);
+  }, [visible, rightTab, activeWorktree?.id, activeRemoteWorktree?.id]);
 
   const activeSpaceLiveStreams = (activeSpace?.worktrees ?? []).filter(
     (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party?.user?.id,
@@ -265,8 +274,8 @@ export function RightPanel() {
   return (
     <section className="flex h-full min-h-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-rail)]">
       {/* Clean underline tab bar */}
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4">
-        <div role="tablist" className="flex items-center gap-4">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3">
+        <div role="tablist" className="flex min-w-0 flex-wrap items-center gap-x-3">
           {tabs.map((t) => {
             const active = rightTab === t.id;
             return (
@@ -283,7 +292,7 @@ export function RightPanel() {
                     updateWatcherActivity('chat');
                   }
                 }}
-                className={`relative py-3 text-[13px] font-medium transition-colors duration-150 ${
+                className={`relative py-2 text-[13px] font-medium transition-colors duration-150 ${
                   active
                     ? 'text-[var(--text-primary)]'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -332,7 +341,7 @@ export function RightPanel() {
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
               <div
-                style={{ height: `${diffListHeight}px` }}
+                style={{ height: diffListHeight, maxHeight: '50vh' }}
                 className="shrink-0 space-y-0.5 overflow-y-auto p-2"
               >
                 {diffSummary.map((f) => (
@@ -374,6 +383,7 @@ export function RightPanel() {
                 aria-orientation="horizontal"
                 aria-label="Изменить высоту списка файлов Diff"
                 onMouseDown={(e) => {
+                  if (e.button !== 0) return;
                   e.preventDefault();
                   startDiffListResize(e.clientY);
                 }}
@@ -409,6 +419,8 @@ export function RightPanel() {
                     type="button"
                     role="tab"
                     aria-selected={diffMode === 'split'}
+                    disabled={diffOnly}
+                    title={diffOnly ? 'Владелец разрешил только Diff' : 'Обе версии файла'}
                     onClick={() => setDiffMode('split')}
                     className={`rounded px-2 py-0.5 ${
                       diffMode === 'split'
@@ -462,11 +474,11 @@ export function RightPanel() {
 
       {/* FILES TAB */}
       {rightTab === 'files' && (
-        <div className="grid min-h-0 flex-1 grid-cols-[200px_1fr]">
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(110px,37%)_minmax(0,1fr)]">
           <div className="overflow-y-auto border-r border-[var(--border-hairline)] p-2">
             {fileTree.length === 0 ? (
               <div className="p-2 text-[13px] text-[var(--text-muted)]">
-                {activeRemoteWorktree && !activeRemoteWorktree.isOnline
+                {diffOnly ? 'Доступен только Diff' : activeRemoteWorktree && !activeRemoteWorktree.isOnline
                   ? 'Офлайн'
                   : 'Нет файлов'}
               </div>
@@ -482,10 +494,10 @@ export function RightPanel() {
               ))
             )}
           </div>
-          <div className="flex min-h-0 flex-col bg-[var(--bg-canvas)]">
+          <div className="flex min-h-0 min-w-0 flex-col bg-[var(--bg-canvas)]">
             {openFilePath ? (
               <>
-                <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px]">
+                <div className="flex flex-wrap items-center justify-between gap-1 border-b border-[var(--border-hairline)] px-2 py-2 text-[13px]">
                   <span className="truncate font-mono-code text-[12px] text-[var(--text-primary)]">
                     {openFilePath} {openFileDirty ? '*' : ''}
                   </span>
@@ -568,7 +580,7 @@ export function RightPanel() {
                 e.preventDefault();
                 void window.partyvibe.navigateBrowser(urlInput);
               }}
-              className="flex-1"
+              className="min-w-0 flex-1"
             >
               <input
                 type="text"
@@ -582,7 +594,7 @@ export function RightPanel() {
               type="button"
               onClick={() => void window.partyvibe.browserDevTools()}
               className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              title={`DevTools (CDP :${browserState.cdpPort})`}
+              title={browserState.cdpPort ? `DevTools (CDP :${browserState.cdpPort})` : 'DevTools'}
             >
               <Wrench className="h-3.5 w-3.5" />
             </button>
@@ -592,23 +604,23 @@ export function RightPanel() {
       )}
 
       {/* TERMINAL TAB */}
-      {rightTab === 'terminal' && (
+      <WorktreeTerminals panel="shell" />
+      {rightTab === 'terminal' && !activeWorktree && (
         <div className="min-h-0 flex-1">
-          {activeWorktree ? (
-            <TerminalView
-              key={`wt-term-${activeWorktree.id}`}
-              ptyId={`wt-term-${activeWorktree.id}`}
-              cwd={activeWorktree.path}
-              visible={rightTab === 'terminal'}
-            />
+          {activeRemoteWorktree && (diffOnly || !activeRemoteWorktree.isOnline) ? (
+            <div className="p-5 text-[13px] text-[var(--text-secondary)]">
+              {diffOnly ? 'Для этого worktree доступна только вкладка Diff.' : 'Владелец worktree сейчас офлайн.'}
+            </div>
           ) : activeRemoteWorktree ? (
             <div className="flex h-full flex-col bg-[var(--bg-canvas)]">
               <div className="border-b border-[var(--border-hairline)] px-4 py-2 text-[12px] text-[var(--text-secondary)]">
-                Вывод whitelisted-команд · {activeRemoteWorktree.ownerHandle}
+                Вывод скриптов · {activeRemoteWorktree.ownerHandle}
               </div>
               <pre className="min-h-0 flex-1 overflow-auto p-4 font-mono-code text-[12px] leading-5 text-[var(--text-primary)] whitespace-pre-wrap">
                 {remoteExecOutputByWorktree[activeRemoteWorktree.id] ||
-                  'Выбери скрипт npm run в верхней полосе зрителя и нажми Play, чтобы запросить запуск у владельца.'}
+                  (activeRemoteWorktree.whitelistedScripts.length
+                    ? 'Выбери скрипт npm run и запроси запуск у владельца.'
+                    : 'Владелец не открыл доступ к скриптам. Для своего терминала выбери локальный worktree.')}
               </pre>
             </div>
           ) : (
@@ -808,22 +820,24 @@ export function RightPanel() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!chatInput.trim()) return;
-                  void partySendChat(chatInput);
-                  setChatInput('');
+                  if (!chatInput.trim() || !party?.connected) return;
+                  void partySendChat(chatInput)
+                    .then(() => setChatDrafts((prev) => prev[room] === chatInput ? { ...prev, [room]: '' } : prev))
+                    .catch((err) => useAdeStore.getState().setToast(String(err)));
                 }}
                 className="flex gap-2 border-t border-[var(--border-hairline)] p-3"
               >
                 <input
                   type="text"
                   value={chatInput}
+                  maxLength={2000}
                   onChange={(e) => setChatInput(e.target.value)}
-                  placeholder={`Написать в ${activeSpace.name}...`}
-                  className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  placeholder={party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'}
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <button
                   type="submit"
-                  disabled={!chatInput.trim()}
+                  disabled={!chatInput.trim() || !party?.connected}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-35"
                 >
                   <Send className="h-4 w-4" />
