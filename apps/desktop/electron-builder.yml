@@ -1,5 +1,6 @@
 appId: dev.partyvibe.ide
 productName: PartyVibeIDE
+npmRebuild: false
 directories:
   output: release
 files:
@@ -16,11 +17,14 @@ win:
     - target: portable
       arch:
         - x64
-  artifactName: "${productName}-${version}-${arch}-${target}.${ext}"
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  artifactName: "${productName}-${version}-win-${arch}-setup.${ext}"
+portable:
+  artifactName: "${productName}-${version}-win-${arch}-portable.${ext}"
 mac:
   target:
     - dmg
+  artifactName: "${productName}-${version}-mac-${arch}.${ext}"
   category: public.app-category.developer-tools
