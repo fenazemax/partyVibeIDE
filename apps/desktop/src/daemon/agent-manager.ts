@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import {
   getAgentDescriptor,
   parseAgentOutputLine,
-  resolveAgentExecutable,
+  resolveAgentLaunch,
   type AgentEffort,
 } from '@partyvibe/agent-adapters';
 import type { AgentEvent, AgentType } from '@partyvibe/shared';
@@ -14,7 +14,7 @@ function makeId(): string {
 export class AgentSessionManager {
   private activeProcs = new Map<string, ChildProcess>();
 
-  runPrompt(
+  async runPrompt(
     worktreeId: string,
     cwd: string,
     agentType: AgentType,
@@ -22,7 +22,7 @@ export class AgentSessionManager {
     emit: (worktreeId: string, event: AgentEvent) => void,
     model?: string,
     effort?: AgentEffort,
-  ): void {
+  ): Promise<void> {
     this.stop(worktreeId);
 
     const ts = Date.now();
@@ -55,7 +55,7 @@ export class AgentSessionManager {
     });
 
     const rawArgs = descriptor.buildPromptArgs(prompt, model, effort);
-    const resolved = resolveAgentExecutable(descriptor.command);
+    const resolved = await resolveAgentLaunch(descriptor.command);
     const args =
       resolved.useShell && process.platform === 'win32'
         ? rawArgs.map((a) =>
@@ -67,7 +67,7 @@ export class AgentSessionManager {
       shell: resolved.useShell,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-      env: process.env,
+      env: resolved.env,
     });
 
     this.activeProcs.set(worktreeId, child);

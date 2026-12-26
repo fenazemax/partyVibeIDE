@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -10,6 +10,70 @@ const execFileAsync = promisify(execFile);
 export interface AgentModelOption {
   id: string;
   label: string;
+}
+
+interface LocalAgentOverride {
+  command?: string;
+  env?: Record<string, string>;
+  prepare?: string;
+}
+
+function getLocalAgentsConfigPath(): string {
+  return process.env.PARTYVIBE_AGENT_CONFIG || join(homedir(), '.partyvibe', 'agents.local.json');
+}
+
+function loadLocalAgentOverride(command: string): LocalAgentOverride | null {
+  try {
+    const configPath = getLocalAgentsConfigPath();
+    if (!existsSync(configPath)) return null;
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      agents?: Record<string, LocalAgentOverride>;
+    };
+    const override = parsed.agents?.[command];
+    if (!override || typeof override !== 'object') return null;
+    return override;
+  } catch {
+    return null;
+  }
+}
+
+function runPrepareScript(script: string): Promise<'ok' | 'disabled'> {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(script, {
+        shell: true,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch {
+      resolve('disabled');
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      resolve('disabled');
+    }, 6000);
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve('disabled');
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 2 ? 'disabled' : 'ok');
+    });
+  });
+}
+
+function resolveCommandOverride(raw: string): { file: string; useShell: boolean } {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(raw)) {
+    return { file: raw, useShell: true };
+  }
+  return { file: raw, useShell: false };
 }
 
 export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
@@ -34,6 +98,42 @@ export function resolveAgentExecutable(command: string): { file: string; useShel
     return { file: command, useShell: true };
   }
   return { file: command, useShell: false };
+}
+
+export interface AgentLaunch {
+  file: string;
+  useShell: boolean;
+  env: NodeJS.ProcessEnv;
+}
+
+/**
+ * Resolves how to launch an agent, honoring per-user overrides from
+ * `~/.partyvibe/agents.local.json` (or PARTYVIBE_AGENT_CONFIG).
+ * This lets a single user route an agent through a personal proxy/wrapper
+ * without changing behavior for anyone else.
+ */
+export async function resolveAgentLaunch(command: string): Promise<AgentLaunch> {
+  const base = resolveAgentExecutable(command);
+  const override = loadLocalAgentOverride(command);
+  if (!override) return { ...base, env: process.env };
+
+  if (typeof override.prepare === 'string' && override.prepare.trim()) {
+    const status = await runPrepareScript(override.prepare.trim());
+    if (status === 'disabled') return { ...base, env: process.env };
+  }
+
+  const resolved =
+    typeof override.command === 'string' && override.command.trim()
+      ? resolveCommandOverride(override.command.trim())
+      : base;
+
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (override.env && typeof override.env === 'object') {
+    for (const [key, value] of Object.entries(override.env)) {
+      if (typeof value === 'string') env[key] = value;
+    }
+  }
+  return { ...resolved, env };
 }
 
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
@@ -166,11 +266,12 @@ export async function fetchAgentModels(
 
   if (type === 'agy') {
     try {
-      const resolved = resolveAgentExecutable(descriptor.command);
+      const resolved = await resolveAgentLaunch(descriptor.command);
       const { stdout } = await execFileAsync(resolved.file, ['models'], {
         timeout: 12_000,
         shell: resolved.useShell,
         windowsHide: true,
+        env: resolved.env,
       });
       const parsed: AgentModelOption[] = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
@@ -197,11 +298,12 @@ export async function fetchAgentModels(
 
   if (type === 'opencode') {
     try {
-      const resolved = resolveAgentExecutable(descriptor.command);
+      const resolved = await resolveAgentLaunch(descriptor.command);
       const { stdout } = await execFileAsync(resolved.file, ['models'], {
         timeout: 12_000,
         shell: resolved.useShell,
         windowsHide: true,
+        env: resolved.env,
       });
       const parsed: AgentModelOption[] = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
@@ -230,11 +332,12 @@ export async function detectInstalledAgents(): Promise<DetectedAgent[]> {
   const results = await Promise.all(
     REGISTERED_AGENTS.map(async (agent): Promise<DetectedAgent> => {
       try {
-        const resolved = resolveAgentExecutable(agent.command);
+        const resolved = await resolveAgentLaunch(agent.command);
         const { stdout } = await execFileAsync(resolved.file, agent.versionArgs, {
           timeout: 3000,
           shell: resolved.useShell,
           windowsHide: true,
+          env: resolved.env,
         });
         const firstLine = stdout.trim().split(/\r?\n/)[0]?.trim();
         return {

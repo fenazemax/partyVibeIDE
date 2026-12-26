@@ -386,7 +386,7 @@ function registerIpcHandlers(): void {
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
-      agentManager.runPrompt(
+      void agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
         opts.agentType,
