@@ -1,0 +1,17 @@
+{
+  "name": "partyvibe-ide",
+  "private": true,
+  "packageManager": "pnpm@11.24.0",
+  "scripts": {
+    "dev": "turbo run dev --concurrency=10",
+    "dev:desktop": "pnpm --filter @partyvibe/desktop dev",
+    "dev:server": "pnpm --filter @partyvibe/server dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "clean": "turbo run clean"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.2"
+  }
+}
