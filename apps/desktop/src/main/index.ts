@@ -64,6 +64,7 @@ let mainWindow: BrowserWindow | null = null;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let openCode: OpenCodeSessions;
+const nativeRuns = new Map<string, Promise<void>>();
 let partyClient: PartyNetworkClient;
 let activeWatchedWorktreeId: string | null = null;
 const worktreeWatcher = new WorktreeWatcher();
@@ -152,6 +153,37 @@ function createWindow(): void {
   partyClient.initAutoConnect();
 }
 
+function submitOpenCode(worktreeId: string, cwd: string, prompt: string, model?: string) {
+  // Keep the draft until OpenCode accepts this prompt. The live event feed
+  // continues independently, but stop must wait for its final status.
+  return new Promise<{ ok: boolean }>((resolve, reject) => {
+    let submitted = false;
+    const run = openCode.run(worktreeId, cwd, prompt, model, (event) => {
+      if (event.type === 'user_message') {
+        submitted = true;
+        resolve({ ok: true });
+      }
+      mainWindow?.webContents.send('agents:event', { worktreeId, event, source: 'opencode' });
+      partyClient.emitLocalAgentEvent(worktreeId, event);
+    }).catch((err: unknown) => {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      const detail = err instanceof Error ? err.message : String(err);
+      if (!submitted) {
+        reject(new Error(`OpenCode: ${detail}`));
+        return;
+      }
+      const id = crypto.randomUUID();
+      mainWindow?.webContents.send('agents:event', { worktreeId, source: 'opencode',
+        event: { id, ts: Date.now(), type: 'assistant_text', messageId: id, done: true,
+          delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` } });
+    }).finally(() => {
+      resolve({ ok: false });
+      nativeRuns.delete(worktreeId);
+    });
+    nativeRuns.set(worktreeId, run);
+  });
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle('system:info', () => ({
     platform: process.platform,
@@ -184,8 +216,7 @@ function registerIpcHandlers(): void {
         mainWindow.webContents.send('spannercg:status', { projectRoot: rootPath, status: st });
       }
     });
-    return { project: projects.find((p) => p.rootPath === rootPath) ?? project,
-      projects, spannerCreated: spanner.created };
+    return { project, projects, spannerCreated: spanner.created };
   }
 
   ipcMain.handle('projects:pickAndAdd', async () => {
@@ -401,23 +432,11 @@ function registerIpcHandlers(): void {
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
+      if (nativeRuns.has(opts.worktreeId)) throw new Error('OpenCode ещё работает в этом worktree');
       if (opts.agentType === 'opencode') {
-        const { worktreeId } = opts;
-        agentManager.stop(worktreeId);
-        void openCode.run(worktreeId, opts.cwd, opts.prompt, opts.model, (event) => {
-          mainWindow?.webContents.send('agents:event', { worktreeId, event, source: 'opencode' });
-          partyClient.emitLocalAgentEvent(worktreeId, event);
-        }).catch((err: unknown) => {
-          if (err instanceof Error && err.name === 'AbortError') return;
-          const id = crypto.randomUUID();
-          const detail = err instanceof Error ? err.message : String(err);
-          mainWindow?.webContents.send('agents:event', { worktreeId, source: 'opencode',
-            event: { id, ts: Date.now(), type: 'assistant_text', messageId: id, done: true,
-              delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` } });
-        });
-        return { ok: true };
+        agentManager.stop(opts.worktreeId);
+        return submitOpenCode(opts.worktreeId, opts.cwd, opts.prompt, opts.model);
       }
-      openCode.stop(opts.worktreeId);
       agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
@@ -436,9 +455,14 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle('agents:stop', (_e, worktreeId: string) => {
+  ipcMain.handle('agents:stop', async (_e, worktreeId: string) => {
     openCode.stop(worktreeId);
-    agentManager.stop(worktreeId);
+    await nativeRuns.get(worktreeId);
+    if (agentManager.stop(worktreeId)) {
+      partyClient.emitLocalAgentEvent(worktreeId, {
+        type: 'status', state: 'idle', id: crypto.randomUUID(), ts: Date.now(),
+      });
+    }
     return { ok: true };
   });
 
@@ -593,7 +617,8 @@ function registerIpcHandlers(): void {
   ipcMain.on(
     'pty:resize',
     (_event, payload: { id: string; cols: number; rows: number }) => {
-      if (payload.cols < 2 || payload.rows < 1) return;
+      if (!Number.isInteger(payload.cols) || !Number.isInteger(payload.rows) ||
+          payload.cols < 2 || payload.rows < 1 || payload.cols > 4096 || payload.rows > 4096) return;
       const term = ptySessions.get(payload.id);
       if (term && (term.cols !== payload.cols || term.rows !== payload.rows)) {
         term.resize(payload.cols, payload.rows);
@@ -917,6 +942,9 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+}).catch((error: unknown) => {
+  dialog.showErrorBox('Не удалось запустить PartyVibe', error instanceof Error ? error.message : String(error));
+  app.quit();
 });
 
 app.on('window-all-closed', () => {

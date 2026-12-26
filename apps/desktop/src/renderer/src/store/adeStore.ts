@@ -1298,7 +1298,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   sendPrompt: async (prompt) => {
     const { activeWorktree, selectedAgent, selectedModel, selectedEffort } = get();
     if (!activeWorktree || !prompt.trim()) return;
-    await window.partyvibe.runAgentPrompt({
+    const result = await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
       cwd: activeWorktree.path,
       agentType: selectedAgent,
@@ -1306,6 +1306,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       model: selectedModel.trim() || undefined,
       effort: selectedEffort,
     });
+    if (!result.ok) throw new Error('Отправка отменена');
   },
 
   stopAgent: async () => {

@@ -74,6 +74,7 @@ export class AgentSessionManager {
 
     let stdoutBuf = '';
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       stdoutBuf += chunk.toString('utf8');
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? '';
@@ -85,6 +86,7 @@ export class AgentSessionManager {
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       const text = chunk.toString('utf8').trim();
       if (!text) return;
       emit(worktreeId, {
@@ -97,6 +99,7 @@ export class AgentSessionManager {
     });
 
     child.on('error', (err) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       this.activeProcs.delete(worktreeId);
       emit(worktreeId, {
         id: makeId(),
@@ -115,6 +118,7 @@ export class AgentSessionManager {
     });
 
     child.on('close', (code) => {
+      if (this.activeProcs.get(worktreeId) !== child) return;
       if (stdoutBuf.trim()) {
         for (const ev of parseAgentOutputLine(stdoutBuf, messageId)) {
           emit(worktreeId, ev);
@@ -138,12 +142,14 @@ export class AgentSessionManager {
     });
   }
 
-  stop(worktreeId: string): void {
+  stop(worktreeId: string): boolean {
     const proc = this.activeProcs.get(worktreeId);
     if (proc) {
       proc.kill();
       this.activeProcs.delete(worktreeId);
+      return true;
     }
+    return false;
   }
 
   stopAll(): void {
