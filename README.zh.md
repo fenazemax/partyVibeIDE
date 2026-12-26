@@ -16,7 +16,7 @@
 
 **PartyVibeIDE** 将原本单人的 AI 编程体验变成适合 2–6 位好友的实时多人协作会话。
 
-每位成员都在**自己的本地电脑**上运行 **git worktree** 和 **本地 CLI Agent**（Claude Code、Codex CLI、Antigravity CLI、OpenCode、Kimi CLI 或任意 PTY 终端）。无需共享 API 账号、无需昂贵的云服务器，也无需 Hamachi / RadminVPN —— 轻量级中继服务器仅负责账号资料、好友关系、房间状态与 WebRTC 信令转发。
+每位成员都在**自己的本地电脑**上运行 **git worktree** 和 **本地 CLI Agent**（Claude Code、Codex CLI、Antigravity CLI、OpenCode、Kimi CLI 或任意 PTY 终端）。无需共享 API 账号、无需昂贵的云服务器，也无需 Hamachi / RadminVPN —— 轻量级中继服务器负责同步组队状态、转发共享内容与 WebRTC 信令。
 
 ### 核心功能
 
@@ -24,13 +24,16 @@
 | :--- | :--- |
 | **本地优先 ADE** | 新文件夹自动执行 `git init`，按任务隔离 `git worktree`，基于 `chokidar` 的实时 Diff 视图（Unified / Split），文件树与快速编辑，一键在 VS Code / Cursor 中打开 |
 | **BYO Agent 与用量面板** | 内置 **Claude Code**、**Codex CLI**、**Antigravity CLI**、**OpenCode**、**Kimi CLI** 及 **Universal PTY** 适配器，侧边栏实时展示本地 **Agent Usage** Token 消耗与配额 |
+| **OpenCode v2** | 原生聊天使用本机 OpenCode v2 中已配置的服务商和模型，每个 worktree 都能恢复各自的会话。**Agent Usage** 面板中的 **OpenCode Go** 登录是独立的可选项，仅用于查看配额。 |
+| **PTY 终端** | 切换面板或 worktree 时，Agent 终端和 Shell 终端会继续运行；重启应用后不会恢复。 |
 | **联机资料与好友系统** | 永久 `nick#1234` 标签、自定义头像（客户端自动压缩为 `128×128` WebP）、在线状态、可选密码/PIN、支持 `VIBE-XXXX` 邀请码的协作空间，以及房间内一键加好友 |
-| **实时观战模式** | 实时查看好友的 worktree 与 Agent 输出（严格只读，无法干扰对方 Agent），Google Docs 风格的右上角在线观战头像栈，房主离线时可查看缓存历史，支持对 Agent 不可见的侧边评论与表情回应 |
+| **实时观战模式** | 实时查看好友共享的 worktree 与 Agent 输出（严格只读，无法干扰对方 Agent），Google Docs 风格的右上角在线观战头像栈，房主离线时可查看缓存历史，支持对 Agent 不可见的侧边评论与表情回应 |
+| **仅共享 Diff** | 只共享变更行及其上下文。观战者无法查看 Agent 聊天、浏览文件、获取快照或使用隧道。 |
 | **聊天画布与 Figma 批注** | 直接在 ChatUI 上方涂鸦（随聊天滚动锚定坐标）、自动消失的激光笔、实时好友光标，以及支持一键删除的 **Figma 风格任意位置图钉评论** |
-| **预览与运行好友代码** | 通过内置 Chromium（`WebContentsView` + CDP）实时隧道访问好友本地 `localhost` 开发服务器，一键 **“拉取快照到本地”** 运行，支持需房主审批的白名单 `npm run` 脚本远程执行 |
+| **预览与运行好友代码** | 通过内置 Chromium（`WebContentsView`）实时隧道访问好友本地 `localhost` 开发服务器，一键 **“拉取快照到本地”** 运行，支持需房主审批的白名单 `npm run` 脚本远程执行 |
 | **WebRTC 窗口直播与语音** | 通过 WebRTC P2P 直接推流任意原生窗口（Godot、游戏、桌面应用、网页），支持 `720p 30fps` / `1080p 60fps` 与系统音频，可在右侧标签页、全屏或可拖拽 **画中画（PiP）小窗** 观看，并内置 **WebRTC 语音房** |
 | **SpannerCG 集成** | 新建或添加项目时自动生成 `spannercg.json`，支持一键同步代码知识图谱 |
-| **默认隐私保护** | `.env*`、密钥文件（`*.pem`、`*.key`、`id_rsa`）与凭据在房主本地即被拦截，API Token 在发出前自动脱敏 |
+| **默认隐私保护** | 文件所有者的客户端会拦截 `.env`、`*.pem`、`*.key`、`id_rsa` 等文件，并对共享文件内容、Diff 和 Agent 输出中识别出的令牌进行脱敏。 |
 
 ---
 
@@ -66,6 +69,8 @@ flowchart LR
 
 ## 快速开始
 
+**与好友一起使用 OpenCode：** 每位成员都需要在自己的电脑上安装 OpenCode v2 并配置自己的模型服务商。打开本地 worktree，选择 **OpenCode → 聊天**，然后选择模型或保留默认选项。点击**新建聊天**即可另开会话，原会话仍保留在 OpenCode 中。要与好友同时运行各自的智能体，请选择自己的本地 worktree。旁观好友的 worktree 时，只能查看对方的智能体对话。
+
 ### 1. 下载桌面客户端
 前往 [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases) 下载 **Windows**（`.exe` 安装包或便携版）或 **macOS**（`.dmg`，原生支持 Apple Silicon M1–M4）安装包。
 
@@ -78,20 +83,26 @@ flowchart LR
 
 ### 2. 从源码运行（开发模式）
 
-**环境要求：** Node.js 22+、`pnpm` 11+、Git。
+**环境要求（与发布 CI 一致）：** Node.js 22、`pnpm` 11.24.0、Git。
 
 ```bash
 git clone https://github.com/fenazemax/partyVibeIDE.git
 cd partyVibeIDE
-pnpm install
+pnpm install --frozen-lockfile
+# 首次启动前构建 shared 和 agent-adapters
+pnpm typecheck
 
-# 同时启动本地中继服务器与 Electron 桌面端
+# 同时启动中继服务器和桌面端，并监听本地包的变更以自动构建
 pnpm dev
 
-# 或分别启动
+# 或在不同终端中分别启动，不自动构建本地包
 pnpm dev:server
 pnpm dev:desktop
 ```
+
+运行 `pnpm test` 可执行隔离的回归测试。在有图形界面的 POSIX 系统上，`pnpm test:desktop` 会启动两个真实的 Shell 来测试构建后的桌面应用。
+
+桌面端默认关闭远程调试（CDP），仅在启动前将 `PARTYVIBE_CDP_PORT` 设为有效端口（1–65535）时启用。
 
 ### 3. 打包桌面安装包
 
@@ -104,12 +115,16 @@ pnpm dist:mac   # 构建 macOS .dmg
 
 ## 自托管中继服务器
 
-中继服务器仅占用约 40–60 MB 内存，只保存用户资料、头像、房间元数据及有限的聊天缓存（源码与音视频流量均不经过服务器存储）。
+**请同时更新中继服务器和桌面客户端**，确保“仅共享 Diff”的限制生效。连接中断时，客户端会将共享的 worktree 标记为离线并自动重试，重连后重新同步状态。
+
+中继服务器可转发脱敏后的共享文件内容和 Diff、worktree 快照及 HTTP 隧道数据。服务器会将用户资料、头像、协作空间、变更摘要以及限量缓存的聊天消息和 Agent 事件写入磁盘。
+
+请持久化 `PARTYVIBE_DATA_DIR` 目录（默认为 `./data`，Docker 中为 `/data`）。未设置 `PARTYVIBE_SECRET` 时，更新后的服务器会在此目录中自动生成并复用本地密钥。原先使用内置默认密钥的用户需重新登录一次。
 
 ### 方式一：Docker Compose
 
 ```bash
-PARTYVIBE_SECRET="$(openssl rand -hex 32)" docker compose up -d --build
+docker compose up -d --build
 ```
 
 ### 方式二：Node.js 22 + systemd
@@ -119,10 +134,10 @@ pnpm install --filter @partyvibe/shared... --filter @partyvibe/server...
 pnpm --filter @partyvibe/shared build
 pnpm --filter @partyvibe/server build
 
-HOST=0.0.0.0 PORT=4780 PARTYVIBE_SECRET="your-secret" node apps/server/dist/index.js
+HOST=0.0.0.0 PORT=4780 node apps/server/dist/index.js
 ```
 
-访问 `GET http://<你的服务器>:4780/health` 验证状态后，在 PartyVibeIDE 的 **Party** 标签页填入 `http://<你的服务器>:4780` 即可联机。
+本机测试时，访问 `GET http://127.0.0.1:4780/health` 验证状态，然后在 **Party** 标签页填入 `http://127.0.0.1:4780`。连接远程中继时，请使用受信任且支持 WebSocket 的 HTTPS 地址，并在个人资料中设置密码。对于未设置密码的账号，任何知道用户标签的人都可以登录。
 
 ---
 

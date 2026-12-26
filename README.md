@@ -16,7 +16,7 @@
 
 **PartyVibeIDE** turns solo AI-agent coding into a live multiplayer session for small parties (2–6 friends).
 
-Every participant keeps **their own local git worktrees** and **their own local CLI agents** (Claude Code, Codex CLI, Antigravity CLI, OpenCode, Kimi CLI, or any shell via PTY). No shared API accounts, no cloud VM bills, and no Hamachi/RadminVPN — a lightweight relay server handles profiles, friends, spaces, presence, and WebRTC signaling.
+Every participant keeps **their own local git worktrees** and **their own local CLI agents** (Claude Code, Codex CLI, Antigravity CLI, OpenCode, Kimi CLI, or any shell via PTY). No shared API accounts, no cloud VM bills, and no Hamachi/RadminVPN — a lightweight relay handles party activity, shared content, and WebRTC signaling.
 
 ### Core Features
 
@@ -24,13 +24,16 @@ Every participant keeps **their own local git worktrees** and **their own local 
 | :--- | :--- |
 | **Local-First ADE** | Auto `git init` for new folders, isolated `git worktree` per task, live `chokidar` diff viewer (Unified / Split), file tree + quick editor, 1-click open in VS Code / Cursor |
 | **BYO Agents & Usage** | Native adapters for **Claude Code**, **Codex CLI**, **Antigravity CLI**, **OpenCode**, **Kimi CLI**, and **Universal PTY**, plus a live **Agent Usage** sidebar widget tracking local tokens & limits |
+| **OpenCode v2** | Native chat uses your locally configured OpenCode providers and models. Each worktree resumes its own session. The separate **OpenCode Go** login is optional and only for viewing quota in **Agent Usage**. |
+| **PTY terminals** | Agent and shell terminals keep running when you switch panels or worktrees, but not across app restarts. |
 | **Party Online & Profiles** | Permanent `nick#1234` handles, custom avatars (`128×128` WebP), statuses, optional password/PIN, friend requests, Spaces with `VIBE-XXXX` invite codes, and 1-click `+ friend` inside rooms |
-| **Spectator Mode** | Watch any friend's worktree in real time (strictly read-only for their agent), Google Docs-style live watcher avatar stack, cached chat history when owner is offline, side-comments & reactions invisible to the agent |
+| **Spectator Mode** | Watch a friend's shared worktree in real time (strictly read-only for their agent), Google Docs-style live watcher avatar stack, cached chat history when owner is offline, side-comments & reactions invisible to the agent |
+| **Diff-only** | Shares changed lines and surrounding context only. No agent chat, file browsing, snapshots, or tunnels. |
 | **Interactive Chat Canvas** | Draw directly over ChatUI with scroll-anchored strokes, ephemeral laser pointer, live friend cursors, and **Figma-style spatial pin comments** anywhere on the chat (with 1-click delete) |
-| **Run & Preview Friend's Code** | Live HTTP tunnel to a friend's `localhost` dev server inside the embedded Chromium (`WebContentsView` + CDP), 1-click **"Grab Snapshot"** to run locally, and whitelisted `npm run` scripts with owner approval |
+| **Run & Preview Friend's Code** | Live HTTP tunnel to a friend's `localhost` dev server inside the embedded Chromium (`WebContentsView`), 1-click **"Grab Snapshot"** to run locally, and whitelisted `npm run` scripts with owner approval |
 | **WebRTC Window Stream & Voice** | Stream any native window (Godot, games, desktop apps, browsers) P2P via WebRTC (`720p 30fps` / `1080p 60fps` + audio) into a tab, fullscreen, or draggable **PiP mini-window**, plus built-in **WebRTC Mesh Voice Chat** |
 | **SpannerCG Integration** | Automatic `spannercg.json` onboarding and 1-click code-graph sync when creating or adding any project |
-| **Privacy by Default** | `.env*`, keys (`*.pem`, `*.key`, `id_rsa`), and credentials are blocked from friends on the owner's machine; API tokens are automatically redacted before leaving the device |
+| **Privacy by Default** | The owner’s client blocks files such as `.env`, `*.pem`, `*.key`, and `id_rsa` and redacts recognized token patterns in shared file contents, diffs, and agent output. |
 
 ---
 
@@ -66,6 +69,8 @@ flowchart LR
 
 ## Quick Start
 
+**Using OpenCode together:** Each person needs OpenCode v2 and their own configured provider on their machine. Open a local worktree, select **OpenCode → Chat**, then choose a model or keep the default. **New chat** starts a separate conversation and leaves the previous one in OpenCode. To run your own agent while a friend is working, select your local worktree. Watching their worktree gives you a read-only view of their agent.
+
 ### 1. Download Desktop App
 Grab the latest installer for **Windows** (`.exe` installer or portable) or **macOS** (`.dmg`, Apple Silicon native) from [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
 
@@ -78,20 +83,26 @@ Grab the latest installer for **Windows** (`.exe` installer or portable) or **ma
 
 ### 2. Run from Source (Development)
 
-**Requirements:** Node.js 22+, `pnpm` 11+, Git.
+**Requirements (as in release CI):** Node.js 22, `pnpm` 11.24.0, Git.
 
 ```bash
 git clone https://github.com/fenazemax/partyVibeIDE.git
 cd partyVibeIDE
-pnpm install
+pnpm install --frozen-lockfile
+# Before first launch, build shared and agent-adapters
+pnpm typecheck
 
-# Run both the local relay server and Electron desktop app
+# Run the relay, desktop app, and package watchers
 pnpm dev
 
-# Or run separately
+# Or run the apps in separate terminals without package watchers
 pnpm dev:server
 pnpm dev:desktop
 ```
+
+Run `pnpm test` for the isolated regression suites. On a POSIX desktop with a graphical session, `pnpm test:desktop` checks the built app with two real shells.
+
+Desktop remote debugging (CDP) is off unless you set `PARTYVIBE_CDP_PORT` to a valid port (1–65535) before launch.
 
 ### 3. Build Desktop Installers
 
@@ -104,12 +115,16 @@ pnpm dist:mac   # macOS .dmg
 
 ## Self-Hosting the Relay Server
 
-The relay server uses ~40–60 MB RAM and stores only profiles, avatars, spaces, and bounded chat caches (no source code or video traffic ever touches the server).
+**Update the relay and desktop clients together** before relying on Diff-only sharing. If the connection drops, the client marks shared worktrees offline, retries automatically, and resyncs after reconnecting.
+
+The relay can forward redacted file contents and diffs, shared snapshots, and HTTP tunnel payloads. It saves profiles, avatars, spaces, diff summaries, and bounded caches of chat messages and agent events to disk.
+
+Keep `PARTYVIBE_DATA_DIR` persistent (default `./data`, `/data` in Docker). If `PARTYVIBE_SECRET` is unset, the updated relay generates and reuses a local secret there. Users of the old built-in fallback must sign in again once.
 
 ### Option A: Docker Compose
 
 ```bash
-PARTYVIBE_SECRET="$(openssl rand -hex 32)" docker compose up -d --build
+docker compose up -d --build
 ```
 
 ### Option B: Node.js 22 + systemd
@@ -119,10 +134,10 @@ pnpm install --filter @partyvibe/shared... --filter @partyvibe/server...
 pnpm --filter @partyvibe/shared build
 pnpm --filter @partyvibe/server build
 
-HOST=0.0.0.0 PORT=4780 PARTYVIBE_SECRET="your-secret" node apps/server/dist/index.js
+HOST=0.0.0.0 PORT=4780 node apps/server/dist/index.js
 ```
 
-Verify with `GET http://<your-server>:4780/health`, then enter `http://<your-server>:4780` in the **Party** tab of PartyVibeIDE.
+For local testing, check `GET http://127.0.0.1:4780/health`, then enter `http://127.0.0.1:4780` in the **Party** tab. For a remote relay, use a trusted HTTPS endpoint with WebSocket support and set a password in your profile. Anyone who knows a passwordless account’s handle can sign in as that user.
 
 ---
 
