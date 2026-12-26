@@ -144,7 +144,10 @@ export function AgentWorkspace() {
     updateWatcherActivity,
   } = useAdeStore();
 
-  const [prompt, setPrompt] = useState('');
+  const draftKey = activeRemoteWorktree ? `space:${party?.activeSpaceId}` : activeWorktree?.id ?? '';
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const prompt = drafts[draftKey] ?? '';
+  const setPrompt = (text: string) => setDrafts((prev) => ({ ...prev, [draftKey]: text }));
   const [newName, setNewName] = useState('');
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [commentingAnchor, setCommentingAnchor] = useState<string | null>(null);
@@ -337,7 +340,7 @@ export function AgentWorkspace() {
     try {
       if (isSpectator) await partySendChat(text);
       else await sendPrompt(text);
-      setPrompt((draft) => draft === text ? '' : draft);
+      setDrafts((prev) => prev[draftKey] === text ? { ...prev, [draftKey]: '' } : prev);
     } catch (error) {
       useAdeStore.getState().setToast(String(error));
     }
@@ -390,7 +393,7 @@ export function AgentWorkspace() {
       {/* Spectator banner with calm grouped actions */}
       {activeRemoteWorktree && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--accent)]/25 bg-[var(--accent-soft)] px-5 py-2.5 text-[13px]">
-          <div className="flex items-center gap-2 text-[var(--text-primary)]">
+          <div className="flex flex-wrap items-center gap-2 text-[var(--text-primary)]">
             <Eye className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             <span>
               Наблюдение за <b>{activeRemoteWorktree.ownerHandle}</b>
@@ -398,6 +401,13 @@ export function AgentWorkspace() {
             <span className="text-[var(--text-secondary)]">
               {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн, показан кеш чата'}
             </span>
+            <button type="button" className="rounded-md border border-[var(--border-strong)] px-2 py-1 hover:bg-[var(--bg-hover)]"
+              onClick={() => {
+                const store = useAdeStore.getState();
+                const last = localStorage.getItem('partyvibe:lastWorktree');
+                const local = store.projects.flatMap((p) => store.worktreesByProject[p.id] ?? []);
+                void store.selectWorktree(local.find((w) => w.id === last) ?? local[0] ?? null);
+              }}>К своему проекту</button>
           </div>
 
           {activeRemoteWorktree.isOnline && (
@@ -498,14 +508,14 @@ export function AgentWorkspace() {
           <h2 className="truncate text-[16px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
             {activeRemoteWorktree ? activeRemoteWorktree.name : activeWorktree!.name}
           </h2>
-          <span className="flex shrink-0 items-center gap-1.5 font-mono-code text-[13px] text-[var(--text-secondary)]">
+          <span className="flex min-w-0 items-center gap-1.5 font-mono-code text-[13px] text-[var(--text-secondary)]">
             <GitBranch className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            {activeRemoteWorktree ? activeRemoteWorktree.branch : activeWorktree!.branch}
+            <span className="truncate">{activeRemoteWorktree ? activeRemoteWorktree.branch : activeWorktree!.branch}</span>
           </span>
         </div>
 
         {!isSpectator && activeWorktree && (
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <select
               value={selectedAgent}
               disabled={isRunning}
@@ -668,7 +678,7 @@ export function AgentWorkspace() {
       {(isSpectator || centerMode !== 'pty') && (
         <>
           {/* Clean Canvas toolbar (13px discipline) */}
-          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-2 text-[13px] text-[var(--text-secondary)]">
+          <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] whitespace-nowrap text-[var(--text-secondary)]">
             <div className="flex items-center gap-2">
               <div
                 role="tablist"
@@ -819,7 +829,7 @@ export function AgentWorkspace() {
                 }
               }}
             />
-            <div className="relative z-10 mx-auto max-w-[70ch] space-y-5">
+            <div className="relative z-10 mx-auto max-w-[70ch] space-y-5 [overflow-wrap:anywhere]">
               {activeRemoteWorktree && activeRemoteWorktree.visibility === 'diff_only' ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">
                   Владелец открыл этот worktree в режиме <b>Только Diff</b>. Чат агента скрыт, но ты
@@ -1008,7 +1018,7 @@ export function AgentWorkspace() {
           </div>
 
           {/* Composer with Model selector */}
-          <div className="border-t border-[var(--border-hairline)] px-6 py-4">
+          <div className="max-h-[45%] shrink-0 overflow-y-auto border-t border-[var(--border-hairline)] px-4 py-3">
             {modelError && !isSpectator && (
               <div role="alert" className="mb-2 text-xs break-words text-[var(--sem-warn)]">
                 Не удалось загрузить модели. {modelError}
@@ -1034,7 +1044,7 @@ export function AgentWorkspace() {
               />
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
                 {!isSpectator && selectedAgent !== 'pty' ? (
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <div className="flex items-center gap-1">
                       <select
                         value={
@@ -1147,7 +1157,7 @@ export function AgentWorkspace() {
                   <button
                     type="button"
                     onClick={() => void handleSubmit()}
-                    disabled={!prompt.trim()}
+                    disabled={!prompt.trim() || (isSpectator && !party?.connected)}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
                     title="Отправить (Enter)"
                   >

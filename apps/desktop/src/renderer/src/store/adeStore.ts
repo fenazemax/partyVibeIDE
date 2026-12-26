@@ -170,6 +170,13 @@ interface AdeState {
   stopAgent: () => Promise<void>;
 }
 
+function canDiscardFile(state: AdeState): boolean {
+  return !state.openFileDirty || window.confirm(`Отменить изменения в ${state.openFilePath}?`);
+}
+
+let fileRequest = 0;
+let diffRequest = 0;
+
 export const useAdeStore = create<AdeState>((set, get) => ({
   projects: [],
   worktreesByProject: {},
@@ -545,11 +552,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   removeProject: async (projectId) => {
+    if (get().activeWorktree?.projectId === projectId && !canDiscardFile(get())) return;
     const projects = await window.partyvibe.removeProject(projectId);
     const active = get().activeWorktree;
     set({ projects });
     void window.partyvibe.partyPublishWorktrees();
     if (active && active.projectId === projectId) {
+      set({ openFileDirty: false });
       await get().selectWorktree(null);
     }
   },
@@ -579,12 +588,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   createWorktree: async (projectId, name) => {
     const trimmed = name.trim();
     if (!trimmed) return;
+    const previous = new Set(get().worktreesByProject[projectId]?.map((w) => w.id));
     const wts = await window.partyvibe.createWorktree(projectId, trimmed);
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
     }));
     void window.partyvibe.partyPublishWorktrees();
-    const created = wts[wts.length - 1];
+    const created = wts.find((w) => !w.isMain && !previous.has(w.id));
     if (created) {
       await get().selectWorktree(created);
       get().setToast(`Создан worktree "${created.name}" (${created.branch})`);
@@ -592,7 +602,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   removeWorktree: async (projectId, worktreePath) => {
-    const wts = await window.partyvibe.removeWorktree(projectId, worktreePath, true);
+    if (get().activeWorktree?.path === worktreePath && get().openFileDirty) {
+      get().setToast('Сначала сохрани изменения в редакторе');
+      return;
+    }
+    if (!window.confirm(`Удалить worktree ${worktreePath}? Ветка останется в Git.`)) return;
+    let wts: WorktreeInfo[];
+    try {
+      wts = await window.partyvibe.removeWorktree(projectId, worktreePath, false);
+    } catch (err) {
+      get().setToast(`Удаление отменено: ${String(err)}`);
+      return;
+    }
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
     }));
@@ -618,10 +639,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   selectWorktree: async (wt) => {
+    if (wt && get().activeWorktree?.id === wt.id) return;
+    if (!canDiscardFile(get())) return;
+    fileRequest++;
+    diffRequest++;
     if (wt) localStorage.setItem('partyvibe:lastWorktree', wt.id);
     set({
       activeWorktree: wt,
       activeRemoteWorktree: null,
+      diffSummary: [],
+      fileTree: [],
       selectedDiffFile: null,
       fileDiffDetail: null,
       remoteDiffError: null,
@@ -642,6 +669,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   selectRemoteWorktree: async (rwt) => {
+    if (!canDiscardFile(get())) return;
+    fileRequest++;
+    diffRequest++;
     set({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
@@ -657,16 +687,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       remoteFileError: null,
     });
     await window.partyvibe.watchWorktree(null);
+    if (get().activeRemoteWorktree?.id !== rwt.id) return;
     await window.partyvibe.partyWatchWorktree(rwt.id);
 
     if (rwt.isOnline) {
-      try {
-        const tree = await window.partyvibe.partyRemoteFileTree(rwt.id);
-        set({ fileTree: tree });
-      } catch (err: unknown) {
-        set({ remoteFileError: err instanceof Error ? err.message : String(err) });
-      }
-      if (rwt.diffSummary.length > 0) {
+      await get().refreshDiffAndFiles();
+      if (get().activeRemoteWorktree?.id === rwt.id && !get().selectedDiffFile && rwt.diffSummary.length > 0) {
         await get().selectDiffFile(rwt.diffSummary[0]!);
       }
     }
@@ -1013,8 +1039,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       if (remote.isOnline) {
         try {
           const tree = await window.partyvibe.partyRemoteFileTree(remote.id);
-          set({ fileTree: tree, remoteFileError: null });
+          if (get().activeRemoteWorktree?.id === remote.id && get().activeRemoteWorktree?.isOnline) {
+            set({ fileTree: tree, remoteFileError: null });
+          }
         } catch (err: unknown) {
+          if (get().activeRemoteWorktree?.id !== remote.id) return;
           set({ remoteFileError: err instanceof Error ? err.message : String(err) });
         }
       }
@@ -1027,6 +1056,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       window.partyvibe.getDiffSummary(wt.path),
       window.partyvibe.getFileTree(wt.path),
     ]);
+    if (get().activeWorktree?.id !== wt.id) return;
     set({ diffSummary, fileTree });
 
     const currentSelected = get().selectedDiffFile;
@@ -1043,6 +1073,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   selectDiffFile: async (file) => {
+    const request = ++diffRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {
       if (!file) {
@@ -1056,8 +1087,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
       try {
         const detail = await window.partyvibe.partyRemoteFileDiff(remote.id, file.path, file.status);
+        if (request !== diffRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({ fileDiffDetail: detail, remoteDiffError: null });
       } catch (err: unknown) {
+        if (request !== diffRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({
           fileDiffDetail: null,
           remoteDiffError: err instanceof Error ? err.message : String(err),
@@ -1072,18 +1105,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
     set({ selectedDiffFile: file, remoteDiffError: null });
-    const detail = await window.partyvibe.getFileDiff(wt.path, file.path, file.status);
-    set({ fileDiffDetail: detail });
+    try {
+      const detail = await window.partyvibe.getFileDiff(wt.path, file.path, file.status);
+      if (request === diffRequest) set({ fileDiffDetail: detail });
+    } catch (err) {
+      if (request === diffRequest) set({ fileDiffDetail: null, remoteDiffError: String(err) });
+    }
   },
 
   openFile: async (relPath) => {
+    if (get().openFilePath === relPath && get().openFileDirty) return;
+    if (!canDiscardFile(get())) return;
+    const request = ++fileRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {
       set({ openFilePath: relPath, openFileDirty: false, remoteFileError: null });
       try {
         const res = await window.partyvibe.partyRemoteReadFile(remote.id, relPath);
+        if (request !== fileRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({ openFileContent: res.content, openFileBinary: res.isBinary });
       } catch (err: unknown) {
+        if (request !== fileRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({
           openFileContent: '',
           openFileBinary: false,
@@ -1095,7 +1137,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     const wt = get().activeWorktree;
     if (!wt) return;
-    const res = await window.partyvibe.readFile(wt.path, relPath);
+    const res = await window.partyvibe.readFile(wt.path, relPath).catch((err) => {
+      if (request === fileRequest) get().setToast(String(err));
+      return null;
+    });
+    if (!res || request !== fileRequest) return;
     set({
       openFilePath: relPath,
       openFileContent: res.content,
@@ -1109,8 +1155,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   saveOpenFile: async () => {
     const { activeWorktree, openFilePath, openFileContent } = get();
-    if (!activeWorktree || !openFilePath) return;
-    await window.partyvibe.writeFile(activeWorktree.path, openFilePath, openFileContent);
+    if (!activeWorktree || !openFilePath || get().openFileBinary || !get().openFileDirty) return;
+    try {
+      await window.partyvibe.writeFile(activeWorktree.path, openFilePath, openFileContent);
+    } catch (err) {
+      get().setToast(`Не удалось сохранить: ${String(err)}`);
+      return;
+    }
+    if (get().activeWorktree?.id !== activeWorktree.id || get().openFilePath !== openFilePath ||
+        get().openFileContent !== openFileContent) return;
     set({ openFileDirty: false });
     get().setToast(`Сохранено: ${openFilePath}`);
     await get().refreshDiffAndFiles();

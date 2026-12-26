@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Network, RefreshCw, X } from 'lucide-react';
+import { Network, PanelLeft, PanelRight, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
 import { RightPanel } from './components/RightPanel';
@@ -34,7 +34,20 @@ export function App() {
   } = useAdeStore();
 
   const [profileOpen, setProfileOpen] = useState(false);
+  const [sidebar, setSidebar] = useState(true);
+  const [panel, setPanel] = useState(true);
   const [platform, setPlatform] = useState<string>('win32');
+
+  useEffect(() => {
+    const onClose = (event: BeforeUnloadEvent) => {
+      if (useAdeStore.getState().openFileDirty && !window.confirm('Закрыть без сохранения изменений?')) {
+        event.preventDefault();
+        event.returnValue = false;
+      }
+    };
+    window.addEventListener('beforeunload', onClose);
+    return () => window.removeEventListener('beforeunload', onClose);
+  }, []);
 
   useEffect(() => {
     void loadInitial();
@@ -91,7 +104,12 @@ export function App() {
           platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4 pr-36'
         }`}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-3 pr-3">
+          <button type="button" aria-label="Панель проектов и пати" aria-expanded={sidebar}
+            title="Панель проектов и пати" onClick={() => setSidebar(!sidebar)}
+            className="app-no-drag rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+            <PanelLeft size={17} />
+          </button>
           <svg
             width="20"
             height="20"
@@ -108,16 +126,16 @@ export function App() {
             PartyVibe
           </span>
           {activeProject && (
-            <span className="text-[13px] text-[var(--text-muted)]">/ {activeProject.name}</span>
+            <span className="truncate text-[13px] text-[var(--text-muted)]">/ {activeProject.name}</span>
           )}
           {activeRemoteWorktree && (
-            <span className="text-[13px] text-[var(--accent)]">
+            <span className="truncate text-[13px] text-[var(--accent)]">
               / {activeRemoteWorktree.ownerHandle} · {activeRemoteWorktree.projectName}
             </span>
           )}
         </div>
 
-        <div className="app-no-drag flex items-center gap-4 text-[13px]">
+        <div className="app-no-drag flex shrink-0 items-center gap-3 text-[13px]">
           {activeSpanner && (
             <button
               type="button"
@@ -139,7 +157,7 @@ export function App() {
                   }`}
                 />
               )}
-              <span>
+              <span className="max-w-[16vw] truncate">
                 SpannerCG{activeSpanner.repoId ? ` · ${activeSpanner.repoId}` : ''}
               </span>
             </button>
@@ -158,7 +176,7 @@ export function App() {
                 avatarUrl={party.user.avatarUrl}
                 size="xs"
               />
-              <span>{party.user.handle}</span>
+              <span className="max-w-[16vw] truncate">{party.user.handle}</span>
               <span
                 className={`h-2 w-2 rounded-full ${
                   party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'
@@ -166,13 +184,21 @@ export function App() {
               />
             </button>
           )}
+          <button type="button" aria-label="Панель инструментов" aria-expanded={panel}
+            title="Панель инструментов" onClick={() => setPanel(!panel)}
+            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+            <PanelRight size={17} />
+          </button>
         </div>
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_490px] overflow-hidden">
-        <Sidebar />
+      <div className="grid min-h-0 flex-1 overflow-hidden"
+        style={{ gridTemplateColumns: `${sidebar ? 'clamp(212px, 18vw, 280px)' : '0px'} minmax(0,1fr) ${panel ? 'clamp(310px, 33vw, 600px)' : '0px'}` }}>
+        <div className="min-h-0 min-w-0 overflow-hidden" inert={!sidebar}><Sidebar /></div>
         <AgentWorkspace />
-        <RightPanel />
+        <div className="min-h-0 min-w-0 overflow-hidden" inert={!panel}>
+          <RightPanel visible={panel && !profileOpen} />
+        </div>
       </div>
 
       {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}

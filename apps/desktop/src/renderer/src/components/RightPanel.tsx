@@ -89,7 +89,7 @@ function FileTreeNode({
   );
 }
 
-export function RightPanel() {
+export function RightPanel({ visible }: { visible: boolean }) {
   const {
     activeWorktree,
     activeRemoteWorktree,
@@ -142,6 +142,7 @@ export function RightPanel() {
   const isSpectator = Boolean(activeRemoteWorktree);
   const hasAnyWorktree = Boolean(activeWorktree || activeRemoteWorktree);
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+  useEffect(() => { setChatInput(''); }, [activeSpace?.id]);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -172,7 +173,7 @@ export function RightPanel() {
   useEffect(() => {
     const syncBounds = () => {
       const slot = browserSlotRef.current;
-      if (rightTab !== 'browser' || !slot) {
+      if (!visible || rightTab !== 'browser' || !slot) {
         void window.partyvibe.setBrowserBounds({
           x: 0,
           y: 0,
@@ -208,7 +209,7 @@ export function RightPanel() {
         visible: false,
       });
     };
-  }, [rightTab, activeWorktree?.id, activeRemoteWorktree?.id]);
+  }, [visible, rightTab, activeWorktree?.id, activeRemoteWorktree?.id]);
 
   const activeSpaceLiveStreams = (activeSpace?.worktrees ?? []).filter(
     (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party?.user?.id,
@@ -230,8 +231,8 @@ export function RightPanel() {
   return (
     <section className="flex h-full min-h-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-rail)]">
       {/* Clean underline tab bar */}
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4">
-        <div role="tablist" className="flex items-center gap-4">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3">
+        <div role="tablist" className="flex min-w-0 flex-wrap items-center gap-x-3">
           {tabs.map((t) => {
             const active = rightTab === t.id;
             return (
@@ -248,7 +249,7 @@ export function RightPanel() {
                     updateWatcherActivity('chat');
                   }
                 }}
-                className={`relative py-3 text-[13px] font-medium transition-colors duration-150 ${
+                className={`relative py-2 text-[13px] font-medium transition-colors duration-150 ${
                   active
                     ? 'text-[var(--text-primary)]'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -409,7 +410,7 @@ export function RightPanel() {
 
       {/* FILES TAB */}
       {rightTab === 'files' && (
-        <div className="grid min-h-0 flex-1 grid-cols-[200px_1fr]">
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(110px,37%)_minmax(0,1fr)]">
           <div className="overflow-y-auto border-r border-[var(--border-hairline)] p-2">
             {fileTree.length === 0 ? (
               <div className="p-2 text-[13px] text-[var(--text-muted)]">
@@ -429,10 +430,10 @@ export function RightPanel() {
               ))
             )}
           </div>
-          <div className="flex min-h-0 flex-col bg-[var(--bg-canvas)]">
+          <div className="flex min-h-0 min-w-0 flex-col bg-[var(--bg-canvas)]">
             {openFilePath ? (
               <>
-                <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px]">
+                <div className="flex flex-wrap items-center justify-between gap-1 border-b border-[var(--border-hairline)] px-2 py-2 text-[13px]">
                   <span className="truncate font-mono-code text-[12px] text-[var(--text-primary)]">
                     {openFilePath} {openFileDirty ? '*' : ''}
                   </span>
