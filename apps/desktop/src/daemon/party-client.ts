@@ -223,6 +223,18 @@ export class PartyNetworkClient {
     });
   }
 
+  async deleteSpace(spaceId: string): Promise<void> {
+    await this.apiFetch(`/spaces/${encodeURIComponent(spaceId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async leaveSpace(spaceId: string): Promise<void> {
+    await this.apiFetch(`/spaces/${encodeURIComponent(spaceId)}/leave`, {
+      method: 'POST',
+    });
+  }
+
   async getIceServers(): Promise<IceServerConfig[]> {
     try {
       const res = await this.apiFetch<{ iceServers: IceServerConfig[] }>('/ice-servers');

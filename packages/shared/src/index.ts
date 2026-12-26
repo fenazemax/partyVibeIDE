@@ -91,6 +91,12 @@ export interface DetectedAgent {
   version?: string;
 }
 
+export interface ShellOption {
+  id: string;
+  label: string;
+  executable: string;
+}
+
 export interface AgentUsageSummary {
   type: Exclude<AgentType, 'pty'>;
   label: string;

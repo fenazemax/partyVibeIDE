@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Eye,
   FolderGit2,
@@ -12,6 +14,7 @@ import {
   LogOut,
   Mic,
   MicOff,
+  MoreHorizontal,
   PhoneOff,
   Plus,
   Radio,
@@ -70,6 +73,8 @@ export function Sidebar() {
     partyCreateSpace,
     partyJoinSpace,
     partyInviteFriend,
+    partyDeleteSpace,
+    partyLeaveSpace,
     joinVoice,
     leaveVoice,
     toggleVoiceMute,
@@ -90,6 +95,9 @@ export function Sidebar() {
   const [friendHandle, setFriendHandle] = useState('');
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
+  const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
+  const [openSpaceMenuId, setOpenSpaceMenuId] = useState<string | null>(null);
+  const [showPartyNewProjInput, setShowPartyNewProjInput] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
@@ -544,11 +552,11 @@ export function Sidebar() {
                 </button>
               </div>
 
-              {/* Active Space selector & invite code */}
-              <div className="space-y-2.5 px-4 py-3">
-                <div className="flex items-center justify-between">
+              {/* Orca-style Space Cards with My Projects + Friend Projects */}
+              <div className="space-y-2.5 px-3 py-3">
+                <div className="flex items-center justify-between px-1">
                   <span className="text-[13px] font-medium text-[var(--text-secondary)]">
-                    Пространство
+                    Пространства ({party.spaces.length})
                   </span>
                   <div className="flex items-center gap-2 text-[13px]">
                     <button
@@ -603,109 +611,400 @@ export function Sidebar() {
                   </form>
                 )}
 
-                <select
-                  value={party.activeSpaceId ?? ''}
-                  onChange={(e) => void partySetActiveSpace(e.target.value)}
-                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                >
-                  {party.spaces.map((sp) => (
-                    <option key={sp.id} value={sp.id}>
-                      {sp.name} ({sp.members.length})
-                    </option>
-                  ))}
-                </select>
-
-                {activeSpace && (
-                  <button
-                    type="button"
-                    onClick={() => copyText(activeSpace.inviteCode, activeSpace.inviteCode)}
-                    className="flex w-full items-center justify-between rounded-md bg-[var(--bg-canvas)] px-2.5 py-2 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
-                    title="Скопировать инвайт-код пространства"
+                {showPartyNewProjInput && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleCreateProject().then(() => setShowPartyNewProjInput(false));
+                    }}
+                    className="flex gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2"
                   >
-                    <span>Инвайт-код</span>
-                    <span className="flex items-center gap-1.5 font-mono-code text-[var(--text-primary)]">
-                      {activeSpace.inviteCode}
-                      <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                    </span>
-                  </button>
+                    <input
+                      type="text"
+                      value={newProjName}
+                      onChange={(e) => setNewProjName(e.target.value)}
+                      placeholder="Новый проект (git init)"
+                      autoFocus
+                      className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-md bg-[var(--accent)] px-2 py-1 text-[12px] font-medium text-white"
+                    >
+                      ОК
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowPartyNewProjInput(false)}
+                      className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </form>
                 )}
-              </div>
 
-              {/* Friend Projects & Worktrees (grouped by project like OrcaIDE) */}
-              <div className="space-y-3 px-3 py-3">
-                <div className="px-1 text-[13px] font-medium text-[var(--text-secondary)]">
-                  Проекты друзей ({friendProjectGroups.length})
-                </div>
-                {friendProjectGroups.length === 0 ? (
-                  <div className="px-1 text-[13px] text-[var(--text-muted)]">
-                    Пока никого нет. Поделись кодом комнаты с другом.
+                {party.spaces.length === 0 ? (
+                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 p-3 text-[13px] text-[var(--text-muted)]">
+                    Создай пространство или войди по коду друга.
                   </div>
                 ) : (
-                  <div className="space-y-3">
-                    {friendProjectGroups.map(([projName, wts]) => (
-                      <div key={projName} className="space-y-1">
-                        <div className="flex items-center gap-1.5 px-1 text-[13px] font-semibold text-[var(--text-primary)]">
-                          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                          <span className="truncate">{projName}</span>
-                        </div>
-                        <div className="space-y-0.5 pl-1">
-                          {wts.map((rwt) => {
-                            const active = activeRemoteWorktree?.id === rwt.id;
-                            return (
-                              <button
-                                key={rwt.id}
-                                type="button"
-                                onClick={() => void selectRemoteWorktree(rwt)}
-                                className={`flex w-full items-start justify-between rounded-md px-2.5 py-2 text-left transition-colors duration-150 ${
-                                  active
-                                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  <div className="space-y-2">
+                    {party.spaces.map((sp) => {
+                      const isActiveSpace = sp.id === party.activeSpaceId;
+                      const isCollapsed = collapsedSpaces[sp.id] ?? !isActiveSpace;
+                      const isOwner = sp.ownerId === party.user?.id;
+                      const menuOpen = openSpaceMenuId === sp.id;
+
+                      return (
+                        <div
+                          key={sp.id}
+                          className={`rounded-lg border transition-colors duration-150 ${
+                            isActiveSpace
+                              ? 'border-[var(--accent)]/40 bg-[var(--bg-canvas)]/80'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/40'
+                          }`}
+                        >
+                          {/* Card Header (Orca-style: Icon + Title | Chevron + ... + Plus) */}
+                          <div className="relative flex items-center justify-between gap-1 px-2.5 py-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!isActiveSpace) {
+                                  void partySetActiveSpace(sp.id);
+                                  setCollapsedSpaces((prev) => ({ ...prev, [sp.id]: false }));
+                                } else {
+                                  setCollapsedSpaces((prev) => ({
+                                    ...prev,
+                                    [sp.id]: !isCollapsed,
+                                  }));
+                                }
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                            >
+                              <span
+                                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold ${
+                                  isActiveSpace
+                                    ? 'bg-[var(--accent)] text-white'
+                                    : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                                 }`}
                               >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
-                                    <span
-                                      className="h-2 w-2 shrink-0 rounded-full"
-                                      style={{
-                                        backgroundColor: rwt.isOnline
-                                          ? rwt.agentStatus === 'thinking' ||
-                                            rwt.agentStatus === 'tool_running'
-                                            ? 'var(--accent)'
-                                            : 'var(--sem-add)'
-                                          : 'var(--border-strong)',
-                                      }}
-                                    />
-                                    <span className="truncate text-[13px] font-medium">
-                                      {rwt.ownerHandle.split('#')[0]} · {rwt.name}
-                                    </span>
-                                  </div>
-                                  <div className="mt-0.5 flex items-center gap-2 pl-3.5 font-mono-code text-[12px] text-[var(--text-muted)]">
-                                    <GitBranch className="h-3 w-3 shrink-0" />
-                                    <span className="truncate">{rwt.branch}</span>
-                                    {!rwt.isOnline && <span>офлайн</span>}
-                                  </div>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  {rwt.streamInfo?.active && (
-                                    <span
-                                      title={`Идёт трансляция: ${rwt.streamInfo.title}`}
-                                      className="inline-flex items-center justify-center rounded-full bg-[var(--accent)]/20 p-1 text-[var(--accent)] opacity-80"
-                                    >
-                                      <Radio className="h-3 w-3 animate-pulse" />
-                                    </span>
-                                  )}
-                                  {rwt.diffSummary.length > 0 && (
-                                    <span className="tabular text-[12px] text-[var(--accent)]">
-                                      {rwt.diffSummary.length}
-                                    </span>
-                                  )}
-                                </div>
+                                {sp.name.slice(0, 1).toUpperCase()}
+                              </span>
+                              <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                                {sp.name}
+                              </span>
+                              <span className="shrink-0 tabular text-[11px] text-[var(--text-muted)]">
+                                {sp.members.length}
+                              </span>
+                            </button>
+
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCollapsedSpaces((prev) => ({
+                                    ...prev,
+                                    [sp.id]: !isCollapsed,
+                                  }))
+                                }
+                                className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                title={isCollapsed ? 'Развернуть' : 'Свернуть'}
+                              >
+                                {isCollapsed ? (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                )}
                               </button>
-                            );
-                          })}
+
+                              <button
+                                type="button"
+                                onClick={() => setOpenSpaceMenuId(menuOpen ? null : sp.id)}
+                                className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                title="Действия с пространством"
+                              >
+                                <MoreHorizontal className="h-3.5 w-3.5" />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!isActiveSpace) void partySetActiveSpace(sp.id);
+                                  setCollapsedSpaces((prev) => ({ ...prev, [sp.id]: false }));
+                                  void addProject();
+                                }}
+                                className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                                title="Добавить папку проекта в пространство"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+
+                            {menuOpen && (
+                              <div className="absolute right-2 top-9 z-30 w-48 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-xl">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    copyText(sp.inviteCode, sp.inviteCode);
+                                    setOpenSpaceMenuId(null);
+                                  }}
+                                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                                >
+                                  <span>Инвайт-код</span>
+                                  <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
+                                    {sp.inviteCode}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!isActiveSpace) void partySetActiveSpace(sp.id);
+                                    setShowPartyNewProjInput(true);
+                                    setOpenSpaceMenuId(null);
+                                  }}
+                                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                                >
+                                  <FolderPlus className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                                  <span>Новый проект</span>
+                                </button>
+                                <div className="my-1 border-t border-[var(--border-hairline)]" />
+                                {isOwner ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenSpaceMenuId(null);
+                                      void partyDeleteSpace(sp.id);
+                                    }}
+                                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-[var(--sem-del)] hover:bg-[var(--bg-hover)]"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    <span>Удалить пространство</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenSpaceMenuId(null);
+                                      void partyLeaveSpace(sp.id);
+                                    }}
+                                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-[var(--sem-del)] hover:bg-[var(--bg-hover)]"
+                                  >
+                                    <LogOut className="h-3.5 w-3.5" />
+                                    <span>Выйти из пространства</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Card Body */}
+                          {!isCollapsed && (
+                            <div className="space-y-2.5 border-t border-[var(--border-hairline)] px-2.5 py-2.5">
+                              <button
+                                type="button"
+                                onClick={() => copyText(sp.inviteCode, sp.inviteCode)}
+                                className="flex w-full items-center justify-between rounded-md bg-[var(--bg-elevated)]/70 px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
+                                title="Скопировать инвайт-код пространства"
+                              >
+                                <span>Код комнаты</span>
+                                <span className="flex items-center gap-1 font-mono-code text-[var(--text-primary)]">
+                                  {sp.inviteCode}
+                                  <Copy className="h-3 w-3 text-[var(--text-muted)]" />
+                                </span>
+                              </button>
+
+                              {!isActiveSpace ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void partySetActiveSpace(sp.id)}
+                                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                >
+                                  Переключиться сюда
+                                </button>
+                              ) : (
+                                <>
+                                  {/* My Projects inside Space */}
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between px-0.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                                      <span>Мои проекты ({projects.length})</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => void addProject()}
+                                        className="text-[11px] text-[var(--accent)] hover:underline"
+                                      >
+                                        + папка
+                                      </button>
+                                    </div>
+
+                                    {projects.length === 0 ? (
+                                      <div className="rounded-md bg-[var(--bg-elevated)]/40 px-2 py-1.5 text-[12px] text-[var(--text-muted)]">
+                                        Добавь папку — друзья сразу увидят твои открытые ворктри.
+                                      </div>
+                                    ) : (
+                                      <div className="space-y-1.5">
+                                        {projects.map((proj) => {
+                                          const wts = worktreesByProject[proj.id] ?? [];
+                                          return (
+                                            <div key={proj.id} className="space-y-0.5">
+                                              <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--text-primary)]">
+                                                <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                                                <span className="truncate">{proj.name}</span>
+                                              </div>
+                                              <div className="space-y-0.5 pl-1">
+                                                {wts.map((wt) => {
+                                                  const isActiveWt = activeWorktree?.id === wt.id;
+                                                  const status = agentStatusByWorktree[wt.id] ?? 'idle';
+                                                  const visMeta = VISIBILITY_META[wt.visibility];
+                                                  const VisIcon = visMeta.icon;
+                                                  return (
+                                                    <div
+                                                      key={wt.id}
+                                                      onClick={() => void selectWorktree(wt)}
+                                                      className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-md px-2 py-1.5 transition-colors duration-150 ${
+                                                        isActiveWt
+                                                          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                                                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                                      }`}
+                                                    >
+                                                      <div className="min-w-0 flex-1">
+                                                        <div className="flex items-center gap-1.5">
+                                                          <span
+                                                            className="h-2 w-2 shrink-0 rounded-full"
+                                                            style={{
+                                                              backgroundColor:
+                                                                status === 'thinking' ||
+                                                                status === 'tool_running'
+                                                                  ? 'var(--accent)'
+                                                                  : status === 'error'
+                                                                    ? 'var(--sem-del)'
+                                                                    : 'var(--sem-add)',
+                                                            }}
+                                                          />
+                                                          <span className="truncate text-[12px] font-medium">
+                                                            {wt.name}
+                                                          </span>
+                                                        </div>
+                                                        <div className="mt-0.5 flex items-center gap-1.5 pl-3.5 font-mono-code text-[11px] text-[var(--text-muted)]">
+                                                          <GitBranch className="h-2.5 w-2.5 shrink-0" />
+                                                          <span className="truncate">{wt.branch}</span>
+                                                        </div>
+                                                      </div>
+
+                                                      <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                          e.stopPropagation();
+                                                          const next =
+                                                            VISIBILITY_CYCLE[
+                                                              (VISIBILITY_CYCLE.indexOf(
+                                                                wt.visibility,
+                                                              ) +
+                                                                1) %
+                                                                VISIBILITY_CYCLE.length
+                                                            ]!;
+                                                          void setWorktreeVisibility(wt, next);
+                                                        }}
+                                                        className={`rounded p-1 transition-colors duration-150 hover:bg-[var(--bg-canvas)] ${visMeta.color}`}
+                                                        title={`Видимость: ${visMeta.label} (нажми чтобы сменить)`}
+                                                      >
+                                                        <VisIcon className="h-3 w-3" />
+                                                      </button>
+                                                    </div>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {/* Friend Projects & Worktrees inside Space */}
+                                  <div className="space-y-1.5 border-t border-[var(--border-hairline)] pt-2">
+                                    <div className="px-0.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                                      Проекты друзей ({friendProjectGroups.length})
+                                    </div>
+                                    {friendProjectGroups.length === 0 ? (
+                                      <div className="px-0.5 text-[12px] text-[var(--text-muted)]">
+                                        Пока никого нет. Поделись кодом комнаты с другом.
+                                      </div>
+                                    ) : (
+                                      <div className="space-y-2">
+                                        {friendProjectGroups.map(([projName, wts]) => (
+                                          <div key={projName} className="space-y-0.5">
+                                            <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--text-primary)]">
+                                              <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--sem-add)]" />
+                                              <span className="truncate">{projName}</span>
+                                            </div>
+                                            <div className="space-y-0.5 pl-1">
+                                              {wts.map((rwt) => {
+                                                const active = activeRemoteWorktree?.id === rwt.id;
+                                                return (
+                                                  <button
+                                                    key={rwt.id}
+                                                    type="button"
+                                                    onClick={() => void selectRemoteWorktree(rwt)}
+                                                    className={`flex w-full items-start justify-between rounded-md px-2 py-1.5 text-left transition-colors duration-150 ${
+                                                      active
+                                                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                                                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                                    }`}
+                                                  >
+                                                    <div className="min-w-0 flex-1">
+                                                      <div className="flex items-center gap-1.5">
+                                                        <span
+                                                          className="h-2 w-2 shrink-0 rounded-full"
+                                                          style={{
+                                                            backgroundColor: rwt.isOnline
+                                                              ? rwt.agentStatus === 'thinking' ||
+                                                                rwt.agentStatus === 'tool_running'
+                                                                ? 'var(--accent)'
+                                                                : 'var(--sem-add)'
+                                                              : 'var(--border-strong)',
+                                                          }}
+                                                        />
+                                                        <span className="truncate text-[12px] font-medium">
+                                                          {rwt.ownerHandle.split('#')[0]} · {rwt.name}
+                                                        </span>
+                                                      </div>
+                                                      <div className="mt-0.5 flex items-center gap-1.5 pl-3.5 font-mono-code text-[11px] text-[var(--text-muted)]">
+                                                        <GitBranch className="h-2.5 w-2.5 shrink-0" />
+                                                        <span className="truncate">{rwt.branch}</span>
+                                                        {!rwt.isOnline && <span>офлайн</span>}
+                                                      </div>
+                                                    </div>
+                                                    <div className="flex items-center gap-1">
+                                                      {rwt.streamInfo?.active && (
+                                                        <span
+                                                          title={`Идёт трансляция: ${rwt.streamInfo.title}`}
+                                                          className="inline-flex items-center justify-center rounded-full bg-[var(--accent)]/20 p-1 text-[var(--accent)] opacity-80"
+                                                        >
+                                                          <Radio className="h-3 w-3 animate-pulse" />
+                                                        </span>
+                                                      )}
+                                                      {rwt.diffSummary.length > 0 && (
+                                                        <span className="tabular text-[11px] text-[var(--accent)]">
+                                                          {rwt.diffSummary.length}
+                                                        </span>
+                                                      )}
+                                                    </div>
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

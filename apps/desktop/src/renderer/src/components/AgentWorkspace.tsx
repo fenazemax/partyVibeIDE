@@ -253,7 +253,7 @@ export function AgentWorkspace() {
   };
 
   return (
-    <section className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
+    <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Incoming Remote Exec Approval Banner (for owner) */}
       {!isSpectator && pendingExecRequests.length > 0 && (
         <div className="divide-y divide-[var(--border-hairline)] border-b border-[var(--accent)]/30 bg-[var(--accent-soft)]">
@@ -395,19 +395,19 @@ export function AgentWorkspace() {
       )}
 
       {/* Workspace sub-header */}
-      <div className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2">
         <div className="flex min-w-0 items-center gap-3">
           <h2 className="truncate text-[16px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
             {activeRemoteWorktree ? activeRemoteWorktree.name : activeWorktree!.name}
           </h2>
-          <span className="flex items-center gap-1.5 font-mono-code text-[13px] text-[var(--text-secondary)]">
+          <span className="flex shrink-0 items-center gap-1.5 font-mono-code text-[13px] text-[var(--text-secondary)]">
             <GitBranch className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             {activeRemoteWorktree ? activeRemoteWorktree.branch : activeWorktree!.branch}
           </span>
         </div>
 
         {!isSpectator && activeWorktree && (
-          <div className="flex items-center gap-3">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
             <select
               value={selectedAgent}
               onChange={(e) => setSelectedAgent(e.target.value as AgentType)}
@@ -566,13 +566,14 @@ export function AgentWorkspace() {
 
       {/* Body */}
       {!isSpectator && centerMode === 'pty' && activeWorktree ? (
-        <div className="min-h-0 flex-1">
+        <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
           <TerminalView
             key={`agent-pty-${activeWorktree.id}-${selectedAgent}`}
             ptyId={`agent-pty-${activeWorktree.id}`}
             cwd={activeWorktree.path}
             agentType={selectedAgent}
             visible={centerMode === 'pty'}
+            onBackToChat={() => setCenterMode('chat')}
           />
         </div>
       ) : (

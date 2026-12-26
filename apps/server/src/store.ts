@@ -429,6 +429,48 @@ export class PartyServerStore {
     return this.db.spaces.find((s) => s.id === spaceId) ?? null;
   }
 
+  deleteSpace(
+    userId: string,
+    spaceId: string,
+  ): { ok: boolean; error?: string; affectedUserIds?: string[] } {
+    const idx = this.db.spaces.findIndex((s) => s.id === spaceId);
+    if (idx === -1) return { ok: false, error: 'Пространство не найдено' };
+    const space = this.db.spaces[idx]!;
+    if (space.ownerId !== userId) {
+      return { ok: false, error: 'Удалить пространство может только его владелец' };
+    }
+    const affectedUserIds = [...space.memberIds];
+    const removedWtIds = new Set(
+      this.db.worktrees.filter((w) => w.spaceId === spaceId).map((w) => w.id),
+    );
+    this.db.spaces.splice(idx, 1);
+    this.db.worktrees = this.db.worktrees.filter((w) => w.spaceId !== spaceId);
+    this.db.chatMessages = this.db.chatMessages.filter((m) => m.spaceId !== spaceId);
+    this.db.sideComments = this.db.sideComments.filter((c) => !removedWtIds.has(c.worktreeId));
+    this.save();
+    return { ok: true, affectedUserIds };
+  }
+
+  leaveSpace(
+    userId: string,
+    spaceId: string,
+  ): { ok: boolean; error?: string; affectedUserIds?: string[] } {
+    const space = this.db.spaces.find((s) => s.id === spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return { ok: false, error: 'Пространство не найдено' };
+    }
+    if (space.ownerId === userId) {
+      return { ok: false, error: 'Владелец может удалить пространство вместо выхода' };
+    }
+    const affectedUserIds = [...space.memberIds];
+    space.memberIds = space.memberIds.filter((id) => id !== userId);
+    this.db.worktrees = this.db.worktrees.filter(
+      (w) => !(w.spaceId === spaceId && w.ownerId === userId),
+    );
+    this.save();
+    return { ok: true, affectedUserIds };
+  }
+
   publishWorktrees(
     ownerId: string,
     spaceId: string,

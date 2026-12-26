@@ -17,6 +17,7 @@ import type {
   ProjectRecord,
   RemoteExecRequest,
   SharedPort,
+  ShellOption,
   SpannerCgStatus,
   StreamInfo,
   WatcherActivity,
@@ -106,12 +107,14 @@ export interface PartyVibeAPI {
   ) => () => void;
 
   // PTY
+  listShells: () => Promise<ShellOption[]>;
   spawnPty: (opts: {
     id: string;
     cwd?: string;
     cols?: number;
     rows?: number;
     agentType?: AgentType;
+    shellId?: string;
   }) => Promise<{ ok: boolean; pid: number; shell: string }>;
   writePty: (id: string, data: string) => void;
   resizePty: (id: string, cols: number, rows: number) => void;
@@ -157,6 +160,8 @@ export interface PartyVibeAPI {
   partyCreateSpace: (name: string) => Promise<string>;
   partyJoinSpace: (inviteCode: string) => Promise<string>;
   partyInviteFriend: (spaceId: string, friendUserId: string) => Promise<void>;
+  partyDeleteSpace: (spaceId: string) => Promise<void>;
+  partyLeaveSpace: (spaceId: string) => Promise<void>;
   partyPublishWorktrees: () => Promise<void>;
   partyWatchWorktree: (
     payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null,
@@ -284,6 +289,7 @@ const api: PartyVibeAPI = {
     return () => ipcRenderer.removeListener('agents:event', listener);
   },
 
+  listShells: () => ipcRenderer.invoke('pty:shells'),
   spawnPty: (opts) => ipcRenderer.invoke('pty:spawn', opts),
   writePty: (id, data) => ipcRenderer.send('pty:write', { id, data }),
   resizePty: (id, cols, rows) => ipcRenderer.send('pty:resize', { id, cols, rows }),
@@ -332,6 +338,8 @@ const api: PartyVibeAPI = {
   partyJoinSpace: (inviteCode) => ipcRenderer.invoke('party:joinSpace', inviteCode),
   partyInviteFriend: (spaceId, friendUserId) =>
     ipcRenderer.invoke('party:inviteFriend', { spaceId, friendUserId }),
+  partyDeleteSpace: (spaceId) => ipcRenderer.invoke('party:deleteSpace', spaceId),
+  partyLeaveSpace: (spaceId) => ipcRenderer.invoke('party:leaveSpace', spaceId),
   partyPublishWorktrees: () => ipcRenderer.invoke('party:publishWorktrees'),
   partyWatchWorktree: (worktreeId) => ipcRenderer.invoke('party:watchWorktree', worktreeId),
   partySendChat: (spaceId, text) => ipcRenderer.invoke('party:sendChat', { spaceId, text }),

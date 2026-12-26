@@ -290,6 +290,24 @@ app.post<{ Params: { spaceId: string }; Body: { friendUserId?: string } }>(
   },
 );
 
+app.delete<{ Params: { spaceId: string } }>('/spaces/:spaceId', async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+  const res = store.deleteSpace(userId, req.params.spaceId);
+  if (!res.ok) return reply.code(400).send({ error: res.error });
+  broadcastStateToUsers(res.affectedUserIds ?? [userId]);
+  return { ok: true };
+});
+
+app.post<{ Params: { spaceId: string } }>('/spaces/:spaceId/leave', async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+  const res = store.leaveSpace(userId, req.params.spaceId);
+  if (!res.ok) return reply.code(400).send({ error: res.error });
+  broadcastStateToUsers(res.affectedUserIds ?? [userId]);
+  return { ok: true };
+});
+
 app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket, req) => {
   const token = req.query?.token;
   const userId = token ? verifyToken(token) : null;

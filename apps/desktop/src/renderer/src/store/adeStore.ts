@@ -122,6 +122,8 @@ interface AdeState {
   partyCreateSpace: (name: string) => Promise<void>;
   partyJoinSpace: (inviteCode: string) => Promise<void>;
   partyInviteFriend: (spaceId: string, friendUserId: string) => Promise<void>;
+  partyDeleteSpace: (spaceId: string) => Promise<void>;
+  partyLeaveSpace: (spaceId: string) => Promise<void>;
   partySendChat: (text: string) => Promise<void>;
   partySendSideComment: (
     anchorType: 'message' | 'diff_line',
@@ -717,6 +719,24 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     try {
       await window.partyvibe.partyInviteFriend(spaceId, friendUserId);
       get().setToast('Друг добавлен в пространство');
+    } catch (err: unknown) {
+      get().setToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  partyDeleteSpace: async (spaceId) => {
+    try {
+      await window.partyvibe.partyDeleteSpace(spaceId);
+      get().setToast('Пространство удалено');
+    } catch (err: unknown) {
+      get().setToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  partyLeaveSpace: async (spaceId) => {
+    try {
+      await window.partyvibe.partyLeaveSpace(spaceId);
+      get().setToast('Вы вышли из пространства');
     } catch (err: unknown) {
       get().setToast(err instanceof Error ? err.message : String(err));
     }

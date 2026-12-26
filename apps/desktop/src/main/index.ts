@@ -1,6 +1,6 @@
 import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
-import { execFile } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { detectInstalledAgents, getAgentDescriptor } from '@partyvibe/agent-adapters';
 import type {
@@ -10,6 +10,7 @@ import type {
   DiffFileStatus,
   ProjectRecord,
   RemoteExecRequest,
+  ShellOption,
   StreamInfo,
   WatcherActivity,
   WorktreeSnapshot,
@@ -366,6 +367,65 @@ function registerIpcHandlers(): void {
   });
 
   // --- PTY Terminals ---
+  const detectAvailableShells = (): ShellOption[] => {
+    const shells: ShellOption[] = [];
+    if (process.platform === 'win32') {
+      const gitBashCandidates = [
+        'C:\\Program Files\\Git\\bin\\bash.exe',
+        'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+        'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+        join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Git', 'bin', 'bash.exe'),
+      ];
+      const gitBash = gitBashCandidates.find((p) => p && existsSync(p));
+      if (gitBash) {
+        shells.push({ id: 'git-bash', label: 'Git Bash', executable: gitBash });
+      }
+
+      const pwshCandidates = [
+        'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+        'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe',
+      ];
+      let pwshExe = pwshCandidates.find((p) => existsSync(p));
+      if (!pwshExe) {
+        try {
+          const out = execFileSync('where.exe', ['pwsh.exe'], { encoding: 'utf8', windowsHide: true });
+          const first = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+          if (first && existsSync(first)) pwshExe = first;
+        } catch {
+          // not installed
+        }
+      }
+      if (pwshExe) {
+        shells.push({ id: 'pwsh', label: 'PowerShell 7', executable: pwshExe });
+      }
+
+      shells.push({ id: 'powershell', label: 'PowerShell', executable: 'powershell.exe' });
+      shells.push({ id: 'cmd', label: 'CMD', executable: 'cmd.exe' });
+
+      if (existsSync('C:\\Windows\\System32\\wsl.exe')) {
+        shells.push({ id: 'wsl', label: 'WSL', executable: 'wsl.exe' });
+      }
+    } else {
+      const unixCandidates: ShellOption[] = [
+        { id: 'zsh', label: 'zsh', executable: '/bin/zsh' },
+        { id: 'bash', label: 'bash', executable: '/bin/bash' },
+        { id: 'fish', label: 'fish', executable: '/opt/homebrew/bin/fish' },
+        { id: 'fish-usr', label: 'fish', executable: '/usr/local/bin/fish' },
+      ];
+      for (const cand of unixCandidates) {
+        if (existsSync(cand.executable) && !shells.some((s) => s.label === cand.label)) {
+          shells.push(cand);
+        }
+      }
+      if (shells.length === 0) {
+        shells.push({ id: 'sh', label: 'sh', executable: process.env.SHELL || '/bin/sh' });
+      }
+    }
+    return shells;
+  };
+
+  ipcMain.handle('pty:shells', () => detectAvailableShells());
+
   ipcMain.handle(
     'pty:spawn',
     (
@@ -376,6 +436,7 @@ function registerIpcHandlers(): void {
         cols?: number;
         rows?: number;
         agentType?: AgentType;
+        shellId?: string;
       },
     ) => {
       const existing = ptySessions.get(opts.id);
@@ -384,22 +445,32 @@ function registerIpcHandlers(): void {
         ptySessions.delete(opts.id);
       }
 
-      const defaultShell =
-        process.platform === 'win32'
-          ? 'powershell.exe'
-          : process.env.SHELL || '/bin/zsh';
+      const availableShells = detectAvailableShells();
+      const chosenShell =
+        (opts.shellId ? availableShells.find((s) => s.id === opts.shellId) : null) ??
+        availableShells[0] ?? {
+          id: process.platform === 'win32' ? 'powershell' : 'sh',
+          label: process.platform === 'win32' ? 'PowerShell' : 'sh',
+          executable: process.platform === 'win32' ? 'powershell.exe' : process.env.SHELL || '/bin/sh',
+        };
 
       const descriptor = opts.agentType ? getAgentDescriptor(opts.agentType) : null;
-      const file = descriptor
-        ? process.platform === 'win32'
-          ? 'powershell.exe'
-          : descriptor.command
-        : defaultShell;
-      const args = descriptor
-        ? process.platform === 'win32'
-          ? ['-NoExit', '-Command', descriptor.command]
-          : descriptor.interactiveArgs
-        : [];
+      const file = chosenShell.executable;
+      let args: string[] = [];
+
+      if (chosenShell.id === 'git-bash' || chosenShell.id === 'bash' || chosenShell.id === 'zsh') {
+        args = descriptor
+          ? ['-l', '-c', `${descriptor.command}; exec "${chosenShell.executable}" -l`]
+          : ['-l'];
+      } else if (chosenShell.id === 'powershell' || chosenShell.id === 'pwsh') {
+        args = descriptor ? ['-NoExit', '-Command', descriptor.command] : [];
+      } else if (chosenShell.id === 'cmd') {
+        args = descriptor ? ['/K', descriptor.command] : [];
+      } else if (chosenShell.id === 'wsl') {
+        args = descriptor ? ['--', 'bash', '-lc', `${descriptor.command}; exec bash -l`] : [];
+      } else {
+        args = descriptor ? ['-c', `${descriptor.command}; exec "${chosenShell.executable}"`] : [];
+      }
 
       const term = pty.spawn(file, args, {
         name: 'xterm-256color',
@@ -424,7 +495,11 @@ function registerIpcHandlers(): void {
         }
       });
 
-      return { ok: true, pid: term.pid, shell: descriptor ? descriptor.command : file };
+      return {
+        ok: true,
+        pid: term.pid,
+        shell: descriptor ? `${chosenShell.label} · ${descriptor.command}` : chosenShell.label,
+      };
     },
   );
 
@@ -507,6 +582,8 @@ function registerIpcHandlers(): void {
     (_e, opts: { spaceId: string; friendUserId: string }) =>
       partyClient.inviteFriendToSpace(opts.spaceId, opts.friendUserId),
   );
+  ipcMain.handle('party:deleteSpace', (_e, spaceId: string) => partyClient.deleteSpace(spaceId));
+  ipcMain.handle('party:leaveSpace', (_e, spaceId: string) => partyClient.leaveSpace(spaceId));
   ipcMain.handle('party:publishWorktrees', () => partyClient.publishAllLocalWorktrees());
   ipcMain.handle(
     'party:watchWorktree',

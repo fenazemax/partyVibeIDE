@@ -170,7 +170,7 @@ export function App() {
         </div>
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-[260px_1fr_490px]">
+      <div className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_490px] overflow-hidden">
         <Sidebar />
         <AgentWorkspace />
         <RightPanel />
