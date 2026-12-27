@@ -130,6 +130,7 @@ export interface PartyVibeAPI {
   }) => Promise<{ ok: boolean; pid: number; shell: string }>;
   writePty: (id: string, data: string) => void;
   resizePty: (id: string, cols: number, rows: number) => void;
+  setActiveSharedPty: (id: string) => void;
   killPty: (id: string) => void;
   onPtyData: (cb: (payload: { id: string; data: string }) => void) => () => void;
   onPtyExit: (cb: (payload: { id: string; exitCode: number }) => void) => () => void;
@@ -311,6 +312,7 @@ const api: PartyVibeAPI = {
   spawnPty: (opts) => ipcRenderer.invoke('pty:spawn', opts),
   writePty: (id, data) => ipcRenderer.send('pty:write', { id, data }),
   resizePty: (id, cols, rows) => ipcRenderer.send('pty:resize', { id, cols, rows }),
+  setActiveSharedPty: (id) => ipcRenderer.send('pty:activate', id),
   killPty: (id) => ipcRenderer.send('pty:kill', id),
   onPtyData: (cb) => {
     const listener = (

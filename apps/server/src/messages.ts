@@ -108,6 +108,7 @@ const clientMessage = z.discriminatedUnion('type', [
     type: z.literal('pty.state'), ...local, sessionId: ptySessionId,
     agentType: AgentTypeSchema.optional(), active: z.boolean(),
     exitCode: z.number().int().safe().nullable().optional(),
+    data: z.string().max(64 * KiB).optional(),
   }),
   z.object({
     type: z.literal('pty.output'), ...local, sessionId: ptySessionId,

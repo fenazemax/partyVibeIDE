@@ -418,13 +418,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const prev = s.remoteTerminalByWorktree[msg.worktreeId];
         const same = prev?.sessionId === msg.sessionId;
         const agentType = msg.agentType ?? (same ? prev?.agentType : undefined);
+        const snapshotData =
+          msg.data !== undefined ? msg.data.slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
         if (msg.active) {
           const next: RemoteTerminalSnapshot = {
             sessionId: msg.sessionId,
             ...(agentType ? { agentType } : {}),
             active: true,
             exitCode: null,
-            data: same ? prev?.data ?? '' : '',
+            data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
           };
           return {
             remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
@@ -436,7 +438,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ...(agentType ? { agentType } : {}),
           active: false,
           exitCode: msg.exitCode ?? null,
-          data: same ? prev?.data ?? '' : '',
+          data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
         };
         return {
           remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },

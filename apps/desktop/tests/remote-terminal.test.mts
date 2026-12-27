@@ -68,6 +68,62 @@ test('stores remote terminal snapshots, output chunks, exit state and clears', (
   assert.equal(terminal?.data, '');
   assert.equal(terminal?.agentType, 'agy');
 
+  // Re-announcing the same session with a snapshot replaces the buffer without duplicating it.
+  useAdeStore.getState().handlePartyEvent({
+    type: 'pty.state',
+    worktreeId,
+    sessionId: 's2',
+    agentType: 'agy',
+    active: true,
+    exitCode: null,
+    data: 'agy-line-1\n',
+  });
+  terminal = useAdeStore.getState().remoteTerminalByWorktree[worktreeId];
+  assert.equal(terminal?.sessionId, 's2');
+  assert.equal(terminal?.data, 'agy-line-1\n');
+
+  useAdeStore.getState().handlePartyEvent({
+    type: 'pty.state',
+    worktreeId,
+    sessionId: 's2',
+    agentType: 'agy',
+    active: true,
+    exitCode: null,
+    data: 'agy-line-1\nagy-line-2\n',
+  });
+  terminal = useAdeStore.getState().remoteTerminalByWorktree[worktreeId];
+  assert.equal(terminal?.data, 'agy-line-1\nagy-line-2\n');
+
+  // Switching back to another live agent terminal replaces the screen with its snapshot.
+  useAdeStore.getState().handlePartyEvent({
+    type: 'pty.state',
+    worktreeId,
+    sessionId: 's1',
+    agentType: 'claude',
+    active: true,
+    exitCode: null,
+    data: 'claude-bg-output\n',
+  });
+  terminal = useAdeStore.getState().remoteTerminalByWorktree[worktreeId];
+  assert.equal(terminal?.sessionId, 's1');
+  assert.equal(terminal?.agentType, 'claude');
+  assert.equal(terminal?.active, true);
+  assert.equal(terminal?.data, 'claude-bg-output\n');
+
+  // Snapshot data larger than the buffer limit keeps the tail.
+  useAdeStore.getState().handlePartyEvent({
+    type: 'pty.state',
+    worktreeId,
+    sessionId: 's1',
+    agentType: 'claude',
+    active: true,
+    exitCode: null,
+    data: 'y'.repeat(REMOTE_TERMINAL_BUFFER_LIMIT + 5) + 'TAIL',
+  });
+  terminal = useAdeStore.getState().remoteTerminalByWorktree[worktreeId];
+  assert.equal(terminal?.data.length, REMOTE_TERMINAL_BUFFER_LIMIT);
+  assert.ok(terminal?.data.endsWith('TAIL'));
+
   // History replaces or clears the buffered terminal.
   useAdeStore.getState().handlePartyEvent({
     type: 'worktree.history',
