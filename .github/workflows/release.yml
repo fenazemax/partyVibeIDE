@@ -93,15 +93,24 @@ jobs:
       - run: pnpm test:tui
       - run: pnpm --filter @partyvibe/server exec tsx --test ../desktop/tests/tui-channel.test.mts
       - run: pnpm build
-      - name: Stage the Apple Silicon TUI after host-native tests
+      - name: Install the Apple Silicon Rust target
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin
+      - name: Compile the Apple Silicon TUI
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --release --manifest-path apps/tui/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/tui" --target aarch64-apple-darwin
+      - name: Replace the host TUI with the verified Apple Silicon executable
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          rustup target add aarch64-apple-darwin
-          cargo build --locked --release --manifest-path apps/tui/Cargo.toml \
-            --target-dir apps/tui/target --target aarch64-apple-darwin
-          install -m 755 apps/tui/target/aarch64-apple-darwin/release/partyvibe-tui apps/desktop/out/tui/partyvibe-tui
-          lipo -verify_arch arm64 apps/desktop/out/tui/partyvibe-tui
+          source="$RUNNER_TEMP/tui/aarch64-apple-darwin/release/partyvibe-tui"
+          test -x "$source" || { echo "::error::Missing Apple Silicon build output"; exit 1; }
+          arch=$(lipo -archs "$source")
+          test "$arch" = arm64 || { echo "::error::Unexpected TUI architecture: $arch"; exit 1; }
+          mkdir -p apps/desktop/out/tui
+          cp -p "$source" apps/desktop/out/tui/partyvibe-tui
       - name: Package unsigned production installers
         working-directory: apps/desktop
         env:
@@ -122,7 +131,11 @@ jobs:
           pty="$app/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64"
           test -x "$pty/spawn-helper"
           for binary in "$app/MacOS/PartyVibeIDE" "$app/Resources/tui/partyvibe-tui" "$pty/spawn-helper" "$pty/pty.node"; do
-            lipo -verify_arch arm64 "$binary"
+            arch=$(lipo -archs "$binary")
+            case " $arch " in
+              *" arm64 "*) ;;
+              *) echo "::error::Missing arm64 in $binary ($arch)"; exit 1 ;;
+            esac
           done
       - name: Verify Windows installers and native helpers
         if: runner.os == 'Windows'
