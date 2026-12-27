@@ -301,6 +301,14 @@ export function App() {
                 size="xs"
               />
               <span className="max-w-[16vw] truncate">{party.user.handle}</span>
+              {party.incomingRequests.length > 0 && (
+                <span
+                  className="rounded-full bg-[var(--accent)] px-1.5 py-0.2 font-mono-code text-[10.5px] font-semibold text-white"
+                  title={`Входящие заявки в друзья: ${party.incomingRequests.length}`}
+                >
+                  {party.incomingRequests.length}
+                </span>
+              )}
               <span
                 className={`h-2 w-2 rounded-full ${
                   party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'

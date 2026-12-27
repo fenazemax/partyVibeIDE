@@ -284,16 +284,27 @@ export function RightPanel({ visible }: { visible: boolean }) {
   );
   const hasLiveStream = Boolean(
     remoteVideoStream ||
+      watchingStreamWorktreeId ||
       activeRemoteWorktree?.streamInfo?.active ||
       activeSpaceLiveStreams.length > 0,
   );
+  useEffect(() => {
+    if (rightTab === 'stream' && !hasLiveStream) {
+      setRightTab('diff');
+    }
+  }, [rightTab, hasLiveStream, setRightTab]);
   const tabs: { id: RightTab; label: string; count?: number; pulse?: boolean }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
     { id: 'browser', label: 'Браузер' },
     { id: 'terminal', label: 'Терминал' },
-    { id: 'stream', label: 'Стрим', pulse: hasLiveStream },
-    { id: 'party', label: 'Пати', count: activeSpace?.chatMessages.length },
+    ...(hasLiveStream ? [{ id: 'stream' as const, label: 'Стрим', pulse: true }] : []),
+    {
+      id: 'party',
+      label: 'Пати',
+      count: activeSpace?.chatMessages.length,
+      pulse: activeSpaceLiveStreams.length > 0,
+    },
   ];
 
   return (
@@ -813,6 +824,39 @@ export function RightPanel({ visible }: { visible: boolean }) {
             </div>
           ) : (
             <>
+              {activeSpaceLiveStreams.length > 0 && (
+                <div className="shrink-0 space-y-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/70 px-3.5 py-2.5">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--accent)]">
+                    <Radio className="h-3.5 w-3.5 animate-pulse" />
+                    <span>Активные стримы ({activeSpaceLiveStreams.length})</span>
+                  </div>
+                  {activeSpaceLiveStreams.map((wt) => {
+                    const streamLabel = `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`;
+                    return (
+                      <div
+                        key={wt.id}
+                        className="flex items-center justify-between gap-2 rounded-md border border-[var(--accent)]/30 bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 text-[12.5px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[var(--text-primary)]">
+                            {streamLabel}
+                          </div>
+                          <div className="truncate text-[11px] text-[var(--text-muted)]">
+                            {wt.projectName} ({wt.branch}) · {wt.streamInfo!.quality}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => watchRemoteStream(wt.id, streamLabel, true)}
+                          className="shrink-0 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
+                        >
+                          Смотреть
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               <PinnedActivity />
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
                 {activeSpace.chatMessages.length === 0 ? (

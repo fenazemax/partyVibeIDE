@@ -451,7 +451,28 @@ function createWindow(): void {
     },
   });
 
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    if (frameName === 'partyvibe-stream-popout' && (url === 'about:blank' || url === '')) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 960,
+          height: 540,
+          minWidth: 420,
+          minHeight: 260,
+          backgroundColor: '#000000',
+          autoHideMenuBar: true,
+          title: 'PartyVibe Stream',
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false,
+          },
+        },
+      };
+    }
+    return { action: 'deny' };
+  });
   mainWindow.webContents.on('render-process-gone', () => tui.detachAll());
   mainWindow.webContents.on('did-start-navigation', ({ isSameDocument, isMainFrame }) => {
     if (isMainFrame && !isSameDocument) tui.detachAll();

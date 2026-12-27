@@ -5,6 +5,7 @@ import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
 import { APP_THEMES } from '../themes';
 import { GitHubReleaseButton } from './DesktopUpdate';
+import { FriendsSection } from './FriendsSection';
 import { UserAvatar } from './UserAvatar';
 
 const BUSY_SEND_OPTIONS: Array<{ value: BusySendMode; label: string; hint: string }> = [
@@ -101,6 +102,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
   const { party, partyUpdateProfile, busySendMode, setBusySendMode, themeId, setThemeId, setToast } = useAdeStore();
   const user = party?.user;
 
+  const [activeTab, setActiveTab] = useState<'profile' | 'friends'>('profile');
   const [username, setUsername] = useState(user?.username ?? '');
   const [statusText, setStatusText] = useState(user?.statusText ?? '');
   const [avatarColor, setAvatarColor] = useState(user?.avatarColor ?? '#e85d2a');
@@ -161,7 +163,39 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
         className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-5 shadow-2xl"
       >
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Профиль</h2>
+          <div role="tablist" className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[13px]">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'profile'}
+              onClick={() => setActiveTab('profile')}
+              className={`rounded-md px-3 py-1 font-medium transition-colors duration-150 ${
+                activeTab === 'profile'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Профиль
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'friends'}
+              onClick={() => setActiveTab('friends')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors duration-150 ${
+                activeTab === 'friends'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>Друзья</span>
+              {(party?.incomingRequests.length ?? 0) > 0 && (
+                <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.2 font-mono-code text-[10.5px] font-semibold text-white">
+                  {party!.incomingRequests.length}
+                </span>
+              )}
+            </button>
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -171,6 +205,9 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
           </button>
         </div>
 
+        {activeTab === 'friends' ? (
+          <FriendsSection />
+        ) : (
         <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
           <div className="flex items-center gap-4">
             {previewDataUrl ? (
@@ -400,6 +437,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

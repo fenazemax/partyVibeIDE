@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  Check,
   ChevronDown,
   ChevronRight,
   Copy,
   Eye,
   FolderGit2,
   FolderPlus,
+  Gauge,
   GitBranch,
   Headphones,
   HeadphoneOff,
@@ -19,10 +20,8 @@ import {
   PhoneOff,
   Plus,
   Radio,
-  RefreshCw,
   Settings2,
   Trash2,
-  UserPlus,
   Users,
   Volume2,
   VolumeX,
@@ -33,6 +32,8 @@ import { voiceManager } from '../services/voiceManager';
 import { useAdeStore } from '../store/adeStore';
 import { linkedPeers } from '../store/threads';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
+import { FriendsSection } from './FriendsSection';
+import { UsageSection, getMaxUsagePercent } from './UsageSection';
 import { UserAvatar } from './UserAvatar';
 import { FriendThreads } from './PartyThreads';
 
@@ -87,15 +88,12 @@ export function Sidebar() {
     deleteChatSession,
     selectRemoteWorktree,
     setWorktreeVisibility,
-    refreshAgents,
     partyLogin,
     partyLogout,
     partySetActiveSpace,
     partySendFriendRequest,
-    partyRespondFriendRequest,
     partyCreateSpace,
     partyJoinSpace,
-    partyInviteFriend,
     partyDeleteSpace,
     partyLeaveSpace,
     watchRemoteStream,
@@ -115,44 +113,46 @@ export function Sidebar() {
   const [newWtName, setNewWtName] = useState('');
   const [showNewProjInput, setShowNewProjInput] = useState(false);
   const [newProjName, setNewProjName] = useState('');
-  const [usageHeight, setUsageHeight] = useState<number>(() => {
-    try {
-      const n = Number(localStorage.getItem('partyvibe:usageHeight'));
-      return Number.isFinite(n) && n >= 90 && n <= 440 ? n : 210;
-    } catch {
-      return 210;
-    }
-  });
-  const [draggingUsage, setDraggingUsage] = useState(false);
+  const [activePopover, setActivePopover] = useState<'friends' | 'usage' | null>(null);
+  const stickyBarRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [popoverRect, setPopoverRect] = useState<{ left: number; bottom: number; width: number } | null>(null);
 
-  const startUsageResize = (startY: number) => {
-    const maxHeight = Math.min(440, Math.floor(window.innerHeight / 2));
-    const startH = Math.min(usageHeight, maxHeight);
-    setDraggingUsage(true);
-    document.body.style.cursor = 'row-resize';
-    document.body.style.userSelect = 'none';
-    const onMove = (ev: MouseEvent) => {
-      const dy = startY - ev.clientY;
-      const next = Math.min(maxHeight, Math.max(90, startH + dy));
-      setUsageHeight(next);
-      try {
-        localStorage.setItem('partyvibe:usageHeight', String(next));
-      } catch {
-        // ignore
+  const updatePopoverPosition = useCallback(() => {
+    const el = stickyBarRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = Math.min(340, Math.max(272, rect.width - 12));
+    const left = Math.min(Math.max(8, rect.left + 6), Math.max(8, window.innerWidth - width - 8));
+    const bottom = Math.max(12, window.innerHeight - rect.top + 8);
+    setPopoverRect({ left, bottom, width });
+  }, []);
+
+  useEffect(() => {
+    if (!activePopover) return;
+    updatePopoverPosition();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setActivePopover(null);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !popoverRef.current?.contains(target) &&
+        !stickyBarRef.current?.contains(target)
+      ) {
+        setActivePopover(null);
       }
     };
-    const onUp = () => {
-      setDraggingUsage(false);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-      window.removeEventListener('blur', onUp);
+    window.addEventListener('resize', updatePopoverPosition);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('resize', updatePopoverPosition);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onPointerDown);
     };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    window.addEventListener('blur', onUp);
-  };
+  }, [activePopover, updatePopoverPosition]);
 
   // Party form states
   const [serverUrl, setServerUrl] = useState(party?.serverUrl || 'http://127.0.0.1:4780');
@@ -164,7 +164,6 @@ export function Sidebar() {
   useEffect(() => {
     if (party?.user) setLoginPassword('');
   }, [party?.user?.id]);
-  const [friendHandle, setFriendHandle] = useState('');
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
@@ -539,181 +538,6 @@ export function Sidebar() {
                 })}
               </div>
             )}
-          </div>
-
-          <div
-            role="separator"
-            aria-orientation="horizontal"
-            aria-label="Изменить высоту блока Usage"
-            onMouseDown={(e) => {
-              if (e.button !== 0) return;
-              e.preventDefault();
-              startUsageResize(e.clientY);
-            }}
-            className={`h-1 shrink-0 cursor-row-resize border-t border-[var(--border-hairline)] transition-colors duration-150 ${
-              draggingUsage
-                ? 'bg-[var(--accent)]'
-                : 'bg-transparent hover:bg-[var(--accent)]/60'
-            }`}
-          />
-
-          <div
-            style={{ height: usageHeight, maxHeight: '50vh' }}
-            className="flex shrink-0 flex-col overflow-hidden px-4 py-3"
-          >
-            <div className="mb-2.5 flex shrink-0 items-center justify-between">
-              <span className="text-[13px] font-medium text-[var(--text-secondary)]">
-                Usage агентов
-              </span>
-              <button
-                type="button"
-                onClick={() => void refreshAgents()}
-                className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                title="Обновить usage"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
-              {agentUsage
-                .filter(
-                  (u) =>
-                    u.available ||
-                    u.type === 'opencode' ||
-                    u.limitPercent !== null ||
-                    u.secondaryPercent !== null ||
-                    u.tertiaryPercent !== null,
-                )
-                .map((u) => {
-                  const hasRateLimits =
-                    u.limitPercent !== null ||
-                    (u.secondaryPercent !== null && u.secondaryPercent !== undefined) ||
-                    (u.tertiaryPercent !== null && u.tertiaryPercent !== undefined);
-                  const getBarColor = (pct: number) =>
-                    pct >= 80
-                      ? 'var(--sem-del)'
-                      : pct >= 50
-                        ? 'var(--accent)'
-                        : 'var(--sem-add)';
-
-                  return (
-                    <div key={u.type} className="space-y-1.5" title={u.detail}>
-                      <div className="flex items-baseline justify-between gap-2 text-[13px]">
-                        <span className="truncate font-medium text-[var(--text-primary)]">
-                          {u.label}
-                        </span>
-                        {u.resetLabel ? (
-                          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                            Сброс {u.resetLabel}
-                          </span>
-                        ) : u.type === 'opencode' ? (
-                          u.accountSource === 'cookie' ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void window.partyvibe
-                                  .openCodeDisconnect()
-                                  .then(() => refreshAgents())
-                              }
-                              className="shrink-0 text-[11px] text-[var(--text-muted)] hover:text-[var(--sem-del)]"
-                              title="Отключить аккаунт OpenCode Go"
-                            >
-                              Выйти
-                            </button>
-                          ) : u.connectedAccount && hasRateLimits ? (
-                            <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                              {u.accountSource === 'env' ? 'ENV' : 'CLI'}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void window.partyvibe
-                                  .openCodeLogin()
-                                  .then(() => refreshAgents())
-                              }
-                              className="shrink-0 text-[11px] font-medium text-[var(--accent)] hover:underline"
-                            >
-                              Квота Go
-                            </button>
-                          )
-                        ) : (
-                          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                            {hasRateLimits ? '' : 'CLI'}
-                          </span>
-                        )}
-                      </div>
-
-                      {hasRateLimits ? (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px]">
-                          {u.limitPercent !== null && (
-                            <div className="flex min-w-[78px] flex-1 items-center gap-1.5">
-                              <span className="text-[11px] text-[var(--text-muted)]">5h</span>
-                              <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
-                                <div
-                                  className="h-full rounded-full transition-[width] duration-300"
-                                  style={{
-                                    width: `${u.limitPercent}%`,
-                                    backgroundColor: getBarColor(u.limitPercent),
-                                  }}
-                                />
-                              </div>
-                              <span className="tabular font-mono-code text-[11px] text-[var(--text-primary)]">
-                                {u.limitPercent}%
-                              </span>
-                            </div>
-                          )}
-                          {u.secondaryPercent !== null && u.secondaryPercent !== undefined && (
-                            <div className="flex min-w-[82px] flex-1 items-center gap-1.5">
-                              <span className="text-[11px] text-[var(--text-muted)]">нед.</span>
-                              <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
-                                <div
-                                  className="h-full rounded-full transition-[width] duration-300"
-                                  style={{
-                                    width: `${u.secondaryPercent}%`,
-                                    backgroundColor: getBarColor(u.secondaryPercent),
-                                  }}
-                                />
-                              </div>
-                              <span className="tabular font-mono-code text-[11px] text-[var(--text-primary)]">
-                                {u.secondaryPercent}%
-                              </span>
-                            </div>
-                          )}
-                          {u.tertiaryPercent !== null && u.tertiaryPercent !== undefined && (
-                            <div className="flex min-w-[82px] flex-1 items-center gap-1.5">
-                              <span className="text-[11px] text-[var(--text-muted)]">30d</span>
-                              <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
-                                <div
-                                  className="h-full rounded-full transition-[width] duration-300"
-                                  style={{
-                                    width: `${u.tertiaryPercent}%`,
-                                    backgroundColor: getBarColor(u.tertiaryPercent),
-                                  }}
-                                />
-                              </div>
-                              <span className="tabular font-mono-code text-[11px] text-[var(--text-primary)]">
-                                {u.tertiaryPercent}%
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="text-[12px] text-[var(--text-muted)]">
-                          {u.type === 'opencode' && !u.connectedAccount
-                            ? u.available ? 'Локальные модели · Go не обязателен' : 'Установи OpenCode v2'
-                            : u.detail || 'Квота % недоступна'}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              {agentUsage.filter((u) => u.available || u.weekTokens > 0).length === 0 && (
-                <div className="text-[12px] text-[var(--text-muted)]">
-                  Локальные CLI-агенты пока не найдены.
-                </div>
-              )}
-            </div>
           </div>
         </>
       )}
@@ -1351,97 +1175,6 @@ export function Sidebar() {
                 </div>
               )}
 
-              {/* Friends & Requests */}
-              <div className="space-y-2.5 px-4 py-3">
-                <span className="text-[13px] font-medium text-[var(--text-secondary)]">
-                  Друзья ({party.friends.length})
-                </span>
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!friendHandle.trim()) return;
-                    void partySendFriendRequest(friendHandle);
-                    setFriendHandle('');
-                  }}
-                  className="flex gap-1.5"
-                >
-                  <input
-                    type="text"
-                    value={friendHandle}
-                    onChange={(e) => setFriendHandle(e.target.value)}
-                    placeholder="Добавить nick#1234"
-                    className="min-w-0 flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-md border border-[var(--border-strong)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    title="Отправить заявку"
-                  >
-                    <UserPlus className="h-3.5 w-3.5" />
-                  </button>
-                </form>
-
-                {party.incomingRequests.map((req) => (
-                  <div
-                    key={req.id}
-                    className="flex items-center justify-between rounded-md bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[13px]"
-                  >
-                    <span className="truncate font-mono-code text-[12px] text-[var(--text-primary)]">
-                      {req.fromUser.handle}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => void partyRespondFriendRequest(req.id, 'accept')}
-                        className="rounded p-1 text-[var(--sem-add)] hover:bg-[var(--bg-canvas)]"
-                        title="Принять"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void partyRespondFriendRequest(req.id, 'decline')}
-                        className="rounded p-1 text-[var(--sem-del)] hover:bg-[var(--bg-canvas)]"
-                        title="Отклонить"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-
-                <div className="space-y-1">
-                  {party.friends.map((fr) => {
-                    const inSpace = activeSpace?.members.some((m) => m.id === fr.id) ?? false;
-                    return (
-                      <div
-                        key={fr.id}
-                        className="flex items-center justify-between py-1 text-[13px]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${
-                              fr.online ? 'bg-[var(--sem-add)]' : 'bg-[var(--border-strong)]'
-                            }`}
-                          />
-                          <span className="truncate text-[var(--text-primary)]">{fr.handle}</span>
-                        </div>
-                        {activeSpace && !inSpace && (
-                          <button
-                            type="button"
-                            onClick={() => void partyInviteFriend(activeSpace.id, fr.id)}
-                            className="text-[12px] text-[var(--accent)] hover:underline"
-                          >
-                            + в пати
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
               {/* WebRTC Voice Room Dock with Mic/Speaker selector & Discord speaking ring */}
               {activeSpace && (
                 <div className="space-y-2.5 px-4 py-3">
@@ -1694,6 +1427,108 @@ export function Sidebar() {
           )}
         </div>
       )}
+      {/* Global bottom sticky bar (Friends + Usage popovers, Discord-style) */}
+      <div
+        ref={stickyBarRef}
+        className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] px-2.5 py-2"
+      >
+        <button
+          type="button"
+          onClick={() => setActivePopover((prev) => (prev === 'friends' ? null : 'friends'))}
+          aria-expanded={activePopover === 'friends'}
+          aria-haspopup="dialog"
+          className={`flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12.5px] font-medium transition-colors duration-150 ${
+            activePopover === 'friends'
+              ? 'border-[var(--accent)] bg-[var(--accent)]/12 text-[var(--text-primary)]'
+              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+          }`}
+          title="Друзья (добавление, заявки, приглашения)"
+        >
+          <Users className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">Друзья</span>
+          {(party?.incomingRequests.length ?? 0) > 0 && (
+            <span className="shrink-0 rounded-full bg-[var(--accent)] px-1.5 py-0.2 font-mono-code text-[10.5px] font-semibold text-white">
+              {party!.incomingRequests.length}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActivePopover((prev) => (prev === 'usage' ? null : 'usage'))}
+          aria-expanded={activePopover === 'usage'}
+          aria-haspopup="dialog"
+          className={`flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12.5px] font-medium transition-colors duration-150 ${
+            activePopover === 'usage'
+              ? 'border-[var(--accent)] bg-[var(--accent)]/12 text-[var(--text-primary)]'
+              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+          }`}
+          title="Usage и квоты локальных агентов"
+        >
+          <Gauge className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">Usage</span>
+          {(() => {
+            const maxPct = getMaxUsagePercent(agentUsage);
+            if (maxPct === null) return null;
+            return (
+              <span
+                className={`shrink-0 rounded px-1 py-0.2 font-mono-code text-[10.5px] tabular ${
+                  maxPct >= 80
+                    ? 'bg-[var(--sem-del)]/15 text-[var(--sem-del)]'
+                    : maxPct >= 50
+                      ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
+                      : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                }`}
+              >
+                {maxPct}%
+              </span>
+            );
+          })()}
+        </button>
+      </div>
+
+      {activePopover &&
+        popoverRect &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            role="dialog"
+            aria-label={activePopover === 'friends' ? 'Друзья' : 'Usage агентов'}
+            style={{
+              left: `${popoverRect.left}px`,
+              bottom: `${popoverRect.bottom}px`,
+              width: `${popoverRect.width}px`,
+            }}
+            className="fixed z-50 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-3.5 shadow-2xl"
+          >
+            <div className="mb-2.5 flex items-center justify-between border-b border-[var(--border-hairline)] pb-2">
+              <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                {activePopover === 'friends' ? 'Друзья' : 'Usage агентов'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActivePopover(null)}
+                aria-label="Закрыть"
+                className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {activePopover === 'friends' ? (
+              <FriendsSection
+                compact
+                onGoToPartyLogin={() => {
+                  setActivePopover(null);
+                  setSection('party');
+                }}
+              />
+            ) : (
+              <UsageSection />
+            )}
+          </div>,
+          document.body,
+        )}
+
       <AudioContextMenu
         open={audioMenu !== null}
         position={audioMenu?.pos ?? null}
