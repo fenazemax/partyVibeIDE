@@ -210,6 +210,24 @@ const clientMessage = z.discriminatedUnion('type', [
     cellIndex: z.number().int().min(0).max(8),
     text: z.string().max(90).regex(/\S/),
   }),
+  z.object({
+    type: z.literal('prompt.suggest'),
+    worktreeId,
+    text: z.string().max(1000).regex(/\S/),
+  }),
+  z.object({
+    type: z.literal('prompt.suggest.dismiss'),
+    worktreeId,
+    suggestionId: id,
+  }),
+  z.object({
+    type: z.literal('question.vote'),
+    worktreeId,
+    requestId: id,
+    fieldKey: z.string().min(1).max(128),
+    optionValue: z.string().min(1).max(512),
+    multiple: z.boolean().optional(),
+  }),
 ]);
 
 export function parseClientMessage(input: unknown): PartyWsClientMsg | null {

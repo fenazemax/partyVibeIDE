@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, HelpCircle, ShieldAlert, Sparkles, X } from 'lucide-react';
-import type { AgentEvent, AgentQuestionField } from '@partyvibe/shared';
+import type { AgentEvent, AgentQuestionField, QuestionOptionVote } from '@partyvibe/shared';
 
 type QuestionEvent = Extract<AgentEvent, { type: 'question' }>;
 
@@ -17,6 +17,14 @@ export interface QuestionReplyPayload {
 interface AgentQuestionDialogProps {
   questions: QuestionEvent[];
   isSpectator: boolean;
+  votes?: QuestionOptionVote[];
+  myUserId?: string;
+  onVote?: (opts: {
+    requestId: string;
+    fieldKey: string;
+    optionValue: string;
+    multiple?: boolean;
+  }) => void;
   onReply: (opts: QuestionReplyPayload) => Promise<void>;
 }
 
@@ -52,6 +60,9 @@ function normalizeFields(current: QuestionEvent): AgentQuestionField[] {
 export function AgentQuestionDialog({
   questions,
   isSpectator,
+  votes = [],
+  myUserId,
+  onVote,
   onReply,
 }: AgentQuestionDialogProps) {
   const current = questions[0];
@@ -344,19 +355,55 @@ export function AgentQuestionDialog({
               { label: 'Нет', value: false },
             ].map((choice) => {
               const active = boolVal === choice.value;
+              const optVal = String(choice.value);
+              const optVotes = votes.filter(
+                (v) => v.fieldKey === field.key && v.optionValue === optVal,
+              );
+              const iVoted = Boolean(myUserId && optVotes.some((v) => v.userId === myUserId));
+              const canSpectatorVote = isSpectator && Boolean(onVote);
               return (
                 <button
                   key={choice.label}
                   type="button"
-                  disabled={isSpectator || submitting}
-                  onClick={() => selectBoolean(field, choice.value)}
-                  className={`flex-1 rounded-lg border px-3 py-2 text-[12.5px] font-medium transition-colors ${
-                    active
+                  disabled={(isSpectator && !canSpectatorVote) || submitting}
+                  onClick={() => {
+                    if (isSpectator) {
+                      onVote?.({
+                        requestId: current.requestId,
+                        fieldKey: field.key,
+                        optionValue: optVal,
+                        multiple: false,
+                      });
+                    } else {
+                      selectBoolean(field, choice.value);
+                    }
+                  }}
+                  className={`flex flex-1 items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12.5px] font-medium transition-colors ${
+                    active || iVoted
                       ? 'border-[var(--accent)] bg-[var(--accent)]/12 text-[var(--text-primary)]'
                       : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
                   } disabled:opacity-60`}
                 >
-                  {choice.label}
+                  <span>{choice.label}</span>
+                  {optVotes.length > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      title={`Проголосовали: ${optVotes.map((v) => v.handle.split('#')[0]).join(', ')}`}
+                    >
+                      <span className="flex -space-x-1">
+                        {optVotes.slice(0, 4).map((v) => (
+                          <span
+                            key={v.userId}
+                            className="h-2.5 w-2.5 rounded-full ring-1 ring-[var(--bg-elevated)]"
+                            style={{ backgroundColor: v.avatarColor }}
+                          />
+                        ))}
+                      </span>
+                      <span className="tabular text-[11px] text-[var(--text-muted)]">
+                        {optVotes.length}
+                      </span>
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -369,14 +416,30 @@ export function AgentQuestionDialog({
               const val = opt.value ?? opt.label;
               const isSelected = selected.includes(val);
               const { text: cleanLabel, recommended } = parseRecommendedLabel(opt.label);
+              const optVotes = votes.filter(
+                (v) => v.fieldKey === field.key && v.optionValue === val,
+              );
+              const iVoted = Boolean(myUserId && optVotes.some((v) => v.userId === myUserId));
+              const canSpectatorVote = isSpectator && Boolean(onVote);
               return (
                 <button
                   key={`${val}-${idx}`}
                   type="button"
-                  disabled={isSpectator || submitting}
-                  onClick={() => toggleOption(field, val)}
+                  disabled={(isSpectator && !canSpectatorVote) || submitting}
+                  onClick={() => {
+                    if (isSpectator) {
+                      onVote?.({
+                        requestId: current.requestId,
+                        fieldKey: field.key,
+                        optionValue: val,
+                        multiple: field.type === 'multiselect',
+                      });
+                    } else {
+                      toggleOption(field, val);
+                    }
+                  }}
                   className={`flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-[12.5px] transition-colors ${
-                    isSelected
+                    isSelected || iVoted
                       ? 'border-[var(--accent)] bg-[var(--accent)]/12 text-[var(--text-primary)]'
                       : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
                   } disabled:opacity-60`}
@@ -385,20 +448,41 @@ export function AgentQuestionDialog({
                     className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border font-mono-code text-[10px] ${
                       field.type === 'multiselect' ? 'rounded' : 'rounded-full'
                     } ${
-                      isSelected
+                      isSelected || iVoted
                         ? 'border-[var(--accent)] bg-[var(--accent)]/15'
                         : 'border-[var(--border-strong)]'
                     }`}
                   >
-                    {isSelected ? <Check className="h-3 w-3 text-[var(--accent)]" /> : idx + 1}
+                    {isSelected || iVoted ? <Check className="h-3 w-3 text-[var(--accent)]" /> : idx + 1}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-medium text-[var(--text-primary)]">{cleanLabel}</span>
-                      {recommended && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
-                          <Sparkles className="h-2.5 w-2.5" />
-                          Рекомендуется
+                    <span className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-[var(--text-primary)]">{cleanLabel}</span>
+                        {recommended && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                            <Sparkles className="h-2.5 w-2.5" />
+                            Рекомендуется
+                          </span>
+                        )}
+                      </span>
+                      {optVotes.length > 0 && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1"
+                          title={`Голоса друзей: ${optVotes.map((v) => v.handle.split('#')[0]).join(', ')}`}
+                        >
+                          <span className="flex -space-x-1">
+                            {optVotes.slice(0, 4).map((v) => (
+                              <span
+                                key={v.userId}
+                                className="h-2.5 w-2.5 rounded-full ring-1 ring-[var(--bg-elevated)]"
+                                style={{ backgroundColor: v.avatarColor }}
+                              />
+                            ))}
+                          </span>
+                          <span className="tabular text-[11px] text-[var(--text-muted)]">
+                            {optVotes.length}
+                          </span>
                         </span>
                       )}
                     </span>

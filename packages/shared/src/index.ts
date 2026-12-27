@@ -617,6 +617,25 @@ export interface PartyBingoCard {
   lastBingoAt?: number;
 }
 
+export interface PromptSuggestion {
+  id: string;
+  worktreeId: string;
+  authorId: string;
+  authorHandle: string;
+  authorColor: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface QuestionOptionVote {
+  userId: string;
+  handle: string;
+  avatarColor: string;
+  fieldKey: string;
+  optionValue: string;
+  votedAt: number;
+}
+
 export interface PartySpace {
   id: string;
   name: string;
@@ -816,7 +835,17 @@ export type PartyWsClientMsg =
   | { type: 'prediction.cancel'; spaceId: string; predictionId: string }
   | { type: 'bingo.new'; spaceId: string }
   | { type: 'bingo.toggle'; spaceId: string; cardId: string; cellIndex: number }
-  | { type: 'bingo.edit'; spaceId: string; cardId: string; cellIndex: number; text: string };
+  | { type: 'bingo.edit'; spaceId: string; cardId: string; cellIndex: number; text: string }
+  | { type: 'prompt.suggest'; worktreeId: string; text: string }
+  | { type: 'prompt.suggest.dismiss'; worktreeId: string; suggestionId: string }
+  | {
+      type: 'question.vote';
+      worktreeId: string;
+      requestId: string;
+      fieldKey: string;
+      optionValue: string;
+      multiple?: boolean;
+    };
 
 export type PartyWsServerMsg =
   | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
@@ -940,6 +969,13 @@ export type PartyWsServerMsg =
     }
   | { type: 'prediction.state'; state: SpacePredictionState }
   | { type: 'bingo.state'; spaceId: string; card: PartyBingoCard | null }
+  | { type: 'prompt.suggestions'; worktreeId: string; suggestions: PromptSuggestion[] }
+  | {
+      type: 'question.votes';
+      worktreeId: string;
+      requestId: string;
+      votes: QuestionOptionVote[];
+    }
   | { type: 'error'; message: string };
 
 export const WsMessageSchema = z.object({

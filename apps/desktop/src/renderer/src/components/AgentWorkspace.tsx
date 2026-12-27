@@ -179,6 +179,13 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     addProject,
     createNewProject,
     partySendChat,
+    partySuggestPrompt,
+    partyDismissPromptSuggestion,
+    partyVoteQuestionOption,
+    promptSuggestionsByWorktree,
+    suggestionsPausedByWorktree,
+    toggleSuggestionsPaused,
+    questionVotesByKey,
     partySendSideComment,
     commitCanvasStroke,
     clearCanvas,
@@ -308,6 +315,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
       return false;
     }
   });
+  const [spectatorComposeMode, setSpectatorComposeMode] = useState<'suggest' | 'chat'>('suggest');
   const [draggingComposer, setDraggingComposer] = useState(false);
 
   const toggleComposerExpanded = () => {
@@ -322,7 +330,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
 
   const startComposerResize = (startY: number) => {
     const workspaceHeight = workspaceRef.current?.getBoundingClientRect().height ?? window.innerHeight;
-    const maxHeight = Math.max(220, Math.floor(workspaceHeight * 0.8));
+    const maxHeight = Math.max(180, Math.floor(workspaceHeight * 0.55));
     const currentH =
       composerBoxRef.current?.getBoundingClientRect().height ?? composerHeight ?? 136;
     const startH = Math.min(maxHeight, Math.max(100, currentH));
@@ -693,7 +701,17 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     const targetKey = draftKey;
     try {
       if (isSpectator) {
-        await partySendChat(text);
+        const canSuggest = Boolean(
+          activeRemoteWorktree &&
+            activeRemoteWorktree.isOnline &&
+            activeRemoteWorktree.visibility === 'party',
+        );
+        if (spectatorComposeMode === 'suggest' && canSuggest && activeRemoteWorktree) {
+          await partySuggestPrompt(activeRemoteWorktree.id, text);
+          useAdeStore.getState().setToast('Промпт предложен другу');
+        } else {
+          await partySendChat(text);
+        }
       } else {
         await sendPrompt(
           text,
@@ -1356,16 +1374,134 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
           />
 
           {/* Pending question / permission dialog replaces composer for local user (#23, Orca-style) */}
-          {activeQuestions.length > 0 && (
-            <AgentQuestionDialog
-              questions={activeQuestions}
-              isSpectator={isSpectator}
-              onReply={async (reply) => {
-                if (!chatId) return;
-                await replyAgentQuestion({ chatId, ...reply });
-              }}
-            />
-          )}
+          {activeQuestions.length > 0 && (() => {
+            const ownerPubWt = !isSpectator && activeWorktree && party?.user
+              ? activeSpace?.worktrees.find(
+                  (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+                )
+              : undefined;
+            const voteWtId = isSpectator ? activeRemoteWorktree?.id : ownerPubWt?.id;
+            const qReqId = activeQuestions[0]?.requestId;
+            const qVotes = voteWtId && qReqId ? (questionVotesByKey[`${voteWtId}::${qReqId}`] ?? []) : [];
+            const canVoteHere = Boolean(
+              isSpectator &&
+                activeRemoteWorktree &&
+                activeRemoteWorktree.isOnline &&
+                activeRemoteWorktree.visibility === 'party',
+            );
+            return (
+              <AgentQuestionDialog
+                questions={activeQuestions}
+                isSpectator={isSpectator}
+                votes={qVotes}
+                myUserId={party?.user?.id}
+                onVote={
+                  canVoteHere && activeRemoteWorktree
+                    ? (opts) =>
+                        void partyVoteQuestionOption({
+                          worktreeId: activeRemoteWorktree.id,
+                          ...opts,
+                        })
+                    : undefined
+                }
+                onReply={async (reply) => {
+                  if (!chatId) return;
+                  await replyAgentQuestion({ chatId, ...reply });
+                }}
+              />
+            );
+          })()}
+
+          {/* Incoming Backseat Prompt Suggestions bar for owner (#59) */}
+          {!isSpectator && activeQuestions.length === 0 && activeWorktree && (() => {
+            const ownerPubWt = party?.user
+              ? activeSpace?.worktrees.find(
+                  (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+                )
+              : undefined;
+            if (!ownerPubWt) return null;
+            const incoming = promptSuggestionsByWorktree[ownerPubWt.id] ?? [];
+            const paused = Boolean(suggestionsPausedByWorktree[ownerPubWt.id]);
+            if (incoming.length === 0) return null;
+            return (
+              <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-4 py-2">
+                <div className="mx-auto max-w-[70ch] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                    <span className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                      <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>
+                        Идеи от друзей ({incoming.length})
+                        {paused ? ' · на паузе' : ''}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => toggleSuggestionsPaused(ownerPubWt.id)}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {paused ? 'Показать' : 'Скрыть'}
+                    </button>
+                  </div>
+                  {!paused && (
+                    <div className="space-y-1">
+                      {incoming.map((sug) => (
+                        <div
+                          key={sug.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="shrink-0 font-medium"
+                              style={{ color: sug.authorColor }}
+                            >
+                              {sug.authorHandle.split('#')[0]}
+                            </span>
+                            <span className="truncate text-[var(--text-primary)]" title={sug.text}>
+                              {sug.text}
+                            </span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPrompt(prompt ? `${prompt}\n${sug.text}` : sug.text);
+                                void partyDismissPromptSuggestion(ownerPubWt.id, sug.id);
+                                inputRef.current?.focus();
+                              }}
+                              className="rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                              title="Вставить в поле ввода"
+                            >
+                              Вставить
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!agents.length || selectedAgent === 'pty'}
+                              onClick={() => {
+                                void partyDismissPromptSuggestion(ownerPubWt.id, sug.id);
+                                void sendPrompt(sug.text, !target || held || sensitive);
+                              }}
+                              className="rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                              title="Сразу отправить агенту"
+                            >
+                              Отправить
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void partyDismissPromptSuggestion(ownerPubWt.id, sug.id)}
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                              title="Отклонить"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Prompt Queue bar above composer (#22) */}
           {!isSpectator && activeQuestions.length === 0 && chatId && (activeQueue.length > 0 || activeQueuePause) && (
@@ -1495,12 +1631,12 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             ref={composerBoxRef}
             style={
               composerExpanded
-                ? { height: '72%' }
+                ? { height: '52%', maxHeight: '52%' }
                 : composerHeight !== null
-                  ? { height: `${composerHeight}px`, maxHeight: '80%' }
-                  : { maxHeight: '80%' }
+                  ? { height: `${Math.max(136, composerHeight)}px`, maxHeight: '55%' }
+                  : { maxHeight: '55%' }
             }
-            className="flex shrink-0 flex-col px-4 py-2.5"
+            className="flex min-h-0 shrink-0 flex-col px-4 py-2.5"
           >
             {modelError && !isSpectator && (
               <div role="alert" className="mb-2 shrink-0 text-xs break-words text-[var(--sem-warn)]">
@@ -1527,7 +1663,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 e.preventDefault();
                 void attachImageFiles(images);
               }}
-              className={`mx-auto flex min-h-0 w-full max-w-[70ch] flex-1 flex-col rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
+              className={`mx-auto flex min-h-0 w-full max-w-[70ch] flex-1 flex-col overflow-hidden rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
                 composerDragOver
                   ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/40'
                   : 'border-[var(--border-strong)]'
@@ -1611,7 +1747,11 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 }}
                 placeholder={
                   isSpectator
-                    ? 'Написать в общий пати-чат комнаты (агент друга это не видит)...'
+                    ? spectatorComposeMode === 'suggest' &&
+                      activeRemoteWorktree?.isOnline &&
+                      activeRemoteWorktree.visibility === 'party'
+                      ? `Подбросить идею промпта для ${activeRemoteWorktree.ownerHandle.split('#')[0]} (агент не видит, пока друг не примет)...`
+                      : 'Написать в общий пати-чат комнаты (агент друга это не видит)...'
                     : !agents.length ? 'Поиск агентов…'
                     : selectedAgent === 'pty' ? 'Для чата выбери агента или открой терминал'
                     : isRunning && !runningElsewhere
@@ -1622,9 +1762,9 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                         : 'Поставить следующее сообщение в очередь (Enter)...'
                       : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
                 }
-                className="min-h-[42px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
-              <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
                 {!isSpectator && selectedAgent !== 'pty' ? (
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <input
@@ -1738,9 +1878,49 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                       />
                     )}
                   </div>
+                ) : isSpectator ? (
+                  <div className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[11.5px]">
+                    <button
+                      type="button"
+                      disabled={
+                        !activeRemoteWorktree?.isOnline ||
+                        activeRemoteWorktree.visibility !== 'party'
+                      }
+                      onClick={() => setSpectatorComposeMode('suggest')}
+                      title={
+                        activeRemoteWorktree?.visibility !== 'party'
+                          ? 'Недоступно в режиме «Только Diff»'
+                          : !activeRemoteWorktree.isOnline
+                            ? 'Владелец офлайн'
+                            : 'Отправить карточку с идеей промпта владельцу'
+                      }
+                      className={`rounded px-2 py-0.5 font-medium transition-colors disabled:opacity-40 ${
+                        spectatorComposeMode === 'suggest' &&
+                        activeRemoteWorktree?.isOnline &&
+                        activeRemoteWorktree.visibility === 'party'
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Подбросить промпт
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSpectatorComposeMode('chat')}
+                      className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                        spectatorComposeMode === 'chat' ||
+                        !activeRemoteWorktree?.isOnline ||
+                        activeRemoteWorktree.visibility !== 'party'
+                          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Пати-чат
+                    </button>
+                  </div>
                 ) : (
                   <span className="text-[13px] text-[var(--text-muted)]">
-                    {isSpectator ? 'Сообщение уйдёт в пати-чат' : 'Enter — отправить'}
+                    Enter — отправить
                   </span>
                 )}
 

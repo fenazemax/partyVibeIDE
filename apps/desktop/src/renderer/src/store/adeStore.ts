@@ -28,6 +28,8 @@ import {
   type ProjectRecord,
   type PromptDelivery,
   type PromptImageAttachment,
+  type PromptSuggestion,
+  type QuestionOptionVote,
   type RelayRestart,
   type RemoteExecRequest,
   type RemoteTerminalSnapshot,
@@ -309,6 +311,7 @@ interface AdeState {
 
   loadInitial: () => Promise<void>;
   refreshAgents: () => Promise<void>;
+  refreshAgentUsage: () => Promise<void>;
   addProject: () => Promise<void>;
   createNewProject: (name: string) => Promise<void>;
   removeProject: (projectId: string) => Promise<void>;
@@ -370,6 +373,19 @@ interface AdeState {
   partyBingoNew: () => Promise<void>;
   partyBingoToggle: (cardId: string, cellIndex: number) => Promise<void>;
   partyBingoEdit: (cardId: string, cellIndex: number, text: string) => Promise<void>;
+  promptSuggestionsByWorktree: Record<string, PromptSuggestion[]>;
+  suggestionsPausedByWorktree: Record<string, boolean>;
+  questionVotesByKey: Record<string, QuestionOptionVote[]>;
+  toggleSuggestionsPaused: (worktreeId: string) => void;
+  partySuggestPrompt: (worktreeId: string, text: string) => Promise<void>;
+  partyDismissPromptSuggestion: (worktreeId: string, suggestionId: string) => Promise<void>;
+  partyVoteQuestionOption: (opts: {
+    worktreeId: string;
+    requestId: string;
+    fieldKey: string;
+    optionValue: string;
+    multiple?: boolean;
+  }) => Promise<void>;
   partySendSideComment: (
     anchorType: 'message' | 'diff_line',
     anchorId: string,
@@ -601,6 +617,8 @@ function cancelDraftExpiry(id: string) {
   clearTimeout(draftExpiry.get(id));
   draftExpiry.delete(id);
 }
+
+let usagePollInFlight = false;
 
 export const useAdeStore = create<AdeState>((set, get) => ({
   projects: [],
@@ -1306,6 +1324,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
+    if (msg.type === 'prompt.suggestions') {
+      set((s) => ({
+        promptSuggestionsByWorktree: {
+          ...s.promptSuggestionsByWorktree,
+          [msg.worktreeId]: msg.suggestions,
+        },
+      }));
+      return;
+    }
+
+    if (msg.type === 'question.votes') {
+      const key = `${msg.worktreeId}::${msg.requestId}`;
+      set((s) => ({
+        questionVotesByKey: {
+          ...s.questionVotesByKey,
+          [key]: msg.votes,
+        },
+      }));
+      return;
+    }
+
     if (msg.type === 'voice.peers') {
       const current = get();
       const previous = voiceRosterBaseline.get(msg.spaceId);
@@ -1475,6 +1514,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       window.partyvibe.getAgentsUsage(true),
     ]);
     set({ agents, agentUsage });
+  },
+
+  refreshAgentUsage: async () => {
+    if (usagePollInFlight) return;
+    usagePollInFlight = true;
+    try {
+      const agentUsage = await window.partyvibe.getAgentsUsage(true);
+      set({ agentUsage });
+    } catch {
+      // Background polling failures are silent; user can still refresh manually.
+    } finally {
+      usagePollInFlight = false;
+    }
   },
 
   addProject: async () => {
@@ -2112,6 +2164,43 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyBingoEdit(spaceId, cardId, cellIndex, text);
     } catch (err) {
       get().setToast(String(err));
+    }
+  },
+
+  promptSuggestionsByWorktree: {},
+  suggestionsPausedByWorktree: {},
+  questionVotesByKey: {},
+
+  toggleSuggestionsPaused: (worktreeId) =>
+    set((s) => ({
+      suggestionsPausedByWorktree: {
+        ...s.suggestionsPausedByWorktree,
+        [worktreeId]: !s.suggestionsPausedByWorktree[worktreeId],
+      },
+    })),
+
+  partySuggestPrompt: async (worktreeId, text) => {
+    if (!get().party?.connected) {
+      throw new Error('Пати недоступна. Дождись подключения.');
+    }
+    await window.partyvibe.partySuggestPrompt(worktreeId, text);
+  },
+
+  partyDismissPromptSuggestion: async (worktreeId, suggestionId) => {
+    if (!get().party?.connected) return;
+    try {
+      await window.partyvibe.partyDismissPromptSuggestion(worktreeId, suggestionId);
+    } catch {
+      // ignore
+    }
+  },
+
+  partyVoteQuestionOption: async (opts) => {
+    if (!get().party?.connected) return;
+    try {
+      await window.partyvibe.partyVoteQuestionOption(opts);
+    } catch {
+      // ignore
     }
   },
 

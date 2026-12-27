@@ -309,6 +309,18 @@ export interface PartyVibeAPI {
     cellIndex: number,
     text: string,
   ) => Promise<{ ok: boolean }>;
+  partySuggestPrompt: (worktreeId: string, text: string) => Promise<{ ok: boolean }>;
+  partyDismissPromptSuggestion: (
+    worktreeId: string,
+    suggestionId: string,
+  ) => Promise<{ ok: boolean }>;
+  partyVoteQuestionOption: (opts: {
+    worktreeId: string;
+    requestId: string;
+    fieldKey: string;
+    optionValue: string;
+    multiple?: boolean;
+  }) => Promise<{ ok: boolean }>;
   partyDraft: (target: ThreadTarget, text: string) => Promise<boolean>;
   partyRefreshThreadHistory: (worktreeId: string) => Promise<void>;
   partyStopSharingChat: (worktreeId: string, chatId: string) => Promise<void>;
@@ -584,6 +596,11 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:bingoToggle', { spaceId, cardId, cellIndex }),
   partyBingoEdit: (spaceId, cardId, cellIndex, text) =>
     ipcRenderer.invoke('party:bingoEdit', { spaceId, cardId, cellIndex, text }),
+  partySuggestPrompt: (worktreeId, text) =>
+    ipcRenderer.invoke('party:suggestPrompt', { worktreeId, text }),
+  partyDismissPromptSuggestion: (worktreeId, suggestionId) =>
+    ipcRenderer.invoke('party:dismissPromptSuggestion', { worktreeId, suggestionId }),
+  partyVoteQuestionOption: (opts) => ipcRenderer.invoke('party:voteQuestionOption', opts),
   partyDraft: (target, text) => ipcRenderer.invoke('party:draft', target, text),
   partyRefreshThreadHistory: (worktreeId) => ipcRenderer.invoke('party:refreshThreadHistory', worktreeId),
   partyStopSharingChat: (worktreeId, chatId) => ipcRenderer.invoke('party:stopSharingChat', worktreeId, chatId),
