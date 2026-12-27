@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { redactAssignments, sensitivePrompt, StreamRedactor } from './stream-redaction.js';
+export { sensitivePrompt };
 
 export const AgentTypeSchema = z.enum([
   'claude',
@@ -26,39 +28,53 @@ export const WorktreeVisibilitySchema = z.enum([
 ]);
 export type WorktreeVisibility = z.infer<typeof WorktreeVisibilitySchema>;
 
+export interface PartyThread {
+  id: string;
+  agentType: AgentType;
+}
+
+export const CollaborationIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/);
+export const PartyThreadSchema: z.ZodType<PartyThread> = z.object({
+  id: CollaborationIdSchema,
+  agentType: AgentTypeSchema,
+});
+export const AGENT_DRAFT_TEXT_LIMIT = 4000;
+
+const agentEventFields = {
+  id: z.string(),
+  ts: z.number(),
+  thread: PartyThreadSchema.optional(),
+  runId: CollaborationIdSchema.optional(),
+};
+
 export const AgentEventSchema = z.discriminatedUnion('type', [
   z.object({
-    id: z.string(),
-    ts: z.number(),
+    ...agentEventFields,
     type: z.literal('status'),
     state: AgentStatusSchema,
   }),
   z.object({
-    id: z.string(),
-    ts: z.number(),
+    ...agentEventFields,
     type: z.literal('user_message'),
     text: z.string(),
     attachments: z.array(z.string()).optional(),
   }),
   z.object({
-    id: z.string(),
-    ts: z.number(),
+    ...agentEventFields,
     type: z.literal('assistant_text'),
     messageId: z.string(),
     delta: z.string(),
     done: z.boolean().optional(),
   }),
   z.object({
-    id: z.string(),
-    ts: z.number(),
+    ...agentEventFields,
     type: z.literal('thinking'),
     messageId: z.string(),
     delta: z.string(),
     collapsed: z.boolean().optional(),
   }),
   z.object({
-    id: z.string(),
-    ts: z.number(),
+    ...agentEventFields,
     type: z.literal('tool_call'),
     callId: z.string(),
     name: z.string(),
@@ -66,8 +82,7 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     status: z.enum(['running', 'done', 'error']),
   }),
   z.object({
-    id: z.string(),
-    ts: z.number(),
+    ...agentEventFields,
     type: z.literal('tool_result'),
     callId: z.string(),
     outputSnippet: z.string(),
@@ -75,8 +90,7 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     filesChanged: z.array(z.string()).optional(),
   }),
   z.object({
-    id: z.string(),
-    ts: z.number(),
+    ...agentEventFields,
     type: z.literal('pty_chunk'),
     data: z.string(),
   }),
@@ -311,6 +325,7 @@ export interface RemoteWorktree {
   id: string; // global unique worktree key (ownerId + localId)
   localId: string;
   spaceId: string;
+  projectKey?: string; // Opaque within the publishing owner's projects, not a shared repository ID.
   projectName: string;
   name: string;
   branch: string;
@@ -321,6 +336,7 @@ export interface RemoteWorktree {
   isOnline: boolean;
   agentStatus: AgentStatus;
   agentType?: AgentType;
+  threads?: PartyThread[];
   diffSummary: DiffFileSummary[];
   sharedPorts: SharedPort[];
   whitelistedScripts: string[];
@@ -373,6 +389,8 @@ export interface PartySpace {
 export interface PartySessionSnapshot {
   connected: boolean;
   connectionState?: 'connecting' | 'retrying' | 'expired';
+  supportsDrafts?: boolean;
+  supportsThreadHistory?: boolean;
   serverUrl: string;
   user: PartyUser | null;
   friends: PartyUser[];
@@ -382,10 +400,20 @@ export interface PartySessionSnapshot {
   activeSpaceId: string | null;
 }
 
+export interface RelayRestart {
+  requestId: string;
+  revision: string;
+  expiresAt: number;
+  phase: 'pending' | 'approved' | 'cancelled';
+  agreed: number;
+  total: number;
+}
+
 export type RpcMethod = 'fs.tree' | 'fs.read' | 'git.fileDiff' | 'git.exportSnapshot';
 
 export interface PublishedWorktreePayload {
   localId: string;
+  projectKey?: string;
   projectName: string;
   name: string;
   branch: string;
@@ -398,10 +426,13 @@ export interface PublishedWorktreePayload {
 }
 
 export type PartyWsClientMsg =
+  | { type: 'relay.restart.vote'; requestId: string; agree: boolean }
   | { type: 'ping'; ts: number }
   | { type: 'worktree.publish'; spaceId: string; worktrees: PublishedWorktreePayload[] }
   | { type: 'worktree.watch'; worktreeId: string | null; activity?: WatcherActivity }
+  | { type: 'agent.history'; worktreeId: string }
   | { type: 'agent.event'; spaceId: string; localWorktreeId: string; event: AgentEvent }
+  | { type: 'agent.draft'; spaceId: string; localWorktreeId: string; thread: PartyThread; text: string }
   | { type: 'diff.update'; spaceId: string; localWorktreeId: string; diffSummary: DiffFileSummary[] }
   | {
       type: 'pty.state';
@@ -511,6 +542,7 @@ export type PartyWsClientMsg =
     };
 
 export type PartyWsServerMsg =
+  | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
   | { type: 'pong'; ts: number }
   | { type: 'state.sync'; snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'> }
   | {
@@ -523,6 +555,8 @@ export type PartyWsServerMsg =
       terminal?: RemoteTerminalSnapshot | null;
     }
   | { type: 'agent.event'; worktreeId: string; event: AgentEvent }
+  | { type: 'agent.history'; worktreeId: string; events: AgentEvent[] }
+  | { type: 'agent.draft'; worktreeId: string; thread: PartyThread; text: string }
   | { type: 'diff.update'; worktreeId: string; diffSummary: DiffFileSummary[] }
   | {
       type: 'pty.state';
@@ -666,18 +700,45 @@ export function redactSecrets(input: string): string {
   return out;
 }
 
+export function redactDraft(input: string): string {
+  const redacted = redactSecrets(input);
+  // Partial keys and assignments can arrive well before a complete credential matches.
+  return sensitivePrompt(redacted) ? '' : redacted.slice(0, AGENT_DRAFT_TEXT_LIMIT);
+}
+
+// One instance per local run or publishing socket. Never reuse pending text across speakers.
+export class AgentEventRedactor {
+  private readonly streams = new Map<string, StreamRedactor>();
+
+  redact(event: AgentEvent, worktreeId = ''): AgentEvent {
+    if (event.type !== 'assistant_text' && event.type !== 'thinking') return redactAgentEvent(event);
+    const key = JSON.stringify([worktreeId, event.thread?.id, event.runId, event.type, event.messageId]);
+    // Limit the state retained for incomplete messages on a long-lived connection.
+    if (key.length > 12_000) return { ...event, delta: '[REDACTED_SECRET]' };
+    const stream = this.streams.get(key) ?? new StreamRedactor();
+    this.streams.delete(key);
+    const done = event.type === 'assistant_text' && !!event.done;
+    const delta = stream.push(event.delta, done);
+    if (!done) {
+      if (this.streams.size >= 128) this.streams.delete(this.streams.keys().next().value!);
+      this.streams.set(key, stream);
+    }
+    return { ...event, delta };
+  }
+}
+
 export function redactAgentEvent(event: AgentEvent): AgentEvent {
   switch (event.type) {
     case 'user_message':
-      return { ...event, text: redactSecrets(event.text) };
+      return { ...event, text: redactAssignments(redactSecrets(event.text)) };
     case 'assistant_text':
       return { ...event, delta: redactSecrets(event.delta) };
     case 'thinking':
       return { ...event, delta: redactSecrets(event.delta) };
     case 'tool_call':
-      return { ...event, inputSummary: redactSecrets(event.inputSummary) };
+      return { ...event, inputSummary: redactAssignments(redactSecrets(event.inputSummary)) };
     case 'tool_result':
-      return { ...event, outputSnippet: redactSecrets(event.outputSnippet) };
+      return { ...event, outputSnippet: redactAssignments(redactSecrets(event.outputSnippet)) };
     case 'pty_chunk':
       return { ...event, data: redactSecrets(event.data) };
     default:
