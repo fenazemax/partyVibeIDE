@@ -32,6 +32,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Shift+Arrows", "Select text"),
     ("Ctrl+Shift+C", "Copy selection"),
     ("PgUp/PgDn", "Scroll history"),
+    ("Ctrl+O", "Expand/collapse tool log"),
     ("End", "Follow latest"),
     ("Esc", "Clear selection / stop"),
     ("Ctrl+P", "Search commands"),
@@ -719,6 +720,9 @@ impl App {
         let draft = self.drafts.get_mut(&self.active).unwrap();
         match key.code {
             Char('p' | 'P') if ctrl => self.panel(Panel::Commands),
+            Char('o' | 'O') if ctrl => {
+                self.history.toggle_tools_expanded();
+            }
             Char('x' | 'X') if ctrl => self.chord = true,
             Char('c' | 'C') if ctrl && shift => {
                 if let Some(text) = draft.selected_text().map(str::to_string) {

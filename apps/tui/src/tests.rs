@@ -1214,3 +1214,74 @@ fn structured_tool_events_and_scroll_pinning_during_streaming() {
     key(&mut app, KeyCode::End);
     assert!(app.history.following());
 }
+
+#[test]
+fn tool_calls_collapse_by_default_and_toggle_with_ctrl_o() {
+    let mut app = app();
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![Message {
+            id: 1,
+            run: "run-1".into(),
+            seq: 1,
+            role: Role::Assistant,
+            status: Status::Complete,
+            model: Some("Claude".into()),
+            text: "Summary answer".into(),
+            tools: vec![
+                crate::protocol::ToolCall {
+                    call_id: "t1".into(),
+                    name: "read_file".into(),
+                    summary: "src/main.rs".into(),
+                    status: crate::protocol::ToolStatus::Done,
+                    output: "fn main() {}".into(),
+                    truncated: false,
+                    duration_ms: Some(40),
+                },
+                crate::protocol::ToolCall {
+                    call_id: "t2".into(),
+                    name: "bash".into(),
+                    summary: "cargo test".into(),
+                    status: crate::protocol::ToolStatus::Error,
+                    output: "assertion failed\u{001b}[31m".into(),
+                    truncated: false,
+                    duration_ms: Some(1200),
+                },
+            ],
+        }],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:claude".into()),
+        model: Some("default".into()),
+        model_name: Some("Claude".into()),
+    });
+
+    // Collapsed by default: compact summary with error count and exact hint
+    assert!(!app.history.tools_expanded());
+    let collapsed = screen(&mut app, 80, 18);
+    assert!(collapsed.contains("1 done, 1 error"), "{collapsed}");
+    assert!(collapsed.contains("ctrl + o to expand"), "{collapsed}");
+    assert!(!collapsed.contains("fn main() {}"), "{collapsed}");
+    assert!(collapsed.contains("Summary answer"), "{collapsed}");
+
+    // Ctrl+O expands full tool log (and strips ANSI escapes)
+    ctrl(&mut app, 'o');
+    assert!(app.history.tools_expanded());
+    let expanded = screen(&mut app, 80, 22);
+    assert!(expanded.contains("read_file"), "{expanded}");
+    assert!(expanded.contains("fn main() {}"), "{expanded}");
+    assert!(expanded.contains("assertion failed"), "{expanded}");
+    assert!(!expanded.contains('\x1b'), "{expanded}");
+    assert!(expanded.contains("ctrl + o to collapse"), "{expanded}");
+
+    // Ctrl+O again collapses back
+    ctrl(&mut app, 'o');
+    assert!(!app.history.tools_expanded());
+}

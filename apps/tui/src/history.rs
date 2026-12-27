@@ -32,9 +32,71 @@ fn format_duration(ms: Option<u64>) -> String {
     }
 }
 
-fn build_tool_lines(tools: &[ToolCall], width: usize) -> Vec<ToolRenderLine> {
+fn build_collapsed_summary(tools: &[ToolCall], width: usize) -> Vec<ToolRenderLine> {
+    let total = tools.len();
+    let running = tools
+        .iter()
+        .filter(|t| t.status == ToolStatus::Running)
+        .count();
+    let errors = tools
+        .iter()
+        .filter(|t| t.status == ToolStatus::Error)
+        .count();
+    let done = total - running - errors;
+
+    let status = if errors > 0 {
+        ToolStatus::Error
+    } else if running > 0 {
+        ToolStatus::Running
+    } else {
+        ToolStatus::Done
+    };
+
+    let summary = if let Some(active) = tools
+        .iter()
+        .rev()
+        .find(|t| t.status == ToolStatus::Running)
+    {
+        let detail = if active.summary.is_empty() {
+            active.name.clone()
+        } else {
+            format!("{}: {}", active.name, active.summary)
+        };
+        if total == 1 {
+            format!("⚙ running: {detail} · ctrl + o to expand")
+        } else if errors > 0 {
+            format!("⚙ running: {detail} ({done} done, {errors} error) · ctrl + o to expand")
+        } else {
+            format!("⚙ running: {detail} ({total} commands) · ctrl + o to expand")
+        }
+    } else if errors > 0 && done > 0 {
+        format!("⚙ {done} done, {errors} error · ctrl + o to expand")
+    } else if errors > 0 {
+        let word = if errors == 1 { "command" } else { "commands" };
+        format!("⚙ {errors} {word} · error · ctrl + o to expand")
+    } else {
+        let word = if total == 1 { "command" } else { "commands" };
+        format!("⚙ {total} {word} · done · ctrl + o to expand")
+    };
+
+    let w = width.max(8);
+    let mut rows = Rows::default();
+    rows.layout(&summary, w);
+    (0..rows.len())
+        .map(|r| ToolRenderLine {
+            status,
+            text: rows.line(&summary, r).to_string(),
+            is_output: false,
+        })
+        .collect()
+}
+
+fn build_tool_lines(tools: &[ToolCall], width: usize, expanded: bool) -> Vec<ToolRenderLine> {
     if tools.is_empty() {
         return Vec::new();
+    }
+    if !expanded {
+        return build_collapsed_summary(tools, width);
     }
     let w = width.max(8);
     let mut out = Vec::new();
@@ -80,6 +142,11 @@ fn build_tool_lines(tools: &[ToolCall], width: usize) -> Vec<ToolRenderLine> {
             }
         }
     }
+    out.push(ToolRenderLine {
+        status: ToolStatus::Done,
+        text: "  ctrl + o to collapse".to_string(),
+        is_output: true,
+    });
     out
 }
 
@@ -87,6 +154,7 @@ struct Entry {
     message: Message,
     rows: Rows,
     tool_width: usize,
+    tool_expanded: bool,
     tool_lines: Vec<ToolRenderLine>,
 }
 
@@ -99,15 +167,17 @@ impl Entry {
             message,
             rows: Rows::default(),
             tool_width: 0,
+            tool_expanded: false,
             tool_lines: Vec::new(),
         }
     }
 
-    fn layout_tools(&mut self, width: usize) {
+    fn layout_tools(&mut self, width: usize, expanded: bool) {
         let w = width.max(1);
-        if self.tool_width != w {
+        if self.tool_width != w || self.tool_expanded != expanded {
             self.tool_width = w;
-            self.tool_lines = build_tool_lines(&self.message.tools, w);
+            self.tool_expanded = expanded;
+            self.tool_lines = build_tool_lines(&self.message.tools, w, expanded);
         }
     }
 
@@ -123,8 +193,8 @@ impl Entry {
         self.rows.len()
     }
 
-    fn height(&mut self, width: usize) -> usize {
-        self.layout_tools(width);
+    fn height(&mut self, width: usize, expanded: bool) -> usize {
+        self.layout_tools(width, expanded);
         let body = self.body_rows(width);
         1 + self.tool_lines.len() + body + 1 // speaker, tools, body, spacer
     }
@@ -166,6 +236,7 @@ pub struct History {
     top: Option<Pin>,
     pub more: bool,
     pub loading: bool,
+    tools_expanded: bool,
 }
 
 impl History {
@@ -291,6 +362,22 @@ impl History {
             })
     }
 
+    pub fn has_tools(&self) -> bool {
+        self.entries.iter().any(|e| !e.message.tools.is_empty())
+    }
+
+    pub fn tools_expanded(&self) -> bool {
+        self.tools_expanded
+    }
+
+    pub fn toggle_tools_expanded(&mut self) -> bool {
+        self.tools_expanded = !self.tools_expanded;
+        for entry in &mut self.entries {
+            entry.invalidate_tools();
+        }
+        self.tools_expanded
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -326,8 +413,9 @@ impl History {
         let Some(Pin { index, position }) = self.top else {
             return self.tail();
         };
+        let expanded = self.tools_expanded;
         let entry = &mut self.entries[index];
-        let height = entry.height(self.width);
+        let height = entry.height(self.width, expanded);
         let tlen = entry.tool_lines.len();
         let line = match position {
             Position::Speaker => 0,
@@ -347,9 +435,10 @@ impl History {
     // Only lay out the visible entries, even after a resize or a long scrollback.
     fn tail(&mut self) -> Anchor {
         // On tiny panes spend the final spacer row on actual content.
+        let expanded = self.tools_expanded;
         let mut remaining = self.height + usize::from(self.height < 4);
         for (index, entry) in self.entries.iter_mut().enumerate().rev() {
-            let height = entry.height(self.width);
+            let height = entry.height(self.width, expanded);
             if remaining <= height {
                 return Anchor {
                     index,
@@ -366,11 +455,12 @@ impl History {
         if self.is_empty() || (down && self.following()) {
             return None;
         }
+        let expanded = self.tools_expanded;
         let mut top = self.anchor();
         for _ in 0..count {
             if down {
                 top.line += 1;
-                if top.line >= self.entries[top.index].height(self.width) {
+                if top.line >= self.entries[top.index].height(self.width, expanded) {
                     if top.index + 1 == self.entries.len() {
                         break;
                     }
@@ -381,14 +471,14 @@ impl History {
                 top.line -= 1;
             } else if top.index > 0 {
                 top.index -= 1;
-                top.line = self.entries[top.index].height(self.width) - 1;
+                top.line = self.entries[top.index].height(self.width, expanded) - 1;
             } else {
                 break;
             }
         }
         self.top = (top < self.tail()).then(|| {
             let entry = &mut self.entries[top.index];
-            let height = entry.height(self.width);
+            let height = entry.height(self.width, expanded);
             let tlen = entry.tool_lines.len();
             let position = if top.line == 0 {
                 Position::Speaker
@@ -414,11 +504,12 @@ impl History {
     pub fn visible(&mut self, width: usize, height: usize) -> Vec<Line<'_>> {
         self.height = height;
         self.width = width;
+        let expanded = self.tools_expanded;
         let top = self.anchor();
         let mut lines = Vec::with_capacity(height);
         for (index, entry) in self.entries.range_mut(top.index..).enumerate() {
             let first = if index == 0 { top.line } else { 0 };
-            let total = entry.height(width);
+            let total = entry.height(width, expanded);
             let tlen = entry.tool_lines.len();
             let body = entry.body_rows(width);
             let end = total.min(first + height - lines.len());

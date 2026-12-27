@@ -379,7 +379,14 @@ fn footer(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
             ("Enter", "send".into())
         };
         let mut hints = vec![key.fg(p.text), format!(" {label}").fg(p.muted)];
-        if area.width >= 54 {
+        if app.history.has_tools() && area.width >= 56 {
+            let toggle_hint = if app.history.tools_expanded() {
+                "   ctrl + o to collapse"
+            } else {
+                "   ctrl + o to expand"
+            };
+            hints.push(toggle_hint.fg(p.muted));
+        } else if area.width >= 54 {
             hints.extend(["   Ctrl+J".fg(p.text), " new line".fg(p.muted)]);
         }
         let commands = Line::from(vec!["Ctrl+P".fg(p.text), " commands".fg(p.muted)]);
