@@ -30,7 +30,9 @@ import {
 import type { RemoteWorktree, WorktreeVisibility } from '@partyvibe/shared';
 import { voiceManager } from '../services/voiceManager';
 import { useAdeStore } from '../store/adeStore';
+import { linkedPeers } from '../store/threads';
 import { UserAvatar } from './UserAvatar';
+import { FriendThreads } from './PartyThreads';
 
 const VISIBILITY_CYCLE: WorktreeVisibility[] = ['party', 'diff_only', 'private'];
 
@@ -55,6 +57,7 @@ function formatRelativeTime(ts: number): string {
 export function Sidebar() {
   const {
     projects,
+    projectLinks,
     worktreesByProject,
     activeWorktree,
     activeRemoteWorktree,
@@ -185,7 +188,7 @@ export function Sidebar() {
     activeSpace?.worktrees.filter((w) => w.ownerId !== party?.user?.id) ?? [];
   const friendProjectsMap = new Map<string, RemoteWorktree[]>();
   for (const rwt of friendWorktrees) {
-    const key = rwt.projectName || 'Без проекта';
+    const key = JSON.stringify([rwt.ownerId, rwt.projectKey ?? rwt.projectName]);
     const list = friendProjectsMap.get(key) ?? [];
     list.push(rwt);
     friendProjectsMap.set(key, list);
@@ -368,6 +371,17 @@ export function Sidebar() {
                       )}
 
                       <div className="space-y-2">
+                        {linkedPeers(party, projectLinks, proj.id).map((peer) => (
+                          <div key={peer.id} className="rounded-md bg-[var(--bg-rail)] px-1 py-1">
+                            <button type="button" onClick={() => void selectRemoteWorktree(peer)}
+                              className="flex w-full items-center gap-1.5 px-1 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--accent)]">
+                              <Eye className="size-3 shrink-0" />
+                              <span className="truncate">{peer.ownerHandle.split('#')[0]} · {peer.branch}</span>
+                              {!peer.isOnline && <span className="text-[var(--text-muted)]">офлайн</span>}
+                            </button>
+                            <FriendThreads wt={peer} />
+                          </div>
+                        ))}
                         {wts.map((wt) => {
                           const isActive = activeWorktree?.id === wt.id;
                           const status = agentStatusByWorktree[wt.id] ?? 'idle';
@@ -1163,18 +1177,18 @@ export function Sidebar() {
                                       </div>
                                     ) : (
                                       <div className="space-y-2">
-                                        {friendProjectGroups.map(([projName, wts]) => (
-                                          <div key={projName} className="space-y-0.5">
+                                        {friendProjectGroups.map(([key, wts]) => (
+                                          <div key={key} className="space-y-0.5">
                                             <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--text-primary)]">
                                               <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--sem-add)]" />
-                                              <span className="truncate">{projName}</span>
+                                              <span className="truncate">{wts[0]?.projectName || 'Без проекта'}</span>
                                             </div>
                                             <div className="space-y-0.5 pl-1">
                                               {wts.map((rwt) => {
                                                 const active = activeRemoteWorktree?.id === rwt.id;
                                                 return (
+                                                  <div key={rwt.id}>
                                                   <button
-                                                    key={rwt.id}
                                                     type="button"
                                                     onClick={() => void selectRemoteWorktree(rwt)}
                                                     className={`flex w-full items-start justify-between rounded-md px-2 py-1.5 text-left transition-colors duration-150 ${
@@ -1242,6 +1256,8 @@ export function Sidebar() {
                                                       )}
                                                     </div>
                                                   </button>
+                                                  {rwt.visibility === 'party' && <FriendThreads wt={rwt} />}
+                                                  </div>
                                                 );
                                               })}
                                             </div>

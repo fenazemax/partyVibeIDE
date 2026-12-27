@@ -35,11 +35,12 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
   const resultsByCallId = new Map<string, Extract<AgentEvent, { type: 'tool_result' }>>();
   for (const ev of events) {
     if (ev.type === 'tool_result') {
-      resultsByCallId.set(ev.callId, ev);
+      resultsByCallId.set(`${ev.runId ?? ''}:${ev.callId}`, ev);
     }
   }
 
   const turns: AgentTurn[] = [];
+  const byRun = new Map<string, AgentTurn>();
   let current: AgentTurn | null = null;
 
   const ensureTurn = (ts: number, fallbackId: string): AgentTurn => {
@@ -57,15 +58,18 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
   };
 
   for (const ev of events) {
+    // Late tool calls and partial history may arrive after the next prompt.
+    if (ev.runId) current = byRun.get(ev.runId) ?? null;
     if (ev.type === 'user_message') {
       current = {
-        id: ev.id,
+        id: ev.runId ? `${ev.runId}:${ev.id}` : ev.id,
         userMessage: ev,
         steps: [],
         assistantTexts: [],
         startedAt: ev.ts,
         endedAt: ev.ts,
       };
+      if (ev.runId) byRun.set(ev.runId, current);
       turns.push(current);
       continue;
     }
@@ -75,7 +79,8 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       continue;
     }
 
-    const turn = ensureTurn(ev.ts, ev.id);
+    const turn = ensureTurn(ev.ts, ev.runId ? `${ev.runId}:${ev.id}` : ev.id);
+    if (ev.runId) byRun.set(ev.runId, turn);
     if (ev.ts > turn.endedAt) turn.endedAt = ev.ts;
 
     if (ev.type === 'thinking') {
@@ -84,7 +89,7 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       turn.steps.push({
         kind: 'tool',
         event: ev,
-        result: resultsByCallId.get(ev.callId),
+        result: resultsByCallId.get(`${ev.runId ?? ''}:${ev.callId}`),
       });
     } else if (ev.type === 'assistant_text') {
       turn.assistantTexts.push(ev);
@@ -184,7 +189,7 @@ interface AgentTurnBlockProps {
   setCommentingAnchor: (id: string | null) => void;
   commentText: string;
   setCommentText: (text: string) => void;
-  onSendSideComment: (anchorId: string, text: string, emoji?: string) => Promise<void>;
+  onSendSideComment: (anchorId: string, text: string, emoji?: string) => Promise<boolean>;
 }
 
 export function AgentTurnBlock({
@@ -424,7 +429,8 @@ export function AgentTurnBlock({
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!commentText.trim()) return;
-                void onSendSideComment(assistantAnchorId, commentText.trim()).then(() => {
+                void onSendSideComment(assistantAnchorId, commentText.trim()).then((sent) => {
+                  if (!sent) return;
                   setCommentText('');
                   setCommentingAnchor(null);
                 });

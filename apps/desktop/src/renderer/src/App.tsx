@@ -4,6 +4,7 @@ import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
 import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
+import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { UserAvatar } from './components/UserAvatar';
 import { voiceManager } from './services/voiceManager';
@@ -34,6 +35,8 @@ export function App() {
     activeRemoteWorktree,
     projects,
     party,
+    relayRestart,
+    pinnedThread,
     spannerByProjectRoot,
     remoteVideoStream,
     watchingStreamTitle,
@@ -48,6 +51,7 @@ export function App() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [sidebar, setSidebar] = useState(true);
   const [panel, setPanel] = useState(true);
+  useEffect(() => { if (pinnedThread) setPanel(true); }, [pinnedThread]);
   const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
   const [sidebarWidth, setSidebarWidth] = useState(() => savedPaneWidth('partyvibe:sidebarWidth', 200, 480));
   const [rightPanelWidth, setRightPanelWidth] = useState(() => savedPaneWidth('partyvibe:rightPanelWidth', 320, 820));
@@ -260,6 +264,8 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {relayRestart && <RelayRestart key={relayRestart.requestId} restart={relayRestart} />}
 
       <div
         className="grid min-h-0 flex-1 overflow-hidden"
