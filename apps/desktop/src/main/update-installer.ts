@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, normalize } from 'node:path';
 import { newerVersion } from './update-manifest';
@@ -227,7 +228,12 @@ try {
   }
   $proc.WaitForExit()
   $exitCode = $proc.ExitCode
-  $installedVersion = Get-ExeVersion $relaunchExe
+  $installedVersion = ''
+  for ($v = 0; $v -lt 6; $v++) {
+    $installedVersion = Get-ExeVersion $relaunchExe
+    if ($installedVersion -eq $targetVersion) { break }
+    Start-Sleep -Milliseconds 300
+  }
   Write-UpdateLog "Silent installer exited with code $exitCode. Detected version: '$installedVersion' (expected '$targetVersion')"
 
   if ($exitCode -eq 0 -and ($installedVersion -eq $targetVersion -or (-not $installedVersion -and (Test-Path -LiteralPath $relaunchExe)))) {
@@ -443,4 +449,45 @@ export async function cleanupOldUpdateArtifacts(
 
 export function windowsInstallDirForExecPath(execPath: string): string {
   return dirname(execPath);
+}
+
+/**
+ * Launches a detached hidden PowerShell script on Windows that survives parent exit.
+ *
+ * IMPORTANT: Node/libuv's `spawn(powershell.exe, ..., { detached: true })` passes
+ * Win32 `DETACHED_PROCESS`, which causes Windows PowerShell 5.1 to exit immediately
+ * with code 0 without executing the script! Using a non-detached PowerShell trampoline
+ * that invokes `Start-Process -WindowStyle Hidden` starts the updater via ShellExecute
+ * without `DETACHED_PROCESS`, preserving all `PV_*` env vars and surviving `app.quit()`.
+ */
+export function launchWindowsDetachedPowerShell(
+  scriptPath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const root = env.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
+  const powershell = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const trampoline =
+    'Start-Process -FilePath $env:PV_PS -WindowStyle Hidden -ArgumentList @("-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File",$env:PV_SCRIPT)';
+  return new Promise((resolve, reject) => {
+    execFile(
+      powershell,
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', trampoline],
+      {
+        windowsHide: true,
+        timeout: 15_000,
+        env: {
+          ...env,
+          PV_PS: powershell,
+          PV_SCRIPT: scriptPath,
+        },
+      },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr?.trim() || err.message));
+          return;
+        }
+        resolve();
+      },
+    );
+  });
 }
