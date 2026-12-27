@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -11,6 +11,8 @@ import {
 import {
   sensitivePrompt,
   type AgentEvent,
+  type AgentNotificationPayload,
+  type AgentNotificationTarget,
   type AgentType,
   type CanvasStroke,
   type DesktopCaptureSource,
@@ -73,6 +75,7 @@ const requestedPort = Number(process.env.PARTYVIBE_CDP_PORT);
 const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535
   ? requestedPort : 0;
 if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
+if (process.platform === 'win32') app.setAppUserModelId('dev.partyvibe.ide');
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -85,6 +88,9 @@ const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
 let activeWatchedWorktreeId: string | null = null;
+let pendingNotificationClick: AgentNotificationTarget | null = null;
+let pendingNotificationClickTimer: NodeJS.Timeout | null = null;
+const activeNotifications = new Map<string, Notification>();
 const worktreeWatcher = new WorktreeWatcher();
 const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
@@ -319,6 +325,68 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+function closeAgentNotification(id: string): void {
+  const notification = activeNotifications.get(id);
+  if (!notification) return;
+  activeNotifications.delete(id);
+  try {
+    notification.close();
+  } catch {
+    // Notification may already be closed by the OS.
+  }
+}
+
+function showAgentNotification(raw: AgentNotificationPayload): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const id = typeof raw.id === 'string' ? raw.id.slice(0, 300) : '';
+  const title = typeof raw.title === 'string' ? raw.title.slice(0, 160) : '';
+  const body = typeof raw.body === 'string' ? raw.body.slice(0, 600) : '';
+  const worktreeId = typeof raw.worktreeId === 'string' ? raw.worktreeId : '';
+  const chatId = typeof raw.chatId === 'string' ? raw.chatId : '';
+  if (!id || !title || !worktreeId || !chatId) return false;
+  if (!Notification.isSupported()) return false;
+
+  closeAgentNotification(id);
+  const notification = new Notification({ title, body, silent: true });
+  const target: AgentNotificationTarget = {
+    worktreeId,
+    chatId,
+    ...(typeof raw.requestId === 'string' && raw.requestId ? { requestId: raw.requestId } : {}),
+  };
+  activeNotifications.set(id, notification);
+  notification.on('click', () => {
+    if (activeNotifications.get(id) === notification) activeNotifications.delete(id);
+    focusMainWindowForNotification(target);
+  });
+  notification.on('close', () => {
+    if (activeNotifications.get(id) === notification) activeNotifications.delete(id);
+  });
+  notification.show();
+  return true;
+}
+
+function focusMainWindowForNotification(target: AgentNotificationTarget): void {
+  pendingNotificationClick = target;
+  if (pendingNotificationClickTimer) clearTimeout(pendingNotificationClickTimer);
+  pendingNotificationClickTimer = setTimeout(() => {
+    pendingNotificationClick = null;
+    pendingNotificationClickTimer = null;
+  }, 5000);
+  showMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    const send = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('notifications:clicked', target);
+      }
+    };
+    if (mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', send);
+    else send();
+  }
+}
+
 function ensureTray() {
   if (tray) return;
   const icon = resolveTrayIcon();
@@ -379,6 +447,7 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
 
@@ -522,6 +591,21 @@ function registerIpcHandlers(): void {
   ipcMain.handle('clipboard:writeText', (_e, text: string) => {
     clipboard.writeText(typeof text === 'string' ? text : '');
     return { ok: true };
+  });
+  ipcMain.handle('notifications:show', (_e, payload: AgentNotificationPayload) =>
+    showAgentNotification(payload));
+  ipcMain.handle('notifications:close', (_e, id: string) => {
+    if (typeof id === 'string') closeAgentNotification(id);
+    return { ok: true };
+  });
+  ipcMain.handle('notifications:takePendingClick', () => {
+    const target = pendingNotificationClick;
+    pendingNotificationClick = null;
+    if (pendingNotificationClickTimer) {
+      clearTimeout(pendingNotificationClickTimer);
+      pendingNotificationClickTimer = null;
+    }
+    return target;
   });
 
   // --- Projects & Worktrees ---
@@ -1671,6 +1755,7 @@ app.whenReady().then(() => {
   });
   app.on('before-quit', () => {
     isQuitting = true;
+    for (const id of [...activeNotifications.keys()]) closeAgentNotification(id);
     cleanupRuntimeResources();
     if (tray) {
       tray.destroy();

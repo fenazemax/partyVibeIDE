@@ -4,6 +4,8 @@ import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type {
   AgentEvent,
+  AgentNotificationPayload,
+  AgentNotificationTarget,
   AgentType,
   AgentUsageSummary,
   BrowserState,
@@ -59,6 +61,10 @@ export interface PartyVibeAPI {
   onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
+  showNotification: (payload: AgentNotificationPayload) => Promise<boolean>;
+  closeNotification: (id: string) => Promise<{ ok: boolean }>;
+  onNotificationClick: (cb: (target: AgentNotificationTarget) => void) => () => void;
+  takePendingNotificationClick: () => Promise<AgentNotificationTarget | null>;
 
   // Projects & Worktrees
   listProjects: () => Promise<ProjectRecord[]>;
@@ -350,6 +356,14 @@ const api: PartyVibeAPI = {
   },
   readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
+  showNotification: (payload) => ipcRenderer.invoke('notifications:show', payload),
+  closeNotification: (id) => ipcRenderer.invoke('notifications:close', id),
+  onNotificationClick: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, target: AgentNotificationTarget) => cb(target);
+    ipcRenderer.on('notifications:clicked', listener);
+    return () => ipcRenderer.removeListener('notifications:clicked', listener);
+  },
+  takePendingNotificationClick: () => ipcRenderer.invoke('notifications:takePendingClick'),
 
   listProjects: () => ipcRenderer.invoke('projects:list'),
   pickAndAddProject: () => ipcRenderer.invoke('projects:pickAndAdd'),

@@ -1671,7 +1671,7 @@ export function Sidebar() {
                         </button>
                         <button
                           type="button"
-                          onClick={leaveVoice}
+                          onClick={() => leaveVoice()}
                           className="rounded p-1.5 text-[var(--sem-del)] hover:bg-[var(--sem-del)]/15"
                           title="Выйти из голоса"
                         >
