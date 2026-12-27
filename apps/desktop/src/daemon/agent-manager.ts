@@ -6,6 +6,7 @@ import {
   type AgentEffort,
 } from '@partyvibe/agent-adapters';
 import type { AgentEvent, AgentType } from '@partyvibe/shared';
+import type { SavedAttachment } from './attachments';
 
 function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -27,6 +28,7 @@ export class AgentSessionManager {
     emit: (worktreeId: string, event: AgentEvent) => void,
     model?: string,
     effort?: AgentEffort,
+    attachments?: SavedAttachment[],
   ): Promise<boolean> {
     this.stop(worktreeId);
 
@@ -51,7 +53,9 @@ export class AgentSessionManager {
       state: 'thinking',
     });
 
-    const rawArgs = descriptor.buildPromptArgs(prompt, model, effort);
+    const imagePaths = attachments?.map((a) => a.filePath);
+    const previewAttachments = attachments?.map((a) => a.previewDataUrl) ?? [];
+    const rawArgs = descriptor.buildPromptArgs(prompt, model, effort, imagePaths);
     // A local prepare hook may still be running when the user stops or replaces this turn.
     const launch = Symbol();
     this.preparing.set(worktreeId, launch);
@@ -81,7 +85,13 @@ export class AgentSessionManager {
     }
 
     this.activeProcs.set(worktreeId, child);
-    emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'user_message', text: prompt });
+    emit(worktreeId, {
+      id: makeId(),
+      ts: Date.now(),
+      type: 'user_message',
+      text: prompt,
+      ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
+    });
 
     let stdoutBuf = '';
     child.stdout?.on('data', (chunk: Buffer) => {

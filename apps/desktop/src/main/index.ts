@@ -1,4 +1,4 @@
-import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -18,6 +18,7 @@ import {
   type DesktopCaptureSource,
   type DiffFileStatus,
   type ProjectRecord,
+  type PromptImageAttachment,
   type ShellOption,
   type StreamInfo,
   type WatcherActivity,
@@ -26,6 +27,7 @@ import {
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { validateAndSaveAttachments, type SavedAttachment } from '../daemon/attachments';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
@@ -180,7 +182,17 @@ function announceSharedPtys(): void {
 }
 
 function createWindow(): void {
-  Menu.setApplicationMenu(null);
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        { role: 'appMenu' },
+        { role: 'editMenu' },
+        { role: 'windowMenu' },
+      ]),
+    );
+  } else {
+    Menu.setApplicationMenu(null);
+  }
 
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -266,8 +278,15 @@ function createWindow(): void {
   partyClient.initAutoConnect();
 }
 
-function submitOpenCode(worktreeId: string, chatId: string, cwd: string, prompt: string,
-  emit: (event: AgentEvent, localOnly?: boolean) => void, model?: string) {
+function submitOpenCode(
+  worktreeId: string,
+  chatId: string,
+  cwd: string,
+  prompt: string,
+  emit: (event: AgentEvent, localOnly?: boolean) => void,
+  model?: string,
+  attachments?: SavedAttachment[],
+) {
   // Keep the draft until OpenCode accepts this prompt. The live event feed
   // continues independently, but stop must wait for its final status.
   return new Promise<{ ok: boolean }>((resolve, reject) => {
@@ -278,7 +297,7 @@ function submitOpenCode(worktreeId: string, chatId: string, cwd: string, prompt:
         resolve({ ok: true });
       }
       emit(event);
-    }).catch((err: unknown) => {
+    }, attachments).catch((err: unknown) => {
       if (err instanceof Error && err.name === 'AbortError') return;
       const detail = err instanceof Error ? err.message : String(err);
       if (!submitted) {
@@ -315,6 +334,12 @@ function registerIpcHandlers(): void {
     chrome: process.versions.chrome,
     cdpPort: CDP_PORT,
   }));
+
+  ipcMain.handle('clipboard:readText', () => clipboard.readText());
+  ipcMain.handle('clipboard:writeText', (_e, text: string) => {
+    clipboard.writeText(typeof text === 'string' ? text : '');
+    return { ok: true };
+  });
 
   // --- Projects & Worktrees ---
   ipcMain.handle('projects:list', () => stateStore.getState().projects);
@@ -571,12 +596,21 @@ function registerIpcHandlers(): void {
         cwd: string;
         agentType: AgentType;
         prompt: string;
+        attachments?: PromptImageAttachment[];
         model?: string;
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
       if (nativeRuns.has(opts.worktreeId)) throw new Error('OpenCode ещё работает в этом worktree');
       if (partyClient.submissionsPaused()) throw new Error('Дождись подключения или выбери «Позже».');
+      const savedAttachments = validateAndSaveAttachments(
+        app.getPath('userData'),
+        opts.chatId,
+        opts.attachments,
+      );
+      if (!opts.prompt.trim() && savedAttachments.length === 0) {
+        throw new Error('Введите сообщение или прикрепите изображение');
+      }
       const runId = crypto.randomUUID();
       const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
       const publish = partyClient.beginAgentRun(opts.worktreeId, opts.cwd, opts.agentType, share, opts.chatId, runId);
@@ -594,7 +628,15 @@ function registerIpcHandlers(): void {
       };
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId);
-        return submitOpenCode(opts.worktreeId, opts.chatId, opts.cwd, opts.prompt, emit, opts.model);
+        return submitOpenCode(
+          opts.worktreeId,
+          opts.chatId,
+          opts.cwd,
+          opts.prompt,
+          emit,
+          opts.model,
+          savedAttachments,
+        );
       }
       const ok = await agentManager.runPrompt(
         opts.worktreeId,
@@ -604,6 +646,7 @@ function registerIpcHandlers(): void {
         (_wtId, ev) => emit(ev),
         opts.model,
         opts.effort,
+        savedAttachments,
       );
       return { ok };
     },

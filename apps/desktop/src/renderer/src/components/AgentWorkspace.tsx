@@ -10,6 +10,7 @@ import {
   FolderPlus,
   GitBranch,
   Globe,
+  ImagePlus,
   MessageSquarePlus,
   Pencil,
   Play,
@@ -21,9 +22,15 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { AGENT_DRAFT_TEXT_LIMIT, type AgentType } from '@partyvibe/shared';
+import { AGENT_DRAFT_TEXT_LIMIT, MAX_IMAGE_ATTACHMENTS, type AgentType } from '@partyvibe/shared';
 import { chatKey, currentThreadTarget, useAdeStore } from '../store/adeStore';
 import { legacyThread, remoteProjectKey, sensitivePrompt, threadEvents, threadList } from '../store/threads';
+import {
+  extractImagesFromClipboard,
+  extractImagesFromFileList,
+  prepareImageAttachment,
+  type ComposerImageAttachment,
+} from '../utils/imageAttachments';
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
 import { OpenCodeControls } from './OpenCodeControls';
 import { BranchHealth } from './BranchHealth';
@@ -156,6 +163,7 @@ export function AgentWorkspace() {
     updateWatcherActivity,
   } = state;
 
+  const isSpectator = Boolean(activeRemoteWorktree);
   const chatId = activeWorktree && activeSessionIdByWorktree[activeWorktree.id];
   const session = activeWorktree && sessionsByWorktree[activeWorktree.id]?.find((item) => item.id === chatId);
   const target = currentThreadTarget(state);
@@ -164,7 +172,13 @@ export function AgentWorkspace() {
   const draftKey = activeRemoteWorktree
     ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : `${selectedAgent}:${chatId}`;
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [drafts, setDrafts] = useState<Record<string, { text: string; audience: string }>>({});
+  const [draftAttachments, setDraftAttachments] = useState<
+    Record<string, ComposerImageAttachment[]>
+  >({});
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const [previewLightboxSrc, setPreviewLightboxSrc] = useState<string | null>(null);
   const draft = drafts[draftKey];
   const prompt = draft?.text ?? '';
   const setPrompt = (text: string) => setDrafts((prev) => ({
@@ -175,6 +189,7 @@ export function AgentWorkspace() {
         ? '' : audience,
     },
   }));
+  const attachments = isSpectator ? [] : draftAttachments[draftKey] ?? [];
   // A draft typed offline, privately or in another room needs a fresh sharing decision.
   const held = Boolean(prompt && draft?.audience !== audience);
   const sensitive = sensitivePrompt(prompt);
@@ -308,6 +323,87 @@ export function AgentWorkspace() {
   const canShare = party?.connected && myPublishedWorktree?.isOnline && activeWorktree?.visibility === 'party';
   const canSubmit = activeRemoteWorktree ? party?.connected : agents.length && !isRunning && selectedAgent !== 'pty';
 
+  const attachImageFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    if (isSpectator) {
+      useAdeStore
+        .getState()
+        .setToast('Отправка картинок в общий пати-чат пока не поддерживается');
+      return;
+    }
+    if (!agents.length || selectedAgent === 'pty') {
+      useAdeStore
+        .getState()
+        .setToast('Вложения недоступны в режиме PTY — выбери CLI-агента или OpenCode');
+      return;
+    }
+    const targetKey = draftKey;
+    const existing = draftAttachments[targetKey] ?? [];
+    const remainingSlots = MAX_IMAGE_ATTACHMENTS - existing.length;
+    if (remainingSlots <= 0) {
+      useAdeStore
+        .getState()
+        .setToast(`Максимум ${MAX_IMAGE_ATTACHMENTS} изображений за одно сообщение`);
+      return;
+    }
+    const batch = files.slice(0, remainingSlots);
+    const overflow = files.length > remainingSlots;
+    const prepared: ComposerImageAttachment[] = [];
+    const errors: string[] = [];
+    for (const file of batch) {
+      try {
+        prepared.push(await prepareImageAttachment(file));
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (prepared.length > 0) {
+      setDraftAttachments((prev) => ({
+        ...prev,
+        [targetKey]: [...(prev[targetKey] ?? []), ...prepared].slice(0, MAX_IMAGE_ATTACHMENTS),
+      }));
+    }
+    if (errors.length > 0) {
+      useAdeStore.getState().setToast(errors[0]!);
+    } else if (overflow) {
+      useAdeStore
+        .getState()
+        .setToast(`Добавлено только ${remainingSlots} из ${files.length} (лимит ${MAX_IMAGE_ATTACHMENTS})`);
+    }
+  };
+
+  const handleChatPaste = (e: React.ClipboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (centerMode === 'pty' || target?.closest('.xterm')) return;
+    const images = extractImagesFromClipboard(e.clipboardData);
+    if (images.length === 0) return;
+    const isInputTarget =
+      target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT' || target?.isContentEditable;
+    const hasPlainText = Boolean(e.clipboardData?.getData('text/plain'));
+    if (isSpectator) {
+      if (!hasPlainText) {
+        e.preventDefault();
+        useAdeStore
+          .getState()
+          .setToast('Отправка картинок в общий пати-чат пока не поддерживается');
+      }
+      return;
+    }
+    // Preserve text paste when clipboard has both text and image in an input field;
+    // prevent default for pure image pastes or pastes outside the textarea.
+    if (!hasPlainText || !isInputTarget) {
+      e.preventDefault();
+    }
+    void attachImageFiles(images);
+  };
+
+  const removeAttachment = (id: string) => {
+    setDraftAttachments((prev) => ({
+      ...prev,
+      [draftKey]: (prev[draftKey] ?? []).filter((item) => item.id !== id),
+    }));
+  };
+
   useEffect(() => {
     setCommentingAnchor(null);
     setCommentText('');
@@ -319,6 +415,15 @@ export function AgentWorkspace() {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [currentWorktreeId, localKey, events.length, threadId, Boolean(visibleDraft)]);
+
+  useEffect(() => {
+    if (!previewLightboxSrc) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewLightboxSrc(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewLightboxSrc]);
 
   // Empty state (no local or remote worktree selected)
   if (!activeWorktree && !activeRemoteWorktree) {
@@ -387,7 +492,6 @@ export function AgentWorkspace() {
     );
   }
 
-  const isSpectator = Boolean(activeRemoteWorktree);
   const remoteTerminalAvailable = Boolean(
     activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
   );
@@ -397,8 +501,12 @@ export function AgentWorkspace() {
     return target ? [{ req, target }] : [];
   });
 
+  const hasContent = isSpectator
+    ? Boolean(prompt.trim())
+    : Boolean(prompt.trim() || attachments.length > 0);
+
   const handleSubmit = async () => {
-    if (!prompt.trim() || !canSubmit) return;
+    if (!hasContent || !canSubmit) return;
     const current = useAdeStore.getState();
     if (current.activeWorktree?.id !== activeWorktree?.id ||
         current.activeRemoteWorktree?.id !== activeRemoteWorktree?.id ||
@@ -406,10 +514,31 @@ export function AgentWorkspace() {
         (activeWorktree && (current.activeSessionIdByWorktree[activeWorktree.id] !== chatId ||
           current.selectedAgent !== selectedAgent))) return;
     const text = prompt;
+    const currentAttachments = attachments;
+    const targetKey = draftKey;
     try {
-      if (isSpectator) await partySendChat(text);
-      else await sendPrompt(text, !target || held || sensitive);
-      setDrafts((prev) => prev[draftKey] === draft ? { ...prev, [draftKey]: { text: '', audience: '' } } : prev);
+      if (isSpectator) {
+        await partySendChat(text);
+      } else {
+        await sendPrompt(
+          text,
+          !target || held || sensitive,
+          currentAttachments.map(({ name, mimeType, dataUrl, previewDataUrl }) => ({
+            name,
+            mimeType,
+            dataUrl,
+            previewDataUrl,
+          })),
+        );
+      }
+      setDrafts((prev) => (prev[targetKey] === draft ? { ...prev, [targetKey]: { text: '', audience: '' } } : prev));
+      if (!isSpectator && currentAttachments.length > 0) {
+        const sentIds = new Set(currentAttachments.map((a) => a.id));
+        setDraftAttachments((prev) => ({
+          ...prev,
+          [targetKey]: (prev[targetKey] ?? []).filter((a) => !sentIds.has(a.id)),
+        }));
+      }
     } catch (error) {
       useAdeStore.getState().setToast(String(error));
     }
@@ -418,7 +547,10 @@ export function AgentWorkspace() {
   const turns = groupEventsIntoTurns(events);
 
   return (
-    <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <section
+      onPaste={handleChatPaste}
+      className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]"
+    >
       {/* Incoming Remote Exec Approval Banner (for owner) */}
       {!isSpectator && pendingApprovals.length > 0 && (
         <div className="max-h-[35%] overflow-y-auto divide-y divide-[var(--border-hairline)] border-b border-[var(--accent)]/30 bg-[var(--accent-soft)]">
@@ -1030,7 +1162,32 @@ export function AgentWorkspace() {
                 Не удалось загрузить модели. {modelError}
               </div>
             )}
-            <div className="mx-auto max-w-[70ch] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)]">
+            <div
+              onDragOver={(e) => {
+                if (isSpectator || selectedAgent === 'pty') return;
+                if (Array.from(e.dataTransfer.types).includes('Files')) {
+                  e.preventDefault();
+                  setComposerDragOver(true);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setComposerDragOver(false);
+                }
+              }}
+              onDrop={(e) => {
+                setComposerDragOver(false);
+                const images = extractImagesFromFileList(e.dataTransfer.files);
+                if (images.length === 0) return;
+                e.preventDefault();
+                void attachImageFiles(images);
+              }}
+              className={`mx-auto max-w-[70ch] rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
+                composerDragOver
+                  ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/40'
+                  : 'border-[var(--border-strong)]'
+              }`}
+            >
               {activeWorktree && session && activeWorktree.visibility === 'party' && selectedAgent !== 'pty' && (
                 <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
                   <button type="button" aria-pressed={!!session.privateChat}
@@ -1060,6 +1217,38 @@ export function AgentWorkspace() {
                 <OpenCodeControls key={localKey} worktree={activeWorktree} prompt={prompt}
                   setPrompt={setPrompt} busy={isRunning} inputRef={inputRef} />
               )}
+              {!isSpectator && attachments.length > 0 && (
+                <div className="mb-2 flex flex-wrap items-center gap-2">
+                  {attachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="group/att relative h-16 w-16 overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setPreviewLightboxSrc(att.dataUrl)}
+                        className="h-full w-full cursor-zoom-in"
+                        title={`${att.name} — нажмите, чтобы увеличить`}
+                      >
+                        <img
+                          src={att.previewDataUrl ?? att.dataUrl}
+                          alt={att.name}
+                          className="h-full w-full object-cover"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeAttachment(att.id)}
+                        aria-label={`Удалить вложение ${att.name}`}
+                        title="Удалить изображение"
+                        className="absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white opacity-90 transition-opacity hover:bg-[var(--sem-del)] hover:opacity-100"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <textarea
                 ref={inputRef}
                 rows={2}
@@ -1085,6 +1274,28 @@ export function AgentWorkspace() {
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
                 {!isSpectator && selectedAgent !== 'pty' ? (
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      multiple
+                      onChange={(e) => {
+                        const files = extractImagesFromFileList(e.target.files);
+                        e.target.value = '';
+                        void attachImageFiles(files);
+                      }}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => imageInputRef.current?.click()}
+                      disabled={!agents.length || attachments.length >= MAX_IMAGE_ATTACHMENTS}
+                      className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      title="Прикрепить изображение (или вставьте через Ctrl+V)"
+                      aria-label="Прикрепить изображение"
+                    >
+                      <ImagePlus className="h-4 w-4" />
+                    </button>
                     <div className="flex items-center gap-1">
                       <select
                         value={
@@ -1193,7 +1404,7 @@ export function AgentWorkspace() {
                   <button
                     type="button"
                     onClick={() => void handleSubmit()}
-                    disabled={!prompt.trim() || !canSubmit}
+                    disabled={!hasContent || !canSubmit}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
                     title="Отправить (Enter)"
                   >
@@ -1214,6 +1425,31 @@ export function AgentWorkspace() {
           }}
           onClose={() => setShowStreamPicker(false)}
         />
+      )}
+
+      {previewLightboxSrc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Просмотр прикреплённого изображения"
+          onClick={() => setPreviewLightboxSrc(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-[2px]"
+        >
+          <button
+            type="button"
+            onClick={() => setPreviewLightboxSrc(null)}
+            aria-label="Закрыть просмотр"
+            className="absolute top-4 right-4 rounded-full bg-[var(--bg-elevated)] p-2 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={previewLightboxSrc}
+            alt="Предпросмотр вложения"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] max-w-[90vw] rounded-lg border border-[var(--border-strong)] object-contain shadow-2xl"
+          />
+        </div>
       )}
     </section>
   );

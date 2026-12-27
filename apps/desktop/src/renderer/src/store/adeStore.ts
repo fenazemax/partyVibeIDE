@@ -15,6 +15,7 @@ import {
   type PartySessionSnapshot,
   type PartyWsServerMsg,
   type ProjectRecord,
+  type PromptImageAttachment,
   type RelayRestart,
   type RemoteExecRequest,
   type RemoteTerminalSnapshot,
@@ -87,24 +88,35 @@ function loadPersistedSessions(): PersistedSessions {
 }
 
 function savePersistedSessions(data: PersistedSessions): void {
-  try {
-    // Cap stored events per session so localStorage stays lean
+  const buildPayload = (keepAttachments: boolean) => {
     const trimmedEvents: Record<string, AgentEvent[]> = {};
     for (const [sid, evs] of Object.entries(data.chatEventsBySession)) {
       // The OpenCode service owns its transcripts. Persist only the session index here.
       if (sid.startsWith('opencode:')) continue;
-      trimmedEvents[sid] = evs.slice(-120);
+      const slice = evs.slice(-120);
+      trimmedEvents[sid] = keepAttachments
+        ? slice
+        : slice.map((ev) =>
+            ev.type === 'user_message' && ev.attachments
+              ? { id: ev.id, ts: ev.ts, type: ev.type, text: ev.text }
+              : ev,
+          );
     }
-    localStorage.setItem(
-      SESSIONS_STORAGE_KEY,
-      JSON.stringify({
-        sessionsByWorktree: data.sessionsByWorktree,
-        activeSessionIdByWorktree: data.activeSessionIdByWorktree,
-        chatEventsBySession: trimmedEvents,
-      }),
-    );
+    return JSON.stringify({
+      sessionsByWorktree: data.sessionsByWorktree,
+      activeSessionIdByWorktree: data.activeSessionIdByWorktree,
+      chatEventsBySession: trimmedEvents,
+    });
+  };
+  try {
+    localStorage.setItem(SESSIONS_STORAGE_KEY, buildPayload(true));
   } catch {
-    // ignore quota errors
+    // Fallback without persisted image thumbnails if localStorage quota is tight.
+    try {
+      localStorage.setItem(SESSIONS_STORAGE_KEY, buildPayload(false));
+    } catch {
+      // ignore quota errors
+    }
   }
 }
 
@@ -288,7 +300,11 @@ interface AdeState {
   saveOpenFile: () => Promise<void>;
 
   pushAgentEvent: (worktreeId: string, event: AgentEvent, chatId?: string, source?: AgentType) => void;
-  sendPrompt: (prompt: string, privateTurn?: boolean) => Promise<void>;
+  sendPrompt: (
+    prompt: string,
+    privateTurn?: boolean,
+    attachments?: PromptImageAttachment[],
+  ) => Promise<void>;
   stopAgent: () => Promise<void>;
 }
 
@@ -1792,11 +1808,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const chatEventsBySession = { ...state.chatEventsBySession, [key]: finalList };
       let sessionsByWorktree = state.sessionsByWorktree;
       if (event.type === 'user_message') {
+        const autoTitle =
+          event.text.trim().slice(0, 44) ||
+          (event.attachments?.length
+            ? event.attachments.length === 1
+              ? 'Изображение'
+              : `Изображения (${event.attachments.length})`
+            : 'Новая сессия');
         sessionsByWorktree = {
           ...sessionsByWorktree,
           [worktreeId]: sessionsByWorktree[worktreeId]!.map((item) => item.id === chatId ? {
             ...item,
-            title: item.title === 'Новая сессия' ? event.text.slice(0, 44) : item.title,
+            title: item.title === 'Новая сессия' ? autoTitle : item.title,
             agentType: source ?? state.selectedAgent,
             updatedAt: Date.now(),
           } : item),
@@ -1811,9 +1834,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
   },
 
-  sendPrompt: async (prompt, privateTurn = false) => {
+  sendPrompt: async (prompt, privateTurn = false, attachments) => {
     const { activeWorktree, activeSessionIdByWorktree, selectedAgent, selectedModel, selectedEffort } = get();
-    if (!activeWorktree || !prompt.trim()) return;
+    const hasImages = Boolean(attachments && attachments.length > 0);
+    if (!activeWorktree || (!prompt.trim() && !hasImages)) return;
     const chatId = activeSessionIdByWorktree[activeWorktree.id];
     if (!chatId) throw new Error('Выбери сессию');
     const result = await window.partyvibe.runAgentPrompt({
@@ -1823,6 +1847,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       cwd: activeWorktree.path,
       agentType: selectedAgent,
       prompt: prompt.trim(),
+      ...(hasImages ? { attachments } : {}),
       model: selectedModel.trim() || undefined,
       effort: selectedEffort,
     });

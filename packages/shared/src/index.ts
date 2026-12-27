@@ -47,6 +47,34 @@ const agentEventFields = {
   runId: CollaborationIdSchema.optional(),
 };
 
+export const MAX_IMAGE_ATTACHMENTS = 6;
+export const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_IMAGE_DATA_URL_BYTES = 4 * 1024 * 1024;
+export const MAX_PARTY_ATTACHMENT_LENGTH = 180 * 1024;
+export const MAX_PARTY_ATTACHMENTS_TOTAL_LENGTH = 360 * 1024;
+
+export const ALLOWED_IMAGE_MIME_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+] as const;
+export type AllowedImageMimeType = (typeof ALLOWED_IMAGE_MIME_TYPES)[number];
+
+export interface PromptImageAttachment {
+  name: string;
+  mimeType: AllowedImageMimeType;
+  dataUrl: string;
+  previewDataUrl?: string;
+}
+
+export const SAFE_IMAGE_DATA_URL_RE =
+  /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+
+export function isSafeImageDataUrl(value: unknown): value is string {
+  return typeof value === 'string' && SAFE_IMAGE_DATA_URL_RE.test(value);
+}
+
 export const AgentEventSchema = z.discriminatedUnion('type', [
   z.object({
     ...agentEventFields,
@@ -729,10 +757,32 @@ export class AgentEventRedactor {
   }
 }
 
+export function sanitizePartyAttachments(attachments?: string[]): string[] | undefined {
+  if (!attachments || attachments.length === 0) return undefined;
+  const safe: string[] = [];
+  let total = 0;
+  for (const item of attachments) {
+    if (safe.length >= MAX_IMAGE_ATTACHMENTS) break;
+    if (!isSafeImageDataUrl(item)) continue;
+    if (item.length > MAX_PARTY_ATTACHMENT_LENGTH) continue;
+    if (total + item.length > MAX_PARTY_ATTACHMENTS_TOTAL_LENGTH) continue;
+    safe.push(item);
+    total += item.length;
+  }
+  return safe.length > 0 ? safe : undefined;
+}
+
 export function redactAgentEvent(event: AgentEvent): AgentEvent {
   switch (event.type) {
-    case 'user_message':
-      return { ...event, text: redactAssignments(redactSecrets(event.text)) };
+    case 'user_message': {
+      const attachments = sanitizePartyAttachments(event.attachments);
+      const { attachments: _dropped, ...rest } = event;
+      return {
+        ...rest,
+        text: redactAssignments(redactSecrets(event.text)),
+        ...(attachments ? { attachments } : {}),
+      };
+    }
     case 'assistant_text':
       return { ...event, delta: redactSecrets(event.delta) };
     case 'thinking':

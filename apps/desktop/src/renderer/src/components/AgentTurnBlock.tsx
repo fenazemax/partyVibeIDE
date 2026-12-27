@@ -11,7 +11,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { AgentEvent, SideComment } from '@partyvibe/shared';
+import { isSafeImageDataUrl, type AgentEvent, type SideComment } from '@partyvibe/shared';
 
 const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
 
@@ -206,6 +206,16 @@ export function AgentTurnBlock({
   const [expanded, setExpanded] = useState(isLiveTurn);
   const [nowTs, setNowTs] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!lightboxSrc) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxSrc(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxSrc]);
 
   // Auto-collapse when a live turn finishes; expand while running
   useEffect(() => {
@@ -243,11 +253,34 @@ export function AgentTurnBlock({
   return (
     <div className="space-y-3">
       {/* 1. User prompt bubble */}
-      {turn.userMessage && (
+      {turn.userMessage && (() => {
+        const imageAttachments = (turn.userMessage.attachments ?? []).filter(isSafeImageDataUrl);
+        return (
         <div className="group space-y-1">
           <div className="flex justify-end">
-            <div className="max-w-[85%] rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
-              {turn.userMessage.text}
+            <div className="max-w-[85%] space-y-2 rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)]">
+              {imageAttachments.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {imageAttachments.map((src, idx) => (
+                    <button
+                      key={`${turn.userMessage!.id}-att-${idx}`}
+                      type="button"
+                      onClick={() => setLightboxSrc(src)}
+                      className="group/img relative overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] transition-colors hover:border-[var(--accent)]"
+                      title="Нажмите, чтобы увеличить"
+                    >
+                      <img
+                        src={src}
+                        alt={`Вложение ${idx + 1}`}
+                        className="max-h-48 max-w-[240px] object-contain"
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {turn.userMessage.text && (
+                <div className="whitespace-pre-wrap">{turn.userMessage.text}</div>
+              )}
             </div>
           </div>
           {userComments.length > 0 && (
@@ -267,7 +300,8 @@ export function AgentTurnBlock({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* 2. Collapsible Work Summary Block (Orca-style) */}
       {hasStepsOrLive && (
@@ -453,6 +487,30 @@ export function AgentTurnBlock({
               </button>
             </form>
           )}
+        </div>
+      )}
+      {lightboxSrc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Просмотр изображения"
+          onClick={() => setLightboxSrc(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-[2px]"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxSrc(null)}
+            aria-label="Закрыть просмотр"
+            className="absolute top-4 right-4 rounded-full bg-[var(--bg-elevated)] p-2 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={lightboxSrc}
+            alt="Увеличенное вложение"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] max-w-[90vw] rounded-lg border border-[var(--border-strong)] object-contain shadow-2xl"
+          />
         </div>
       )}
     </div>

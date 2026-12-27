@@ -16,6 +16,7 @@ import type {
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
+  PromptImageAttachment,
   RelayRestart,
   SharedPort,
   ShellOption,
@@ -39,6 +40,8 @@ export type DesktopRestart = RelayRestart & { localVote?: boolean };
 
 export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
+  readClipboardText: () => Promise<string>;
+  writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
 
   // Projects & Worktrees
   listProjects: () => Promise<ProjectRecord[]>;
@@ -118,6 +121,7 @@ export interface PartyVibeAPI {
     cwd: string;
     agentType: AgentType;
     prompt: string;
+    attachments?: PromptImageAttachment[];
     model?: string;
     effort?: 'low' | 'medium' | 'high' | 'xhigh';
   }) => Promise<{ ok: boolean }>;
@@ -260,6 +264,8 @@ export interface PartyVibeAPI {
 const api: PartyVibeAPI = {
   branchHealth: (cwd, base, fetchRemote) => ipcRenderer.invoke('git:branchHealth', cwd, base, fetchRemote),
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
+  readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
+  writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
 
   listProjects: () => ipcRenderer.invoke('projects:list'),
   pickAndAddProject: () => ipcRenderer.invoke('projects:pickAndAdd'),

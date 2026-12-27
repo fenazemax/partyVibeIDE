@@ -1,10 +1,11 @@
 import { OpenCode, type ModelRef, type OpenCodeClient, type SessionInfo, type SessionMessageInfo } from '@opencode/client';
 import { Service } from '@opencode/client/service';
-import { resolveAgentLaunch } from '@partyvibe/agent-adapters';
-import type { AgentEvent, AgentStatus } from '@partyvibe/shared';
+import { DEFAULT_IMAGE_ONLY_PROMPT, resolveAgentLaunch } from '@partyvibe/agent-adapters';
+import { isSafeImageDataUrl, type AgentEvent, type AgentStatus } from '@partyvibe/shared';
 import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OpenCodeSessionAction } from '../preload/collaboration';
+import type { SavedAttachment } from './attachments';
 import type { LocalStateStore } from './store';
 
 const REQUEST_TIMEOUT = 20_000;
@@ -69,7 +70,23 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
   const events: AgentEvent[] = [];
   for (const msg of messages) {
     const ts = msg.time.created;
-    if (msg.type === 'user') events.push({ type: 'user_message', id: msg.id, ts, text: msg.text });
+    if (msg.type === 'user') {
+      const attachments: string[] = [];
+      for (const file of msg.files ?? []) {
+        if (!file.mime?.startsWith('image/') || !file.data) continue;
+        const candidate = file.data.startsWith('data:')
+          ? file.data
+          : `data:${file.mime};base64,${file.data}`;
+        if (isSafeImageDataUrl(candidate)) attachments.push(candidate);
+      }
+      events.push({
+        type: 'user_message',
+        id: msg.id,
+        ts,
+        text: msg.text,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
+    }
     if (msg.type !== 'assistant') continue;
     msg.content.forEach((part, index) => {
       const id = `${msg.id}:${index}`;
@@ -244,6 +261,7 @@ export class OpenCodeSessions {
   async run(
     chatId: string, cwd: string, text: string, selected: string | undefined,
     emit: (event: AgentEvent) => void,
+    attachments?: SavedAttachment[],
   ): Promise<void> {
     const saved = this.store.getState().openCodeSessions[chatId];
     if (this.runs.has(chatId) || this.attaching.has(chatId) || (saved && this.inUse(saved))) {
@@ -324,12 +342,30 @@ export class OpenCodeSessions {
           watch(STREAM_IDLE_TIMEOUT);
           // V2 accepts commands with a 204, not an inbox message. Acknowledge
           // only after success, using the typed command, never its expansion.
-          const message = command
+          const files = attachments?.length
+            ? attachments.map((att) => ({
+                uri: att.dataUrl,
+                source: { type: 'inline' as const },
+                name: att.name,
+              }))
+            : undefined;
+          const promptText = text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : text);
+          const message = command && !files
             ? await client.session.command({ sessionID, ...command }, request())
-            : await client.session.prompt({ sessionID, text }, request());
+            : await client.session.prompt(
+                { sessionID, text: promptText, ...(files ? { files } : {}) },
+                request(),
+              );
           signal.throwIfAborted();
           executing = true;
-          emit({ type: 'user_message', id: message?.id ?? crypto.randomUUID(), ts: message?.time.created ?? Date.now(), text });
+          const previewAttachments = attachments?.map((att) => att.previewDataUrl) ?? [];
+          emit({
+            type: 'user_message',
+            id: message?.id ?? crypto.randomUUID(),
+            ts: message?.time.created ?? Date.now(),
+            text,
+            ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
+          });
           continue;
         }
         if (event.data.sessionID !== sessionID || !run.sessionID) continue;
