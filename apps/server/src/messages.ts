@@ -196,6 +196,20 @@ const clientMessage = z.discriminatedUnion('type', [
     winningOutcome: z.enum(['A', 'B']),
   }),
   z.object({ type: z.literal('prediction.cancel'), spaceId: id, predictionId: id }),
+  z.object({ type: z.literal('bingo.new'), spaceId: id }),
+  z.object({
+    type: z.literal('bingo.toggle'),
+    spaceId: id,
+    cardId: id,
+    cellIndex: z.number().int().min(0).max(8),
+  }),
+  z.object({
+    type: z.literal('bingo.edit'),
+    spaceId: id,
+    cardId: id,
+    cellIndex: z.number().int().min(0).max(8),
+    text: z.string().max(90).regex(/\S/),
+  }),
 ]);
 
 export function parseClientMessage(input: unknown): PartyWsClientMsg | null {

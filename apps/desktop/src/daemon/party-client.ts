@@ -504,6 +504,9 @@ export class PartyNetworkClient {
       } else if (msg.type === 'prediction.state') {
         const space = this.snapshot.spaces.find((s) => s.id === msg.state.spaceId);
         if (space) space.predictionState = msg.state;
+      } else if (msg.type === 'bingo.state') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.spaceId);
+        if (space) space.bingoCard = msg.card;
       }
       this.onServerMessage(msg);
     });
@@ -1105,6 +1108,33 @@ export class PartyNetworkClient {
       throw new Error('Отправка приостановлена на время обновления.');
     }
     if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.cancel', spaceId, predictionId })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  newBingoCard(spaceId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'bingo.new', spaceId })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  toggleBingoCell(spaceId: string, cardId: string, cellIndex: number): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'bingo.toggle', spaceId, cardId, cellIndex })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  editBingoCell(spaceId: string, cardId: string, cellIndex: number, text: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'bingo.edit', spaceId, cardId, cellIndex, text })) {
       throw new Error('Нет связи с пати');
     }
   }

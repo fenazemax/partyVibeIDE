@@ -584,6 +584,39 @@ export interface SpacePredictionState {
   bailoutAmount: number;
 }
 
+export type BingoAutoDetector =
+  | 'agent_error'
+  | 'agent_apology'
+  | 'diff_over_5'
+  | 'diff_over_10'
+  | 'diff_more_deletions'
+  | 'long_turn_60s';
+
+export interface PartyBingoCell {
+  index: number;
+  text: string;
+  detector?: BingoAutoDetector;
+  checkedBy?: {
+    userId: string;
+    handle: string;
+    avatarColor: string;
+    checkedAt: number;
+  };
+  hinted?: boolean;
+  hintReason?: string;
+}
+
+export interface PartyBingoCard {
+  id: string;
+  spaceId: string;
+  createdAt: number;
+  createdByHandle: string;
+  cells: PartyBingoCell[];
+  completedLines: number[][];
+  fullHouse: boolean;
+  lastBingoAt?: number;
+}
+
 export interface PartySpace {
   id: string;
   name: string;
@@ -594,6 +627,7 @@ export interface PartySpace {
   chatMessages: PartyChatMessage[];
   voiceParticipants?: VoiceParticipant[];
   predictionState?: SpacePredictionState;
+  bingoCard?: PartyBingoCard | null;
 }
 
 export interface PartySessionSnapshot {
@@ -779,7 +813,10 @@ export type PartyWsClientMsg =
       predictionId: string;
       winningOutcome: PredictionOutcomeKey;
     }
-  | { type: 'prediction.cancel'; spaceId: string; predictionId: string };
+  | { type: 'prediction.cancel'; spaceId: string; predictionId: string }
+  | { type: 'bingo.new'; spaceId: string }
+  | { type: 'bingo.toggle'; spaceId: string; cardId: string; cellIndex: number }
+  | { type: 'bingo.edit'; spaceId: string; cardId: string; cellIndex: number; text: string };
 
 export type PartyWsServerMsg =
   | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
@@ -902,6 +939,7 @@ export type PartyWsServerMsg =
       error?: string;
     }
   | { type: 'prediction.state'; state: SpacePredictionState }
+  | { type: 'bingo.state'; spaceId: string; card: PartyBingoCard | null }
   | { type: 'error'; message: string };
 
 export const WsMessageSchema = z.object({

@@ -17,6 +17,7 @@ import type {
   PredictionPresetId,
 } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { BingoToggleButton } from './BingoWidget';
 
 interface PresetDef {
   id: PredictionPresetId;
@@ -216,15 +217,18 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
             <span className="tabular font-medium text-[var(--text-primary)]">{myBalance}</span>
             <span className="text-[var(--text-muted)]">вайб-коинов</span>
           </div>
-          <button
-            type="button"
-            disabled={!party?.connected}
-            onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)] disabled:opacity-40"
-          >
-            {showCreate ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
-            <span>{showCreate ? 'Закрыть' : 'Ставка'}</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <BingoToggleButton space={space} />
+            <button
+              type="button"
+              disabled={!party?.connected}
+              onClick={() => setShowCreate((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            >
+              {showCreate ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+              <span>{showCreate ? 'Закрыть' : 'Ставка'}</span>
+            </button>
+          </div>
         </div>
 
         {showCreate && (
@@ -342,6 +346,7 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
   return (
     <PredictionCard
       prediction={prediction}
+      bingoToggle={<BingoToggleButton space={space} />}
       myBalance={myBalance}
       myBet={myBet}
       remainingSec={remainingSec}
@@ -363,6 +368,7 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
 
 function PredictionCard({
   prediction,
+  bingoToggle,
   myBalance,
   myBet,
   remainingSec,
@@ -380,6 +386,7 @@ function PredictionCard({
   onDismissResolved,
 }: {
   prediction: PartyPrediction;
+  bingoToggle?: React.ReactNode;
   myBalance: number;
   myBet?: PartyPrediction['bets'][number];
   remainingSec: number;
@@ -435,6 +442,7 @@ function PredictionCard({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          {bingoToggle}
           <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)]">
             <Coins className="h-3 w-3 text-amber-400" />
             <span className="tabular font-medium text-[var(--text-primary)]">{myBalance}</span>

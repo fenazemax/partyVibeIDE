@@ -301,6 +301,14 @@ export interface PartyVibeAPI {
     winningOutcome: PredictionOutcomeKey,
   ) => Promise<{ ok: boolean }>;
   partyPredictionCancel: (spaceId: string, predictionId: string) => Promise<{ ok: boolean }>;
+  partyBingoNew: (spaceId: string) => Promise<{ ok: boolean }>;
+  partyBingoToggle: (spaceId: string, cardId: string, cellIndex: number) => Promise<{ ok: boolean }>;
+  partyBingoEdit: (
+    spaceId: string,
+    cardId: string,
+    cellIndex: number,
+    text: string,
+  ) => Promise<{ ok: boolean }>;
   partyDraft: (target: ThreadTarget, text: string) => Promise<boolean>;
   partyRefreshThreadHistory: (worktreeId: string) => Promise<void>;
   partyStopSharingChat: (worktreeId: string, chatId: string) => Promise<void>;
@@ -571,6 +579,11 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:predictionResolve', { spaceId, predictionId, winningOutcome }),
   partyPredictionCancel: (spaceId, predictionId) =>
     ipcRenderer.invoke('party:predictionCancel', { spaceId, predictionId }),
+  partyBingoNew: (spaceId) => ipcRenderer.invoke('party:bingoNew', { spaceId }),
+  partyBingoToggle: (spaceId, cardId, cellIndex) =>
+    ipcRenderer.invoke('party:bingoToggle', { spaceId, cardId, cellIndex }),
+  partyBingoEdit: (spaceId, cardId, cellIndex, text) =>
+    ipcRenderer.invoke('party:bingoEdit', { spaceId, cardId, cellIndex, text }),
   partyDraft: (target, text) => ipcRenderer.invoke('party:draft', target, text),
   partyRefreshThreadHistory: (worktreeId) => ipcRenderer.invoke('party:refreshThreadHistory', worktreeId),
   partyStopSharingChat: (worktreeId, chatId) => ipcRenderer.invoke('party:stopSharingChat', worktreeId, chatId),
