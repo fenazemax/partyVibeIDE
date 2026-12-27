@@ -126,7 +126,9 @@ jobs:
               throw "Wrong signer for $name"
             }
           }
-          if ((Get-Item 'win-unpacked/PartyVibeIDE.exe').VersionInfo.ProductVersion -ne $env:VERSION) {
+          $info = (Get-Item 'win-unpacked/PartyVibeIDE.exe').VersionInfo
+          $version = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart)"
+          if ($version -ne $env:VERSION) {
             throw 'Wrong desktop version'
           }
       - uses: actions/upload-artifact@v4

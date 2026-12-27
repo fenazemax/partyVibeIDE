@@ -223,11 +223,14 @@ test('rejections retry a bounded number of times; lost responses require explici
   f.accept();
   await f.run('--retry', '0.9.10', f.initial);
   assert.equal(f.read().pending.status, 'dispatched');
-  assert.equal(f.read().pending.version, '0.9.10');
-  f.responses.push(Response.json([{ tag_name: 'v0.9.10', draft: false }]));
-  await assert.rejects(f.run('--retry', '0.9.10', f.initial), /reconcile/);
-  await f.run('--ack-published', '0.9.10', f.initial);
-  assert.equal(f.read().published.version, '0.9.10');
+  assert.equal(f.read().pending.version, '0.9.11');
+  f.accept();
+  await f.run('--retry', '0.9.11', f.initial);
+  assert.equal(f.read().pending.version, '0.9.12');
+  f.responses.push(Response.json([{ tag_name: 'v0.9.12', draft: false }]));
+  await assert.rejects(f.run('--retry', '0.9.12', f.initial), /reconcile/);
+  await f.run('--ack-published', '0.9.12', f.initial);
+  assert.equal(f.read().published.version, '0.9.12');
 });
 
 test('an explicit retry after a docs-only pull pins current master and retires the previous version', async t => {

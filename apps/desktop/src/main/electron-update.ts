@@ -1,11 +1,33 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { autoUpdater, NsisUpdater, Provider, type ProgressInfo, type UpdateInfo } from 'electron-updater';
 import type { ProviderRuntimeOptions } from 'electron-updater/out/providers/Provider';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { DesktopUpdates, type UpdateDriver } from './desktop-update';
 import { readManifest, updateOrigin, updateTarget, verifyArtifact, verifyManifest } from './update-manifest';
+
+// Require an affirmative Authenticode verdict even on machines where PowerShell
+// has been disabled. The filename and certificate subject are data, never code.
+function checkWindowsPublisher(file: string, publisher: string): Promise<string | null> {
+  const root = process.env.SystemRoot;
+  const failure = 'Cannot verify Windows update publisher';
+  if (!root || !isAbsolute(root)) return Promise.resolve(failure);
+  const ps = join(root, 'System32', 'WindowsPowerShell', 'v1.0');
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $signature = Get-AuthenticodeSignature -LiteralPath $env:PV_FILE
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -cne $env:PV_PUBLISHER) { exit 1 }
+    [Console]::Write('verified')
+  `;
+  return new Promise(resolve => {
+    execFile(join(ps, 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], {
+      windowsHide: true, timeout: 20_000,
+      env: { ...process.env, PSModulePath: join(ps, 'Modules'), PV_FILE: file, PV_PUBLISHER: publisher },
+    }, (error, stdout, stderr) => resolve(!error && !stderr && stdout === 'verified' ? null : failure));
+  });
+}
 
 function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): UpdateDriver | null {
   const target = updateTarget(process.platform, process.arch, app.isPackaged, !!process.env.PORTABLE_EXECUTABLE_FILE);
@@ -16,6 +38,10 @@ function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): Upd
       typeof config.publisher !== 'string' || !config.publisher.trim()) return null;
   const origin = updateOrigin(config.origin);
   const updater = autoUpdater;
+  if (target === 'win-x64') {
+    if (!(updater instanceof NsisUpdater)) return null;
+    updater.verifyUpdateCodeSignature = (_names, path) => checkWindowsPublisher(path, config.publisher);
+  }
   updater.autoDownload = false;
   updater.autoInstallOnAppQuit = false;
   updater.autoRunAppAfterInstall = true;
@@ -73,8 +99,7 @@ function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): Upd
       await verifyArtifact(file, artifact);
       // Recheck cached installers as well as freshly downloaded ones. Squirrel.Mac
       // performs its native code signature check when the user confirms installation.
-      if (target === 'win-x64' && (!(updater instanceof NsisUpdater) ||
-          await updater.verifyUpdateCodeSignature([config.publisher], file) !== null)) {
+      if (target === 'win-x64' && await checkWindowsPublisher(file, config.publisher) !== null) {
         throw new Error('Unexpected Windows publisher');
       }
     },

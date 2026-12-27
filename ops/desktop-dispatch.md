@@ -100,8 +100,10 @@ SHA and fingerprint. Never retry a running or published job. Then use:
 node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --retry "$version" "$revision"
 ```
 
-Retries reuse an available reservation for the same SHA. If only unrelated inputs
-advanced `master`, a requested retry uses the new SHA and a fresh higher version.
+To resume a partial upload, rerun only the failed promotion job with the original
+signed artifacts. Rebuilding uses a fresh higher version because signing can
+change file bytes. A definitive dispatch rejection before CI starts allows
+reuse of the reservation for the same SHA.
 An occupied version blocks reuse; reconcile releases before proceeding. Serialize
 operator commands with pulls too. A second writer fails on `desktop-dispatch.lock`;
 after a crash, verify no writer is alive before removing that empty directory.

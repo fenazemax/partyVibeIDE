@@ -228,9 +228,12 @@ async function run(repo, dir, [mode, version, revision], token, fetchImpl, chann
   const request = github(token, fetchImpl);
   const floor = higher(packageVersion, await releaseFloor(request));
   if (master(repo) !== head) throw new Error('master moved during release lookup');
-  const reuse = same && pending.revision === head;
-  if (reuse && higher(floor, pending.version) === floor)
+  const sameCommit = same && pending.revision === head;
+  if (sameCommit && higher(floor, pending.version) === floor)
     throw new Error('Reserved version no longer available; reconcile published releases');
+  // Once a request could have reached CI, immutable objects may already exist.
+  // Only a definitive dispatch rejection makes a version safe to reuse.
+  const reuse = sameCommit && pending.status === 'rejected';
   const inputs = {
     revision: head, fingerprint,
     version: reuse ? pending.version : nextVersion(higher(floor, state.highWater)),
