@@ -23,6 +23,8 @@ import { streamManager } from '../services/streamManager';
 import { useAdeStore, type RightTab } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
+import { CodeViewer } from './CodeViewer';
+import { DiffViewer } from './DiffViewer';
 import { WorktreeTerminals } from './TerminalView';
 import { PinnedActivity } from './PartyThreads';
 import { linkedPeers, overlappingFiles } from '../store/threads';
@@ -133,11 +135,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
     partySendChat,
   } = useAdeStore();
 
-  const [preferredDiff, setDiffMode] = useState<'unified' | 'split'>('unified');
+  const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
   const diffOnly = activeRemoteWorktree?.visibility === 'diff_only';
   const overlaps = overlappingFiles(diffSummary,
     activeWorktree ? linkedPeers(party, projectLinks, activeWorktree.projectId) : []);
-  const diffMode = diffOnly ? 'unified' : preferredDiff;
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   useUpdateDraft('party', Object.values(chatDrafts).some(Boolean));
   const [diffListHeight, setDiffListHeight] = useState<number>(() => {
@@ -445,79 +446,14 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 }`}
               />
 
-              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] text-[var(--text-secondary)]">
-                <span className="truncate font-mono-code text-[12px]">
-                  {fileDiffDetail?.path ?? selectedDiffFile?.path ?? ''}
-                </span>
-                <div
-                  role="tablist"
-                  className="inline-flex rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12px]"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={diffMode === 'unified'}
-                    onClick={() => setDiffMode('unified')}
-                    className={`rounded px-2 py-0.5 ${
-                      diffMode === 'unified'
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    Unified
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={diffMode === 'split'}
-                    disabled={diffOnly}
-                    title={diffOnly ? 'Владелец разрешил только Diff' : 'Обе версии файла'}
-                    onClick={() => setDiffMode('split')}
-                    className={`rounded px-2 py-0.5 ${
-                      diffMode === 'split'
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    Split
-                  </button>
-                </div>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)] font-mono-code text-[12px] leading-5">
-                {remoteDiffError ? (
-                  <div className="p-4 text-[13px] text-[var(--sem-warn)]">{remoteDiffError}</div>
-                ) : fileDiffDetail?.isBinary ? (
-                  <div className="p-4 text-[var(--text-muted)]">Бинарный файл</div>
-                ) : diffMode === 'unified' ? (
-                  <div className="py-2">
-                    {(fileDiffDetail?.unifiedDiff ?? '').split(/\r?\n/).map((line, i) => {
-                      const cls =
-                        line.startsWith('+') && !line.startsWith('+++')
-                          ? 'bg-[#38c172]/12 text-[#7ce3a5]'
-                          : line.startsWith('-') && !line.startsWith('---')
-                            ? 'bg-[#e5534b]/12 text-[#f49792]'
-                            : line.startsWith('@@')
-                              ? 'text-[var(--accent)]'
-                              : 'text-[var(--text-secondary)]';
-                      return (
-                        <div key={i} className={`whitespace-pre px-4 ${cls}`}>
-                          {line || ' '}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-2 divide-x divide-[var(--border-hairline)]">
-                    <pre className="overflow-x-auto p-3 text-[var(--text-secondary)]">
-                      {fileDiffDetail?.oldContent || '(новый файл)'}
-                    </pre>
-                    <pre className="overflow-x-auto p-3 text-[var(--text-primary)]">
-                      {fileDiffDetail?.newContent || '(удалён)'}
-                    </pre>
-                  </div>
-                )}
-              </div>
+              <DiffViewer
+                detail={fileDiffDetail}
+                fallbackPath={selectedDiffFile?.path}
+                remoteError={remoteDiffError}
+                diffOnly={diffOnly}
+                mode={diffMode}
+                onModeChange={setDiffMode}
+              />
             </div>
           )}
         </div>
@@ -570,15 +506,16 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   <div className="p-4 text-[13px] text-[var(--sem-warn)]">{remoteFileError}</div>
                 ) : openFileBinary ? (
                   <div className="p-4 text-[13px] text-[var(--text-muted)]">Бинарный файл</div>
+                ) : isSpectator ? (
+                  <CodeViewer path={openFilePath} content={openFileContent} />
                 ) : (
                   <textarea
                     value={openFileContent}
-                    readOnly={isSpectator}
                     onChange={(e) => {
-                      if (!isSpectator) setOpenFileContent(e.target.value);
+                      setOpenFileContent(e.target.value);
                     }}
                     onKeyDown={(e) => {
-                      if (!isSpectator && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                         e.preventDefault();
                         void saveOpenFile();
                       }

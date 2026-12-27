@@ -219,3 +219,139 @@ body,
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* VS Code-inspired Diff Viewer & Syntax Highlighting */
+:root {
+  --diff-add-bg: rgba(56, 193, 114, 0.14);
+  --diff-add-gutter-bg: rgba(56, 193, 114, 0.22);
+  --diff-add-word-bg: rgba(56, 193, 114, 0.36);
+  --diff-del-bg: rgba(229, 83, 75, 0.15);
+  --diff-del-gutter-bg: rgba(229, 83, 75, 0.24);
+  --diff-del-word-bg: rgba(229, 83, 75, 0.38);
+  --diff-hunk-bg: rgba(232, 93, 42, 0.08);
+  --diff-spacer-stripe: rgba(243, 241, 234, 0.045);
+
+  /* Warm dark syntax tokens tuned for high contrast over diff backgrounds */
+  --syn-comment: #858880;
+  --syn-keyword: #c792ea;
+  --syn-built-in: #7fdbca;
+  --syn-type: #ffcb6b;
+  --syn-string: #c3e88d;
+  --syn-number: #f78c6c;
+  --syn-function: #82aaff;
+  --syn-variable: #f3f1ea;
+  --syn-attr: #addb67;
+  --syn-tag: #f07178;
+  --syn-meta: #89ddff;
+  --syn-regexp: #80cbc4;
+  --syn-punctuation: #c4c2ba;
+}
+
+.diff-spacer {
+  background-color: rgba(243, 241, 234, 0.02);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    var(--diff-spacer-stripe) 5px,
+    var(--diff-spacer-stripe) 6px
+  );
+}
+
+.diff-pane-left::-webkit-scrollbar:vertical {
+  width: 0;
+}
+
+.diff-chunk-deferred {
+  content-visibility: auto;
+}
+
+/* Syntax token colors (highlight.js classes) */
+.hljs-comment,
+.hljs-quote {
+  color: var(--syn-comment);
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag {
+  color: var(--syn-keyword);
+}
+
+.hljs-built_in,
+.hljs-builtin-name,
+.hljs-selector-pseudo,
+.hljs-selector-class {
+  color: var(--syn-built-in);
+}
+
+.hljs-type,
+.hljs-class,
+.hljs-title.class_,
+.hljs-title.class_.inherited__ {
+  color: var(--syn-type);
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: var(--syn-function);
+}
+
+.hljs-string,
+.hljs-template-tag,
+.hljs-addition {
+  color: var(--syn-string);
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link,
+.hljs-variable.constant_ {
+  color: var(--syn-number);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-selector-attr {
+  color: var(--syn-attr);
+}
+
+.hljs-name,
+.hljs-tag,
+.hljs-deletion {
+  color: var(--syn-tag);
+}
+
+.hljs-meta,
+.hljs-meta .hljs-keyword,
+.hljs-operator,
+.hljs-subst,
+.hljs-template-variable {
+  color: var(--syn-meta);
+}
+
+.hljs-regexp {
+  color: var(--syn-regexp);
+}
+
+.hljs-variable,
+.hljs-params {
+  color: var(--syn-variable);
+}
+
+.hljs-punctuation {
+  color: var(--syn-punctuation);
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}
