@@ -9,8 +9,6 @@ import {
   resolveAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import {
-  redactSecrets,
-  REMOTE_TERMINAL_BUFFER_LIMIT,
   sensitivePrompt,
   type AgentEvent,
   type AgentType,
@@ -27,6 +25,7 @@ import {
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { SharedTerminalMirror } from '../daemon/shared-terminal';
 import { validateAndSaveAttachments, type SavedAttachment } from '../daemon/attachments';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
@@ -85,7 +84,8 @@ interface SharedPtyInfo {
   localWorktreeId: string;
   sessionId: string;
   agentType?: AgentType;
-  buffer: string;
+  mirror: SharedTerminalMirror;
+  bytesSinceSnapshot: number;
 }
 const sharedPtySessions = new Map<string, SharedPtyInfo>();
 const sharedPtyByWorktree = new Map<string, string>();
@@ -98,6 +98,7 @@ const sharedPtyOutbox = new Map<string, {
 const SHARED_PTY_FLUSH_MS = 40;
 const SHARED_PTY_FLUSH_BYTES = 16 * 1024;
 const SHARED_PTY_CHUNK_MAX = 48 * 1024;
+const SHARED_PTY_SNAPSHOT_INTERVAL_BYTES = 24 * 1024;
 
 function clearSharedPtyOutbox(localWorktreeId: string, sessionId?: string): void {
   const box = sharedPtyOutbox.get(localWorktreeId);
@@ -106,15 +107,43 @@ function clearSharedPtyOutbox(localWorktreeId: string, sessionId?: string): void
   sharedPtyOutbox.delete(localWorktreeId);
 }
 
-function flushSharedPtyOutput(localWorktreeId: string, sessionId?: string): void {
+function publishSharedPtySnapshot(info: SharedPtyInfo, flushFirst = true): void {
+  if (flushFirst) {
+    flushSharedPtyOutput(info.localWorktreeId, info.sessionId, false);
+  }
+  info.bytesSinceSnapshot = 0;
+  void info.mirror.snapshot().then((snap) => {
+    if (sharedPtySessions.get(info.sessionId) !== info) return;
+    if (sharedPtyByWorktree.get(info.localWorktreeId) !== info.sessionId) return;
+    partyClient?.emitLocalPtyState(
+      info.localWorktreeId,
+      info.sessionId,
+      info.agentType,
+      true,
+      null,
+      snap.data,
+      { cols: snap.cols, rows: snap.rows, seq: snap.seq },
+    );
+  });
+}
+
+function flushSharedPtyOutput(localWorktreeId: string, sessionId?: string, allowSnapshot = true): void {
   const box = sharedPtyOutbox.get(localWorktreeId);
   if (!box || (sessionId !== undefined && box.sessionId !== sessionId)) return;
   if (box.timer) clearTimeout(box.timer);
   sharedPtyOutbox.delete(localWorktreeId);
   const data = box.chunks.join('');
   if (!data) return;
+  const shared = sharedPtySessions.get(box.sessionId);
   for (let i = 0; i < data.length; i += SHARED_PTY_CHUNK_MAX) {
-    partyClient?.emitLocalPtyOutput(localWorktreeId, box.sessionId, data.slice(i, i + SHARED_PTY_CHUNK_MAX));
+    const seq = shared ? shared.mirror.advanceSeq() : undefined;
+    partyClient?.emitLocalPtyOutput(localWorktreeId, box.sessionId, data.slice(i, i + SHARED_PTY_CHUNK_MAX), seq);
+  }
+  if (shared) {
+    shared.bytesSinceSnapshot += data.length;
+    if (allowSnapshot && shared.bytesSinceSnapshot >= SHARED_PTY_SNAPSHOT_INTERVAL_BYTES) {
+      publishSharedPtySnapshot(shared, false);
+    }
   }
 }
 
@@ -146,25 +175,30 @@ function setActiveSharedPty(ptyId: string): void {
   if (sharedPtyByWorktree.get(info.localWorktreeId) === info.sessionId) return;
   clearSharedPtyOutbox(info.localWorktreeId);
   sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
-  partyClient?.emitLocalPtyState(
-    info.localWorktreeId,
-    info.sessionId,
-    info.agentType,
-    true,
-    null,
-    redactSecrets(info.buffer),
-  );
+  publishSharedPtySnapshot(info, false);
 }
 
 function unsharePty(ptyId: string, exitCode: number | null): void {
   const info = sharedPtySessions.get(ptyId);
   if (!info) return;
   const wasActive = sharedPtyByWorktree.get(info.localWorktreeId) === ptyId;
+  if (wasActive) {
+    flushSharedPtyOutput(info.localWorktreeId, info.sessionId, false);
+    sharedPtyByWorktree.delete(info.localWorktreeId);
+  }
+  const meta = { cols: info.mirror.cols, rows: info.mirror.rows, seq: info.mirror.seq };
   sharedPtySessions.delete(ptyId);
+  info.mirror.dispose();
   if (!wasActive) return;
-  flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
-  sharedPtyByWorktree.delete(info.localWorktreeId);
-  partyClient?.emitLocalPtyState(info.localWorktreeId, info.sessionId, info.agentType, false, exitCode);
+  partyClient?.emitLocalPtyState(
+    info.localWorktreeId,
+    info.sessionId,
+    info.agentType,
+    false,
+    exitCode,
+    undefined,
+    meta,
+  );
 }
 
 function announceSharedPtys(): void {
@@ -172,15 +206,18 @@ function announceSharedPtys(): void {
     const info = sharedPtySessions.get(sessionId);
     if (!info) continue;
     clearSharedPtyOutbox(info.localWorktreeId, info.sessionId);
-    partyClient?.emitLocalPtyState(
-      info.localWorktreeId,
-      info.sessionId,
-      info.agentType,
-      true,
-      null,
-      redactSecrets(info.buffer),
-    );
+    publishSharedPtySnapshot(info, false);
   }
+}
+
+function resyncSharedPtyForRemoteWorktree(remoteWorktreeId: string): void {
+  const localWorktreeId = partyClient?.findLocalWorktreeId(remoteWorktreeId);
+  if (!localWorktreeId) return;
+  const sessionId = sharedPtyByWorktree.get(localWorktreeId);
+  if (!sessionId) return;
+  const info = sharedPtySessions.get(sessionId);
+  if (!info) return;
+  publishSharedPtySnapshot(info, true);
 }
 
 function createWindow(): void {
@@ -785,10 +822,12 @@ function registerIpcHandlers(): void {
         const { file: executable } = resolveAgentExecutable(descriptor.command);
         if (isAbsolute(executable)) env.PATH = `${dirname(executable)}${delimiter}${env.PATH ?? ''}`;
       }
+      const spawnCols = opts.cols ?? 90;
+      const spawnRows = opts.rows ?? 24;
       const term = pty.spawn(file, args, {
         name: 'xterm-256color',
-        cols: opts.cols ?? 90,
-        rows: opts.rows ?? 24,
+        cols: spawnCols,
+        rows: spawnRows,
         cwd: opts.cwd || process.cwd(),
         env,
       });
@@ -796,11 +835,13 @@ function registerIpcHandlers(): void {
       ptySessions.set(opts.id, term);
 
       if (opts.shareWithParty && opts.localWorktreeId) {
+        const mirror = new SharedTerminalMirror(spawnCols, spawnRows);
         const info: SharedPtyInfo = {
           localWorktreeId: opts.localWorktreeId,
           sessionId: opts.id,
           ...(opts.agentType && opts.agentType !== 'pty' ? { agentType: opts.agentType } : {}),
-          buffer: '',
+          mirror,
+          bytesSinceSnapshot: 0,
         };
         clearSharedPtyOutbox(info.localWorktreeId);
         sharedPtySessions.set(info.sessionId, info);
@@ -812,6 +853,7 @@ function registerIpcHandlers(): void {
           true,
           null,
           '',
+          { cols: mirror.cols, rows: mirror.rows, seq: mirror.seq },
         );
       }
 
@@ -822,7 +864,7 @@ function registerIpcHandlers(): void {
         }
         const shared = sharedPtySessions.get(opts.id);
         if (shared) {
-          shared.buffer = (shared.buffer + data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT);
+          shared.mirror.write(data);
           if (sharedPtyByWorktree.get(shared.localWorktreeId) === shared.sessionId) {
             queueSharedPtyOutput(shared, data);
           }
@@ -858,6 +900,12 @@ function registerIpcHandlers(): void {
       const term = ptySessions.get(payload.id);
       if (term && (term.cols !== payload.cols || term.rows !== payload.rows)) {
         term.resize(payload.cols, payload.rows);
+      }
+      const shared = sharedPtySessions.get(payload.id);
+      if (shared && shared.mirror.resize(payload.cols, payload.rows)) {
+        if (sharedPtyByWorktree.get(shared.localWorktreeId) === shared.sessionId) {
+          publishSharedPtySnapshot(shared, true);
+        }
       }
     },
   );
@@ -1184,6 +1232,9 @@ app.whenReady().then(() => {
   partyClient = new PartyNetworkClient(
     stateStore,
     (msg) => {
+      if (msg.type === 'watcher.joined') {
+        resyncSharedPtyForRemoteWorktree(msg.worktreeId);
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('party:event', msg);
       }

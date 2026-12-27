@@ -32,6 +32,7 @@ import {
 } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
 import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
+import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
 import type { ThreadTarget } from '../../../preload/collaboration';
 import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
 
@@ -584,14 +585,23 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ? { ...s.remoteTerminalByWorktree, [msg.worktreeId]: msg.terminal }
           : withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
       }));
+      emitRemoteTerminalStreamEvent({
+        type: 'snapshot',
+        worktreeId: msg.worktreeId,
+        terminal: msg.terminal ?? null,
+      });
       return;
     }
 
     if (msg.type === 'pty.state') {
+      let emitted: RemoteTerminalSnapshot | null = null;
       set((s) => {
         const prev = s.remoteTerminalByWorktree[msg.worktreeId];
         const same = prev?.sessionId === msg.sessionId;
         const agentType = msg.agentType ?? (same ? prev?.agentType : undefined);
+        const cols = msg.cols ?? (same ? prev?.cols : undefined);
+        const rows = msg.rows ?? (same ? prev?.rows : undefined);
+        const seq = msg.seq ?? (same ? prev?.seq : undefined);
         const snapshotData =
           msg.data !== undefined ? msg.data.slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
         if (msg.active) {
@@ -600,8 +610,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             ...(agentType ? { agentType } : {}),
             active: true,
             exitCode: null,
+            ...(cols !== undefined ? { cols } : {}),
+            ...(rows !== undefined ? { rows } : {}),
+            ...(seq !== undefined ? { seq } : {}),
             data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
           };
+          emitted = next;
           return {
             remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
           };
@@ -612,12 +626,24 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ...(agentType ? { agentType } : {}),
           active: false,
           exitCode: msg.exitCode ?? null,
+          ...(cols !== undefined ? { cols } : {}),
+          ...(rows !== undefined ? { rows } : {}),
+          ...(seq !== undefined ? { seq } : {}),
           data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
         };
+        emitted = next;
         return {
           remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
         };
       });
+      if (emitted) {
+        emitRemoteTerminalStreamEvent({
+          type: 'state',
+          worktreeId: msg.worktreeId,
+          terminal: emitted,
+          hasSnapshot: msg.data !== undefined,
+        });
+      }
       return;
     }
 
@@ -630,11 +656,21 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ...(same && prev.agentType ? { agentType: prev.agentType } : {}),
           active: true,
           exitCode: null,
+          ...(same && prev.cols !== undefined ? { cols: prev.cols } : {}),
+          ...(same && prev.rows !== undefined ? { rows: prev.rows } : {}),
+          ...(msg.seq !== undefined ? { seq: msg.seq } : (same && prev.seq !== undefined ? { seq: prev.seq } : {})),
           data: ((same ? prev.data : '') + msg.data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT),
         };
         return {
           remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
         };
+      });
+      emitRemoteTerminalStreamEvent({
+        type: 'output',
+        worktreeId: msg.worktreeId,
+        sessionId: msg.sessionId,
+        data: msg.data,
+        seq: msg.seq,
       });
       return;
     }
@@ -643,6 +679,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       set((s) => ({
         remoteTerminalByWorktree: withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
       }));
+      emitRemoteTerminalStreamEvent({ type: 'clear', worktreeId: msg.worktreeId });
       return;
     }
 

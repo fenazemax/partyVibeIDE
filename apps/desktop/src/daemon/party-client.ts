@@ -728,6 +728,14 @@ export class PartyNetworkClient {
     }
   }
 
+  findLocalWorktreeId(remoteWorktreeId: string): string | null {
+    for (const space of this.snapshot.spaces) {
+      const wt = space.worktrees.find((item) => item.id === remoteWorktreeId);
+      if (wt) return wt.localId;
+    }
+    return null;
+  }
+
   emitLocalPtyState(
     localWorktreeId: string,
     sessionId: string,
@@ -735,11 +743,12 @@ export class PartyNetworkClient {
     active: boolean,
     exitCode: number | null = null,
     data?: string,
+    meta?: { cols?: number; rows?: number; seq?: number },
   ): void {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
-    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
-    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
+    const metaInfo = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!metaInfo || this.stateStore.getWorktreeVisibility(metaInfo.path) !== 'party') return;
     const snapshotData =
       data !== undefined ? redactSecrets(data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
     this.sendWs({
@@ -750,11 +759,14 @@ export class PartyNetworkClient {
       ...(agentType ? { agentType } : {}),
       active,
       ...(active ? {} : { exitCode }),
+      ...(meta?.cols !== undefined ? { cols: meta.cols } : {}),
+      ...(meta?.rows !== undefined ? { rows: meta.rows } : {}),
+      ...(meta?.seq !== undefined ? { seq: meta.seq } : {}),
       ...(snapshotData !== undefined ? { data: snapshotData } : {}),
     });
   }
 
-  emitLocalPtyOutput(localWorktreeId: string, sessionId: string, data: string): void {
+  emitLocalPtyOutput(localWorktreeId: string, sessionId: string, data: string, seq?: number): void {
     if (!data) return;
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
@@ -765,6 +777,7 @@ export class PartyNetworkClient {
       spaceId,
       localWorktreeId,
       sessionId,
+      ...(seq !== undefined ? { seq } : {}),
       data: redactSecrets(data),
     });
   }

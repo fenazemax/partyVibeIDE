@@ -2,9 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ClipboardPaste, Copy, RotateCw, Terminal as TerminalIcon, Trash2, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { REMOTE_TERMINAL_BUFFER_LIMIT, type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
+import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { classifyTerminalKeyEvent } from '../utils/terminalInput';
+import {
+  RemoteTerminalPlayer,
+  computeRemoteTerminalLayout,
+  subscribeRemoteTerminalStream,
+} from '../utils/remoteTerminal';
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
 
@@ -437,16 +442,32 @@ function TerminalView({
 }
 
 export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const termRef = useRef<Terminal | null>(null);
-  const writtenRef = useRef<{ sessionId: string; data: string }>({ sessionId: '', data: '' });
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const termHostRef = useRef<HTMLDivElement | null>(null);
   const terminal = useAdeStore((s) => s.remoteTerminalByWorktree[worktree.id]);
   const setCenterMode = useAdeStore((s) => s.setCenterMode);
   const canView = worktree.isOnline && worktree.visibility === 'party';
+  const [layout, setLayout] = useState<{
+    hasFixedSize: boolean;
+    scale: number;
+    screenWidth: number;
+    screenHeight: number;
+    scaledWidth: number;
+    scaledHeight: number;
+  }>({
+    hasFixedSize: false,
+    scale: 1,
+    screenWidth: 0,
+    screenHeight: 0,
+    scaledWidth: 0,
+    scaledHeight: 0,
+  });
 
   useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
+    const viewport = viewportRef.current;
+    const termHost = termHostRef.current;
+    if (!viewport || !termHost) return;
+
     const term = new Terminal({
       cursorBlink: false,
       disableStdin: true,
@@ -475,59 +496,90 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    term.open(container);
-    if (container.clientWidth && container.clientHeight) fit.fit();
-    termRef.current = term;
-    const ro = new ResizeObserver(() => {
-      if (container.clientWidth && container.clientHeight) fit.fit();
+    term.open(termHost);
+
+    const player = new RemoteTerminalPlayer(term);
+    let rafId: number | null = null;
+
+    const updateLayout = () => {
+      rafId = null;
+      const availW = Math.max(0, viewport.clientWidth - 16);
+      const availH = Math.max(0, viewport.clientHeight - 16);
+      if (player.currentCols && player.currentRows) {
+        const screen = termHost.querySelector<HTMLElement>('.xterm-screen');
+        const screenWidth = screen?.offsetWidth ?? 0;
+        const screenHeight = screen?.offsetHeight ?? 0;
+        if (screenWidth > 0 && screenHeight > 0 && availW > 0 && availH > 0) {
+          const next = computeRemoteTerminalLayout(screenWidth, screenHeight, availW, availH);
+          setLayout((prev) =>
+            prev.hasFixedSize &&
+            prev.screenWidth === screenWidth &&
+            prev.screenHeight === screenHeight &&
+            Math.abs(prev.scale - next.scale) < 0.001 &&
+            prev.scaledWidth === next.scaledWidth &&
+            prev.scaledHeight === next.scaledHeight
+              ? prev
+              : {
+                  hasFixedSize: true,
+                  scale: next.scale,
+                  screenWidth,
+                  screenHeight,
+                  scaledWidth: next.scaledWidth,
+                  scaledHeight: next.scaledHeight,
+                },
+          );
+        }
+        return;
+      }
+      setLayout((prev) =>
+        !prev.hasFixedSize
+          ? prev
+          : {
+              hasFixedSize: false,
+              scale: 1,
+              screenWidth: 0,
+              screenHeight: 0,
+              scaledWidth: 0,
+              scaledHeight: 0,
+            },
+      );
+      if (availW > 0 && availH > 0) fit.fit();
+    };
+
+    const scheduleLayout = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(updateLayout);
+    };
+
+    const initial = useAdeStore.getState().remoteTerminalByWorktree[worktree.id];
+    if (initial) {
+      player.applySnapshot(initial);
+    }
+    scheduleLayout();
+
+    const unsubscribe = subscribeRemoteTerminalStream(worktree.id, (event) => {
+      if (event.type === 'snapshot') {
+        if (player.applySnapshot(event.terminal)) scheduleLayout();
+      } else if (event.type === 'state') {
+        if (player.applyState(event.terminal, event.hasSnapshot)) scheduleLayout();
+      } else if (event.type === 'output') {
+        player.applyOutput(event.sessionId, event.data, event.seq);
+      } else if (event.type === 'clear') {
+        player.clear();
+        scheduleLayout();
+      }
     });
-    ro.observe(container);
+
+    const ro = new ResizeObserver(() => scheduleLayout());
+    ro.observe(viewport);
+
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      unsubscribe();
       ro.disconnect();
       term.dispose();
-      termRef.current = null;
-      writtenRef.current = { sessionId: '', data: '' };
     };
-  }, []);
-
-  useEffect(() => {
-    const term = termRef.current;
-    if (!term) return;
-    const sessionId = terminal?.sessionId ?? '';
-    const data = terminal?.data ?? '';
-    const prev = writtenRef.current;
-    if (prev.sessionId !== sessionId) {
-      term.reset();
-      if (data) term.write(data);
-    } else if (data === prev.data) {
-      // No new output.
-    } else if (data.length > prev.data.length && data.startsWith(prev.data)) {
-      term.write(data.slice(prev.data.length));
-    } else if (
-      prev.data.length === REMOTE_TERMINAL_BUFFER_LIMIT &&
-      data.length === REMOTE_TERMINAL_BUFFER_LIMIT
-    ) {
-      // The shared buffer rolled off the front; find the overlap to append only new bytes.
-      let dropped = 0;
-      const maxProbe = Math.min(prev.data.length, 8192);
-      for (let k = 1; k <= maxProbe; k++) {
-        if (data.startsWith(prev.data.slice(k))) {
-          dropped = k;
-          break;
-        }
-      }
-      if (dropped > 0) {
-        term.write(data.slice(prev.data.length - dropped));
-      } else {
-        term.reset();
-        term.write(data);
-      }
-    } else {
-      term.reset();
-      if (data) term.write(data);
-    }
-    writtenRef.current = { sessionId, data };
-  }, [terminal?.sessionId, terminal?.data]);
+  }, [worktree.id]);
 
   const ownerName = worktree.ownerHandle.split('#')[0];
   const agent = terminal?.agentType ?? worktree.agentType;
@@ -558,6 +610,11 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
           : 'Терминал завершён без вывода'
         : '';
 
+  const sizeBadge =
+    terminal?.cols && terminal?.rows
+      ? `${terminal.cols}×${terminal.rows}${layout.hasFixedSize && layout.scale < 0.995 ? ` · ${Math.round(layout.scale * 100)}%` : ''}`
+      : null;
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[13px] text-[var(--text-secondary)]">
@@ -578,13 +635,45 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
           <span className="truncate font-mono-code text-[12px] text-[var(--text-muted)]">
             {ownerName}
           </span>
+          {sizeBadge && (
+            <span
+              className="shrink-0 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono-code text-[11px] tabular text-[var(--text-muted)]"
+              title="Размер терминала владельца (cols×rows)"
+            >
+              {sizeBadge}
+            </span>
+          )}
         </div>
         <span role="status" className={`min-w-0 truncate tabular text-[12px] ${statusClass}`} title={statusText}>
           {statusText}
         </span>
       </div>
       <div className="relative flex min-h-0 flex-1 flex-col">
-        <div ref={containerRef} className="mx-3 my-2 min-h-0 min-w-0 flex-1 overflow-hidden" />
+        <div ref={viewportRef} className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
+          <div
+            className={layout.hasFixedSize ? 'relative' : 'h-full w-full'}
+            style={
+              layout.hasFixedSize && layout.scaledWidth > 0 && layout.scaledHeight > 0
+                ? { width: layout.scaledWidth, height: layout.scaledHeight }
+                : undefined
+            }
+          >
+            <div
+              ref={termHostRef}
+              className={layout.hasFixedSize ? undefined : 'h-full w-full'}
+              style={
+                layout.hasFixedSize && layout.screenWidth > 0 && layout.screenHeight > 0
+                  ? {
+                      width: layout.screenWidth,
+                      height: layout.screenHeight,
+                      transform: layout.scale < 0.999 ? `scale(${layout.scale})` : undefined,
+                      transformOrigin: 'top left',
+                    }
+                  : undefined
+              }
+            />
+          </div>
+        </div>
         {placeholder && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6 text-center text-[13px] text-[var(--text-muted)]">
             {placeholder}

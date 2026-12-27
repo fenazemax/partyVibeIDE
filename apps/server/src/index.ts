@@ -534,6 +534,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
                   agentType: terminal.agentType,
                   active: terminal.active,
                   exitCode: terminal.exitCode ?? null,
+                  ...(terminal.cols !== undefined ? { cols: terminal.cols } : {}),
+                  ...(terminal.rows !== undefined ? { rows: terminal.rows } : {}),
+                  ...(terminal.seq !== undefined ? { seq: terminal.seq } : {}),
                   data: terminal.data,
                 } : null,
               });
@@ -629,6 +632,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       const existing = terminalByWorktree.get(source.id);
       const sameSession = existing?.sessionId === msg.sessionId;
       const agentType = msg.agentType ?? (sameSession ? existing.agentType : undefined);
+      const cols = msg.cols ?? (sameSession ? existing.cols : undefined);
+      const rows = msg.rows ?? (sameSession ? existing.rows : undefined);
+      const seq = msg.seq ?? (sameSession ? existing.seq : undefined);
       const snapshotData =
         msg.data !== undefined ? msg.data.slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
       if (msg.active) {
@@ -637,6 +643,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           agentType,
           active: true,
           exitCode: null,
+          ...(cols !== undefined ? { cols } : {}),
+          ...(rows !== undefined ? { rows } : {}),
+          ...(seq !== undefined ? { seq } : {}),
           data: snapshotData !== undefined ? snapshotData : (sameSession ? existing.data : ''),
           spaceId: source.spaceId,
           ownerId: userId,
@@ -645,6 +654,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         if (!existing || !sameSession) return;
         existing.active = false;
         existing.exitCode = msg.exitCode ?? null;
+        if (cols !== undefined) existing.cols = cols;
+        if (rows !== undefined) existing.rows = rows;
+        if (seq !== undefined) existing.seq = seq;
         if (snapshotData !== undefined) existing.data = snapshotData;
       }
       const space = store.getSpaceById(source.spaceId);
@@ -658,6 +670,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           ...(agentType ? { agentType } : {}),
           active: msg.active,
           exitCode: msg.active ? null : (msg.exitCode ?? null),
+          ...(cols !== undefined ? { cols } : {}),
+          ...(rows !== undefined ? { rows } : {}),
+          ...(seq !== undefined ? { seq } : {}),
           ...(snapshotData !== undefined ? { data: snapshotData } : {}),
         });
       }
@@ -673,6 +688,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         : { sessionId: msg.sessionId, active: true, exitCode: null, data: '',
             spaceId: source.spaceId, ownerId: userId };
       state.data = (state.data + msg.data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT);
+      if (msg.seq !== undefined) state.seq = msg.seq;
       terminalByWorktree.set(source.id, state);
       const space = store.getSpaceById(source.spaceId);
       if (!space) return;
@@ -682,6 +698,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           type: 'pty.output',
           worktreeId: source.id,
           sessionId: msg.sessionId,
+          ...(msg.seq !== undefined ? { seq: msg.seq } : {}),
           data: msg.data,
         });
       }
