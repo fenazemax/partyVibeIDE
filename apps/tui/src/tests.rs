@@ -5,6 +5,7 @@ use super::{
     app::{App, Panel},
     protocol::{MAX_BYTES, Message, Request, Response, Role, Session, Status},
     text::{Draft, Rows},
+    theme::Theme,
     ui, write_requests,
 };
 
@@ -15,6 +16,7 @@ fn message(id: u64, text: impl Into<String>) -> Message {
         seq: 0,
         role: Role::Assistant,
         status: Status::Complete,
+        model: None,
         text: text.into(),
     }
 }
@@ -33,6 +35,10 @@ fn state(active: &str, messages: Vec<Message>) -> Response {
         messages,
         more: false,
         accepted: None,
+        theme: Default::default(),
+        account: None,
+        model: None,
+        model_name: None,
     }
 }
 
@@ -46,6 +52,12 @@ fn app() -> App {
     app
 }
 
+fn wire(app: &mut App) -> Vec<String> {
+    app.requests()
+        .map(|r| String::from_utf8(serde_json::to_vec(&r).unwrap()).unwrap())
+        .collect()
+}
+
 #[test]
 fn ready_once_then_acknowledge_every_paste_after_dirty() {
     let mut app = App::default();
@@ -53,11 +65,6 @@ fn ready_once_then_acknowledge_every_paste_after_dirty() {
     assert!(app.requests().next().is_none());
     app.receive(state("a", vec![]));
     app.receive(state("a", vec![]));
-    let wire = |app: &mut App| {
-        app.requests()
-            .map(|r| String::from_utf8(serde_json::to_vec(&r).unwrap()).unwrap())
-            .collect::<Vec<_>>()
-    };
     assert_eq!(wire(&mut app), [r#"{"type":"ready"}"#]);
     app.receive(serde_json::from_str(r#"{"type":"paste","text":"界\r\n/new\r/stop"}"#).unwrap());
     assert_eq!(
@@ -579,7 +586,7 @@ fn tiny_and_normal_views_handle_long_history_and_unicode() {
     let mut app = app();
     let welcome = screen(&mut app, 80, 24);
     assert!(welcome.contains("PartyVibe"));
-    assert!(welcome.contains("LOCAL DEMO"));
+    assert!(welcome.contains("Local demo"));
     assert!(welcome.contains("Simulated replies"));
     app.receive(state(
         "a",
@@ -596,5 +603,447 @@ fn tiny_and_normal_views_handle_long_history_and_unicode() {
         if width >= 22 {
             assert!(text.contains("row 10000"));
         }
+    }
+}
+
+fn enter(app: &mut App, prompt: &str) {
+    app.input(Event::Paste(prompt.into()));
+    key(app, KeyCode::Enter);
+}
+
+fn bound(active: &str) -> Response {
+    let mut snapshot = state(active, vec![]);
+    if let Response::State {
+        account,
+        model,
+        model_name,
+        ..
+    } = &mut snapshot
+    {
+        *account = Some("work".into());
+        *model = Some("beta".into());
+        *model_name = Some("Beta Reasoning".into());
+    }
+    snapshot
+}
+
+fn accounts() -> Response {
+    serde_json::from_str(
+        r#"{"type":"accounts","accounts":[
+        {"id":"home","label":"Home","status":"ready"},
+        {"id":"work","label":"Day job","status":"ready"},
+        {"id":"inactive","label":"Archived","status":"disabled"},
+        {"id":"other","label":"Other","status":"signedout"}
+    ]}"#,
+    )
+    .unwrap()
+}
+
+fn models() -> Response {
+    serde_json::from_str(
+        r#"{"type":"models","account":"work","label":"Day job","models":[
+        {"slug":"alpha","name":"Alpha"},
+        {"slug":"beta","name":"Beta Reasoning"}
+    ]}"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn themes_preview_locally_apply_once_and_restore_current_theme_on_escape() {
+    let mut app = app();
+    let background = |app: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(39, 14)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        terminal.backend().buffer()[(0, 0)].bg
+    };
+    assert_eq!(background(&mut app), Theme::LucentOrange.palette().base);
+    enter(&mut app, "/theme");
+    key(&mut app, KeyCode::Down);
+    assert_eq!(background(&mut app), Theme::Black.palette().base);
+    app.receive(serde_json::from_str(r#"{"type":"theme","name":"white"}"#).unwrap());
+    assert_eq!(background(&mut app), Theme::Black.palette().base);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(background(&mut app), Theme::White.palette().base);
+    assert!(wire(&mut app).is_empty());
+    enter(&mut app, "/themes");
+    assert_eq!(app.selected, 2);
+    key(&mut app, KeyCode::Home);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(wire(&mut app), [r#"{"type":"theme","name":"lucent-orng"}"#]);
+    app.receive(serde_json::from_str(r#"{"type":"theme","name":"lucent-orng"}"#).unwrap());
+    assert_eq!(app.theme, Theme::LucentOrange);
+}
+
+#[test]
+fn filtered_palette_and_picker_shortcuts_preserve_the_draft() {
+    let mut app = app();
+    app.input(Event::Paste("private\n旅".into()));
+    let _ = wire(&mut app);
+    ctrl(&mut app, 'p');
+    for c in "the".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    let filtered = screen(&mut app, 39, 14);
+    assert!(filtered.contains("/themes") && !filtered.contains("/new"));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.panel == Some(Panel::Themes));
+    key(&mut app, KeyCode::End);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(wire(&mut app), [r#"{"type":"theme","name":"white"}"#]);
+    ctrl(&mut app, 'x');
+    key(&mut app, KeyCode::Char('t'));
+    assert!(app.panel == Some(Panel::Themes));
+    ctrl(&mut app, 'p');
+    key(&mut app, KeyCode::Char('z'));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app, 39, 14).contains("No matching"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.drafts["a"].text, "private\n旅");
+    assert!(wire(&mut app).is_empty());
+}
+
+#[test]
+fn login_abort_retry_and_sign_out_are_explicit() {
+    let mut app = app();
+    app.receive(bound("a"));
+    enter(&mut app, "/connect");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(accounts());
+    let view = screen(&mut app, 39, 21);
+    assert!(
+        view.lines()
+            .any(|line| line.contains("Day job") && line.contains("current"))
+    );
+    assert!(view.contains("Continue with ChatGPT"));
+    key(&mut app, KeyCode::Char('r'));
+    assert_eq!(wire(&mut app), [r#"{"type":"login","account":"work"}"#]);
+    assert!(screen(&mut app, 39, 14).contains("Esc cancel"));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(wire(&mut app), [r#"{"type":"abortlogin"}"#]);
+    app.receive(models());
+    assert!(app.panel.is_none());
+    for (i, expected) in [
+        (2, r#"{"type":"login","account":"inactive"}"#),
+        (3, r#"{"type":"login","account":"other"}"#),
+        (4, r#"{"type":"login"}"#),
+    ] {
+        enter(&mut app, "/accounts");
+        assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+        app.receive(accounts());
+        for _ in 1..i {
+            key(&mut app, KeyCode::Down);
+        }
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(wire(&mut app), [expected]);
+        app.receive(Response::Error {
+            message: "Sign-in cancelled".into(),
+        });
+        assert!(app.panel.is_none());
+        assert!(screen(&mut app, 39, 14).contains("Sign-in cancelled"));
+    }
+    enter(&mut app, "/accounts");
+    let _ = wire(&mut app);
+    app.receive(accounts());
+    key(&mut app, KeyCode::Char('s'));
+    assert!(screen(&mut app, 39, 14).contains("Sign out of ChatGPT?"));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.panel == Some(Panel::Accounts));
+    assert!(wire(&mut app).is_empty());
+    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(wire(&mut app), [r#"{"type":"logout","account":"work"}"#]);
+    app.receive(accounts());
+    assert!(app.panel == Some(Panel::Accounts));
+}
+
+#[test]
+fn successful_browser_login_and_failed_selection_keep_the_current_draft() {
+    let mut app = app();
+    app.input(Event::Paste("unfinished".into()));
+    let _ = wire(&mut app);
+    ctrl(&mut app, 'x');
+    key(&mut app, KeyCode::Char('a'));
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(Response::Accounts { accounts: vec![] });
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(wire(&mut app), [r#"{"type":"login"}"#]);
+    app.receive(models());
+    assert!(app.panel == Some(Panel::Models));
+    assert!(screen(&mut app, 39, 16).contains("Day job"));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"select","session":"a","account":"work","model":"alpha"}"#]
+    );
+    key(&mut app, KeyCode::Enter);
+    app.receive(Response::Error {
+        message: "Refresh /models".into(),
+    });
+    key(&mut app, KeyCode::Char('!'));
+    assert!(screen(&mut app, 39, 16).contains("Refresh /models"));
+    assert_eq!(app.drafts["a"].text, "unfinished!");
+    assert!(wire(&mut app).is_empty());
+    key(&mut app, KeyCode::Esc);
+    assert!(app.notice.is_empty());
+}
+
+#[test]
+fn rejected_account_switch_blocks_late_paste_and_enter_until_composer_escape() {
+    let mut app = app();
+    let mut home = bound("a");
+    if let Response::State { account, .. } = &mut home {
+        *account = Some("home".into());
+    }
+    app.receive(home);
+    enter(&mut app, "/accounts");
+    app.receive(accounts());
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    app.receive(models());
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.requests().last(),
+        Some(Request::Select { account, .. }) if account == "work"
+    ));
+    app.receive(Response::Error {
+        message: "Model unavailable".into(),
+    });
+    app.receive(Response::Paste {
+        text: "/inspect work files".into(),
+    });
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"dirty","dirty":true}"#, r#"{"type":"pasted"}"#]
+    );
+    assert_eq!(app.drafts["a"].text, "/inspect work files");
+    assert!(screen(&mut app, 39, 12).contains("Esc resume sending"));
+    // Esc inside a picker only closes that picker.
+    ctrl(&mut app, 'p');
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Enter);
+    assert!(wire(&mut app).is_empty());
+    key(&mut app, KeyCode::Esc);
+    ctrl(&mut app, 'u');
+    enter(&mut app, "home question");
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"send","session":"a","text":"home question"}"#]
+    );
+}
+
+#[test]
+fn only_a_requested_switch_snapshot_resumes_sending_after_rejection() {
+    let mut app = app();
+    enter(&mut app, "/new");
+    assert_eq!(wire(&mut app), [r#"{"type":"new"}"#]);
+    app.receive(Response::Error {
+        message: "Could not create session".into(),
+    });
+    app.receive(state("a", vec![]));
+    enter(&mut app, "in flight");
+    assert_eq!(wire(&mut app), [r#"{"type":"dirty","dirty":true}"#]);
+    ctrl(&mut app, 'x');
+    key(&mut app, KeyCode::Char('l'));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(wire(&mut app), [r#"{"type":"open","session":"b"}"#]);
+    enter(&mut app, "after retry");
+    assert!(wire(&mut app).is_empty());
+    app.receive(state("b", vec![]));
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"send","session":"b","text":"after retry"}"#]
+    );
+    assert_eq!(app.drafts["a"].text, "in flight");
+}
+
+#[test]
+fn discovery_errors_do_not_block_the_current_session() {
+    for command in ["/accounts", "/models"] {
+        let mut app = app();
+        app.receive(bound("a"));
+        enter(&mut app, command);
+        assert!(matches!(
+            app.requests().next(),
+            Some(Request::Accounts | Request::Models { .. })
+        ));
+        app.receive(Response::Error {
+            message: "Discovery failed".into(),
+        });
+        enter(&mut app, "still here");
+        assert_eq!(
+            wire(&mut app),
+            [
+                r#"{"type":"send","session":"a","text":"still here"}"#,
+                r#"{"type":"dirty","dirty":true}"#
+            ]
+        );
+    }
+}
+
+#[test]
+fn model_selection_waits_for_its_snapshot_and_preserves_each_sessions_input() {
+    let mut app = app();
+    app.receive(state("a", vec![message(1, "demo only")]));
+    app.input(Event::Paste("demo draft".into()));
+    let _ = wire(&mut app);
+    ctrl(&mut app, 'x');
+    key(&mut app, KeyCode::Char('m'));
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(accounts());
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(wire(&mut app), [r#"{"type":"models","account":"work"}"#]);
+    app.receive(models());
+    let view = screen(&mut app, 39, 18);
+    assert!(view.contains("start new session") && view.contains("Beta Reasoning"));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"select","session":"a","account":"work","model":"beta"}"#]
+    );
+    app.receive(Response::Paste {
+        text: "new draft".into(),
+    });
+    assert!(wire(&mut app).is_empty());
+    app.receive(bound("b"));
+    assert_eq!(wire(&mut app), [r#"{"type":"pasted"}"#]);
+    assert_eq!(app.drafts["a"].text, "demo draft");
+    assert_eq!(app.drafts["b"].text, "new draft");
+    ctrl(&mut app, 'u');
+    enter(&mut app, "/models");
+    assert_eq!(wire(&mut app), [r#"{"type":"models","account":"work"}"#]);
+    app.receive(models());
+    assert_eq!(app.selected, 1);
+    key(&mut app, KeyCode::Esc);
+    enter(&mut app, "/usage");
+    enter(&mut app, "/new");
+    app.receive(bound("a"));
+    ctrl(&mut app, 'u');
+    enter(&mut app, "/demo");
+    assert_eq!(
+        wire(&mut app),
+        [
+            r#"{"type":"usage"}"#,
+            r#"{"type":"new"}"#,
+            r#"{"type":"demo"}"#,
+            r#"{"type":"dirty","dirty":false}"#
+        ]
+    );
+}
+
+#[test]
+fn inspect_only_sends_a_question_in_a_bound_session() {
+    let mut app = app();
+    for unknown in [
+        "/inspect hello",
+        "/unknown",
+        " /models x",
+        "/inspect",
+        "/inspect   \n",
+    ] {
+        enter(&mut app, unknown);
+        assert!(!app.notice.is_empty());
+        assert_eq!(app.drafts["a"].text, unknown);
+        assert!(app.requests().all(|r| !matches!(r, Request::Send { .. })));
+        ctrl(&mut app, 'u');
+    }
+    app.receive(bound("a"));
+    for unknown in ["/inspect ", "/inspection hi", "/nonsense"] {
+        enter(&mut app, unknown);
+        assert!(wire(&mut app).is_empty());
+        ctrl(&mut app, 'u');
+    }
+    enter(&mut app, "/inspect list files");
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"send","session":"a","text":"/inspect list files"}"#]
+    );
+}
+
+#[test]
+fn narrow_binding_and_transcript_use_display_names_and_readable_notices() {
+    let mut app = app();
+    app.receive(serde_json::from_str(r#"{
+        "type":"state","worktree":"project · main","active":"a","theme":"black",
+        "account":"work","model":"internal","modelName":"Beta Reasoning",
+        "sessions":[{"id":"a","title":"First steps","busy":true}],"more":false,
+        "messages":[
+          {"id":1,"run":"r","seq":0,"role":"assistant","text":"First","model":null,"status":"complete"},
+          {"id":2,"run":"q","seq":0,"role":"assistant","text":"Next","model":"Alpha\u001b\u202e","status":"streaming"}
+        ]
+    }"#).unwrap());
+    assert_eq!(app.theme, Theme::Black);
+    for w in [39, 42, 49, 55, 90] {
+        let view = screen(&mut app, w, 20);
+        for label in [
+            "Beta Reasoning",
+            "Using ChatGPT plan",
+            "/usage",
+            "Local demo",
+            "Alpha  streaming",
+        ] {
+            assert!(view.contains(label), "{view}");
+        }
+        assert!(!view.contains("internal") && !view.contains(['\x1b', '\u{202e}']));
+    }
+    app.receive(serde_json::from_str(r#"{"type":"delta","session":"a","id":2,"run":"q","seq":1,"text":"","status":"interrupted"}"#).unwrap());
+    app.receive(serde_json::from_str(r#"{"type":"notice","message":"ChatGPT usage limit. /usage to manage, then /models to resume."}"#).unwrap());
+    let view = screen(&mut app, 39, 22);
+    assert!(view.contains("interrupted") && view.contains("resume."));
+    app.receive(Response::Notice {
+        message: format!("Beginning\n{}Last line\u{1b}", "one two three ".repeat(50)),
+    });
+    assert!(screen(&mut app, 39, 10).contains("Beginning"));
+    for _ in 0..30 {
+        key(&mut app, KeyCode::PageDown);
+    }
+    let view = screen(&mut app, 39, 10);
+    assert!(view.contains("Last line") && !view.contains('\x1b'));
+    assert!(wire(&mut app).is_empty());
+}
+
+#[test]
+fn narrow_welcome_and_palette_have_unbroken_accents_and_room_for_selection() {
+    let mut app = app();
+    app.sessions[0].title = "New session".into();
+    app.worktree = "partyVibeIDE · main".into();
+    for (w, h) in [(39, 17), (42, 26), (55, 32), (82, 24)] {
+        let view = screen(&mut app, w, h);
+        for text in [
+            "New session",
+            "partyVibeIDE · main",
+            "/connect",
+            "Simulated replies",
+        ] {
+            assert!(view.contains(text), "{view}");
+        }
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let top = view
+            .lines()
+            .position(|line| line.contains("Write a message"))
+            .unwrap() as u16
+            - 1;
+        for y in top..top + 4 {
+            assert_eq!(buffer[(1, y)].symbol(), " ");
+            assert_eq!(buffer[(1, y)].bg, app.theme.palette().primary);
+            assert_eq!(buffer[(2, y)].bg, app.theme.palette().raised);
+        }
+    }
+    ctrl(&mut app, 'p');
+    for (w, h) in [(39, 8), (39, 12), (39, 24), (55, 16)] {
+        let view = screen(&mut app, w, h);
+        assert!(
+            view.contains("› /sessions") && view.contains("/stop"),
+            "{view}"
+        );
     }
 }

@@ -6,6 +6,7 @@ mod protocol;
 #[cfg(test)]
 mod tests;
 mod text;
+mod theme;
 mod ui;
 
 use std::{env, io, path::PathBuf};

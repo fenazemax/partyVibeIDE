@@ -1,211 +1,276 @@
+mod picker;
+
+use std::borrow::Cow;
+
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style, Stylize},
+    style::{Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear},
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    app::{App, COMMANDS, HELP, Panel},
+    app::App,
     history,
     protocol::{MAX_BYTES, Role, Status},
+    text::Rows,
+    theme::Palette,
 };
-
-const BASE: Color = Color::Rgb(14, 16, 26);
-const SURFACE: Color = Color::Rgb(26, 30, 46);
-const SELECTED: Color = Color::Rgb(46, 47, 76);
-const TEXT: Color = Color::Rgb(233, 235, 249);
-const MUTED: Color = Color::Rgb(155, 164, 194);
-const MINT: Color = Color::Rgb(106, 231, 191);
-const IRIS: Color = Color::Rgb(187, 163, 255);
-const AMBER: Color = Color::Rgb(255, 195, 119);
 
 fn row(area: Rect, y: u16) -> Rect {
     Rect::new(area.x, area.y + y, area.width, 1)
 }
 
-fn card(color: Color) -> Block<'static> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(color))
-        .bg(SURFACE)
+fn inset(area: Rect, pad: u16) -> Rect {
+    Rect::new(area.x + pad, area.y, area.width - pad * 2, area.height)
+}
+
+// Keep the end of the last visible cluster intact, including in narrow pickers.
+fn fit(text: &str, width: usize) -> Cow<'_, str> {
+    if width == 0 {
+        return "".into();
+    }
+    if text.width() <= width {
+        return text.into();
+    }
+    let mut cells = 0;
+    for (i, g) in text.grapheme_indices(true) {
+        cells += g.width();
+        if cells >= width {
+            return format!("{}…", &text[..i]).into();
+        }
+    }
+    text.into()
+}
+
+fn pair(frame: &mut Frame, area: Rect, left: Line, right: Line) {
+    if left.width() + right.width() + 2 <= area.width as usize {
+        frame.render_widget(right.right_aligned(), area);
+    }
+    frame.render_widget(left, area);
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let area = frame.area();
-    let (w, h) = (area.width, area.height);
-    app.panel_height = h.saturating_sub(2) as usize;
+    let p = app.display_theme().palette();
+    let screen = frame.area();
+    let (w, h) = (screen.width, screen.height);
     frame
         .buffer_mut()
-        .set_style(area, Style::new().fg(TEXT).bg(BASE));
+        .set_style(screen, Style::new().fg(p.text).bg(p.base));
     if w < 8 || h < 3 {
-        frame.render_widget("Demo".fg(MINT), area);
+        frame.render_widget("PartyVibe".fg(p.primary), screen);
         return;
     }
-
-    let header_height = if h >= 9 { 2 } else { 1 };
-    header(frame, app, Rect::new(0, 0, w, header_height));
-    if app.active.is_empty() {
-        let message = if app.notice.is_empty() {
+    let Some(session) = app.current() else {
+        let text = if app.notice.is_empty() {
             "Connecting…"
         } else {
             &app.notice
         };
-        frame.render_widget(Line::from(message).centered().fg(AMBER), row(area, h / 2));
-        return;
-    }
-
-    let bordered = h >= 12 && w >= 22;
-    let inset = u16::from(bordered);
-    // Reserve the last cell for the caret at the end of a full line.
-    app.editor_width = (w - 4 - 2 * inset) as usize;
-    let draft = app.drafts.get_mut(&app.active).unwrap();
-    let (cursor_row, column) = draft.position(app.editor_width);
-    let editor_height = draft.rows.len().min((h / 3).clamp(1, 6) as usize) as u16;
-    let editor = Rect::new(
-        0,
-        h - 1 - editor_height - 2 * inset,
-        w,
-        editor_height + 2 * inset,
-    );
-    let chat = Rect::new(1, header_height, w - 2, editor.y - header_height);
-    if app.history.is_empty() {
-        welcome(frame, chat);
-    } else {
-        transcript(frame, app, chat);
-    }
-
-    let label = if app.history.loading {
-        " Fetching history… "
-    } else if !app.history.following() {
-        " ↑ History · End for latest "
-    } else if app.running() {
-        " Replying · Esc to stop "
-    } else {
-        " Prompt "
-    };
-    if bordered {
-        frame.render_widget(card(IRIS).title(label.bold()), editor);
-    } else {
-        frame
-            .buffer_mut()
-            .set_style(editor, Style::new().bg(SURFACE));
-    }
-    let draft = &app.drafts[&app.active];
-    let start = (cursor_row + 1).saturating_sub(editor_height as usize);
-    let x = editor.x + inset + 3;
-    let y = editor.y + inset;
-    for i in 0..editor_height {
-        let line = draft.rows.line(&draft.text, start + i as usize);
-        let mark = if i == 0 && start == 0 { " › " } else { "   " };
-        let content = if draft.text.is_empty() {
-            "Type a message or /help".fg(MUTED)
-        } else {
-            Span::raw(line)
-        };
         frame.render_widget(
-            Line::from(vec![mark.bold().fg(MINT), content]),
-            Rect::new(editor.x + inset, y + i, w - 2 * inset, 1),
+            Line::from(text).centered().fg(p.secondary),
+            row(screen, h / 2),
         );
-    }
-    footer(frame, app, row(area, h - 1));
-    if let Some(panel) = app.panel {
-        overlay(frame, app, panel);
+        return;
+    };
+
+    let area = inset(screen, (w.saturating_sub(88) / 2).max(u16::from(w >= 22)));
+    let header = inset(row(area, u16::from(h >= 24)), 1);
+    let width = header.width as usize;
+    let label = fit(
+        &app.worktree,
+        width
+            .saturating_sub(session.title.width() + 2)
+            .max(width / 2),
+    );
+    let title_width = if width >= 27 {
+        width - label.width() - 2
     } else {
+        width
+    };
+    pair(
+        frame,
+        header,
+        Span::raw(fit(&session.title, title_width)).bold().into(),
+        Span::raw(label).fg(p.muted).into(),
+    );
+
+    let top = header.y + 1 + u16::from(h >= 12);
+    let welcome = app.history.is_empty() && app.panel.is_none() && app.notice.is_empty();
+    // Reserve a cell for a caret at the end of a full-width draft row.
+    app.editor_width = area.width as usize - 4;
+    let draft = app.drafts.get_mut(&app.active).unwrap();
+    let (cursor, column) = draft.position(app.editor_width);
+    let lines = draft.rows.len().min(h.div_ceil(3).clamp(1, 6) as usize) as u16;
+    let split = app.model_name.as_ref().is_some_and(|name| {
+        h >= 9 && name.width() + "  Using ChatGPT plan  /usage".len() > area.width as usize - 3
+    });
+    let context = u16::from(h >= 6) + u16::from(split);
+    let pad = u16::from(h >= 15);
+    let height = lines + context + pad * 2;
+    let free = h - top - height - 1;
+    let body = Rect::new(area.x, top, area.width, free);
+    let y = if welcome {
+        intro(frame, app, body, height + 1, p)
+    } else {
+        let chat = notice(frame, app, body, p);
+        if let Some(panel) = app.panel {
+            picker::draw(frame, app, panel, chat, p);
+        } else if !app.history.is_empty() && chat.height > 0 {
+            transcript(frame, app, inset(chat, 1), p);
+        }
+        top + free
+    };
+
+    let composer = Rect::new(area.x, y, area.width, height);
+    frame
+        .buffer_mut()
+        .set_style(composer, Style::new().bg(p.raised));
+    // Use the entire cell, including terminal line spacing.
+    frame.buffer_mut().set_style(
+        Rect {
+            width: 1,
+            ..composer
+        },
+        Style::new().bg(p.primary),
+    );
+    let editor = Rect::new(area.x + 2, y + pad, area.width - 3, lines);
+    let draft = &app.drafts[&app.active];
+    let start = (cursor + 1).saturating_sub(lines as usize);
+    for i in 0..lines {
+        let text = draft.rows.line(&draft.text, start + i as usize);
+        let content = if draft.text.is_empty() {
+            "Write a message…".fg(p.muted)
+        } else if text.starts_with('/') && start + i as usize == 0 {
+            text.fg(p.secondary)
+        } else {
+            Span::raw(text)
+        };
+        frame.render_widget(content, row(editor, i));
+    }
+    if context > 0 {
+        let area = Rect::new(editor.x, y + height - context, editor.width, context);
+        binding(frame, app, area, p);
+    }
+    footer(frame, app, inset(row(composer, height), 1), p);
+    if app.panel.is_none() {
         frame.set_cursor_position((
-            x + column.min(app.editor_width) as u16,
-            y + (cursor_row - start) as u16,
+            editor.x + column.min(app.editor_width) as u16,
+            editor.y + (cursor - start) as u16,
         ));
     }
 }
 
-fn header(frame: &mut Frame, app: &App, area: Rect) {
-    let width = area.width;
-    let demo = match width {
-        0..=12 => "DEMO",
-        13..=56 => " LOCAL DEMO ",
-        _ => " LOCAL DEMO · SIMULATED ",
+// Group the opening prompt, wordmark and shortcuts around the same visual
+// center. Once there is a transcript, the composer stays at the bottom.
+fn intro(frame: &mut Frame, app: &App, area: Rect, composer: u16, p: Palette) -> u16 {
+    let h = area.height;
+    let logo = if h >= 7 && area.width >= 28 {
+        3
+    } else {
+        h.min(1)
     };
-    let badge = demo.chars().count() as u16;
-    frame
-        .buffer_mut()
-        .set_style(row(area, 0), Style::new().bg(SURFACE));
-    let mut brand = vec![" ▂▆▃ ".fg(MINT)];
-    if width >= 27 {
-        brand.push("PartyVibe".bold().fg(TEXT));
-        if width >= 43 {
-            brand.push("  /  ".fg(IRIS));
-            brand.push(Span::raw(&app.worktree).fg(MUTED));
-        }
-    }
-    frame.render_widget(Line::from(brand), Rect::new(0, 0, width - badge, 1));
-    frame.render_widget(
-        demo.fg(BASE).bg(MINT).bold(),
-        Rect::new(width - badge, 0, badge, 1),
-    );
-    if area.height > 1
-        && let Some(session) = app.current()
-    {
-        let status = if session.busy {
-            " ● ".fg(AMBER)
-        } else {
-            " ◇ ".fg(IRIS)
-        };
-        frame.render_widget(
-            Line::from(vec![status, Span::raw(&session.title).bold()]),
-            row(area, 1),
-        );
-    }
-}
-
-fn welcome(frame: &mut Frame, area: Rect) {
-    let mut lines = vec![Line::from(vec![
-        "▁▃▆▃ ".fg(MINT),
-        "PartyVibe".fg(TEXT).bold(),
-        " ▅▇▂▁".fg(IRIS),
-    ])];
-    if area.height >= 3 {
-        let subtitle = if area.width >= 42 {
-            "Simulated replies · No model connected"
-        } else {
-            "Simulated replies"
-        };
-        lines.push(Line::from(subtitle).fg(MUTED));
-    }
-    if area.height >= 7 && area.width >= 32 {
-        lines.push(Line::default());
-        lines.push(Line::from(vec![
-            "/sessions".fg(MINT),
-            "  Switch   ".fg(MUTED),
-            "/new".fg(MINT),
-            "  Start".fg(MUTED),
-        ]));
-    }
-    let offset = area.height.saturating_sub(lines.len() as u16) / 2;
-    for (i, line) in lines.into_iter().take(area.height as usize).enumerate() {
-        frame.render_widget(line.centered(), row(area, offset + i as u16));
-    }
-}
-
-fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
-    use history::Line::{Speaker, Text};
-    for (i, line) in app
-        .history
-        .visible(area.width.into(), area.height.into())
+    let before = u16::from(h >= 3);
+    let after = u16::from(h >= 8) + u16::from(h >= 18);
+    let count = (h - logo - before - after).min(3);
+    let y = (h - logo - before - after - count) / 2;
+    let wordmark = vec!["Party".bold(), "Vibe".bold().fg(p.secondary)];
+    if logo == 3 {
+        let mut center = vec!["▃ ▆ █ █ █ ▆ ▃   ".fg(p.primary)];
+        center.extend(wordmark);
+        for (i, line) in [
+            Line::from("    ▄ █   ▄              ".fg(p.secondary)),
+            Line::from(center),
+            Line::from("  ▀   █ ▀                ".fg(p.primary)),
+        ]
         .into_iter()
         .enumerate()
-    {
+        {
+            frame.render_widget(line.centered(), row(area, y + i as u16));
+        }
+    } else if logo == 1 {
+        frame.render_widget(Line::from(wordmark).centered(), row(area, y));
+    }
+
+    let first = if app.model.is_some() {
+        ("/inspect", "Ask about files")
+    } else if area.width < 34 {
+        ("/connect", "Use ChatGPT")
+    } else {
+        ("/connect", "Continue with ChatGPT")
+    };
+    let actions = [
+        first,
+        ("/sessions", "Resume a session"),
+        ("/themes", "Change theme"),
+    ];
+    let editor = area.y + y + logo + before;
+    let width = area.width.min(12 + first.1.len().max(16) as u16);
+    let hints = Rect::new(
+        area.x + (area.width - width) / 2,
+        editor + composer + after,
+        width,
+        count,
+    );
+    for (i, (key, action)) in actions.into_iter().take(count as usize).enumerate() {
+        let line = Line::from(vec![
+            format!("{key:<12}").fg(p.secondary),
+            action.fg(p.muted),
+        ]);
+        frame.render_widget(line, row(hints, i as u16));
+    }
+    editor
+}
+
+fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
+    let Some(name) = &app.model_name else {
+        let detail = if area.width >= 29 {
+            "  Simulated replies"
+        } else {
+            "  Simulated"
+        };
+        frame.render_widget(
+            Line::from(vec![
+                "Local demo".bold().fg(p.secondary),
+                detail.fg(p.muted),
+            ]),
+            row(area, 0),
+        );
+        return;
+    };
+    let mut plan = vec!["Using ChatGPT plan".fg(p.muted), "  /usage".fg(p.secondary)];
+    if area.height == 2 {
+        frame.render_widget(
+            Span::raw(fit(name, area.width.into()))
+                .bold()
+                .fg(p.secondary),
+            row(area, 0),
+        );
+        frame.render_widget(Line::from(plan), row(area, 1));
+    } else {
+        plan.insert(0, format!("{name}  ").bold().fg(p.secondary));
+        frame.render_widget(Line::from(plan), area);
+    }
+}
+
+fn transcript(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) {
+    use history::Line::{Speaker, Text};
+    let lines = app.history.visible(area.width.into(), area.height.into());
+    for (i, line) in lines.into_iter().enumerate() {
         let line = match line {
-            Speaker(Role::User, _) => Line::from("› You".fg(MINT).bold()),
-            Speaker(Role::Assistant, status) => {
+            Speaker(Role::User, _, _) => Line::from("You".bold().fg(p.muted)),
+            Speaker(Role::Assistant, status, model) => {
                 let state = match status {
-                    Status::Streaming => "  ▸ streaming".fg(AMBER),
-                    Status::Cancelled => "  cancelled".fg(MUTED),
-                    Status::Interrupted => "  interrupted".fg(AMBER),
-                    Status::Complete => "  simulated".fg(MUTED),
+                    Status::Streaming => "  streaming".fg(p.secondary),
+                    Status::Cancelled => "  cancelled".fg(p.muted),
+                    Status::Interrupted => "  interrupted".fg(p.warning),
+                    Status::Complete => Span::default(),
                 };
-                Line::from(vec!["◆ PartyVibe".fg(IRIS).bold(), state])
+                let width = (area.width as usize).saturating_sub(state.width());
+                let name = fit(model.unwrap_or("Local demo"), width);
+                Line::from(vec![Span::raw(name).bold().fg(p.secondary), state])
             }
             Text(text) => Line::from(text),
         };
@@ -213,106 +278,66 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn footer(frame: &mut Frame, app: &App, area: Rect) {
-    let bytes = app.drafts[&app.active].text.len();
-    let line = if !app.notice.is_empty() {
-        Line::from(app.notice.as_str()).fg(AMBER)
-    } else if app.chord {
-        Line::from(" Ctrl+X   L Sessions   N New   Esc Back").fg(MINT)
-    } else if bytes > MAX_BYTES * 9 / 10 {
-        Line::from(format!(" {bytes}/{MAX_BYTES} bytes")).fg(AMBER)
-    } else {
-        let mut hints = Vec::new();
-        let mut remaining = area.width as usize;
-        let primary = if !app.history.following() {
-            ("End", "Latest")
-        } else if app.running() {
-            ("Esc", "Stop")
-        } else {
-            ("Enter", "Send")
-        };
-        for (key, action) in [
-            primary,
-            ("^P", "Commands"),
-            ("^J", "New line"),
-            ("PgUp", "History"),
-            ("^X L", "Sessions"),
-        ] {
-            let width = key.len() + action.len() + 3;
-            if width > remaining && !hints.is_empty() {
-                break;
-            }
-            hints.push(format!(" {key} ").fg(MINT));
-            hints.push(format!("{action} ").fg(MUTED));
-            remaining = remaining.saturating_sub(width);
-        }
-        Line::from(hints)
-    };
-    frame.render_widget(line, area);
+// Notices share space with the transcript and never sit behind a modal. A
+// notice taller than the available space gets its own temporary page controls.
+fn notice(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) -> Rect {
+    if app.notice.is_empty() || area.height == 0 {
+        return area;
+    }
+    let mut rows = Rows::default();
+    rows.layout(&app.notice, area.width as usize - 3);
+    let reserve = if app.panel.is_some() { 4 } else { 2 };
+    let available = area.height.saturating_sub(reserve).max(1);
+    let count = rows.len().min(available as usize);
+    app.notice_height = count;
+    app.notice_max = rows.len() - count;
+    app.notice_offset = app.notice_offset.min(app.notice_max);
+    let height = area.height - count as u16;
+    for i in 0..count {
+        let text = rows.line(&app.notice, app.notice_offset + i);
+        let line = Line::from(vec![" ".bg(p.secondary), " ".into(), Span::raw(text)]);
+        frame.render_widget(line, row(area, height + i as u16));
+    }
+    Rect { height, ..area }
 }
 
-fn overlay(frame: &mut Frame, app: &App, panel: Panel) {
-    let (title, len) = match panel {
-        Panel::Sessions => ("Sessions", app.sessions.len()),
-        Panel::Commands => ("Commands", COMMANDS.len()),
-        Panel::Help => ("Keyboard guide", HELP.len()),
-    };
-    let screen = frame.area();
-    let width = screen.width.min(58);
-    let count = len.min(app.panel_height);
-    let height = count as u16 + 2;
-    let area = Rect::new(
-        (screen.width - width) / 2,
-        (screen.height - height) / 2,
-        width,
-        height,
-    );
-    let first = app.selected.saturating_sub(count / 2).min(len - count);
-    let panel_card = card(MINT)
-        .title(format!(" {title} ").bold())
-        .title_bottom(" ↑↓ Move · Enter Select · Esc Back ".fg(MUTED));
-    let inner = panel_card.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(panel_card, area);
-    for i in first..first + count {
-        let highlight = i == app.selected && panel != Panel::Help;
-        let mut spans = vec![if highlight {
-            " › ".fg(MINT)
+fn footer(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
+    let draft = &app.drafts[&app.active].text;
+    let bytes = draft.len();
+    if app.switch_failed() && app.panel.is_none() {
+        let hint = if app.notice_max > 0 {
+            "Esc resume here   PgUp/PgDn notice"
         } else {
-            "   ".into()
-        }];
-        match panel {
-            Panel::Help => spans.push(HELP[i].into()),
-            Panel::Commands => {
-                spans.push(format!("{:<12}", COMMANDS[i].0).fg(IRIS).bold());
-                spans.push(COMMANDS[i].1.into());
-            }
-            Panel::Sessions => {
-                let session = &app.sessions[i];
-                spans.push(if session.id == app.active {
-                    "◆ ".fg(MINT)
-                } else {
-                    "  ".into()
-                });
-                if session.busy {
-                    spans.push("busy  ".fg(AMBER));
-                }
-                if app
-                    .drafts
-                    .get(&session.id)
-                    .is_some_and(|d| !d.text.is_empty())
-                {
-                    spans.push("draft  ".fg(IRIS));
-                }
-                spans.push(Span::raw(&session.title));
-            }
+            "Esc resume sending in this session"
+        };
+        frame.render_widget(hint.fg(p.secondary), area);
+    } else if app.notice_max > 0 {
+        frame.render_widget("PgUp/PgDn  Read notice   Esc close".fg(p.secondary), area);
+    } else if app.chord {
+        frame.render_widget("L list N new A acct M model T theme".fg(p.secondary), area);
+    } else if bytes > MAX_BYTES * 9 / 10 {
+        frame.render_widget(format!("{bytes}/{MAX_BYTES} bytes").fg(p.warning), area);
+    } else if app.panel.is_some() {
+        if !draft.is_empty() {
+            frame.render_widget("Draft".fg(p.muted), area);
         }
-        let rect = row(inner, (i - first) as u16);
-        if highlight {
-            frame
-                .buffer_mut()
-                .set_style(rect, Style::new().bg(SELECTED));
+    } else {
+        let (key, label) = if app.history.loading {
+            ("", "Loading history…")
+        } else if !app.history.following() {
+            ("End", "latest")
+        } else if app.running() {
+            ("Esc", "stop streaming")
+        } else if draft.starts_with('/') && !draft.starts_with("/inspect ") {
+            ("Enter", "run")
+        } else {
+            ("Enter", "send")
+        };
+        let mut hints = vec![key.fg(p.text), format!(" {label}").fg(p.muted)];
+        if area.width >= 48 {
+            hints.extend(["   Ctrl+J".fg(p.text), " new line".fg(p.muted)]);
         }
-        frame.render_widget(Line::from(spans), rect);
+        let commands = Line::from(vec!["Ctrl+P".fg(p.text), " commands".fg(p.muted)]);
+        pair(frame, area, Line::from(hints), commands);
     }
 }

@@ -1,20 +1,59 @@
 use serde::{Deserialize, Serialize};
 
+use crate::theme::Theme;
+
 pub const MAX_BYTES: usize = 16_384;
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Request {
-    Hello { version: u8, token: String },
+    Hello {
+        version: u8,
+        token: String,
+    },
     Ready,
     Pull,
     Pasted,
     New,
-    Open { session: String },
-    Send { session: String, text: String },
-    Cancel { session: String },
-    Older { session: String, before: u64 },
-    Dirty { dirty: bool },
+    Demo,
+    Theme {
+        name: Theme,
+    },
+    Accounts,
+    Login {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+    AbortLogin,
+    Logout {
+        account: String,
+    },
+    Models {
+        account: String,
+    },
+    Select {
+        session: String,
+        account: String,
+        model: String,
+    },
+    Usage,
+    Open {
+        session: String,
+    },
+    Send {
+        session: String,
+        text: String,
+    },
+    Cancel {
+        session: String,
+    },
+    Older {
+        session: String,
+        before: u64,
+    },
+    Dirty {
+        dirty: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -30,6 +69,26 @@ pub enum Response {
         messages: Vec<Message>,
         more: bool,
         accepted: Option<String>,
+        #[serde(default)]
+        theme: Theme,
+        account: Option<String>,
+        model: Option<String>,
+        #[serde(rename = "modelName")]
+        model_name: Option<String>,
+    },
+    Theme {
+        name: Theme,
+    },
+    Accounts {
+        accounts: Vec<Account>,
+    },
+    Models {
+        account: String,
+        label: String,
+        models: Vec<Model>,
+    },
+    Notice {
+        message: String,
     },
     Delta {
         session: String,
@@ -50,6 +109,27 @@ pub enum Response {
 }
 
 #[derive(Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub label: String,
+    pub status: AccountStatus,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountStatus {
+    Ready,
+    Disabled,
+    SignedOut,
+}
+
+#[derive(Deserialize)]
+pub struct Model {
+    pub slug: String,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
 pub struct Session {
     pub id: String,
     pub title: String,
@@ -64,6 +144,7 @@ pub struct Message {
     pub role: Role,
     pub text: String,
     pub status: Status,
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]

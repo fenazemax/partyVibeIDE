@@ -4,29 +4,42 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 
 use crate::{
     history::History,
-    protocol::{MAX_BYTES, Request, Response, Session, Status},
+    protocol::{Account, AccountStatus, MAX_BYTES, Model, Request, Response, Session, Status},
     text::{Draft, clean},
+    theme::{THEMES, Theme},
 };
 
-pub const COMMANDS: [(&str, &str); 4] = [
-    ("/sessions", "Switch session   Ctrl+X L"),
-    ("/new", "New session      Ctrl+X N"),
-    ("/stop", "Stop reply       Esc"),
-    ("/help", "Keyboard guide"),
+// The same names drive exact slash commands and the searchable palette.
+type Command = (&'static str, &'static str, &'static str);
+const COMMANDS: &[Command] = &[
+    ("/sessions", "Switch session", "Ctrl+X L"),
+    ("/new", "New session", "Ctrl+X N"),
+    ("/stop", "Stop reply", "Esc"),
+    ("/accounts", "ChatGPT accounts", "Ctrl+X A"),
+    ("/models", "Choose a model", "Ctrl+X M"),
+    ("/usage", "Manage usage", ""),
+    ("/themes", "Change theme", "Ctrl+X T"),
+    ("/demo", "New local demo", ""),
+    ("/inspect", "Ask about files", ""),
+    ("/help", "Keyboard guide", ""),
 ];
 
-pub const HELP: &[&str] = &[
-    "Enter         Send prompt",
-    "Ctrl+J        New line",
-    "Ctrl+U        Clear draft",
-    "PgUp / PgDn   Scroll history",
-    "End           Follow latest",
-    "Esc           Stop reply / close",
-    "Ctrl+P        Commands",
-    "Ctrl+X L      Switch session",
-    "Ctrl+X N      New session",
-    "/new  /sessions  /stop  /help",
-    "Local demo • Simulated replies",
+pub const HELP: &[(&str, &str)] = &[
+    ("Enter", "Send prompt"),
+    ("Ctrl+J", "New line"),
+    ("Ctrl+U", "Clear draft"),
+    ("PgUp/PgDn", "Scroll history"),
+    ("End", "Follow latest"),
+    ("Esc", "Stop reply or close"),
+    ("Ctrl+P", "Search commands"),
+    ("Ctrl+X L", "Switch session"),
+    ("Ctrl+X N", "New session"),
+    ("Ctrl+X A", "ChatGPT accounts"),
+    ("Ctrl+X M", "Choose a model"),
+    ("Ctrl+X T", "Change theme"),
+    ("/inspect", "Ask about files"),
+    ("", "Approve file reads"),
+    ("", "for this turn only."),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -34,6 +47,13 @@ pub enum Panel {
     Sessions,
     Commands,
     Help,
+    Themes,
+    LoadingAccounts,
+    Accounts,
+    Login,
+    ConfirmLogout,
+    LoadingModels,
+    Models,
 }
 
 struct Input {
@@ -59,10 +79,22 @@ impl Input {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum Switch {
+    #[default]
+    Idle,
+    Pending,
+    Failed,
+}
+
 #[derive(Default)]
 pub struct App {
     pub worktree: String,
     pub active: String,
+    pub theme: Theme,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub model_name: Option<String>,
     pub sessions: Vec<Session>,
     pub history: History,
     pub drafts: HashMap<String, Draft>,
@@ -70,9 +102,20 @@ pub struct App {
     pub panel_height: usize,
     pub panel: Option<Panel>,
     pub selected: usize,
+    pub filter: String,
+    pub accounts: Vec<Account>,
+    pub models: Vec<Model>,
+    pub models_account: String,
+    pub models_label: String,
     pub chord: bool,
     pub notice: String,
-    switching: bool,
+    pub notice_offset: usize,
+    pub notice_max: usize,
+    pub notice_height: usize,
+    // An asynchronous failure can arrive mid-keystroke. Keep it visible
+    // while the user edits their next prompt, until Esc or another action.
+    keep_notice: bool,
+    switch: Switch,
     deferred: VecDeque<Input>,
     overflowed: bool,
     pasted: usize,
@@ -82,6 +125,27 @@ pub struct App {
 }
 
 impl App {
+    pub fn switch_failed(&self) -> bool {
+        self.switch == Switch::Failed
+    }
+
+    pub fn display_theme(&self) -> Theme {
+        if self.panel == Some(Panel::Themes) {
+            THEMES[self.selected]
+        } else {
+            self.theme
+        }
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = Command> + '_ {
+        let query = self.filter.trim_start_matches('/');
+        COMMANDS.iter().copied().filter(move |(name, label, _)| {
+            name.contains(query)
+                || label.to_ascii_lowercase().contains(query)
+                || (*name == "/accounts" && "connect".contains(query))
+        })
+    }
+
     pub fn current(&self) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == self.active)
     }
@@ -120,6 +184,10 @@ impl App {
                 messages,
                 more,
                 accepted,
+                theme,
+                account,
+                model,
+                model_name,
             } => {
                 if active.is_empty() || !sessions.iter().any(|s| s.id == active) {
                     self.fail("Invalid local session state");
@@ -141,29 +209,70 @@ impl App {
                 }
                 self.history.snapshot(messages, more, active == self.active);
                 self.worktree = clean(&worktree, false);
+                self.theme = theme;
+                self.account = account;
+                self.model_name = model.as_deref().map(|slug| {
+                    let name = model_name.as_deref().filter(|s| !s.trim().is_empty());
+                    clean(name.unwrap_or(slug), false)
+                });
+                self.model = model;
                 self.active = active;
                 self.sessions = sessions;
                 self.drafts.entry(self.active.clone()).or_default();
                 // A send acknowledgment can precede an already requested switch.
-                if accepted.is_none() {
-                    self.switching = false;
+                if accepted.is_none() && self.switch == Switch::Pending {
+                    self.switch = Switch::Idle;
                 }
-                self.notice.clear();
                 if self.panel == Some(Panel::Sessions) {
                     self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
                 }
                 if initial {
                     self.outbox.push(Request::Ready);
                 }
-                if !self.switching && std::mem::take(&mut self.overflowed) {
-                    self.notice = "Input buffer full during switch • Please re-enter".into();
+                if self.switch != Switch::Pending && std::mem::take(&mut self.overflowed) {
+                    self.notify("Input buffer full during switch. Please re-enter.");
                 }
                 // Replaying a command may itself initiate another switch.
-                while !self.switching
+                while self.switch != Switch::Pending
                     && let Some(input) = self.deferred.pop_front()
                 {
                     self.apply(input);
                 }
+            }
+            Response::Theme { name } => self.theme = name,
+            Response::Accounts { mut accounts } => {
+                // A late response must not reopen a dismissed picker or move
+                // the account under an outstanding sign-out confirmation.
+                if self.panel != Some(Panel::LoadingAccounts) {
+                    return;
+                }
+                for item in &mut accounts {
+                    item.label = clean(&item.label, false);
+                }
+                self.accounts = accounts;
+                self.panel(Panel::Accounts);
+            }
+            Response::Models {
+                account,
+                label,
+                mut models,
+            } => {
+                if self.panel != Some(Panel::Login)
+                    && !(self.panel == Some(Panel::LoadingModels) && self.models_account == account)
+                {
+                    return;
+                }
+                for item in &mut models {
+                    item.name = clean(&item.name, false);
+                }
+                self.models_account = account;
+                self.models_label = clean(&label, false);
+                self.models = models;
+                self.panel(Panel::Models);
+            }
+            Response::Notice { message } => {
+                self.notify(&message);
+                self.keep_notice = true;
             }
             Response::Delta {
                 session,
@@ -195,11 +304,29 @@ impl App {
         }
     }
 
+    fn notify(&mut self, message: &str) {
+        self.notice = clean(message, true);
+        self.notice_offset = 0;
+        self.notice_max = 0;
+        self.keep_notice = false;
+    }
+
     fn fail(&mut self, message: &str) {
         self.pending = None;
-        self.switching = false;
+        // PTY input may still arrive after the queued batch is discarded.
+        // Only a requested switch puts the destination of that input in doubt.
+        if self.switch == Switch::Pending {
+            self.switch = Switch::Failed;
+        }
         self.history.loading = false;
-        self.notice = clean(message, false);
+        if matches!(
+            self.panel,
+            Some(Panel::Login | Panel::LoadingAccounts | Panel::LoadingModels)
+        ) {
+            self.panel = None;
+        }
+        self.notify(message);
+        self.keep_notice = true;
         // Never replay a failed switch's keystrokes against the old session.
         if !self.deferred.is_empty() || self.overflowed {
             self.pasted += self.deferred.drain(..).filter(|i| i.acknowledge).count();
@@ -210,14 +337,42 @@ impl App {
 
     fn panel(&mut self, panel: Panel) {
         self.panel = Some(panel);
-        self.selected = if panel == Panel::Sessions {
-            self.sessions
+        self.filter.clear();
+        self.selected = match panel {
+            Panel::Sessions => self.sessions.iter().position(|s| s.id == self.active),
+            Panel::Themes => THEMES.iter().position(|&t| t == self.theme),
+            Panel::Accounts => self
+                .accounts
                 .iter()
-                .position(|s| s.id == self.active)
-                .unwrap_or(0)
-        } else {
-            0
-        };
+                .position(|a| Some(&a.id) == self.account.as_ref()),
+            Panel::Models if Some(&self.models_account) == self.account.as_ref() => self
+                .models
+                .iter()
+                .position(|m| Some(&m.slug) == self.model.as_ref()),
+            _ => None,
+        }
+        .unwrap_or(0);
+    }
+
+    fn switch(&mut self, request: Request) {
+        self.outbox.push(request);
+        self.switch = Switch::Pending;
+    }
+
+    fn accounts(&mut self) {
+        self.panel(Panel::LoadingAccounts);
+        self.outbox.push(Request::Accounts);
+    }
+
+    fn models(&mut self, account: String) {
+        self.panel(Panel::LoadingModels);
+        self.models_account = account.clone();
+        self.outbox.push(Request::Models { account });
+    }
+
+    fn login(&mut self, account: Option<String>) {
+        self.panel(Panel::Login);
+        self.outbox.push(Request::Login { account });
     }
 
     fn cancel(&mut self) {
@@ -226,18 +381,34 @@ impl App {
                 session: self.active.clone(),
             });
         } else {
-            self.notice = "No reply in progress".into();
+            self.notify("No reply in progress");
         }
     }
 
     fn command(&mut self, name: &str) {
         match name {
+            "/" => self.panel(Panel::Commands),
             "/sessions" => self.panel(Panel::Sessions),
             "/help" => self.panel(Panel::Help),
             "/stop" => self.cancel(),
-            "/new" => {
-                self.outbox.push(Request::New);
-                self.switching = true;
+            "/new" => self.switch(Request::New),
+            "/demo" => self.switch(Request::Demo),
+            "/themes" => self.panel(Panel::Themes),
+            "/accounts" => self.accounts(),
+            "/models" => match &self.account {
+                Some(account) => self.models(account.clone()),
+                None => self.accounts(),
+            },
+            "/usage" => self.outbox.push(Request::Usage),
+            "/inspect" if self.model.is_none() => {
+                self.notify("Connect ChatGPT first with /connect.")
+            }
+            "/inspect" if self.drafts[&self.active].text.is_empty() => {
+                self.insert("/inspect ");
+                self.notify("Ask about files. You approve access for this turn.");
+            }
+            "/inspect" => {
+                self.notify("Start a prompt with /inspect to request file access for one turn.")
             }
             _ => {}
         }
@@ -249,11 +420,36 @@ impl App {
         if text.is_empty() {
             return;
         }
-        if let Some(&(command, _)) = COMMANDS.iter().find(|(name, _)| *name == text) {
+        let inspection = text
+            .strip_prefix("/inspect")
+            .is_some_and(|s| s.starts_with(char::is_whitespace));
+        if text.starts_with('/') && !inspection {
+            let command = match text {
+                "/" => "/",
+                "/connect" => "/accounts",
+                "/theme" => "/themes",
+                "/inspect" => {
+                    self.notify("Add a question after /inspect. File access requires approval.");
+                    return;
+                }
+                _ => {
+                    let Some(&(name, _, _)) = COMMANDS.iter().find(|(name, _, _)| *name == text)
+                    else {
+                        self.notify("Unknown command. Use Ctrl+P to find a command.");
+                        return;
+                    };
+                    name
+                }
+            };
             self.drafts.get_mut(&self.active).unwrap().clear();
             self.command(command);
+        } else if self.switch_failed() {
+            self.notify("Switch failed. Check this session before sending.");
+            self.keep_notice = true;
+        } else if inspection && (self.account.is_none() || self.model.is_none()) {
+            self.notify("Use /connect first. /inspect requires ChatGPT.");
         } else if self.pending.is_some() || self.running() {
-            self.notice = "Reply in progress  •  Esc to stop".into();
+            self.notify("Reply in progress. Esc to stop.");
         } else {
             self.pending = Some((self.active.clone(), draft.revision));
             self.outbox.push(Request::Send {
@@ -264,31 +460,75 @@ impl App {
     }
 
     fn choose(&mut self) {
-        match self.panel.take() {
-            Some(Panel::Sessions) => {
+        let Some(panel) = self.panel else { return };
+        if self.panel_len(panel) == 0 {
+            return;
+        }
+        self.panel = None;
+        match panel {
+            Panel::Sessions => {
                 if let Some(session) = self.sessions.get(self.selected)
                     && session.id != self.active
                 {
-                    self.outbox.push(Request::Open {
+                    self.switch(Request::Open {
                         session: session.id.clone(),
                     });
-                    self.switching = true;
                 }
             }
-            Some(Panel::Commands) => self.command(COMMANDS[self.selected].0),
+            Panel::Commands => {
+                let (name, _, _) = self.commands().nth(self.selected).unwrap();
+                self.command(name);
+            }
+            Panel::Themes => {
+                self.outbox.push(Request::Theme {
+                    name: THEMES[self.selected],
+                });
+            }
+            Panel::Accounts => match self.accounts.get(self.selected) {
+                Some(a) if a.status == AccountStatus::Ready => self.models(a.id.clone()),
+                account => self.login(account.map(|a| a.id.clone())),
+            },
+            Panel::Models => {
+                if let Some(model) = self.models.get(self.selected) {
+                    self.switch(Request::Select {
+                        session: self.active.clone(),
+                        account: self.models_account.clone(),
+                        model: model.slug.clone(),
+                    });
+                }
+            }
             _ => {}
         }
     }
 
+    pub fn panel_len(&self, panel: Panel) -> usize {
+        match panel {
+            Panel::Sessions => self.sessions.len(),
+            Panel::Commands => self.commands().count(),
+            Panel::Help => HELP.len(),
+            Panel::Themes => THEMES.len(),
+            Panel::Accounts => self.accounts.len() + 1,
+            Panel::Models => self.models.len(),
+            _ => 0,
+        }
+    }
+
     fn scroll(&mut self, down: bool, count: usize) {
-        if let Some(panel) = self.panel {
-            let len = match panel {
-                Panel::Sessions => self.sessions.len(),
-                Panel::Commands => COMMANDS.len(),
-                Panel::Help => HELP.len(),
+        if self.notice_max > 0 {
+            self.notice_offset = if down {
+                self.notice_offset
+                    .saturating_add(count)
+                    .min(self.notice_max)
+            } else {
+                self.notice_offset.saturating_sub(count)
             };
+        } else if let Some(panel) = self.panel {
+            let len = self.panel_len(panel);
+            if len == 0 {
+                return;
+            }
             self.selected = if down {
-                (self.selected + count).min(len.saturating_sub(1))
+                self.selected.saturating_add(count).min(len - 1)
             } else {
                 self.selected.saturating_sub(count)
             };
@@ -302,7 +542,7 @@ impl App {
 
     fn insert(&mut self, text: &str) {
         if !self.drafts.get_mut(&self.active).unwrap().insert(text) {
-            self.notice = "Not inserted  •  16 KiB prompt limit".into();
+            self.notify("Not inserted. 16 KiB prompt limit.");
         }
     }
 
@@ -324,7 +564,7 @@ impl App {
     }
 
     fn route(&mut self, input: Input) {
-        if !self.active.is_empty() && !self.switching {
+        if !self.active.is_empty() && self.switch != Switch::Pending {
             self.apply(input);
             return;
         }
@@ -353,7 +593,9 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
             Event::Paste(text) if self.panel.is_none() => {
                 self.chord = false;
-                self.notice.clear();
+                if !self.keep_notice {
+                    self.notify("");
+                }
                 self.insert(&text);
             }
             Event::Mouse(mouse) => match mouse.kind {
@@ -369,33 +611,86 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        self.notice.clear();
+        if self.notice_max > 0 && matches!(key.code, PageUp | PageDown) {
+            self.scroll(key.code == PageDown, self.notice_height.max(1));
+            return;
+        }
+        if !self.keep_notice
+            || ctrl
+            || self.panel.is_some()
+            || matches!(key.code, Esc | Char('\x1b') | Enter)
+        {
+            self.notify("");
+        }
         if std::mem::take(&mut self.chord) {
             match key.code {
                 Char('l' | 'L') => self.command("/sessions"),
                 Char('n' | 'N') => self.command("/new"),
+                Char('t' | 'T') => self.command("/themes"),
+                Char('a' | 'A') => self.command("/accounts"),
+                Char('m' | 'M') => self.command("/models"),
                 _ => {}
             }
             return;
         }
         if let Some(panel) = self.panel {
             let page = self.panel_height.saturating_sub(1).max(1);
+            let close = matches!(key.code, Esc | Char('\x1b'))
+                || (panel != Panel::Commands && key.code == Char('q'));
+            let palette = ctrl && matches!(key.code, Char('p' | 'P'));
+            if close || palette {
+                if panel == Panel::Login {
+                    self.outbox.push(Request::AbortLogin);
+                }
+                if palette && panel != Panel::Commands {
+                    self.panel(Panel::Commands);
+                } else {
+                    self.panel = (panel == Panel::ConfirmLogout).then_some(Panel::Accounts);
+                }
+                return;
+            }
             match key.code {
-                Char('p' | 'P') if ctrl => {
-                    if panel == Panel::Commands {
-                        self.panel = None;
-                    } else {
-                        self.panel(Panel::Commands);
+                Char('r' | 'R') if panel == Panel::Accounts => {
+                    if let Some(a) = self.accounts.get(self.selected) {
+                        self.login(Some(a.id.clone()));
                     }
                 }
-                Esc | Char('q') => self.panel = None,
+                Char('s' | 'S') | Delete if panel == Panel::Accounts => {
+                    if self
+                        .accounts
+                        .get(self.selected)
+                        .is_some_and(|a| a.status != AccountStatus::SignedOut)
+                    {
+                        self.panel = Some(Panel::ConfirmLogout);
+                    }
+                }
+                Char('y' | 'Y') if panel == Panel::ConfirmLogout && !ctrl && !alt => {
+                    self.outbox.push(Request::Logout {
+                        account: self.accounts[self.selected].id.clone(),
+                    });
+                    self.panel(Panel::LoadingAccounts);
+                }
+                Backspace if panel == Panel::Commands => {
+                    self.filter.pop();
+                    self.selected = 0;
+                }
+                Char('u' | 'U') if ctrl && panel == Panel::Commands => {
+                    self.filter.clear();
+                    self.selected = 0;
+                }
+                Char(c) if !ctrl && !alt && panel == Panel::Commands => {
+                    if self.filter.len() < 48 && !c.is_control() {
+                        self.filter.push(c.to_ascii_lowercase());
+                        self.selected = 0;
+                    }
+                }
                 Enter => self.choose(),
                 Up | Char('k') => self.scroll(false, 1),
                 Down | Char('j') => self.scroll(true, 1),
                 PageUp => self.scroll(false, page),
                 PageDown => self.scroll(true, page),
-                Home => self.selected = 0,
-                End => self.scroll(true, self.sessions.len().max(HELP.len())),
+                Home => self.scroll(false, usize::MAX),
+                End => self.scroll(true, usize::MAX),
                 _ => {}
             }
             return;
@@ -426,6 +721,7 @@ impl App {
             End => draft.line_edge(true),
             PageUp => self.scroll(false, page),
             PageDown => self.scroll(true, page),
+            Esc | Char('\x1b') if self.switch_failed() => self.switch = Switch::Idle,
             Esc | Char('\x1b') if self.running() => self.cancel(),
             _ => {}
         }

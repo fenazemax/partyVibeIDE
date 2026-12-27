@@ -13,6 +13,7 @@ struct Entry {
 impl Entry {
     fn new(mut message: Message) -> Self {
         message.text = clean(&message.text, true);
+        message.model = message.model.map(|name| clean(&name, false));
         Self {
             message,
             rows: Rows::default(),
@@ -26,7 +27,7 @@ impl Entry {
 }
 
 pub enum Line<'a> {
-    Speaker(Role, Status),
+    Speaker(Role, Status, Option<&'a str>),
     Text(&'a str),
 }
 
@@ -234,7 +235,11 @@ impl History {
             let end = entry.height(width).min(first + height - lines.len());
             for line in first..end {
                 lines.push(if line == 0 {
-                    Line::Speaker(entry.message.role, entry.message.status)
+                    Line::Speaker(
+                        entry.message.role,
+                        entry.message.status,
+                        entry.message.model.as_deref(),
+                    )
                 } else if line > entry.rows.len() {
                     Line::Text("")
                 } else {
