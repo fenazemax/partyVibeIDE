@@ -818,7 +818,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 role="tab"
                 aria-selected={isTui}
                 onClick={() => setCenterMode('tui')}
-                title="Локальное демо PartyVibe TUI · ответы без подключения модели"
+                title="PartyVibe TUI · приватные сессии ChatGPT и локальное демо"
                 className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
                   isTui
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'

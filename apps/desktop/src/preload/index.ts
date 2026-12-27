@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopUpdateState } from './desktop-update';
-import type { TuiActivity, TuiLaunch } from './tui';
+import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type {
   AgentEvent,
@@ -144,6 +144,7 @@ export interface PartyVibeAPI {
   spawnTui: (opts: TuiLaunch) => Promise<{ ok: boolean; pid: number; shell: string }>;
   pasteTui: (id: string, text?: string) => void;
   onTuiNotice: (cb: (message: string) => void) => () => void;
+  onTuiAppearance: (cb: (appearance: TuiAppearance) => void) => () => void;
   onTuiActivity: (cb: (activity: TuiActivity) => void) => () => void;
   listShells: () => Promise<ShellOption[]>;
   spawnPty: (opts: {
@@ -362,6 +363,11 @@ const api: PartyVibeAPI = {
     const listener = (_e: Electron.IpcRendererEvent, message: string) => cb(message);
     ipcRenderer.on('tui:notice', listener);
     return () => ipcRenderer.removeListener('tui:notice', listener);
+  },
+  onTuiAppearance: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, appearance: TuiAppearance) => cb(appearance);
+    ipcRenderer.on('tui:appearance', listener);
+    return () => ipcRenderer.removeListener('tui:appearance', listener);
   },
   onTuiActivity: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, activity: TuiActivity) => cb(activity);

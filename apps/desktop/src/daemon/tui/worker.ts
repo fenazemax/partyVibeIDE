@@ -1,28 +1,67 @@
-import { TuiRuntime, type RuntimeEvent } from './runtime';
+import { AgentError, TuiRuntime, type RuntimeEvent } from './runtime';
+import { chatGptAgent, type HostCall, UsageLimit } from './chatgpt';
 
 export type RuntimeRequest =
-  | { type: 'attach'; client: string; tree: string; label: string }
+  | { type: 'attach'; client: string; tree: string; legacyTree: string; label: string }
   | { type: 'detach'; client: string }
+  | { type: 'answer'; id: number; value?: string; error?: string }
+  | { type: 'logout'; account: string }
   | { type: 'command'; client: string; input: Record<string, unknown> };
 export type RuntimeResponse =
   | { type: 'event'; client: string; event: RuntimeEvent }
+  | { type: 'consult'; id: number; call: HostCall }
+  | { type: 'withdraw'; id: number }
+  | { type: 'limit'; account: string }
   | { type: 'activity'; busy: boolean }
   | { type: 'submitted' };
 
 const port = process.parentPort;
 const post = (message: RuntimeResponse) => port.postMessage(message);
-const runtime = new TuiRuntime(process.argv[2], busy => post({ type: 'activity', busy }));
+// Only the parent utility-process port carries access grants. It is separate
+// from the terminal protocol; neither a bearer nor a tool result is a UI event.
+let counter = 0;
+const pending = new Map<number, (answer: Extract<RuntimeRequest, { type: 'answer' }>) => void>();
+const agent = chatGptAgent((call, signal) => new Promise((resolve, reject) => {
+  signal.throwIfAborted();
+  const id = ++counter;
+  const abort = () => {
+    pending.delete(id);
+    post({ type: 'withdraw', id });
+    reject(signal.reason);
+  };
+  pending.set(id, answer => {
+    signal.removeEventListener('abort', abort);
+    pending.delete(id);
+    if (answer.value !== undefined) resolve(answer.value);
+    else reject(new AgentError(answer.error ?? 'ChatGPT request unavailable.'));
+  });
+  signal.addEventListener('abort', abort, { once: true });
+  post({ type: 'consult', id, call });
+}));
+const runtime = new TuiRuntime(process.argv[2], busy => post({ type: 'activity', busy }), async (turn, delta) => {
+  try {
+    await agent(turn, delta);
+  } catch (error) {
+    if (error instanceof UsageLimit) post({ type: 'limit', account: turn.account });
+    throw error;
+  }
+});
 port.on('message', ({ data }: { data: RuntimeRequest }) => {
-  const { client } = data;
   switch (data.type) {
+    case 'answer':
+      pending.get(data.id)?.(data);
+      break;
+    case 'logout':
+      runtime.logout(data.account);
+      break;
     case 'attach':
-      runtime.attach(client, data.tree, data.label, event => post({ type: 'event', client, event }));
+      runtime.attach(data.client, data.tree, data.label, event => post({ type: 'event', client: data.client, event }), data.legacyTree);
       break;
     case 'detach':
-      runtime.detach(client);
+      runtime.detach(data.client);
       break;
     case 'command':
-      runtime.dispatch(client, data.input);
+      runtime.dispatch(data.client, data.input);
       // Posted after activity, even for a rejected prompt. The parent blocks
       // installation from the instant a send is admitted until this reply.
       if (data.input.type === 'send') post({ type: 'submitted' });

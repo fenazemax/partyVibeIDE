@@ -1,5 +1,5 @@
 /// <reference types="electron-vite/node" />
-import { app, utilityProcess, type BrowserWindow } from 'electron';
+import { app, shell, utilityProcess, type BrowserWindow } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as pty from 'node-pty';
@@ -9,14 +9,20 @@ import { TuiChannel } from '../daemon/tui/channel';
 import { TuiInput } from '../daemon/tui/input';
 import type { RuntimeRequest, RuntimeResponse } from '../daemon/tui/worker';
 import workerPath from '../daemon/tui/worker?modulePath';
+import { AgentError, type RuntimeEvent } from '../daemon/tui/runtime';
+import { providerMessage, TuiProvider } from './tui-provider';
+import { checkoutKey } from './tui-inspect';
 
 interface Pane {
   term?: pty.IPty;
   channel?: TuiChannel;
   input: TuiInput;
-  attached: boolean;
+  state?: Pick<Extract<RuntimeEvent, { type: 'state' }>, 'active' | 'account' | 'model' | 'modelName' | 'theme'>;
+  request?: AbortController;
+  cwd: string;
   dirty: boolean;
   tree: string;
+  checkout?: string;
 }
 
 // Private native clients are deliberately outside the shared terminal registry.
@@ -25,6 +31,7 @@ interface Pane {
 export class TuiHost {
   private readonly panes = new Map<string, Pane>();
   private worker?: Electron.UtilityProcess;
+  private provider?: TuiProvider;
   private running = false;
   private submissions = 0;
 
@@ -51,21 +58,49 @@ export class TuiHost {
     const worker = utilityProcess.fork(workerPath, [join(store, 'sessions.sqlite')], {
       serviceName: 'PartyVibe TUI runtime',
     });
+    const provider = this.provider = new TuiProvider(store, this.window);
     this.worker = worker;
     worker.on('message', (msg: RuntimeResponse) => {
       if (worker !== this.worker) return;
+      if (msg.type === 'consult') {
+        const { id, call } = msg;
+        const answer = (result: { value: string } | { error: string }) => {
+          if (worker === this.worker) this.post({ type: 'answer', id, ...result });
+        };
+        void provider.consult(id, call, async () => {
+          if (call.kind !== 'inspect') throw new AgentError('No worktree selected.');
+          const pane = Array.from(this.panes.values()).find(p => p.checkout === call.tree &&
+            p.state?.active === call.session && p.state.account === call.account);
+          if (!pane) throw new AgentError('Open the original session to inspect files.');
+          const tree = await this.localTree(pane.cwd, pane.tree);
+          if (tree.path !== pane.cwd || tree.id !== pane.tree || checkoutKey(tree.path, tree.id) !== call.tree ||
+              pane.state?.active !== call.session ||
+              !Array.from(this.panes.values()).includes(pane)) throw new AgentError('Worktree changed.');
+          return tree.path;
+        }).then(value => answer({ value }), error => answer({ error: providerMessage(error) }));
+        return;
+      }
+      if (msg.type === 'withdraw') return provider.withdraw(msg.id);
+      if (msg.type === 'limit') return provider.limit(msg.account);
       if (msg.type === 'event') {
         const pane = this.panes.get(msg.client);
         if (!pane) return;
-        if (!pane.attached && msg.event.type === 'error') {
+        if (!pane.state && msg.event.type === 'error') {
           this.stop(msg.client, 1, 'Не удалось открыть историю TUI. Проверьте место на диске.');
           return;
         }
-        if (msg.event.type === 'error' && pane.input.pending) {
-          pane.input.discard();
-          this.notify();
+        if (msg.event.type === 'error') return this.reject(pane, msg.event.message);
+        if (msg.event.type === 'state') {
+          const { active, account, model, modelName, theme } = msg.event;
+          pane.state = { active, account, model, modelName, theme };
+        } else if (msg.event.type === 'theme' && pane.state) {
+          pane.state.theme = msg.event.name;
         }
-        if (msg.event.type === 'state') pane.attached = true;
+        if (msg.event.type === 'theme' || msg.event.type === 'state') {
+          this.window()?.webContents.send('tui:appearance', {
+            id: msg.client, theme: pane.state?.theme, model: pane.state?.modelName,
+          });
+        }
         pane.channel?.send(msg.event);
         return;
       }
@@ -75,6 +110,8 @@ export class TuiHost {
     });
     worker.once('exit', () => {
       if (worker !== this.worker) return;
+      provider.close();
+      this.provider = undefined;
       this.worker = undefined;
       this.submissions = 0;
       this.running = false;
@@ -87,10 +124,18 @@ export class TuiHost {
     this.worker?.postMessage(request);
   }
 
+  private reject(pane: Pane, message: string) {
+    if (pane.input.pending) {
+      pane.input.discard();
+      this.notify();
+    }
+    pane.channel?.send({ type: 'error', message });
+  }
+
   private command(client: string, pane: Pane, input: Record<string, unknown>): void {
     if (this.panes.get(client) !== pane) return;
+    if (!pane.state || !this.provider) return;
     if (input.type === 'ready' || input.type === 'pull' || input.type === 'pasted') {
-      if (!pane.attached) return;
       const pending = pane.input.pending;
       pane.input.acknowledge(input.type);
       if (pending !== pane.input.pending) this.notify();
@@ -101,17 +146,85 @@ export class TuiHost {
       this.notify();
       return;
     }
+    if (input.type === 'abortlogin') {
+      pane.request?.abort();
+      return;
+    }
+    if (input.type === 'accounts' || input.type === 'login' || input.type === 'models' ||
+        input.type === 'logout' || input.type === 'usage') {
+      void this.accountCommand(pane, this.provider, input);
+      return;
+    }
+    if (input.type === 'send' || input.type === 'select') {
+      try {
+        if (checkoutKey(pane.cwd, pane.tree) !== pane.checkout) {
+          return this.reject(pane, 'Worktree changed. Reopen this pane.');
+        }
+      } catch {
+        return this.reject(pane, 'Worktree unavailable. Reopen this pane.');
+      }
+    }
+    if (input.type === 'select') {
+      try {
+        const { account, model } = input;
+        if (typeof account !== 'string' || typeof model !== 'string') throw new AgentError('Invalid model.');
+        const name = this.provider.select(account, model);
+        input = { type: 'select', session: input.session, account, model, name };
+      } catch (error) {
+        return this.reject(pane, providerMessage(error));
+      }
+    }
     if (input.type === 'send') {
       try {
         this.assertCanStart();
       } catch {
-        pane.channel?.send({ type: 'error', message: 'Sending is paused during an update or relay restart.' });
-        return;
+        return this.reject(pane, 'Sending is paused during an update or relay restart.');
+      }
+      try {
+        if (pane.state.account && pane.state.model) this.provider.checkSend(pane.state.account, pane.state.model);
+      } catch (error) {
+        return this.reject(pane, providerMessage(error));
       }
       this.submissions++;
       this.notify();
     }
     this.post({ type: 'command', client, input });
+  }
+
+  private async accountCommand(pane: Pane, provider: TuiProvider, input: Record<string, unknown>) {
+    const channel = pane.channel!;
+    const account = typeof input.account === 'string' ? input.account : undefined;
+    pane.request?.abort();
+    const request = pane.request = new AbortController();
+    const { signal } = request;
+    try {
+      if (input.type === 'usage') {
+        await shell.openExternal('https://chatgpt.com/settings/usage');
+        return;
+      }
+      if (input.type === 'accounts') {
+        const accounts = await provider.accountsForPicker();
+        if (!signal.aborted) channel.send({ type: 'accounts', accounts });
+        return;
+      }
+      if (input.type === 'logout' && account) {
+        const confirmed = await provider.signOut(account, () => this.post({ type: 'logout', account }));
+        if (!signal.aborted) {
+          channel.send({ type: 'accounts', accounts: provider.list() });
+          channel.send({ type: 'notice', message: confirmed ? 'Signed out of ChatGPT.' :
+            'Signed out locally. Remote revocation unconfirmed. Disconnect in ChatGPT Settings.' });
+        }
+        return;
+      }
+      const id = input.type === 'login' ? await provider.signIn(account, request) : account;
+      if (!id) throw new AgentError('Choose a ChatGPT account first.');
+      const catalog = await provider.models(id, signal);
+      if (!signal.aborted) channel.send(catalog);
+    } catch (error) {
+      if (!signal.aborted) this.reject(pane, providerMessage(error));
+    } finally {
+      if (pane.request === request) pane.request = undefined;
+    }
   }
 
   async spawn(opts: TuiLaunch) {
@@ -123,7 +236,7 @@ export class TuiHost {
       throw new Error('Invalid or duplicate TUI pane');
     }
     const pane: Pane = {
-      tree: worktreeId, dirty: false, attached: false,
+      tree: worktreeId, cwd, dirty: false,
       input: new TuiInput(
         text => pane.term?.write(text),
         text => pane.channel?.send({ type: 'paste', text }),
@@ -133,8 +246,9 @@ export class TuiHost {
     try {
       const tree = await this.localTree(cwd, worktreeId);
       if (tree.id !== worktreeId || this.panes.get(id) !== pane) throw new Error('Worktree changed');
+      const checkout = pane.checkout = checkoutKey(tree.path, tree.id);
       const channel = new TuiChannel(
-        () => this.post({ type: 'attach', client: id, tree: tree.id, label: `${tree.name} · ${tree.branch}` }),
+        () => this.post({ type: 'attach', client: id, tree: checkout, legacyTree: tree.id, label: `${tree.name} · ${tree.branch}` }),
         input => this.command(id, pane, input),
         () => this.stop(id, 1),
       );
@@ -180,6 +294,7 @@ export class TuiHost {
   input(id: string, text: string, paste = false): void {
     const pane = this.panes.get(id);
     if (!pane) return;
+    if (!pane.state && !paste && /[\r\n]/.test(text)) return;
     const pending = pane.input.pending;
     if (!pane.input.push(text, paste)) {
       this.window()?.webContents.send('tui:notice', 'Буфер ввода TUI заполнен. Ввод пропущен.');
@@ -191,6 +306,7 @@ export class TuiHost {
     const pane = this.panes.get(id);
     if (!pane) return;
     this.panes.delete(id);
+    pane.request?.abort();
     pane.channel?.close();
     this.post({ type: 'detach', client: id });
     pane.term?.kill();
@@ -204,6 +320,8 @@ export class TuiHost {
 
   close(): void {
     this.detachAll();
+    this.provider?.close();
+    this.provider = undefined;
     this.worker?.kill();
     this.worker = undefined;
     this.running = false;

@@ -5,6 +5,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { classifyTerminalKeyEvent } from '../utils/terminalInput';
+import type { TuiAppearance } from '../../../preload/tui';
 import {
   RemoteTerminalPlayer,
   computeRemoteTerminalLayout,
@@ -54,6 +55,15 @@ const TERMINAL_THEME = {
   green: '#38c172',
   red: '#e5534b',
   yellow: '#d9a036',
+};
+// Match the terminal's unpainted margins, cursor and selection to Ratatui.
+const TUI_THEMES = {
+  'lucent-orng': { background: '#100e0d', foreground: '#fff7f1', cursor: '#ee7948',
+    cursorAccent: '#100e0d', selectionBackground: '#ec5b2b66' },
+  black: { background: '#000000', foreground: '#f5f5f5', cursor: '#ffffff',
+    cursorAccent: '#000000', selectionBackground: '#ffffff55' },
+  white: { background: '#ffffff', foreground: '#181818', cursor: '#000000',
+    cursorAccent: '#ffffff', selectionBackground: '#00000033' },
 };
 
 interface TerminalViewProps {
@@ -142,6 +152,12 @@ function TerminalView({
     }
   });
   const [shellsLoaded, setShellsLoaded] = useState(tui);
+  const [appearance, setAppearance] = useState<TuiAppearance>();
+  const displayedPane = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    displayedPane.current = appearance?.id;
+  }, [appearance]);
+  const palette = TUI_THEMES[appearance?.theme ?? 'lucent-orng'];
   const [exited, setExited] = useState(false);
   const [restartTick, setRestartTick] = useState(0);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
@@ -199,12 +215,14 @@ function TerminalView({
     if (!container) return;
 
     const sessionId = `${tui ? 'tui' : ptyId}:${crypto.randomUUID()}`;
+    if (tui) setAppearance(undefined);
     const term = new Terminal({
       cursorBlink: true,
+      ...(tui && { cursorStyle: 'bar' as const, cursorWidth: 2 }),
       fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
       fontSize: 13,
       lineHeight: 1.35,
-      theme: TERMINAL_THEME,
+      theme: tui ? TUI_THEMES['lucent-orng'] : TERMINAL_THEME,
     });
     term.attachCustomKeyEventHandler((ev) => {
       if (tui && ev.type === 'keydown' && !ev.isComposing && ev.keyCode !== 229 &&
@@ -258,6 +276,11 @@ function TerminalView({
     const offData = window.partyvibe.onPtyData(({ id, data }) => {
       if (id === sessionId) term.write(data);
     });
+    const offAppearance = tui && window.partyvibe.onTuiAppearance(next => {
+      if (next.id !== sessionId) return;
+      term.options.theme = TUI_THEMES[next.theme];
+      setAppearance(next);
+    });
     const offExit = window.partyvibe.onPtyExit(({ id, exitCode, message }) => {
       if (id === sessionId) {
         setExited(true);
@@ -265,6 +288,9 @@ function TerminalView({
       }
     });
     const onInput = term.onData((data) => {
+      // Keep early typing and clipboard edits, but require a fresh Enter after
+      // the user can see whether this pane restored ChatGPT or the local demo.
+      if (tui && displayedPane.current !== sessionId && /[\r\n]/.test(data)) return;
       window.partyvibe.writePty(sessionId, data);
     });
     const onResize = term.onResize(({ cols, rows }) => window.partyvibe.resizePty(sessionId, cols, rows));
@@ -308,6 +334,7 @@ function TerminalView({
       onResize.dispose();
       onInput.dispose();
       offData();
+      if (offAppearance) offAppearance();
       offExit();
       window.partyvibe.killPty(sessionId);
       term.dispose();
@@ -331,19 +358,21 @@ function TerminalView({
 
   return (
     <div aria-label={tui ? 'PartyVibe TUI' : undefined}
+      style={tui ? { backgroundColor: palette.background, color: palette.foreground } : undefined}
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {tui ? (
-        <div className="flex items-center gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
-          <TerminalIcon className="size-3.5 shrink-0 text-[var(--accent)]" />
+        <div className="flex items-center gap-2 border-b border-current/15 px-3 py-1.5 text-[13px]">
+          <TerminalIcon className="size-3.5 shrink-0" style={{ color: palette.cursor }} />
           <span role="status" title={status} className="min-w-0 flex-1 truncate">
-            {exited ? status : 'Локальное демо · без модели · чат не публикуется в пати'}
+            {exited ? status : !appearance ? 'Открываем сессию…' : appearance.model
+              ? 'ChatGPT · чат не публикуется в пати' : 'Локальное демо · /connect для ChatGPT'}
           </span>
           {exited && <button type="button" onClick={() => setRestartTick(t => t + 1)}
-            className="shrink-0 text-[var(--accent)]">Перезапустить TUI</button>}
+            className="shrink-0 underline">Перезапустить TUI</button>}
           <button type="button" onClick={() => {
             if (!useAdeStore.getState().tuiActivity.dirtyWorktrees.includes(localWorktreeId) ||
                 window.confirm('Неотправленный текст в этом TUI будет потерян. Закрыть?')) onClose();
-          }} title="Закрыть TUI" aria-label="Закрыть TUI" className="rounded p-1 hover:bg-[var(--bg-hover)]">
+          }} title="Закрыть TUI" aria-label="Закрыть TUI" className="rounded p-1 hover:bg-current/10">
             <X className="size-3.5" />
           </button>
         </div>

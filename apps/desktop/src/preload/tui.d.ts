@@ -3,6 +3,12 @@ export interface TuiActivity {
   dirtyWorktrees: string[];
 }
 
+export interface TuiAppearance {
+  id: string;
+  theme: 'lucent-orng' | 'black' | 'white';
+  model?: string;
+}
+
 export interface TuiLaunch {
   id: string;
   worktreeId: string;
