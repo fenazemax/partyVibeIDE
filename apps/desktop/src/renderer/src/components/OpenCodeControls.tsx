@@ -6,58 +6,17 @@ import { useAdeStore } from '../store/adeStore';
 interface ControlsProps {
   worktree: WorktreeInfo;
   prompt: string;
-  setPrompt: (value: string) => void;
   busy: boolean;
-  inputRef: React.RefObject<HTMLTextAreaElement | null>;
+  onShowCommands?: () => void;
 }
 
-type Commands = Awaited<ReturnType<typeof window.partyvibe.openCodeCommands>>;
 type Sessions = Awaited<ReturnType<typeof window.partyvibe.openCodeSessions>>;
 const button = 'rounded-md px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40';
 const field = 'min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none';
 
-export function OpenCodeControls({ worktree, prompt, setPrompt, busy, inputRef }: ControlsProps) {
+export function OpenCodeControls({ worktree, prompt, busy, onShowCommands }: ControlsProps) {
   const [browser, setBrowser] = useState(false);
-  const [picker, setPicker] = useState<boolean>();
-  const [commands, setCommands] = useState<Commands | null>(null);
-  const [error, setError] = useState('');
-  const prefix = /^\/(?!\/)(\S*)$/.exec(prompt.trimStart())?.[1];
-  const visible = picker ?? (prefix !== undefined);
-  const matches = commands?.filter(({ name }) => name.toLowerCase().startsWith(prefix?.toLowerCase() ?? ''));
-
-  useEffect(() => setPicker(undefined), [prompt]);
-  useEffect(() => {
-    if (!visible) return;
-    let live = true;
-    setCommands(null);
-    setError('');
-    void window.partyvibe.openCodeCommands(worktree.path).then(
-      (items) => { if (live) setCommands(items); },
-      (err) => { if (live) setError(String(err)); },
-    );
-    return () => { live = false; };
-  }, [visible, worktree.path]);
-
-  function insert(name: string) {
-    setPrompt(`/${name} ${prefix === undefined ? prompt : ''}`);
-    setPicker(false);
-    inputRef.current?.focus();
-  }
-
-  useEffect(() => {
-    const input = inputRef.current;
-    if (!visible || !input) return;
-    function keydown(event: KeyboardEvent) {
-      if (event.isComposing) return;
-      if (event.key === 'Escape') setPicker(false);
-      if (event.key === 'Tab' && !event.shiftKey && matches?.length === 1) {
-        event.preventDefault();
-        insert(matches[0].name);
-      }
-    }
-    input.addEventListener('keydown', keydown);
-    return () => input.removeEventListener('keydown', keydown);
-  }, [visible, inputRef, matches, insert]);
+  const showSlashHint = /(^|\s)\/(?!\/)/.test(prompt);
 
   return (
     <div className="mb-1.5 text-[12px]">
@@ -65,23 +24,13 @@ export function OpenCodeControls({ worktree, prompt, setPrompt, busy, inputRef }
         <button type="button" className={button} aria-haspopup="dialog" onClick={() => setBrowser(true)}>
           Сессии OpenCode
         </button>
-        <button type="button" className={button} aria-expanded={visible} onClick={() => setPicker(!visible)}>
-          / Команды
-        </button>
-        {visible && <span className="text-[var(--text-muted)]">// — отправить как текст</span>}
+        {onShowCommands && (
+          <button type="button" className={button} onClick={onShowCommands}>
+            / Команды
+          </button>
+        )}
+        {showSlashHint && <span className="text-[var(--text-muted)]">// — отправить как текст</span>}
       </div>
-      {visible && (
-        <div className="my-1 max-h-28 overflow-y-auto rounded-md bg-[var(--bg-canvas)] p-1">
-          {error ? <div role="alert" className="break-words text-[var(--sem-warn)]">{error}</div>
-            : !matches ? 'Загрузка команд…' : !matches.length ? 'Команды не найдены' : matches.map(({ name, description }) => (
-              <button key={name} type="button" title={description} onClick={() => insert(name)}
-                className={`${button} flex w-full items-center gap-2 text-left`}>
-                <span className="font-mono-code shrink-0 text-[var(--accent-hover)]">/{name}</span>
-                <span className="truncate">{description}</span>
-              </button>
-            ))}
-        </div>
-      )}
       {browser && <SessionBrowser key={worktree.path} worktree={worktree} busy={busy} close={() => setBrowser(false)} />}
     </div>
   );

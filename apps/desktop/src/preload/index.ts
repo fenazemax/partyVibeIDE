@@ -8,6 +8,7 @@ import type {
   AgentUsageSummary,
   BrowserState,
   CanvasStroke,
+  ComposerCommandOption,
   DesktopCaptureSource,
   DetectedAgent,
   FileDiffDetail,
@@ -27,6 +28,7 @@ import type {
   StreamInfo,
   WatcherActivity,
   WorktreeInfo,
+  WorktreeMention,
   WorktreeVisibility,
 } from '@partyvibe/shared';
 
@@ -132,6 +134,11 @@ export interface PartyVibeAPI {
   ) => Promise<Array<{ id: string; label: string }>>;
   openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
   openCodeCommands: (cwd: string) => Promise<Array<{ name: string; description?: string }>>;
+  composerCommands: (
+    agentType: AgentType,
+    cwd: string,
+  ) => Promise<ComposerCommandOption[]>;
+  composerFiles: (cwd: string) => Promise<WorktreeMention[]>;
   openCodeSessions: (cwd: string, archived: boolean, search: string) =>
     Promise<Array<{ id: string; title: string; updated: number; busy: boolean }>>;
   manageOpenCodeSession: (cwd: string, input: OpenCodeSessionAction) => Promise<void>;
@@ -397,6 +404,9 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('agents:models', { agentType, forceRefresh, cwd }),
   openCodeHistory: (id, cwd) => ipcRenderer.invoke('opencode:history', id, cwd),
   openCodeCommands: (cwd) => ipcRenderer.invoke('opencode:commands', cwd),
+  composerCommands: (agentType, cwd) =>
+    ipcRenderer.invoke('composer:commands', { agentType, cwd }),
+  composerFiles: (cwd) => ipcRenderer.invoke('composer:files', cwd),
   openCodeSessions: (cwd, archived, search) => ipcRenderer.invoke('opencode:sessions', cwd, archived, search),
   manageOpenCodeSession: (cwd, input) => ipcRenderer.invoke('opencode:manage', cwd, input),
   newOpenCodeSession: (id) => ipcRenderer.invoke('opencode:new', id),
