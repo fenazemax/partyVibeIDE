@@ -776,7 +776,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('agents:detect', async () => detectInstalledAgents());
   ipcMain.handle('agents:usage', async (_e, forceRefresh?: boolean) => {
     const [base, openCode] = await Promise.all([
-      getAgentsUsage(),
+      getAgentsUsage(Boolean(forceRefresh)),
       fetchOpenCodeGoUsage(Boolean(forceRefresh)),
     ]);
     return base.map((item) => {

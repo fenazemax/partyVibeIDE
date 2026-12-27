@@ -2,11 +2,13 @@ import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { detectInstalledAgents } from '@partyvibe/agent-adapters';
+import { detectInstalledAgents, resolveAgentLaunch } from '@partyvibe/agent-adapters';
 import type { AgentUsageSummary } from '@partyvibe/shared';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
+const AGY_USAGE_TTL_MS = 60_000;
+const AGY_USAGE_TIMEOUT_MS = 20_000;
 
 function formatResetCountdown(isoOrEpochMs: string | number | null | undefined): string | null {
   if (!isoOrEpochMs) return null;
@@ -277,15 +279,289 @@ function scanCodexUsage(): {
   return { todayTokens, weekTokens, sessionsToday, limitPercent, secondaryPercent, resetLabel };
 }
 
-export async function getAgentsUsage(): Promise<AgentUsageSummary[]> {
-  const [detected, claudeOAuth] = await Promise.all([
+export interface AgyUsageQuota {
+  sessionPercent: number | null;
+  weeklyPercent: number | null;
+  resetTime: string | null;
+  groupLabels: string[];
+  emptyQuotaNote: string | null;
+}
+
+interface AgyBucketUsage {
+  id: string;
+  groupName: string;
+  window: '5h' | 'weekly';
+  usedPercent: number;
+  resetTime: string | null;
+}
+
+function normalizeAgyRemainingUsedPercent(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const remaining = Math.min(1, Math.max(0, value));
+  return Math.round((1 - remaining) * 100);
+}
+
+function normalizeAgyWindow(raw: unknown): '5h' | 'weekly' | null {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (value === '5h' || value === 'five-hour' || value === 'five_hour' || value === 'session') {
+    return '5h';
+  }
+  if (value === 'weekly' || value === 'week' || value === '7d') return 'weekly';
+  return null;
+}
+
+function normalizeAgyResetTime(raw: unknown): string | null {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return new Date(raw > 1e12 ? raw : raw * 1000).toISOString();
+  }
+  return null;
+}
+
+function parseAgyGroups(groups: unknown): {
+  buckets: AgyBucketUsage[];
+  emptyQuotaNote: string | null;
+} {
+  if (!Array.isArray(groups)) return { buckets: [], emptyQuotaNote: null };
+  const buckets: AgyBucketUsage[] = [];
+  const emptyGroupNotes: string[] = [];
+
+  for (const rawGroup of groups) {
+    if (!rawGroup || typeof rawGroup !== 'object') continue;
+    const group = rawGroup as Record<string, unknown>;
+    const groupName = typeof group.name === 'string' ? group.name.trim() : '';
+    const rawBuckets = Array.isArray(group.buckets) ? group.buckets : [];
+
+    if (rawBuckets.length === 0) {
+      const description =
+        typeof group.description === 'string' ? group.description.trim() : '';
+      if (groupName && description) emptyGroupNotes.push(`${groupName}: ${description}`);
+      continue;
+    }
+
+    for (const rawBucket of rawBuckets) {
+      if (!rawBucket || typeof rawBucket !== 'object') continue;
+      const bucket = rawBucket as Record<string, unknown>;
+      if (bucket.disabled === true) continue;
+      const id = typeof bucket.id === 'string' ? bucket.id.trim() : '';
+      if (!id) continue;
+
+      const usedPercent =
+        normalizeAgyRemainingUsedPercent(bucket.remaining_fraction) ??
+        normalizeAgyRemainingUsedPercent(bucket.remainingFraction);
+      if (usedPercent === null) continue;
+
+      const bucketName = typeof bucket.name === 'string' ? bucket.name : '';
+      const window =
+        normalizeAgyWindow(bucket.window) ??
+        (/5\s*hour|5h\b|five\s*hour/i.test(bucketName)
+          ? '5h'
+          : /weekly|week\b/i.test(bucketName)
+            ? 'weekly'
+            : null);
+      if (!window) continue;
+
+      const resetTime = normalizeAgyResetTime(
+        bucket.reset_time ?? bucket.resetTime ?? null,
+      );
+      buckets.push({ id, groupName, window, usedPercent, resetTime });
+    }
+  }
+
+  return {
+    buckets,
+    emptyQuotaNote:
+      buckets.length === 0 && emptyGroupNotes.length > 0 ? emptyGroupNotes.join(' ') : null,
+  };
+}
+
+/**
+ * Parses the JSON output of `agy usage --output-format json`.
+ * The CLI reports remaining quota fractions per model group; the sidebar
+ * prefers the Gemini group when present (same as Orca) and falls back to all
+ * groups when only other groups are reported.
+ */
+export function parseAgyUsageOutput(stdout: string): AgyUsageQuota | null {
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object') continue;
+    const root = parsed as Record<string, unknown>;
+    if (root.status !== 'SUCCESS') continue;
+    const command =
+      root.command && typeof root.command === 'object'
+        ? (root.command as Record<string, unknown>)
+        : null;
+    if (!command || command.name !== 'usage') continue;
+    const data =
+      command.data && typeof command.data === 'object'
+        ? (command.data as Record<string, unknown>)
+        : null;
+    if (!data || !Array.isArray(data.groups)) continue;
+
+    const { buckets, emptyQuotaNote } = parseAgyGroups(data.groups);
+    if (data.groups.length > 0 && buckets.length === 0 && !emptyQuotaNote) continue;
+
+    const isGeminiBucket = (bucket: AgyBucketUsage) =>
+      /^gemini(?:-|$)/i.test(bucket.id) || /^gemini\b/i.test(bucket.groupName);
+    const geminiBuckets = buckets.filter(isGeminiBucket);
+    const selected = geminiBuckets.length > 0 ? geminiBuckets : buckets;
+
+    const pickWorst = (window: '5h' | 'weekly'): AgyBucketUsage | null => {
+      let worst: AgyBucketUsage | null = null;
+      for (const bucket of selected) {
+        if (bucket.window !== window) continue;
+        if (!worst || bucket.usedPercent > worst.usedPercent) worst = bucket;
+      }
+      return worst;
+    };
+    const session = pickWorst('5h');
+    const weekly = pickWorst('weekly');
+
+    return {
+      sessionPercent: session?.usedPercent ?? null,
+      weeklyPercent: weekly?.usedPercent ?? null,
+      resetTime: session?.resetTime ?? weekly?.resetTime ?? null,
+      groupLabels: [...new Set(selected.map((bucket) => bucket.groupName).filter(Boolean))],
+      emptyQuotaNote,
+    };
+  }
+  return null;
+}
+
+function parseAgyUsageError(stdout: string): string | null {
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed.status === 'ERROR' && typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+    } catch {
+      // ignore non-json lines
+    }
+  }
+  return null;
+}
+
+function runAgyUsageCommand(
+  file: string,
+  args: string[],
+  options: { env: NodeJS.ProcessEnv; useShell: boolean; timeoutMs: number },
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const child = spawn(file, args, {
+      shell: options.useShell,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: options.env,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr, timedOut });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+      finish(null);
+    }, options.timeoutMs);
+    child.on('error', (err) => {
+      stderr = stderr || err.message;
+      finish(null);
+    });
+    child.on('close', (code) => finish(code));
+  });
+}
+
+function normalizeAgyDetail(text: string): string {
+  const firstLine = text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? '';
+  if (/not logged in|not signed in|not authenticated|run agy login|sign in/i.test(firstLine)) {
+    return 'Войди в agy (agy login) для показа квоты';
+  }
+  return firstLine.length > 160 ? `${firstLine.slice(0, 157)}...` : firstLine;
+}
+
+let agyUsageCache: { ts: number; quota: AgyUsageQuota | null; detail: string } | null = null;
+
+async function scanAgyUsage(
+  forceRefresh: boolean,
+): Promise<{ quota: AgyUsageQuota | null; detail: string }> {
+  if (!forceRefresh && agyUsageCache && Date.now() - agyUsageCache.ts < AGY_USAGE_TTL_MS) {
+    return { quota: agyUsageCache.quota, detail: agyUsageCache.detail };
+  }
+  try {
+    const resolved = await resolveAgentLaunch('agy');
+    const result = await runAgyUsageCommand(
+      resolved.file,
+      ['usage', '--output-format', 'json'],
+      {
+        env: { ...resolved.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+        useShell: resolved.useShell,
+        timeoutMs: AGY_USAGE_TIMEOUT_MS,
+      },
+    );
+    if (result.timedOut) {
+      return { quota: null, detail: 'agy usage не ответил вовремя' };
+    }
+    const quota = parseAgyUsageOutput(result.stdout);
+    if (quota) {
+      const hasPercent = quota.sessionPercent !== null || quota.weeklyPercent !== null;
+      const detail = hasPercent
+        ? quota.groupLabels.length > 0
+          ? `Antigravity · ${quota.groupLabels.join(', ')}`
+          : 'Antigravity CLI'
+        : quota.emptyQuotaNote ?? 'agy не вернул квоту для аккаунта';
+      agyUsageCache = { ts: Date.now(), quota, detail };
+      return { quota, detail };
+    }
+    const reportedError = parseAgyUsageError(result.stdout);
+    const rawDetail =
+      reportedError ??
+      (result.code === 0
+        ? 'Не удалось разобрать ответ agy usage'
+        : result.stderr.trim() || `agy usage завершился с кодом ${result.code ?? '?'}`);
+    return { quota: null, detail: normalizeAgyDetail(rawDetail) };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { quota: null, detail: normalizeAgyDetail(message) };
+  }
+}
+
+export async function getAgentsUsage(forceRefresh = false): Promise<AgentUsageSummary[]> {
+  const [detected, claudeOAuth, agyUsage] = await Promise.all([
     detectInstalledAgents(),
     fetchClaudeOAuthUsage(),
+    scanAgyUsage(forceRefresh),
   ]);
   const byType = new Map(detected.map((d) => [d.type, d]));
 
   const claude = scanClaudeUsage();
   const codex = scanCodexUsage();
+  const agyAvailable = Boolean(byType.get('agy')?.available || agyUsage.quota);
+  const agyResetLabel = agyUsage.quota?.resetTime
+    ? formatResetCountdown(agyUsage.quota.resetTime)
+    : null;
 
   const claudeLimit = claudeOAuth?.limitPercent ?? null;
   const claudeSecondary = claudeOAuth?.secondaryPercent ?? null;
@@ -337,15 +613,14 @@ export async function getAgentsUsage(): Promise<AgentUsageSummary[]> {
     {
       type: 'agy',
       label: 'Antigravity',
-      available: Boolean(byType.get('agy')?.available),
+      available: agyAvailable,
       todayTokens: 0,
       weekTokens: 0,
       sessionsToday: 0,
-      limitPercent: null,
-      resetLabel: null,
-      detail: byType.get('agy')?.available
-        ? 'Подключён (квота в CLI)'
-        : 'CLI не установлен',
+      limitPercent: agyUsage.quota?.sessionPercent ?? null,
+      secondaryPercent: agyUsage.quota?.weeklyPercent ?? null,
+      resetLabel: agyResetLabel,
+      detail: agyAvailable ? agyUsage.detail : 'CLI не установлен',
     },
     {
       type: 'opencode',
