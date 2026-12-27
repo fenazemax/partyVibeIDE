@@ -10,6 +10,7 @@ import {
   AgentEventSchema,
   redactAgentEvent,
   type AgentEvent,
+  type PartySessionSnapshot,
 } from '@partyvibe/shared';
 import {
   mapFormToQuestionEvent,
@@ -18,6 +19,7 @@ import {
   type OpenCodeInboxUpdate,
 } from '../src/daemon/opencode-sessions.ts';
 import type { LocalStateStore } from '../src/daemon/store.ts';
+import type { PartyVibeAPI } from '../src/preload/index.ts';
 import {
   enqueuePromptItem,
   loadBusySendMode,
@@ -98,6 +100,145 @@ test('#22 prompt queue preserves FIFO, snapshot params, limit, remove, promote, 
   const removed = removeQueuedPromptItem(shifted2.rest, '2');
   assert.equal(removed.removed?.id, '2');
   assert.equal(removed.queue.length, 0);
+});
+
+function party(spaceId = 'room', worktreeId = 'published'): PartySessionSnapshot {
+  return {
+    connected: true, serverUrl: 'http://127.0.0.1', activeSpaceId: spaceId,
+    user: { id: 'self', username: 'local', tag: '0001', handle: 'local#0001', avatarColor: '#888888', online: true },
+    friends: [], incomingRequests: [], outgoingRequests: [],
+    spaces: [{
+      id: spaceId, name: spaceId, ownerId: 'self', inviteCode: 'test', members: [], chatMessages: [],
+      worktrees: [{
+        id: worktreeId, localId: 'wt', spaceId, visibility: 'party', isOnline: true,
+        ownerId: 'self', ownerHandle: 'local#0001', ownerColor: '#888888', agentStatus: 'thinking',
+        projectName: 'repo', name: 'main', branch: 'main', lastSeenAt: 1,
+        diffSummary: [], sharedPorts: [], watchers: [], whitelistedScripts: [],
+      }],
+    }],
+  };
+}
+
+async function busyChat(t: TestContext, agentType: 'claude' | 'opencode' = 'claude') {
+  const sent: Parameters<PartyVibeAPI['runAgentPrompt']>[0][] = [];
+  const stopped: string[] = [];
+  const api: Partial<PartyVibeAPI> = {
+    runAgentPrompt: async (opts) => { sent.push(opts); return { ok: true }; },
+    stopAgent: async (id) => { stopped.push(id); return { ok: true }; },
+  };
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { partyvibe: api } });
+  t.after(() => {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const { useAdeStore, currentThreadTarget } = await import('../src/renderer/src/store/adeStore.ts');
+  const state = useAdeStore.getState;
+  const initial = state();
+  t.after(() => useAdeStore.setState(initial));
+  useAdeStore.setState({
+    party: party(), selectedAgent: agentType, busySendMode: 'queue',
+    activeWorktree: { id: 'wt', projectId: 'repo', path: '/workspace/a', name: 'main',
+      branch: 'main', head: '12345678', isMain: true, visibility: 'party' },
+    sessionsByWorktree: { wt: [{ id: 'chat', worktreeId: 'wt', threadId: 'thread', agentType,
+      title: 'Chat', createdAt: 1, updatedAt: 1 }] },
+    activeSessionIdByWorktree: { wt: 'chat' },
+    setToast: (toast) => useAdeStore.setState({ toast }),
+  });
+  const status = (value: 'thinking' | 'idle') =>
+    state().pushAgentEvent('wt', { id: value, type: 'status', ts: 1, state: value }, 'chat', agentType);
+  status('thinking');
+  return {
+    api, state, sent, stopped, target: () => currentThreadTarget(state()),
+    queue: () => state().promptQueueByChat.chat ?? [],
+    idle: async () => { status('idle'); await flush(); },
+  };
+}
+
+test('local prompts stay local on drain and steer even after the worktree is published', async (t) => {
+  const { state, sent, stopped, queue, idle, target } = await busyChat(t);
+  state().setPartySnapshot({ ...party(), connected: false });
+  await state().sendPrompt('drain locally');
+  await state().sendPrompt('steer locally');
+  state().setPartySnapshot(party());
+  assert.ok(target());
+  await state().sendPrompt('private turn', true);
+  await state().sendPrompt('password=');
+  assert.deepEqual(queue().map((item) => item.audience), [undefined, undefined, undefined, undefined]);
+
+  await state().promoteQueuedPromptToSteer('chat', queue()[1]!.id);
+  assert.deepEqual(stopped, ['wt']);
+  for (let i = 0; i < 3; i++) await idle();
+  assert.deepEqual(sent.map(({ prompt, delivery, share }) => [prompt, delivery, share]), [
+    ['steer locally', 'steer', undefined], ['drain locally', 'queue', undefined],
+    ['private turn', 'queue', undefined], ['password=', 'queue', undefined],
+  ]);
+});
+
+test('shared queue holds the original space and relay worktree across idle and explicit resume', async (t) => {
+  const { state, sent, queue, idle } = await busyChat(t);
+  await state().sendPrompt('for this room');
+  const original = {
+    serverUrl: 'http://127.0.0.1', ownerId: 'self', spaceId: 'room', worktreeId: 'published',
+    thread: { id: 'claude_thread', agentType: 'claude' },
+  };
+  const [item] = queue();
+  assert.deepEqual(item?.audience, { target: original, version: state().audienceVersion });
+  state().setPartySnapshot(party('other'));
+  await idle();
+  assert.equal(state().queuePausedByChat.chat, 'stopped');
+  await state().resumePromptQueue('chat');
+  state().setPartySnapshot(party('room', 'replacement'));
+  await state().resumePromptQueue('chat');
+  assert.deepEqual(queue(), [item]);
+  assert.equal(sent.length, 0);
+  state().setPartySnapshot(party());
+  await state().resumePromptQueue('chat');
+  assert.deepEqual(sent.map(({ worktreeId, share }) => [worktreeId, share]), [['wt', original]]);
+  assert.equal(queue().length, 0);
+});
+
+test('reconnecting to the same audience still requires an explicit resume', async (t) => {
+  const { state, sent, idle, target } = await busyChat(t);
+  await state().sendPrompt('hold after reconnect');
+  state().setPartySnapshot({ ...party(), connected: false });
+  state().setPartySnapshot(party());
+  await idle();
+  assert.equal(sent.length, 0);
+  assert.equal(state().queuePausedByChat.chat, 'stopped');
+  await state().resumePromptQueue('chat');
+  assert.deepEqual(sent.map((opts) => opts.share), [target()]);
+});
+
+test('queued steer checks the audience both before and after stopping the CLI', async (t) => {
+  const { state, sent, stopped, queue } = await busyChat(t);
+  await state().sendPrompt('steer here');
+  const item = queue()[0]!;
+  state().setPartySnapshot(party('room', 'replacement'));
+  await state().promoteQueuedPromptToSteer('chat', item.id);
+  assert.deepEqual(stopped, []);
+  assert.deepEqual(queue(), [item]);
+
+  state().setPartySnapshot(party());
+  const steering = state().promoteQueuedPromptToSteer('chat', item.id);
+  assert.deepEqual(stopped, ['wt']);
+  state().setPartySnapshot(party('other'));
+  await steering;
+  assert.equal(sent.length, 0);
+  assert.deepEqual(queue(), [item]);
+  assert.equal(state().queuePausedByChat.chat, 'stopped');
+  assert.equal(state().runningChatByWorktree.wt, undefined);
+  assert.equal(state().agentStatusByWorktree.wt, 'idle');
+});
+
+test('direct CLI steer does not retarget while the stop is in flight', async (t) => {
+  const { state, sent, stopped } = await busyChat(t);
+  const steering = state().sendPrompt('steer here', false, undefined, 'steer');
+  state().setPartySnapshot(party('other'));
+  await assert.rejects(steering, /Аудитория/);
+  assert.deepEqual(stopped, ['wt']);
+  assert.equal(sent.length, 0);
+  assert.equal(state().runningChatByWorktree.wt, undefined);
 });
 
 test('#6 parseAgentOutputLine produces distinct chronological thinking blocks and #23 extracts todo_list', () => {
@@ -298,7 +439,7 @@ test('#23 mapFormToQuestionEvent, mapJobToBackgroundTask, and extractTodoItemsFr
   assert.equal(extractTodoItemsFromToolInput('bash', { command: 'ls' }), null);
 });
 
-test('#22 & #23 OpenCodeSessions supports interactive questions, jobs, reasoning, and queue/steer inbox', async (t: TestContext) => {
+function mockOpenCode(t: TestContext) {
   const cwd = '/workspace/a';
   const model = { providerID: 'mock', id: 'org/chat' };
   const saved: Record<string, string> = {};
@@ -365,13 +506,72 @@ test('#22 & #23 OpenCodeSessions supports interactive questions, jobs, reasoning
     const payload = type === 'server.connected' ? {} : type === 'experimental.job.updated' || type === 'form.created' ? data : { sessionID: 's', ...data };
     feed.enqueue(Buffer.from(`data: ${JSON.stringify({ id: `e-${++seq}`, created: seq, type, data: payload })}\n\n`));
   };
+  return { sessions, cwd, calls, send, events, inboxUpdates };
+}
 
+test('OpenCode inbox rejects a different audience before submission and keeps accepted items scoped', async (t) => {
+  const { api, state, target, queue, stopped } = await busyChat(t, 'opencode');
+  const { sessions, cwd, calls, send, events } = mockOpenCode(t);
+  const original = target();
+  assert.ok(original);
+  const run = sessions.run('chat', cwd, 'first', 'mock/org/chat', (e) => events.push(e), undefined, original);
+  await flush();
+  send('server.connected');
+  await flush();
+
+  api.runAgentPrompt = async ({ chatId, prompt, delivery, share }) => {
+    assert.ok(delivery);
+    return { ok: true, ...await sessions.submitToRunning(chatId, prompt, delivery, undefined, share) };
+  };
+  api.openCodeInboxUpdate = async ({ chatId, inboxId, delivery }) => {
+    await sessions.updateInboxDelivery(chatId, inboxId, delivery);
+    return { ok: true };
+  };
+  await assert.rejects(state().sendPrompt('private', true), /Видимость/);
+  await assert.rejects(state().sendPrompt('password=', false, undefined, 'steer'), /Видимость/);
+  state().setPartySnapshot(party('other'));
+  await assert.rejects(state().sendPrompt('other room'), /Видимость/);
+  state().setPartySnapshot(party('room', 'replacement'));
+  await assert.rejects(state().sendPrompt('other publication'), /Видимость/);
+  assert.equal(queue().length, 0);
+  assert.equal(calls.filter(({ path }) => path === 'session/s/prompt').length, 1);
+
+  state().setPartySnapshot(party());
+  await state().sendPrompt('same audience');
+  const item = queue()[0]!;
+  assert.equal(item.inboxId, 'inb-2');
+  assert.deepEqual(item.audience?.target, original);
+  state().setPartySnapshot(party('room', 'replacement'));
+  await state().promoteQueuedPromptToSteer('chat', item.id);
+  assert.equal(queue()[0]?.delivery, 'queue');
+  assert.equal(calls.some(({ path }) => path.includes('/inbox/')), false);
+  state().setPartySnapshot(party());
+  await state().promoteQueuedPromptToSteer('chat', item.id);
+  assert.equal(queue()[0]?.delivery, 'steer');
+  assert.equal(calls.filter(({ path }) => path === 'session/s/inbox/inb-2').length, 1);
+  assert.deepEqual(stopped, []);
+  send('session.inbox.delivered', { inboxID: 'inb-2' });
+  send('session.execution.succeeded');
+  await run;
+  assert.deepEqual(events.filter((e) => e.type === 'user_message').map((e) => e.text), ['first', 'same audience']);
+  state().handleOpenCodeInbox('chat', { type: 'delivered', inboxId: 'inb-2' });
+  await assert.rejects(state().sendPrompt('late delivery'), /не активна/);
+  assert.equal(queue().length, 0);
+  assert.equal(calls.filter(({ path }) => path === 'session/s/prompt').length, 2);
+});
+
+test('#22 & #23 OpenCodeSessions supports interactive questions, jobs, reasoning, and queue/steer inbox', async (t: TestContext) => {
+  const { sessions, cwd, send, events, inboxUpdates } = mockOpenCode(t);
   const run = sessions.run('c1', cwd, 'first', 'mock/org/chat', (e) => events.push(e));
   await flush();
   send('server.connected');
   await flush();
 
   // Submit queued message to running session + update delivery to steer
+  await assert.rejects(sessions.submitToRunning('c1', 'shared', 'steer', undefined, {
+    serverUrl: 'http://127.0.0.1', ownerId: 'self', spaceId: 'room', worktreeId: 'published',
+    thread: { id: 'opencode_thread', agentType: 'opencode' },
+  }), /Видимость/);
   const queued = await sessions.submitToRunning('c1', 'follow-up', 'queue');
   assert.equal(queued.inboxId, 'inb-2');
   await sessions.updateInboxDelivery('c1', 'inb-2', 'steer');
