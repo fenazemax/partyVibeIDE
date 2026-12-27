@@ -23,6 +23,8 @@ import {
   type FileTreeEntry,
   type PartySessionSnapshot,
   type PartyWsServerMsg,
+  type PredictionOutcomeKey,
+  type PredictionPresetId,
   type ProjectRecord,
   type PromptDelivery,
   type PromptImageAttachment,
@@ -342,6 +344,27 @@ interface AdeState {
   partyDeleteSpace: (spaceId: string) => Promise<void>;
   partyLeaveSpace: (spaceId: string) => Promise<void>;
   partySendChat: (text: string) => Promise<void>;
+  dismissedPredictionId: string | null;
+  dismissPredictionPill: (predictionId: string) => void;
+  partyCreatePrediction: (opts: {
+    preset: PredictionPresetId;
+    question: string;
+    optionA: string;
+    optionB: string;
+    targetWorktreeId?: string;
+    lockSeconds?: number;
+  }) => Promise<void>;
+  partyBetPrediction: (
+    predictionId: string,
+    outcome: PredictionOutcomeKey,
+    amount: number,
+  ) => Promise<void>;
+  partyLockPrediction: (predictionId: string) => Promise<void>;
+  partyResolvePrediction: (
+    predictionId: string,
+    winningOutcome: PredictionOutcomeKey,
+  ) => Promise<void>;
+  partyCancelPrediction: (predictionId: string) => Promise<void>;
   partySendSideComment: (
     anchorType: 'message' | 'diff_line',
     anchorId: string,
@@ -1248,6 +1271,21 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
+    if (msg.type === 'prediction.state') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.state.spaceId ? { ...sp, predictionState: msg.state } : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
     if (msg.type === 'voice.peers') {
       const current = get();
       const previous = voiceRosterBaseline.get(msg.spaceId);
@@ -1950,6 +1988,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
+  dismissedPredictionId: null,
+  dismissPredictionPill: (predictionId) => set({ dismissedPredictionId: predictionId }),
+
   partySendChat: async (text) => {
     if (!get().party?.connected) throw new Error('Пати недоступна. Дождись подключения.');
     if (get().relayRestart?.phase === 'approved') {
@@ -1959,6 +2000,63 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const spaceId = get().party?.activeSpaceId;
     if (!spaceId || !text.trim()) return;
     await window.partyvibe.partySendChat(spaceId, text);
+  },
+
+  partyCreatePrediction: async (opts) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyPredictionCreate({ spaceId, ...opts });
+      set({ dismissedPredictionId: null });
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyBetPrediction: async (predictionId, outcome, amount) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyPredictionBet({ spaceId, predictionId, outcome, amount });
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyLockPrediction: async (predictionId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyPredictionLock(spaceId, predictionId);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyResolvePrediction: async (predictionId, winningOutcome) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyPredictionResolve(spaceId, predictionId, winningOutcome);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyCancelPrediction: async (predictionId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyPredictionCancel(spaceId, predictionId);
+    } catch (err) {
+      get().setToast(String(err));
+    }
   },
 
   partySendSideComment: async (anchorType, anchorId, text, emoji) => {

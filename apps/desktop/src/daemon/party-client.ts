@@ -15,6 +15,8 @@ import {
   type PartySessionSnapshot,
   type PartyWsClientMsg,
   type PartyWsServerMsg,
+  type PredictionOutcomeKey,
+  type PredictionPresetId,
   type PublishedWorktreePayload,
   type RemoteExecRequest,
   type RpcMethod,
@@ -499,6 +501,9 @@ export class PartyNetworkClient {
           const worktree = space.worktrees.find((w) => w.id === msg.worktreeId);
           if (worktree) worktree.diffSummary = msg.diffSummary;
         }
+      } else if (msg.type === 'prediction.state') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.state.spaceId);
+        if (space) space.predictionState = msg.state;
       }
       this.onServerMessage(msg);
     });
@@ -1036,6 +1041,71 @@ export class PartyNetworkClient {
     }
     if (!this.snapshot.connected || !this.sendWs({ type: 'party.chat', spaceId, text })) {
       throw new Error('Сообщение не отправлено: нет связи с пати');
+    }
+  }
+
+  createPrediction(opts: {
+    spaceId: string;
+    preset: PredictionPresetId;
+    question: string;
+    optionA: string;
+    optionB: string;
+    targetWorktreeId?: string;
+    lockSeconds?: number;
+  }): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.create', ...opts })) {
+      throw new Error('Ставка не создана: нет связи с пати');
+    }
+  }
+
+  placePredictionBet(opts: {
+    spaceId: string;
+    predictionId: string;
+    outcome: PredictionOutcomeKey;
+    amount: number;
+  }): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.bet', ...opts })) {
+      throw new Error('Ставка не принята: нет связи с пати');
+    }
+  }
+
+  lockPrediction(spaceId: string, predictionId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.lock', spaceId, predictionId })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  resolvePrediction(
+    spaceId: string,
+    predictionId: string,
+    winningOutcome: PredictionOutcomeKey,
+  ): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (
+      !this.snapshot.connected ||
+      !this.sendWs({ type: 'prediction.resolve', spaceId, predictionId, winningOutcome })
+    ) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  cancelPrediction(spaceId: string, predictionId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.cancel', spaceId, predictionId })) {
+      throw new Error('Нет связи с пати');
     }
   }
 

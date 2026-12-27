@@ -521,6 +521,69 @@ export interface VoiceParticipant {
   muted: boolean;
 }
 
+export type PredictionPresetId =
+  | 'no_errors'
+  | 'more_than_5_files'
+  | 'under_60s'
+  | 'agent_apologizes'
+  | 'custom';
+
+export type PredictionOutcomeKey = 'A' | 'B';
+export type PredictionStatus = 'open' | 'locked' | 'resolved' | 'cancelled';
+
+export interface PredictionBet {
+  userId: string;
+  handle: string;
+  avatarColor: string;
+  outcome: PredictionOutcomeKey;
+  amount: number;
+  placedAt: number;
+}
+
+export interface PredictionPayout {
+  userId: string;
+  handle: string;
+  outcome: PredictionOutcomeKey;
+  staked: number;
+  payout: number;
+  net: number;
+}
+
+export interface PartyPrediction {
+  id: string;
+  spaceId: string;
+  preset: PredictionPresetId;
+  question: string;
+  optionA: string;
+  optionB: string;
+  targetWorktreeId?: string;
+  targetWorktreeName?: string;
+  targetOwnerId?: string;
+  creatorId: string;
+  creatorHandle: string;
+  status: PredictionStatus;
+  createdAt: number;
+  lockAt: number;
+  lockedAt?: number;
+  resolvedAt?: number;
+  bets: PredictionBet[];
+  poolA: number;
+  poolB: number;
+  suggestedOutcome?: PredictionOutcomeKey;
+  suggestedReason?: string;
+  winningOutcome?: PredictionOutcomeKey;
+  payouts?: PredictionPayout[];
+  refunded?: boolean;
+}
+
+export interface SpacePredictionState {
+  spaceId: string;
+  prediction: PartyPrediction | null;
+  balances: Record<string, number>;
+  defaultBalance: number;
+  bailoutAmount: number;
+}
+
 export interface PartySpace {
   id: string;
   name: string;
@@ -530,6 +593,7 @@ export interface PartySpace {
   worktrees: RemoteWorktree[];
   chatMessages: PartyChatMessage[];
   voiceParticipants?: VoiceParticipant[];
+  predictionState?: SpacePredictionState;
 }
 
 export interface PartySessionSnapshot {
@@ -690,7 +754,32 @@ export type PartyWsClientMsg =
       ok: boolean;
       data?: unknown;
       error?: string;
-    };
+    }
+  | {
+      type: 'prediction.create';
+      spaceId: string;
+      preset: PredictionPresetId;
+      question: string;
+      optionA: string;
+      optionB: string;
+      targetWorktreeId?: string;
+      lockSeconds?: number;
+    }
+  | {
+      type: 'prediction.bet';
+      spaceId: string;
+      predictionId: string;
+      outcome: PredictionOutcomeKey;
+      amount: number;
+    }
+  | { type: 'prediction.lock'; spaceId: string; predictionId: string }
+  | {
+      type: 'prediction.resolve';
+      spaceId: string;
+      predictionId: string;
+      winningOutcome: PredictionOutcomeKey;
+    }
+  | { type: 'prediction.cancel'; spaceId: string; predictionId: string };
 
 export type PartyWsServerMsg =
   | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
@@ -812,6 +901,7 @@ export type PartyWsServerMsg =
       data?: unknown;
       error?: string;
     }
+  | { type: 'prediction.state'; state: SpacePredictionState }
   | { type: 'error'; message: string };
 
 export const WsMessageSchema = z.object({
