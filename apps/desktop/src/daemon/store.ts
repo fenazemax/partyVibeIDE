@@ -27,6 +27,7 @@ export interface PersistedState {
   projects: ProjectRecord[];
   worktreeVisibility: Record<string, WorktreeVisibility>;
   preferredEditor: 'code' | 'cursor';
+  minimizeToTray: boolean;
   party: PartyPersistedConfig;
 }
 
@@ -36,6 +37,7 @@ const DEFAULT_STATE: PersistedState = {
   projects: [],
   worktreeVisibility: {},
   preferredEditor: 'code',
+  minimizeToTray: true,
   party: {
     serverUrl: 'http://127.0.0.1:4780',
     token: null,
@@ -64,7 +66,9 @@ function validAgentSession(value: unknown): value is PersistedAgentSession {
 }
 
 function validState(state: PersistedState): boolean {
-  const { projects, openCodeSessions, agentSessions, worktreeVisibility, preferredEditor, party } = state;
+  const {
+    projects, openCodeSessions, agentSessions, worktreeVisibility, preferredEditor, minimizeToTray, party,
+  } = state;
   return (
     Array.isArray(projects) &&
     projects.every(
@@ -79,6 +83,7 @@ function validState(state: PersistedState): boolean {
       (v) => v === 'party' || v === 'diff_only' || v === 'private',
     ) &&
     (preferredEditor === 'code' || preferredEditor === 'cursor') &&
+    typeof minimizeToTray === 'boolean' &&
     typeof party.serverUrl === 'string' &&
     (party.token === null || typeof party.token === 'string') &&
     (party.activeSpaceId === null || typeof party.activeSpaceId === 'string')
@@ -249,6 +254,16 @@ export class LocalStateStore {
       }
     }
     if (changed) this.save();
+  }
+
+  getMinimizeToTray(): boolean {
+    return this.state.minimizeToTray;
+  }
+
+  setMinimizeToTray(enabled: boolean): boolean {
+    this.state.minimizeToTray = Boolean(enabled);
+    this.save();
+    return this.state.minimizeToTray;
   }
 
   setPartyConfig(patch: Partial<PartyPersistedConfig>): PartyPersistedConfig {

@@ -43,3 +43,13 @@ test('invalid local state is preserved and parser diagnostics omit its contents'
     assert.equal(readFileSync(file, 'utf8'), bad);
   }
 });
+
+test('minimizeToTray defaults to true and persists across restarts', (t) => {
+  const { dir } = profile(t);
+  const store = new LocalStateStore(dir);
+  assert.equal(store.getMinimizeToTray(), true);
+  assert.equal(store.setMinimizeToTray(false), false);
+  assert.equal(new LocalStateStore(dir).getMinimizeToTray(), false);
+  assert.equal(store.setMinimizeToTray(true), true);
+  assert.equal(new LocalStateStore(dir).getMinimizeToTray(), true);
+});

@@ -44,6 +44,8 @@ export type DesktopRestart = RelayRestart & { localVote?: boolean };
 
 export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
+  getMinimizeToTray: () => Promise<boolean>;
+  setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
   openDesktopRelease: () => Promise<void>;
@@ -322,6 +324,8 @@ export interface PartyVibeAPI {
 const api: PartyVibeAPI = {
   branchHealth: (cwd, base, fetchRemote) => ipcRenderer.invoke('git:branchHealth', cwd, base, fetchRemote),
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
+  getMinimizeToTray: () => ipcRenderer.invoke('settings:getMinimizeToTray'),
+  setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
   openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),

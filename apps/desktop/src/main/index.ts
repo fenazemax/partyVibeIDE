@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -71,6 +71,8 @@ const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && request
 if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let openCode: OpenCodeSessions;
@@ -272,6 +274,69 @@ function resyncSharedPtyForRemoteWorktree(remoteWorktreeId: string): void {
   publishSharedPtySnapshot(info, true);
 }
 
+function resolveTrayIcon(): Electron.NativeImage {
+  const filename = process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png';
+  const candidates = [
+    ...(app.isPackaged ? [join(process.resourcesPath, 'tray', filename)] : []),
+    join(__dirname, '../../resources/tray', filename),
+    join(__dirname, '../../resources/icon.png'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      const img = nativeImage.createFromPath(candidate);
+      if (!img.isEmpty()) {
+        if (process.platform === 'darwin') img.setTemplateImage(true);
+        return img;
+      }
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function resolveWindowIcon(): string | undefined {
+  if (process.platform === 'darwin') return undefined;
+  const filename = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const candidates = [
+    join(__dirname, '../../resources', filename),
+    ...(app.isPackaged ? [join(process.resourcesPath, 'tray', 'tray.png')] : []),
+    join(__dirname, '../../resources/tray/tray.png'),
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function ensureTray() {
+  if (tray) return;
+  const icon = resolveTrayIcon();
+  tray = new Tray(icon);
+  tray.setToolTip('PartyVibeIDE');
+  const menu = Menu.buildFromTemplate([
+    { label: 'Открыть PartyVibeIDE', click: () => showMainWindow() },
+    { type: 'separator' },
+    {
+      label: 'Выйти',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  if (process.platform !== 'darwin') {
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  }
+}
+
 function createWindow(): void {
   if (process.platform === 'darwin') {
     Menu.setApplicationMenu(
@@ -292,6 +357,7 @@ function createWindow(): void {
     minHeight: 640,
     backgroundColor: '#111210',
     title: 'PartyVibeIDE',
+    icon: resolveWindowIcon(),
     autoHideMenuBar: true,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
     ...(process.platform !== 'darwin'
@@ -349,6 +415,13 @@ function createWindow(): void {
   } else {
     void mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
   }
+
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && stateStore?.getMinimizeToTray()) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
 
   mainWindow.on('closed', () => {
     cleanupRuntimeResources();
@@ -803,6 +876,8 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
+  ipcMain.handle('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
+  ipcMain.handle('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
   ipcMain.handle('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);
     return { ok: true };
@@ -1474,7 +1549,18 @@ function registerIpcHandlers(): void {
   );
 }
 
+const gotSingleInstanceLock = CDP_PORT ? true : app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  isQuitting = true;
+  app.quit();
+} else if (!CDP_PORT) {
+  app.on('second-instance', () => {
+    showMainWindow();
+  });
+}
+
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   stateStore = new LocalStateStore(app.getPath('userData'));
   agentManager.setSessionStore(stateStore);
   agyAcp = new AgyAcpSessionManager(stateStore);
@@ -1528,23 +1614,33 @@ app.whenReady().then(() => {
     if (ptySessions.size) return `Закройте терминалы во всех рабочих деревьях (открыто: ${ptySessions.size}).`;
     if (tunnelProxy.hasTunnels()) return 'Выйдите из PartyVibe, чтобы закрыть открытые туннели.';
     return partyClient.desktopUpdateBlocker();
-  }, cleanupRuntimeResources);
-  app.once('before-quit', cleanupRuntimeResources);
+  }, () => {
+    isQuitting = true;
+    cleanupRuntimeResources();
+  });
+  app.on('before-quit', () => {
+    isQuitting = true;
+    cleanupRuntimeResources();
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
+  });
   registerIpcHandlers();
+  ensureTray();
   createWindow();
 
   app.on('activate', () => {
-    if (!mainWindow) {
-      createWindow();
-    }
+    showMainWindow();
   });
 }).catch((error: unknown) => {
   dialog.showErrorBox('Не удалось запустить PartyVibe', error instanceof Error ? error.message : String(error));
+  isQuitting = true;
   app.quit();
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (isQuitting || (process.platform !== 'darwin' && !stateStore?.getMinimizeToTray())) {
     app.quit();
   }
 });
