@@ -63,7 +63,7 @@ async function digest(stream, size) {
 
 // Storage contract: public HTTPS reads, authenticated conditional PUT. Artifacts are
 // immutable. A retry may reuse bytes already present only after reading them back.
-export async function promoteRelease(release, { directory, origin, publicKey, privateKey, token, assertCurrent }, request = fetch) {
+export async function promoteRelease(release, { directory, origin, publicKey, privateKey, token, assertCurrent, renew = false }, request = fetch) {
   updateOrigin(origin);
   if (!token || !privateKey || !publicKey) throw new Error('Missing promotion credentials');
   const { version } = release;
@@ -73,20 +73,25 @@ export async function promoteRelease(release, { directory, origin, publicKey, pr
     dmg: `PartyVibeIDE-${version}-mac-arm64.dmg`,
     portable: `PartyVibeIDE-${version}-win-x64-portable.exe`,
   };
+  const signRelease = body => {
+    const payload = Buffer.from(JSON.stringify({ ...body, expiresAt: Date.now() + 30 * 86400_000 }));
+    const manifest = JSON.stringify({
+      payload: payload.toString('base64'), signature: sign(null, payload, privateKey).toString('base64'),
+    });
+    verifyManifest(manifest, publicKey, 'mac-arm64', Date.now());
+    return manifest;
+  };
+  let manifest;
   const artifacts = {};
-  for (const [target, name] of Object.entries(names)) {
-    const file = join(directory, name);
-    const info = await stat(file);
-    if (!info.isFile() || !info.size) throw new Error(`Missing ${name}`);
-    artifacts[target] = { name, size: info.size, sha512: await digest(createReadStream(file), info.size) };
+  if (!renew) {
+    for (const [target, name] of Object.entries(names)) {
+      const file = join(directory, name);
+      const info = await stat(file);
+      if (!info.isFile() || !info.size) throw new Error(`Missing ${name}`);
+      artifacts[target] = { name, size: info.size, sha512: await digest(createReadStream(file), info.size) };
+    }
+    manifest = signRelease({ ...release, schema: 1, channel: 'stable', artifacts });
   }
-  const payload = Buffer.from(JSON.stringify({
-    ...release, schema: 1, channel: 'stable', artifacts, expiresAt: Date.now() + 30 * 86400_000,
-  }));
-  const manifest = JSON.stringify({
-    payload: payload.toString('base64'), signature: sign(null, payload, privateKey).toString('base64'),
-  });
-  verifyManifest(manifest, publicKey, 'mac-arm64', Date.now());
   const get = url => request(url, { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(600_000) });
   const put = (url, body, headers) => request(url, {
     method: 'PUT', redirect: 'error', signal: AbortSignal.timeout(600_000), body, duplex: 'half',
@@ -96,22 +101,37 @@ export async function promoteRelease(release, { directory, origin, publicKey, pr
   const previous = await get(channel);
   const condition = {};
   if (previous.status === 404) {
+    if (renew) throw new Error('No signed release to renew');
     condition['If-None-Match'] = '*';
   } else {
     const etag = previous.headers.get('etag');
     if (!etag || !/^"[^"]+"$/.test(etag)) throw new Error('Missing strong stable ETag');
     // Even an expired signed release still reserves its version.
-    const current = verifyManifest(await readManifest(previous), publicKey, 'mac-arm64', 0);
-    if (!newerVersion(version, current.version)) throw new Error('Refusing stale desktop publication');
+    const text = await readManifest(previous);
+    const current = verifyManifest(text, publicKey, 'mac-arm64', 0);
+    if (renew) {
+      if (current.version !== version || current.revision !== release.revision || current.fingerprint !== release.fingerprint) {
+        throw new Error('Renewal does not match the current signed release');
+      }
+      const body = JSON.parse(Buffer.from(JSON.parse(text).payload, 'base64').toString('utf8'));
+      for (const [target, name] of Object.entries(names)) {
+        const file = body.artifacts[target];
+        if (file?.name !== name || !Number.isSafeInteger(file.size) || file.size <= 0) throw new Error('Invalid renewal artifact');
+        artifacts[target] = file;
+      }
+      manifest = signRelease(body);
+    } else if (!newerVersion(version, current.version)) throw new Error('Refusing stale desktop publication');
     condition['If-Match'] = etag;
   }
   await assertCurrent();
   for (const { name, size, sha512 } of Object.values(artifacts)) {
     const url = `${origin}/v${version}/${name}`;
-    const uploaded = await put(url, createReadStream(join(directory, name)), {
-      'Content-Length': String(size), 'If-None-Match': '*', 'Content-Type': 'application/octet-stream',
-    });
-    if (!uploaded.ok && uploaded.status !== 412) throw new Error(`Upload failed: ${name}`);
+    if (!renew) {
+      const uploaded = await put(url, createReadStream(join(directory, name)), {
+        'Content-Length': String(size), 'If-None-Match': '*', 'Content-Type': 'application/octet-stream',
+      });
+      if (!uploaded.ok && uploaded.status !== 412) throw new Error(`Upload failed: ${name}`);
+    }
     const check = await get(url);
     if (check.status !== 200 || await digest(check.body, size) !== sha512) throw new Error(`Public read failed: ${name}`);
   }
@@ -125,7 +145,10 @@ export async function promoteRelease(release, { directory, origin, publicKey, pr
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const release = await candidate();
+  const renew = process.argv[2] === 'renew';
+  const release = renew
+    ? { revision: process.env.REVISION, version: process.env.VERSION, fingerprint: process.env.FINGERPRINT }
+    : await candidate();
   const { UPDATE_ORIGIN: origin, UPDATE_PUBLIC_KEY: publicKey, WINDOWS_PUBLISHER: publisher } = process.env;
   switch (process.argv[2]) {
     case 'check':
@@ -134,11 +157,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     case 'prepare':
       await prepareBuild(desktop, release.version, { origin, publicKey, publisher });
       break;
+    case 'renew':
     case 'promote':
+      if (process.env.GITHUB_REPOSITORY !== 'fenazemax/partyVibeIDE' || process.env.GITHUB_REF !== 'refs/heads/master') {
+        throw new Error('Expected upstream master');
+      }
       await promoteRelease(release, {
-        directory: 'artifacts', origin, publicKey, privateKey: process.env.UPDATE_PRIVATE_KEY,
+        renew, directory: 'artifacts', origin, publicKey, privateKey: process.env.UPDATE_PRIVATE_KEY,
         token: process.env.UPDATE_UPLOAD_TOKEN,
         assertCurrent() {
+          if (renew) return; // Only the current signed channel and its ETag authorize renewal.
           git('fetch', '--no-tags', '--depth=1', '--no-recurse-submodules',
             'https://github.com/fenazemax/partyVibeIDE.git', 'refs/heads/master');
           const head = git('rev-parse', 'FETCH_HEAD');
@@ -149,6 +177,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       });
       console.log(`Published desktop ${release.version} at ${release.revision}`);
       break;
-    default: throw new Error('Expected check, prepare or promote');
+    default: throw new Error('Expected check, prepare, promote or renew');
   }
 }

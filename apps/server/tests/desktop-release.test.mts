@@ -63,7 +63,7 @@ function fixture(t: TestContext) {
   for (const v of [previous, version]) {
     for (const name of Object.values(names(v))) writeFileSync(join(directory, name), bytes(name));
   }
-  const options = { directory, origin, publicKey, privateKey, token: 'fixture', assertCurrent() {} };
+  const options = { directory, origin, publicKey, privateKey, token: 'fixture', renew: false, assertCurrent() {} };
   const objects = new Map<string, ArrayBuffer>();
   const calls: string[] = [];
   const store = { etag: '"stable-1"', failPut: '', corruptGet: '' };
@@ -196,4 +196,21 @@ test('equal and stale versions are rejected before any package writes', async t 
   await assert.rejects(publish(), /stale/);
   await assert.rejects(publish(previous), /stale/);
   assert.deepEqual(calls, [`GET ${channel}`, `GET ${channel}`]);
+});
+
+test('renewal rechecks public bytes, changes only the signed expiry and never replaces an artifact', async t => {
+  const { publish, options, calls, store } = fixture(t);
+  const body = (text: string) => JSON.parse(Buffer.from(JSON.parse(text).payload, 'base64').toString());
+  const first = body(await publish());
+  options.renew = true;
+  calls.length = 0;
+  await assert.rejects(publish(previous), /does not match/);
+  store.corruptGet = url(files.portable);
+  await assert.rejects(publish(), /Public read failed/);
+  assert.ok(!calls.some(call => call.startsWith('PUT ')));
+  store.corruptGet = '';
+  const renewed = body(await publish());
+  assert.deepEqual(calls.filter(call => call.startsWith('PUT ')), [`PUT ${channel}`]);
+  assert.deepEqual(renewed, { ...first, expiresAt: renewed.expiresAt });
+  assert.ok(renewed.expiresAt >= first.expiresAt);
 });

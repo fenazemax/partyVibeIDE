@@ -16,6 +16,10 @@ on:
         description: SHA-256 of tracked desktop inputs
         required: true
         type: string
+      renew:
+        description: Renew only the named stable release after verifying all existing downloads
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,7 +38,7 @@ env:
 
 jobs:
   validate:
-    if: github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master' && github.sha == inputs.revision
+    if: ${{ !inputs.renew && github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master' && github.sha == inputs.revision }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,7 +110,12 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$VERSION"
           test -f "$bundle/Contents/Resources/app-update.yml"
           test -x "$bundle/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper"
-          test -s "PartyVibeIDE-${VERSION}-mac-arm64.dmg"
+          volume="$RUNNER_TEMP/installer"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "PartyVibeIDE-${VERSION}-mac-arm64.dmg"
+          trap 'hdiutil detach "$volume"' EXIT
+          codesign --verify --deep --strict "$volume/PartyVibeIDE.app"
+          cmp "$bundle/Contents/_CodeSignature/CodeResources" "$volume/PartyVibeIDE.app/Contents/_CodeSignature/CodeResources"
+          cmp "$bundle/Contents/MacOS/PartyVibeIDE" "$volume/PartyVibeIDE.app/Contents/MacOS/PartyVibeIDE"
       - name: Sign Windows installer and portable app
         if: runner.os == 'Windows'
         working-directory: apps/desktop
@@ -164,3 +173,21 @@ jobs:
           UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
           UPDATE_UPLOAD_TOKEN: ${{ secrets.UPDATE_UPLOAD_TOKEN }}
         run: node ops/desktop-release.mjs promote
+
+  renew:
+    if: inputs.renew && github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: desktop-stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Recheck the named release and renew its signed expiry
+        env:
+          UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
+          UPDATE_UPLOAD_TOKEN: ${{ secrets.UPDATE_UPLOAD_TOKEN }}
+        run: node ops/desktop-release.mjs renew
