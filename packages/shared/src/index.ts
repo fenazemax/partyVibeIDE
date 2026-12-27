@@ -335,6 +335,19 @@ export interface FileTreeEntry {
   children?: FileTreeEntry[];
 }
 
+export interface GitCommitSummary {
+  hash: string;
+  parents: string[];
+  author: string;
+  date: string;
+  subject: string;
+  refs: string[];
+}
+
+export interface GitCommitResult {
+  hash: string;
+}
+
 export interface BrowserState {
   url: string;
   title: string;

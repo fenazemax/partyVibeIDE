@@ -99,7 +99,17 @@ async function compressAvatarFile(file: File): Promise<string> {
 }
 
 export function ProfileModal({ onClose }: { onClose: () => void }) {
-  const { party, partyUpdateProfile, busySendMode, setBusySendMode, themeId, setThemeId, setToast } = useAdeStore();
+  const {
+    party,
+    partyUpdateProfile,
+    busySendMode,
+    setBusySendMode,
+    vscodeDiffTree,
+    setVscodeDiffTree,
+    themeId,
+    setThemeId,
+    setToast,
+  } = useAdeStore();
   const user = party?.user;
 
   const [activeTab, setActiveTab] = useState<'profile' | 'friends'>('profile');
@@ -108,6 +118,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
   const [avatarColor, setAvatarColor] = useState(user?.avatarColor ?? '#e85d2a');
   const [password, setPassword] = useState('');
   const [sendMode, setSendMode] = useState<BusySendMode>(busySendMode);
+  const [diffAsVscode, setDiffAsVscode] = useState(vscodeDiffTree);
   const [minimizeToTray, setMinimizeToTray] = useState(true);
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
@@ -139,6 +150,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     setSaving(true);
     try {
       setBusySendMode(sendMode);
+      setVscodeDiffTree(diffAsVscode);
       await window.partyvibe.setMinimizeToTray(minimizeToTray);
       await partyUpdateProfile({
         username: username.trim() || user.username,
@@ -397,6 +409,25 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
                 </label>
               ))}
             </div>
+          </div>
+
+          <div className="border-t border-[var(--border-hairline)] pt-3">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5 transition-colors hover:border-[var(--border-strong)]">
+              <input
+                type="checkbox"
+                checked={diffAsVscode}
+                onChange={(e) => setDiffAsVscode(e.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span className="space-y-0.5">
+                <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                  Diff как в VS Code
+                </span>
+                <span className="block text-[11.5px] leading-snug text-[var(--text-muted)]">
+                  Показывать изменённые файлы деревом, как в панели Source Control VS Code. Сам просмотр Diff остаётся текущим.
+                </span>
+              </span>
+            </label>
           </div>
 
           <div className="border-t border-[var(--border-hairline)] pt-3">

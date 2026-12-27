@@ -629,6 +629,8 @@ app.once('browser-window-created', (_, win) => {
     { type: 'opencode', label: 'OpenCode', available: false }]);
   stub('agents:usage', () => []);
   stub('agents:models', () => []);
+  stub('git:log', () => []);
+  stub('git:commit', () => ({ hash: 'abc1234' }));
   stub('notifications:show', () => true);
   stub('notifications:close', () => ({ ok: true }));
   stub('notifications:takePendingClick', () => null);

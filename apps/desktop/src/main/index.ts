@@ -50,10 +50,12 @@ import {
   writeWorktreeFile,
 } from '../daemon/fs-service';
 import {
+  commitWorktreeChanges,
   createWorktree,
   ensureGitRepo,
   getDiffSummary,
   getFileDiff,
+  getGitLog,
   listWorktrees,
   materializeWorktreeSnapshot,
   removeWorktree,
@@ -800,6 +802,17 @@ function registerIpcHandlers(): void {
   ipcMain.handle('git:diffSummary', async (_e, worktreePath: string) => {
     return getDiffSummary(worktreePath);
   });
+  ipcMain.handle('git:log', async (_e, cwd: string) => {
+    const tree = await localWorktree(cwd);
+    return getGitLog(tree.path);
+  });
+  ipcMain.handle(
+    'git:commit',
+    async (_e, opts: { cwd: string; message: string; stageAll?: boolean }) => {
+      const tree = await localWorktree(opts.cwd);
+      return commitWorktreeChanges(tree.path, opts.message, opts.stageAll !== false);
+    },
+  );
 
   ipcMain.handle(
     'git:fileDiff',
