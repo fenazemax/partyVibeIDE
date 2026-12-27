@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DesktopUpdates } from '../src/main/desktop-update.ts';
-import { desktopUpdateSource, parseGitHubRelease } from '../src/main/github-release.ts';
+import {
+  desktopUpdateSource,
+  githubReleaseChecksumsUrl,
+  githubReleaseDownloadUrl,
+  parseGitHubRelease,
+  parseSha256Sums,
+} from '../src/main/github-release.ts';
 
 const assetName = 'PartyVibeIDE-0.9.2-mac-arm64.dmg';
 const payload = {
@@ -58,4 +64,39 @@ test('manual update checks cannot install or open anything without an explicit u
   assert.equal((await controller.check()).phase, 'idle');
   await controller.openRelease();
   assert.equal(pages.length, 1);
+});
+
+test('1-click unsigned self-update downloads, verifies, and installs via updateNow', async () => {
+  const events: string[] = [];
+  const release = parseGitHubRelease(payload, 'mac-arm64.dmg', '0.9.1')!;
+  assert.equal(
+    githubReleaseDownloadUrl(release),
+    'https://github.com/fenazemax/partyVibeIDE/releases/download/v0.9.2/PartyVibeIDE-0.9.2-mac-arm64.dmg',
+  );
+  assert.equal(
+    githubReleaseChecksumsUrl(release),
+    'https://github.com/fenazemax/partyVibeIDE/releases/download/v0.9.2/SHA256SUMS.txt',
+  );
+  const hash = 'a'.repeat(64);
+  assert.equal(parseSha256Sums(`${hash}  ${assetName}\n`, assetName), hash);
+  assert.equal(parseSha256Sums(`${hash}  other.dmg\n`, assetName), null);
+
+  const controller = new DesktopUpdates('0.9.1', {
+    latestGitHub: async () => release,
+    openExternal: async () => {},
+    downloadGitHub: async (_rel, progress) => {
+      progress(50);
+      progress(100);
+      events.push('downloaded');
+      return '/tmp/installer.dmg';
+    },
+    installGitHub: async (file) => {
+      events.push(`installed:${file}`);
+    },
+  }, () => {});
+
+  assert.equal((await controller.check(true)).phase, 'available');
+  const finalState = await controller.updateNow();
+  assert.equal(finalState.phase, 'installing');
+  assert.deepEqual(events, ['downloaded', 'installed:/tmp/installer.dmg']);
 });

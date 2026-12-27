@@ -1475,6 +1475,9 @@ app.whenReady().then(() => {
       if (msg.type === 'watcher.joined') {
         resyncSharedPtyForRemoteWorktree(msg.worktreeId);
       }
+      if (msg.type === 'desktop.release') {
+        desktopUpdates?.forceRefresh();
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('party:event', msg);
       }

@@ -49,6 +49,7 @@ export interface PartyVibeAPI {
   openDesktopRelease: () => Promise<void>;
   downloadDesktopUpdate: () => Promise<DesktopUpdateState>;
   installDesktopUpdate: () => Promise<DesktopUpdateState>;
+  updateDesktopNow: () => Promise<DesktopUpdateState>;
   onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
@@ -325,6 +326,7 @@ const api: PartyVibeAPI = {
   openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),
   downloadDesktopUpdate: () => ipcRenderer.invoke('desktop-update:download'),
   installDesktopUpdate: () => ipcRenderer.invoke('desktop-update:install'),
+  updateDesktopNow: () => ipcRenderer.invoke('desktop-update:updateNow'),
   onDesktopUpdate: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state);
     ipcRenderer.on('desktop-update:state', listener);

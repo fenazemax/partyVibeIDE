@@ -1126,9 +1126,65 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
   });
 });
 
+let latestDesktopRelease: { version: string; tag: string; ts: number } | null = null;
+let releaseWatchTimer: NodeJS.Timeout | undefined;
+
+function broadcastDesktopRelease(release: { version: string; tag: string; ts: number }): void {
+  if (shuttingDown) return;
+  const raw = JSON.stringify({ type: 'desktop.release', ...release } satisfies PartyWsServerMsg);
+  for (const sockets of socketsByUser.values()) {
+    for (const ws of sockets) {
+      if (ws.readyState === 1) ws.send(raw);
+    }
+  }
+}
+
+function startDesktopReleaseWatcher(): void {
+  if (process.env.PARTYVIBE_DISABLE_RELEASE_WATCH === '1' || process.env.NODE_ENV === 'test') return;
+  let etag: string | undefined;
+  const poll = async () => {
+    if (shuttingDown) return;
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'PartyVibeIDE-Relay',
+      };
+      if (etag) headers['If-None-Match'] = etag;
+      const res = await fetch('https://api.github.com/repos/fenazemax/partyVibeIDE/releases/latest', {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.status === 304 || res.status !== 200) return;
+      etag = res.headers.get('etag') ?? etag;
+      const data = (await res.json()) as {
+        draft?: boolean;
+        prerelease?: boolean;
+        tag_name?: string;
+        assets?: Array<{ name?: string; state?: string; size?: number }>;
+      };
+      if (data.draft !== false || data.prerelease !== false || typeof data.tag_name !== 'string') return;
+      const match = /^v(\d+\.\d+\.\d+)$/.exec(data.tag_name);
+      if (!match) return;
+      const version = match[1];
+      const tag = data.tag_name;
+      if (latestDesktopRelease?.version === version) return;
+      latestDesktopRelease = { version, tag, ts: Date.now() };
+      app.log.info({ version, tag }, 'Detected new desktop release; notifying connected clients');
+      broadcastDesktopRelease(latestDesktopRelease);
+    } catch {
+      // Transient GitHub API errors must never affect relay availability.
+    }
+  };
+  void poll();
+  releaseWatchTimer = setInterval(() => void poll(), 60_000);
+  releaseWatchTimer.unref();
+}
+
 function shutdown(signal: NodeJS.Signals | 'approved-update'): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (releaseWatchTimer) clearInterval(releaseWatchTimer);
   restart.cancel();
   closeUpdateSocket?.();
   app.log.info({ signal }, 'Draining relay');
@@ -1166,6 +1222,7 @@ const closeUpdateSocket = process.env.PARTYVIBE_UPDATE_SOCKET
   ? await listenForUpdates(process.env.PARTYVIBE_UPDATE_SOCKET, restart, () => shutdown('approved-update'))
   : undefined;
 await app.listen({ port: PORT, host: HOST });
+startDesktopReleaseWatcher();
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 app.log.info(`PartyVibe Relay Server v0.2 listening on http://${HOST}:${PORT}`);

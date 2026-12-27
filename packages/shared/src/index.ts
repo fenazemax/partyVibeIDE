@@ -655,6 +655,7 @@ export type PartyWsClientMsg =
 
 export type PartyWsServerMsg =
   | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
+  | { type: 'desktop.release'; version: string; tag: string; ts: number }
   | { type: 'pong'; ts: number }
   | { type: 'state.sync'; snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'> }
   | {

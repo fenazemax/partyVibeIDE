@@ -15,6 +15,8 @@ export interface UpdateDriver {
 export interface GitHubUpdateDriver {
   latestGitHub(currentVersion: string): Promise<GitHubRelease | undefined>;
   openExternal(page: string): Promise<void>;
+  downloadGitHub?(release: GitHubRelease, progress: (percent: number) => void): Promise<string>;
+  installGitHub?(file: string, release: GitHubRelease): Promise<void>;
 }
 
 export class DesktopUpdates {
@@ -39,12 +41,16 @@ export class DesktopUpdates {
     this.state = { currentVersion, phase: driver ? 'idle' : 'disabled' };
   }
 
+  private get canSelfUpdateGitHub(): boolean {
+    return Boolean(this.github?.downloadGitHub && this.github?.installGitHub);
+  }
+
   private set(phase: DesktopUpdateState['phase'], message?: string, percent?: number) {
     const release = this.release;
     this.state = {
       currentVersion: this.currentVersion, phase, message, percent,
       ...(release && { version: release.version, notes: release.notes, size: release.artifact.size }),
-      ...(phase === 'manual' && this.githubRelease && {
+      ...(this.githubRelease && phase !== 'idle' && phase !== 'disabled' && {
         version: this.githubRelease.version, manualAsset: this.githubRelease.assetName,
       }),
     };
@@ -59,7 +65,8 @@ export class DesktopUpdates {
     try {
       if (this.github) {
         this.githubRelease = await this.github.latestGitHub(this.currentVersion);
-        return this.set(this.githubRelease ? 'manual' : 'idle');
+        if (!this.githubRelease) return this.set('idle');
+        return this.set(this.canSelfUpdateGitHub ? 'available' : 'manual');
       }
       const release = await this.driver!.latest();
       this.release = newerVersion(release.version, this.currentVersion) ? release : undefined;
@@ -71,7 +78,7 @@ export class DesktopUpdates {
   }
 
   async openRelease() {
-    if (this.github && this.githubRelease && this.state.phase === 'manual') {
+    if (this.github && this.githubRelease && this.state.phase !== 'idle' && this.state.phase !== 'disabled') {
       await this.github.openExternal(this.githubRelease.page);
     }
   }
@@ -86,6 +93,22 @@ export class DesktopUpdates {
   }
 
   async download() {
+    if (this.github && this.githubRelease && this.canSelfUpdateGitHub && this.state.phase === 'available') {
+      const ghRelease = this.githubRelease;
+      this.set('downloading', undefined, 0);
+      try {
+        const file = await this.github.downloadGitHub!(ghRelease, (value) => {
+          if (this.state.phase !== 'downloading' || !Number.isFinite(value)) return;
+          const percent = Math.min(100, Math.max(0, Math.floor(value)));
+          if (percent > (this.state.percent ?? 0)) this.set('downloading', undefined, percent);
+        });
+        this.set('verifying');
+        this.file = file;
+        return this.set('ready');
+      } catch {
+        return this.set('error', 'Не удалось загрузить или проверить обновление. Попробуйте ещё раз или откройте GitHub Releases.');
+      }
+    }
     const release = this.release;
     if (!this.driver || !release || this.state.phase !== 'available') return this.state;
     this.set('downloading', undefined, 0);
@@ -106,6 +129,15 @@ export class DesktopUpdates {
   }
 
   async install() {
+    if (this.github && this.githubRelease && this.canSelfUpdateGitHub && this.file && this.state.phase === 'ready') {
+      this.set('installing');
+      try {
+        await this.github.installGitHub!(this.file, this.githubRelease);
+        return this.state;
+      } catch {
+        return this.installFailed();
+      }
+    }
     if (!this.driver || !this.file || !this.release || this.state.phase !== 'ready') return this.state;
     const reason = this.driver.blocker();
     if (reason) return this.set('ready', reason);
@@ -120,6 +152,17 @@ export class DesktopUpdates {
     } catch {
       return this.installFailed();
     }
+  }
+
+  async updateNow() {
+    if (this.state.phase === 'available') {
+      const afterDownload = await this.download();
+      if (afterDownload.phase !== 'ready') return afterDownload;
+    }
+    if (this.state.phase === 'ready') {
+      return this.install();
+    }
+    return this.state;
   }
 
   installFailed() {

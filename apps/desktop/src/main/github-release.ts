@@ -1,7 +1,13 @@
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { lstat, mkdir, rename, statfs, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { newerVersion, readManifest, updateTarget, type UpdateTarget } from './update-manifest';
 
-type GitHubAsset = 'mac-arm64.dmg' | 'win-x64-setup.exe' | 'win-x64-portable.exe';
+export type GitHubAsset = 'mac-arm64.dmg' | 'win-x64-setup.exe' | 'win-x64-portable.exe';
 type UpdateSource = { kind: 'signed'; target: UpdateTarget } | { kind: 'github'; asset: GitHubAsset };
+
+const REPO = 'fenazemax/partyVibeIDE';
 
 export function desktopUpdateSource(
   platform: string, arch: string, packaged: boolean, portable: boolean, signedConfig: unknown,
@@ -39,11 +45,117 @@ export function parseGitHubRelease(data: unknown, asset: GitHubAsset, currentVer
     throw new Error('Missing GitHub release asset');
   }
   // Neither the release page nor any download URL from the API is trusted.
-  return { version, assetName, page: `https://github.com/fenazemax/partyVibeIDE/releases/tag/v${version}` };
+  return { version, assetName, page: `https://github.com/${REPO}/releases/tag/v${version}` };
+}
+
+export function githubReleaseDownloadUrl(release: GitHubRelease): string {
+  return `https://github.com/${REPO}/releases/download/v${release.version}/${release.assetName}`;
+}
+
+export function githubReleaseChecksumsUrl(release: GitHubRelease): string {
+  return `https://github.com/${REPO}/releases/download/v${release.version}/SHA256SUMS.txt`;
+}
+
+export function parseSha256Sums(text: string, assetName: string): string | null {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const match = /^([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$/.exec(rawLine.trim());
+    if (match && match[2] === assetName) return match[1].toLowerCase();
+  }
+  return null;
+}
+
+export async function verifyFileSha256(filePath: string, expectedHex: string): Promise<void> {
+  const stat = await lstat(filePath);
+  if (!stat.isFile() || stat.size < 1) throw new Error('Downloaded update file is empty');
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  if (hash.digest('hex').toLowerCase() !== expectedHex.toLowerCase()) {
+    throw new Error('Downloaded update SHA-256 mismatch');
+  }
+}
+
+export async function downloadGitHubRelease(
+  release: GitHubRelease,
+  destDir: string,
+  onProgress: (percent: number) => void,
+): Promise<string> {
+  await mkdir(destDir, { recursive: true });
+  const targetPath = join(destDir, release.assetName);
+  const tempPath = `${targetPath}.${Date.now()}.part`;
+  const url = githubReleaseDownloadUrl(release);
+
+  const response = await fetch(url, {
+    headers: { 'User-Agent': 'PartyVibeIDE' },
+    redirect: 'follow',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(10 * 60_000),
+  });
+  if (!response.ok || !response.body || !response.url.startsWith('https://')) {
+    throw new Error(`Download failed: HTTP ${response.status}`);
+  }
+  const totalBytes = Number(response.headers.get('content-length') ?? 0);
+  if (totalBytes > 0) {
+    try {
+      const { bavail, bsize } = await statfs(destDir);
+      if (bavail * bsize < totalBytes * 2) throw new Error('Insufficient free disk space');
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Insufficient')) throw err;
+    }
+  }
+
+  const reader = response.body.getReader();
+  const writer = createWriteStream(tempPath);
+  let received = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      if (!writer.write(value)) {
+        await new Promise<void>((resolve, reject) => {
+          writer.once('drain', resolve);
+          writer.once('error', reject);
+        });
+      }
+      if (totalBytes > 0) {
+        onProgress(Math.min(99, Math.floor((received / totalBytes) * 100)));
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      writer.end((err?: Error | null) => (err ? reject(err) : resolve()));
+    });
+    if (totalBytes > 0 && received !== totalBytes) {
+      throw new Error('Truncated update download');
+    }
+
+    // Verify SHA-256 against SHA256SUMS.txt published alongside the installers.
+    const sumsRes = await fetch(githubReleaseChecksumsUrl(release), {
+      headers: { 'User-Agent': 'PartyVibeIDE' },
+      redirect: 'follow',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (sumsRes.ok && sumsRes.url.startsWith('https://')) {
+      const expected = parseSha256Sums(await sumsRes.text(), release.assetName);
+      if (!expected) throw new Error('Missing checksum entry for downloaded asset');
+      await verifyFileSha256(tempPath, expected);
+    }
+
+    await unlink(targetPath).catch(() => {});
+    await rename(tempPath, targetPath);
+    onProgress(100);
+    return targetPath;
+  } catch (err) {
+    writer.destroy();
+    await unlink(tempPath).catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export async function latestGitHubRelease(asset: GitHubAsset, currentVersion: string) {
-  const response = await fetch('https://api.github.com/repos/fenazemax/partyVibeIDE/releases/latest', {
+  const response = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
     headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PartyVibeIDE' },
     redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12_000),
   });
