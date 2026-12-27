@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { desktopFingerprint, runDesktopDispatch } from '../../../ops/desktop-dispatch.mjs';
+
+const origin = 'https://github.com/fenazemax/partyVibeIDE.git';
+const api = 'https://api.github.com/repos/fenazemax/partyVibeIDE';
+const token = 'fake-token-for-local-tests';
+const source = 'apps/desktop/src/main/index.ts';
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'desktop dispatch '));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const checkoutPath = join(root, 'repo');
+  const stateDir = join(root, 'state');
+  const ledger = join(stateDir, 'desktop-dispatch.json');
+  mkdirSync(checkoutPath);
+  mkdirSync(stateDir, { mode: 0o700 });
+  const git = (...args: string[]) => execFileSync('git', args, {
+    cwd: checkoutPath, encoding: 'utf8', stdio: 'pipe',
+    env: {
+      PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    },
+  }).trim();
+  git('init', '-b', 'master');
+  // No fetch/push: manufacture the remote tracking ref locally.
+  git('remote', 'add', 'origin', origin);
+  function write(path: string, content: string) {
+    const file = join(checkoutPath, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  }
+  function commit(files?: Record<string, string>) {
+    if (files) {
+      for (const [path, content] of Object.entries(files)) write(path, content);
+      git('add', '-Af', '.');
+    }
+    git('commit', '-m', 'fixture');
+    git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+    return git('rev-parse', 'HEAD');
+  }
+  const initial = commit({ 'apps/desktop/package.json': '{"version":"0.9.9"}', [source]: 'one' });
+  const calls: { url: string, init: RequestInit }[] = [];
+  const responses: (Response | Error | (() => Response))[] = [];
+  const fetchImpl = async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    const response = responses.shift();
+    if (!response) throw new Error('Unexpected network request');
+    if (response instanceof Error) throw response;
+    return typeof response === 'function' ? response() : response;
+  };
+  const options = { checkoutPath, stateDir, token, fetchImpl };
+  return {
+    ...options, initial, ledger, git, write, commit, calls, responses,
+    read: () => JSON.parse(readFileSync(ledger, 'utf8')),
+    run: (...argv: string[]) => runDesktopDispatch({ ...options, argv }),
+    hash: (revision: string) => desktopFingerprint(checkoutPath, revision),
+    accept: () => responses.push(Response.json([]), new Response(null, { status: 204 })),
+  };
+}
+
+test('fingerprint uses committed paths, modes and objects, including packaging, patches and shared inputs', t => {
+  const f = fixture(t);
+  const initial = f.hash(f.initial);
+  assert.match(initial, /^[a-f0-9]{64}$/);
+  f.write(source, 'uncommitted');
+  assert.equal(f.hash(f.initial), initial);
+  f.write(source, 'one');
+  let head = f.commit({
+    'README.md': '', 'apps/server/src/index.ts': '', 'apps/desktop/tests/smoke.cjs': '',
+    'apps/desktop/tsconfig.web.tsbuildinfo': '', 'apps/desktop/out/index.js': '',
+    'apps/desktop/docs/usage.html': '', 'packages/shared/src/index.spec.ts': '',
+    'packages/agent-adapters/src/__tests__/fixture.ts': '', 'packages/shared/dist/main.js': '',
+  });
+  assert.equal(f.hash(head), initial);
+  for (const path of [
+    'packages/shared/src/index.ts', 'packages/agent-adapters/src/index.ts', 'pnpm-lock.yaml',
+    'pnpm-workspace.yaml', 'patches/pty.patch', 'package.json', 'tsconfig.base.json',
+    'apps/desktop/electron-builder.yml', 'apps/desktop/build/icon.icns',
+    'ops/desktop-release.mjs', '.github/workflows/desktop-update.yml', '.github/workflows/release.yml',
+  ]) {
+    const next = f.commit({ [path]: 'new' });
+    assert.notEqual(f.hash(next), f.hash(head), path);
+    head = next;
+  }
+  f.git('update-index', '--chmod=+x', source);
+  const executable = f.commit();
+  assert.notEqual(f.hash(executable), f.hash(head));
+  renameSync(join(f.checkoutPath, source), join(f.checkoutPath, 'apps/desktop/src/main/new name.ts'));
+  const renamed = f.commit({});
+  assert.notEqual(f.hash(renamed), f.hash(head));
+  f.git('rm', 'apps/desktop/src/main/new name.ts');
+  const deleted = f.commit();
+  assert.notEqual(f.hash(deleted), f.hash(renamed));
+  f.git('checkout', '--detach', f.initial);
+  assert.equal(f.hash(f.initial), initial);
+  assert.throws(() => f.hash('HEAD'), /full commit SHA/);
+});
+
+test('no implicit opt-in, network or state changes on dry run, invalid checkout or missing credentials', async t => {
+  const f = fixture(t);
+  await assert.rejects(f.run(), /--dispatch/);
+  const dry = await f.run('--dry-run');
+  assert.equal(dry.plan, 'dispatch');
+  assert.equal(dry.revision, f.initial);
+  assert.equal(dry.fingerprint, f.hash(f.initial));
+  const argv = ['--dispatch'];
+  await assert.rejects(runDesktopDispatch({ ...f, argv, token: '' }), /GH_TOKEN/);
+  await assert.rejects(runDesktopDispatch({ ...f, argv, stateDir: f.checkoutPath }), /outside/);
+  f.git('checkout', '-b', 'other');
+  await assert.rejects(f.run('--dispatch'), /master/);
+  f.git('checkout', '--detach');
+  await assert.rejects(f.run('--dispatch'));
+  f.git('checkout', 'master');
+  f.git('remote', 'set-url', 'origin', 'https://example.invalid/fork');
+  await assert.rejects(f.run('--dispatch'), /official/);
+  f.git('remote', 'set-url', 'origin', origin);
+  f.commit({ [source]: 'two' });
+  f.git('update-ref', 'refs/remotes/origin/master', f.initial);
+  await assert.rejects(f.run('--dispatch'), /origin\/master/);
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(readdirSync(f.stateDir), []);
+});
+
+test('paginated release maximum, write-ahead reservation, exact dispatch and publication acknowledgement', async t => {
+  const f = fixture(t);
+  const inputs = { revision: f.initial, version: '0.10.11', fingerprint: f.hash(f.initial) };
+  let beforePost: ReturnType<typeof f.read>;
+  f.responses.push(
+    Response.json(Array(100).fill({ tag_name: 'v0.9.99', draft: false })),
+    Response.json([{ tag_name: 'v1.0.0', draft: true }, { tag_name: 'v0.10.10', draft: false }]),
+    () => {
+      beforePost = f.read();
+      return Response.json({ workflow_run_id: 123 });
+    },
+  );
+  const first = f.run('--dispatch');
+  await assert.rejects(f.run('--dispatch'), /EEXIST/);
+  await first;
+  assert.equal(beforePost.pending.status, 'sending');
+  assert.equal(beforePost.highWater, inputs.version);
+  assert.deepEqual(f.calls.map(c => c.url), [
+    `${api}/releases?per_page=100&page=1`, `${api}/releases?per_page=100&page=2`,
+    `${api}/actions/workflows/desktop-update.yml/dispatches`,
+  ]);
+  for (const { init } of f.calls) {
+    assert.equal(init.redirect, 'error');
+    assert.equal(new Headers(init.headers).get('Authorization'), `Bearer ${token}`);
+  }
+  assert.equal(f.calls[2].init.method, 'POST');
+  assert.deepEqual(JSON.parse(String(f.calls[2].init.body)), { ref: 'master', inputs });
+  assert.equal(f.read().published, null);
+  assert.equal(f.read().pending.runId, 123);
+  assert.ok(!readFileSync(f.ledger, 'utf8').includes(token));
+  const newer = f.commit({ 'apps/server/src/index.ts': 'relay only' });
+  assert.equal((await f.run('--dispatch')).action, 'pending');
+  await assert.rejects(f.run('--ack-published', inputs.version, newer), /current pending/);
+  await assert.rejects(f.run('--ack-published', '1.1.1', f.initial), /current pending/);
+  await f.run('--ack-published', inputs.version, f.initial);
+  await f.run('--ack-published', inputs.version, f.initial);
+  assert.deepEqual(f.read().published, { ...inputs, runId: 123 });
+  assert.equal(f.read().pending, null);
+  assert.equal((await f.run('--dispatch')).action, 'unchanged');
+  assert.equal(f.calls.length, 3);
+});
+
+test('missed pulls, newer candidates and a revert invalidate older acknowledgements without version reuse', async t => {
+  const f = fixture(t);
+  f.accept();
+  await f.run('--dispatch');
+  await f.run('--ack-published', '0.9.10', f.initial);
+  const older = f.commit({ [source]: 'two' });
+  f.accept();
+  await f.run('--dispatch');
+  f.commit({ [source]: 'three' });
+  const latest = f.commit({ 'apps/server/src/index.ts': 'relay vetoed' });
+  f.accept();
+  await f.run('--dispatch');
+  assert.equal(f.read().pending.revision, latest);
+  assert.equal(f.read().pending.version, '0.9.12');
+  await assert.rejects(f.run('--ack-published', '0.9.11', older), /current pending/);
+  await assert.rejects(f.run('--retry', '0.9.11', older), /current pending/);
+  f.commit({ [source]: 'one' });
+  assert.equal((await f.run('--dispatch')).action, 'unchanged');
+  assert.equal(f.read().pending, null);
+  await assert.rejects(f.run('--ack-published', '0.9.12', latest), /current pending/);
+  f.commit({ [source]: 'two' });
+  f.accept();
+  await f.run('--dispatch');
+  assert.equal(f.read().pending.version, '0.9.13');
+  assert.equal(f.read().published.revision, f.initial);
+  assert.equal(f.calls.length, 8);
+});
+
+test('rejections retry a bounded number of times; lost responses require explicit reconciliation', async t => {
+  const f = fixture(t);
+  f.responses.push(new Response(null, { status: 503 }));
+  await assert.rejects(f.run('--dispatch'), /release lookup/);
+  assert.deepEqual(readdirSync(f.stateDir), []);
+  for (let i = 1; i <= 3; i++) {
+    f.responses.push(Response.json([]), new Response(token, { status: 422 }));
+    await assert.rejects(f.run('--dispatch'), /HTTP 422/);
+    assert.equal(f.read().pending.version, '0.9.10');
+    assert.equal(f.read().pending.attempts, i);
+    assert.equal(f.read().published, null);
+  }
+  await assert.rejects(f.run('--dispatch'), /explicit/);
+  assert.equal(f.calls.length, 7);
+  f.responses.push(Response.json([]), new Error(token));
+  await assert.rejects(f.run('--retry', '0.9.10', f.initial), /Unconfirmed/);
+  assert.equal(f.read().pending.status, 'unknown');
+  assert.ok(!readFileSync(f.ledger, 'utf8').includes(token));
+  await assert.rejects(f.run('--dispatch'), /explicit/);
+  assert.equal(f.calls.length, 9);
+  f.accept();
+  await f.run('--retry', '0.9.10', f.initial);
+  assert.equal(f.read().pending.status, 'dispatched');
+  assert.equal(f.read().pending.version, '0.9.10');
+  f.responses.push(Response.json([{ tag_name: 'v0.9.10', draft: false }]));
+  await assert.rejects(f.run('--retry', '0.9.10', f.initial), /reconcile/);
+  await f.run('--ack-published', '0.9.10', f.initial);
+  assert.equal(f.read().published.version, '0.9.10');
+});
+
+test('an explicit retry after a docs-only pull pins current master and retires the previous version', async t => {
+  const f = fixture(t);
+  f.responses.push(Response.json([{ tag_name: 'v0.10.65535', draft: false }]), new Response(null, { status: 204 }));
+  await f.run('--dispatch');
+  assert.equal(f.read().pending.version, '0.11.0');
+  const latest = f.commit({ 'README.md': 'changed' });
+  assert.equal((await f.run('--dispatch')).action, 'pending');
+  assert.equal(f.calls.length, 2);
+  f.accept();
+  await f.run('--retry', '0.11.0', f.initial);
+  assert.equal(f.read().pending.revision, latest);
+  assert.equal(f.read().pending.version, '0.11.1');
+  await assert.rejects(f.run('--ack-published', '0.11.0', f.initial), /current pending/);
+});
+
+test('corrupt state or a moving upstream fails closed before posting', async t => {
+  const f = fixture(t);
+  writeFileSync(f.ledger, '{}');
+  await assert.rejects(f.run('--dispatch'), /Invalid desktop ledger/);
+  assert.equal(readFileSync(f.ledger, 'utf8'), '{}');
+  rmSync(f.ledger);
+  f.responses.push(() => {
+    f.commit({ [source]: 'moved' });
+    return Response.json([]);
+  });
+  await assert.rejects(f.run('--dispatch'), /master moved/);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(readdirSync(f.stateDir), []);
+});
