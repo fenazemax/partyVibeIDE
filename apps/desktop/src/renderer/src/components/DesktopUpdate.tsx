@@ -13,6 +13,9 @@ function restartBlockers(store = useAdeStore.getState(), drafts = useUpdateDraft
   if (drafts.comment) reasons.push('Отправь или очисти комментарий к ответу агента.');
   if (drafts.canvas) reasons.push('Заверши рисунок или комментарий на холсте.');
   if (store.tuiActivity.dirtyWorktrees.length) reasons.push('Отправь или очисти черновики TUI во всех проектах.');
+  if (Object.values(store.promptQueueByChat).some(queue => queue.length)) {
+    reasons.push('Отправь или удали сообщения из очередей во всех чатах агента.');
+  }
 
   // The status map also contains observed agents on other people's machines.
   const statuses = Object.values(store.worktreesByProject).flat().map(w => store.agentStatusByWorktree[w.id]);

@@ -366,9 +366,9 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   }, [localKey, activeWorktree?.path, isTui]);
 
   useEffect(() => {
-    if (selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree) return;
+    if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree) return;
     void loadPendingOpenCodeQuestions(chatId, activeWorktree.path);
-  }, [selectedAgent, chatId, localKey, activeWorktree?.path, loadPendingOpenCodeQuestions]);
+  }, [selectedAgent, chatId, localKey, activeWorktree?.path, loadPendingOpenCodeQuestions, isTui]);
 
   const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
   const modelFamilies: ModelFamily[] = selectedAgent === 'opencode'
