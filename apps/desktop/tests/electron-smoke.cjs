@@ -629,6 +629,9 @@ app.once('browser-window-created', (_, win) => {
     { type: 'opencode', label: 'OpenCode', available: false }]);
   stub('agents:usage', () => []);
   stub('agents:models', () => []);
+  stub('notifications:show', () => true);
+  stub('notifications:close', () => ({ ok: true }));
+  stub('notifications:takePendingClick', () => null);
   let resumed;
   stub('opencode:history', (_, id) => resumed && resumed === id
     ? [{ type: 'user_message', id: 'old', ts: 1, text: 'imported history' }] : []);

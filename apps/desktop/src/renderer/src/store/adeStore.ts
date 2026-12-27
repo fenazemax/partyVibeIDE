@@ -8,6 +8,8 @@ import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
   type AgentBackgroundTask,
   type AgentEvent,
+  type AgentNotificationPayload,
+  type AgentNotificationTarget,
   type AgentStatus,
   type AgentTodoItem,
   type AgentType,
@@ -52,7 +54,22 @@ import {
 } from './chatQueue';
 import { streamManager } from '../services/streamManager';
 import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
+import {
+  playAgentDone,
+  playAgentQuestion,
+  playVoiceJoin,
+  playVoiceLeave,
+} from '../services/notificationSounds';
 import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
+import {
+  buildAgentDoneNotification,
+  buildAgentQuestionNotification,
+  questionNotificationId,
+  shouldShowSystemNotification,
+  type NotificationContext,
+  type NotificationVisibility,
+} from '../utils/agentNotifications';
+import { diffVoiceRoster, voiceRosterIds } from '../utils/voiceRoster';
 import type { ThreadTarget } from '../../../preload/collaboration';
 import type { TuiActivity } from '../../../preload/tui';
 import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
@@ -340,7 +357,8 @@ interface AdeState {
   requestRemoteExec: (scriptName: string) => Promise<void>;
   respondRemoteExec: (request: RemoteExecRequest, approved: boolean) => Promise<void>;
   joinVoice: () => Promise<void>;
-  leaveVoice: () => void;
+  leaveVoice: (options?: { silent?: boolean }) => void;
+  openNotificationTarget: (target: AgentNotificationTarget) => Promise<void>;
   toggleVoiceMute: () => void;
   toggleVoiceDeafen: () => void;
   setVoicePeerVolume: (userId: string, volume: number) => void;
@@ -491,6 +509,53 @@ let refreshRequest = 0;
 let voiceRequest = 0;
 let streamRequest = 0;
 const draftExpiry = new Map<string, ReturnType<typeof setTimeout>>();
+const stoppedAgentRuns = new Set<string>();
+const notifiedQuestionRuns = new Set<string>();
+const voiceRosterBaseline = new Map<string, Set<string>>();
+
+function runNotificationKey(worktreeId: string, chatId: string | undefined): string {
+  return `${worktreeId}:${chatId ?? ''}`;
+}
+
+function markUserStoppedAgent(worktreeId: string, chatId: string | undefined): void {
+  if (chatId) stoppedAgentRuns.add(runNotificationKey(worktreeId, chatId));
+}
+
+function notificationContext(state: AdeState): NotificationContext {
+  return {
+    projects: state.projects,
+    worktreesByProject: state.worktreesByProject,
+    sessionsByWorktree: state.sessionsByWorktree,
+  };
+}
+
+function notificationVisibility(state: AdeState): NotificationVisibility {
+  const windowFocused =
+    typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+      ? document.hasFocus()
+      : false;
+  const activeWorktree = state.activeWorktree;
+  return {
+    windowFocused,
+    activeWorktreeId: activeWorktree?.id ?? null,
+    activeChatId: activeWorktree
+      ? state.activeSessionIdByWorktree[activeWorktree.id] ?? null
+      : null,
+    centerMode: state.centerMode,
+  };
+}
+
+function showSystemNotification(payload: AgentNotificationPayload): void {
+  const api = typeof window !== 'undefined' ? window.partyvibe : undefined;
+  if (!api || typeof api.showNotification !== 'function') return;
+  void Promise.resolve(api.showNotification(payload)).catch(() => {});
+}
+
+function closeSystemNotification(id: string): void {
+  const api = typeof window !== 'undefined' ? window.partyvibe : undefined;
+  if (!api || typeof api.closeNotification !== 'function') return;
+  void Promise.resolve(api.closeNotification(id)).catch(() => {});
+}
 
 function cancelDraftExpiry(id: string) {
   clearTimeout(draftExpiry.get(id));
@@ -791,6 +856,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const updatedRemote = space?.worktrees.find((w) => w.id === currentRemote?.id) ?? null;
     const roomChanged = snapshot.activeSpaceId !== state.party?.activeSpaceId ||
       snapshot.user?.id !== state.party?.user?.id || snapshot.serverUrl !== state.party?.serverUrl;
+    const firstSnapshot = !state.party;
     const reset = !snapshot.connected || roomChanged;
     const reconnected = !roomChanged && snapshot.connected && !state.party?.connected;
     const clearRemote = currentRemote && (!updatedRemote?.isOnline ||
@@ -801,7 +867,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       ++refreshRequest;
     }
     if (reset) {
-      state.leaveVoice();
+      state.leaveVoice({ silent: true });
       state.stopWindowStream();
       if (state.watchingStreamWorktreeId) state.stopWatchingStream();
     }
@@ -809,6 +875,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     for (const sp of snapshot.spaces) {
       if (sp.voiceParticipants) {
         voiceMap[sp.id] = sp.voiceParticipants;
+      }
+    }
+    if (firstSnapshot || reset || roomChanged || reconnected) {
+      voiceRosterBaseline.clear();
+      for (const sp of snapshot.spaces) {
+        voiceRosterBaseline.set(sp.id, voiceRosterIds(sp.voiceParticipants, snapshot.user?.id));
+      }
+    } else {
+      for (const sp of snapshot.spaces) {
+        if (!voiceRosterBaseline.has(sp.id)) {
+          voiceRosterBaseline.set(sp.id, voiceRosterIds(sp.voiceParticipants, snapshot.user?.id));
+        }
       }
     }
     let remoteTerminalByWorktree = reset || roomChanged ? {} : state.remoteTerminalByWorktree;
@@ -1150,10 +1228,22 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'voice.peers') {
+      const current = get();
+      const previous = voiceRosterBaseline.get(msg.spaceId);
+      const { diff, next } = diffVoiceRoster(
+        previous ?? new Set<string>(),
+        msg.participants,
+        current.party?.user?.id,
+      );
+      voiceRosterBaseline.set(msg.spaceId, next);
       set((s) => ({
         voicePeersBySpace: { ...s.voicePeersBySpace, [msg.spaceId]: msg.participants },
       }));
       void voiceManager.syncPeers(msg.spaceId, msg.participants);
+      if (current.voiceSpaceId === msg.spaceId && previous !== undefined) {
+        for (const _userId of diff.joined) playVoiceJoin();
+        for (const _userId of diff.left) playVoiceLeave();
+      }
       return;
     }
 
@@ -2008,11 +2098,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const spaceId = get().party?.activeSpaceId;
     const myUserId = get().party?.user?.id;
     if (!spaceId || !myUserId || !get().party?.connected) return;
+    const alreadyInVoice = get().voiceSpaceId === spaceId;
     const request = ++voiceRequest;
     try {
       await voiceManager.join(spaceId, myUserId);
       if (request !== voiceRequest || get().party?.activeSpaceId !== spaceId || !get().party?.connected) return;
+      const current = get();
+      voiceRosterBaseline.set(spaceId, voiceRosterIds(current.voicePeersBySpace[spaceId], myUserId));
       set({ voiceSpaceId: spaceId, voiceMuted: false, voiceDeafened: false });
+      if (!alreadyInVoice) playVoiceJoin();
       get().setToast('Подключён к голосовому каналу (WebRTC)');
     } catch (err: unknown) {
       if (request !== voiceRequest) return;
@@ -2022,10 +2116,53 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  leaveVoice: () => {
+  leaveVoice: (options) => {
+    const spaceId = get().voiceSpaceId;
+    const wasInVoice = Boolean(spaceId);
     ++voiceRequest;
     voiceManager.leave();
+    if (spaceId) voiceRosterBaseline.delete(spaceId);
     set({ voiceSpaceId: null, voiceMuted: false, voiceDeafened: false });
+    if (wasInVoice && !options?.silent) playVoiceLeave();
+  },
+
+  openNotificationTarget: async (target) => {
+    const state = get();
+    const worktree =
+      state.activeWorktree?.id === target.worktreeId
+        ? state.activeWorktree
+        : Object.values(state.worktreesByProject)
+            .flat()
+            .find((item) => item.id === target.worktreeId);
+    if (!worktree) return;
+    const chat = target.chatId
+      ? state.sessionsByWorktree[worktree.id]?.find((item) => item.id === target.chatId)
+      : undefined;
+    await get().selectWorktree(worktree, chat ? { id: chat.id } : undefined);
+    if (!get().activeRemoteWorktree) {
+      if (get().centerMode !== 'chat') get().setCenterMode('chat');
+      if (
+        chat?.agentType &&
+        chat.agentType !== 'pty' &&
+        get().selectedAgent !== chat.agentType
+      ) {
+        get().setSelectedAgent(chat.agentType);
+      }
+      if (target.requestId && chat) {
+        const key = chatKey(chat.id, get().selectedAgent);
+        const pending = get().pendingQuestionsByChat[key];
+        const index = pending?.findIndex((item) => item.requestId === target.requestId) ?? -1;
+        if (pending && index > 0) {
+          const question = pending[index]!;
+          set((s) => ({
+            pendingQuestionsByChat: {
+              ...s.pendingQuestionsByChat,
+              [key]: [question, ...pending.filter((item) => item.requestId !== target.requestId)],
+            },
+          }));
+        }
+      }
+    }
   },
 
   toggleVoiceMute: () => {
@@ -2292,6 +2429,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   pushAgentEvent: (worktreeId, event, chatId, source) => {
     let shouldDrainChatId: string | null = null;
+    let notificationToShow: AgentNotificationPayload | null = null;
+    let soundToPlay: 'done' | 'question' | null = null;
+    const notificationsToClose: string[] = [];
     set((state) => {
       // Local replies stay with the chat that sent the prompt, even if the user
       // switched cards mid-turn. Spectator events stay outside local persisted sessions.
@@ -2301,6 +2441,33 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       if (event.type === 'status') {
         const isFinished =
           event.state === 'idle' || event.state === 'error' || event.state === 'waiting_input';
+        const wasRunning = Boolean(
+          chatId && state.runningChatByWorktree[worktreeId] === chatId,
+        );
+        const runKey = chatId ? runNotificationKey(worktreeId, chatId) : '';
+        if (chatId && (event.state === 'idle' || event.state === 'error')) {
+          const userStopped = runKey ? stoppedAgentRuns.delete(runKey) : false;
+          if (wasRunning && !userStopped) {
+            if (
+              shouldShowSystemNotification(
+                notificationVisibility(state),
+                worktreeId,
+                chatId,
+              )
+            ) {
+              notificationToShow = buildAgentDoneNotification({
+                worktreeId,
+                chatId,
+                eventId: event.id,
+                state: event.state,
+                context: notificationContext(state),
+              });
+            }
+            soundToPlay = 'done';
+          }
+        } else if (runKey && event.state !== 'waiting_input') {
+          stoppedAgentRuns.delete(runKey);
+        }
         let queuePausedByChat = state.queuePausedByChat;
         if (chatId) {
           const queued = state.promptQueueByChat[chatId] ?? [];
@@ -2343,6 +2510,29 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const existing = (state.pendingQuestionsByChat[key] ?? []).filter(
           (q) => q.requestId !== event.requestId,
         );
+        if (chatId) {
+          const questionKey = `${worktreeId}:${chatId}:${event.requestId}`;
+          if (!notifiedQuestionRuns.has(questionKey)) {
+            notifiedQuestionRuns.add(questionKey);
+            if (
+              shouldShowSystemNotification(
+                notificationVisibility(state),
+                worktreeId,
+                chatId,
+              )
+            ) {
+              notificationToShow = buildAgentQuestionNotification({
+                worktreeId,
+                chatId,
+                requestId: event.requestId,
+                kind: event.kind,
+                question: event.question,
+                context: notificationContext(state),
+              });
+            }
+            soundToPlay = 'question';
+          }
+        }
         return {
           pendingQuestionsByChat: {
             ...state.pendingQuestionsByChat,
@@ -2359,6 +2549,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             ...state.pendingQuestionsByChat,
             [key]: existing.filter((q) => q.requestId !== event.requestId),
           };
+        }
+        if (chatId) {
+          notificationsToClose.push(questionNotificationId(worktreeId, chatId, event.requestId));
+          notifiedQuestionRuns.delete(`${worktreeId}:${chatId}:${event.requestId}`);
         }
       }
 
@@ -2454,6 +2648,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
       return { sessionsByWorktree, chatEventsBySession, pendingQuestionsByChat };
     });
+
+    for (const id of notificationsToClose) closeSystemNotification(id);
+    if (notificationToShow) showSystemNotification(notificationToShow);
+    if (soundToPlay === 'done') playAgentDone();
+    else if (soundToPlay === 'question') playAgentQuestion();
 
     if (shouldDrainChatId) {
       const targetChatId = shouldDrainChatId;
@@ -2584,6 +2783,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
 
       // CLI steer fallback: interrupt current process and immediately start the new prompt
+      markUserStoppedAgent(activeWorktree.id, chatId);
       await window.partyvibe.stopAgent(activeWorktree.id);
       if (!audienceMatches(get(), audience)) {
         set((s) => stoppedAgentState(s, activeWorktree.id, chatId));
@@ -2659,6 +2859,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     // Keep the item queued while stopping: the audience can change during IPC.
     set((s) => ({ queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'stopped' } }));
+    markUserStoppedAgent(target.worktreeId, chatId);
     await window.partyvibe.stopAgent(target.worktreeId);
     const { removed, queue: remaining } = removeQueuedPromptItem(get().promptQueueByChat[chatId] ?? [], itemId);
     if (!removed || !audienceMatches(get(), target.audience)) {
@@ -2873,6 +3074,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const { activeWorktree, runningChatByWorktree } = get();
     if (!activeWorktree) return;
     const chatId = runningChatByWorktree[activeWorktree.id];
+    markUserStoppedAgent(activeWorktree.id, chatId);
     await window.partyvibe.stopAgent(activeWorktree.id);
     set((s) => stoppedAgentState(s, activeWorktree.id, chatId));
   },

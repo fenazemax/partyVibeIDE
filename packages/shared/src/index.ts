@@ -25,6 +25,19 @@ export interface WorktreeMention {
   kind: 'file' | 'dir';
 }
 
+export interface AgentNotificationTarget {
+  worktreeId: string;
+  chatId: string;
+  requestId?: string;
+}
+
+export interface AgentNotificationPayload extends AgentNotificationTarget {
+  id: string;
+  kind: 'done' | 'question';
+  title: string;
+  body: string;
+}
+
 export const AgentStatusSchema = z.enum([
   'idle',
   'thinking',
