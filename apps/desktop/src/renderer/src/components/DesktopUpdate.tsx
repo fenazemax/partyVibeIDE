@@ -59,6 +59,97 @@ export function GitHubReleaseButton({ update, header = false }: { update: Deskto
   );
 }
 
+const DISMISSED_UPDATE_KEY = 'partyvibe:dismissed-update-version';
+
+export function DesktopUpdateBanner() {
+  const [update, setUpdate] = useState<DesktopUpdateState | null>(null);
+  const [dismissedVersion, setDismissedVersion] = useState<string | null>(() => {
+    try {
+      return window.sessionStorage.getItem(DISMISSED_UPDATE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const latest = useRef<DesktopUpdateState | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const receive = (state: DesktopUpdateState) => {
+      latest.current = state;
+      setUpdate(state);
+    };
+    const off = window.partyvibe.onDesktopUpdate(receive);
+    void window.partyvibe.getDesktopUpdate().then((state) => {
+      if (active && !latest.current) receive(state);
+    }).catch(() => {});
+    return () => {
+      active = false;
+      off();
+    };
+  }, []);
+
+  if (!update || !update.version || !['manual', 'available', 'ready'].includes(update.phase)) return null;
+  if (dismissedVersion === update.version) return null;
+
+  const dismiss = () => {
+    if (!update.version) return;
+    setDismissedVersion(update.version);
+    try {
+      window.sessionStorage.setItem(DISMISSED_UPDATE_KEY, update.version);
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  };
+
+  return (
+    <div
+      role="region"
+      aria-label="Доступно обновление PartyVibe"
+      className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-5 py-2 text-[13px]"
+    >
+      <div className="flex min-w-0 items-center gap-2.5">
+        <Download className="size-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+        <div className="min-w-0 truncate">
+          <span className="font-semibold text-[var(--text-primary)]">
+            Доступно обновление PartyVibe v{update.version}
+          </span>
+          <span className="ml-2 tabular text-[var(--text-secondary)]">
+            ({update.currentVersion} → {update.version})
+          </span>
+          {update.phase === 'manual' && update.manualAsset && (
+            <span className="ml-2 text-[var(--text-secondary)]">
+              · {update.manualAsset}
+            </span>
+          )}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {update.phase === 'manual' ? (
+          <GitHubReleaseButton update={update} />
+        ) : (
+          <button
+            type="button"
+            onClick={() => void window.partyvibe.downloadDesktopUpdate()}
+            disabled={update.phase === 'ready'}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1 font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+          >
+            {update.phase === 'ready' ? 'Готово к установке (нажми Update в шапке)' : 'Скачать обновление'}
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label="Скрыть уведомление об обновлении"
+          title="Скрыть до следующей версии"
+          onClick={dismiss}
+          className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <X size={15} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function DesktopUpdate({ onDialogChange }: { onDialogChange: (open: boolean) => void }) {
   const [update, setUpdate] = useState<DesktopUpdateState | null>(null);
   const [open, setOpen] = useState(false);

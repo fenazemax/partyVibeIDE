@@ -146,7 +146,7 @@ jobs:
           test -x "$tui"
           test -x "$pty/spawn-helper"
           for binary in "$tui" "$pty/spawn-helper" "$pty/pty.node"; do
-            lipo -verify_arch arm64 "$binary"
+            lipo "$binary" -verify_arch arm64
             verify_signer "$binary"
           done
           image="PartyVibeIDE-${VERSION}-mac-arm64.dmg"

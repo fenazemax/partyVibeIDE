@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Network, PanelLeft, PanelRight, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
-import { DesktopUpdate } from './components/DesktopUpdate';
+import { DesktopUpdate, DesktopUpdateBanner } from './components/DesktopUpdate';
 import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
 import { RelayRestart } from './components/RelayRestart';
@@ -286,6 +286,8 @@ export function App() {
           </button>
         </div>
       </header>
+
+      <DesktopUpdateBanner />
 
       {relayRestart && <RelayRestart key={relayRestart.requestId} restart={relayRestart} />}
 
