@@ -132,6 +132,7 @@ const tui = new TuiHost(
   (worktreeId, cwd) => {
     partyClient?.refreshPublishedDiff(worktreeId, cwd);
   },
+  (cwd) => openCode.commands(cwd),
 );
 
 interface SharedPtyInfo {

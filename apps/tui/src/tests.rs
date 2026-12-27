@@ -1285,3 +1285,90 @@ fn tool_calls_collapse_by_default_and_toggle_with_ctrl_o() {
     ctrl(&mut app, 'o');
     assert!(!app.history.tools_expanded());
 }
+
+#[test]
+fn cli_provider_commands_palette_forwarding_and_binding() {
+    let mut app = app();
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:agy".into()),
+        model: Some("default".into()),
+        model_name: Some("Antigravity".into()),
+    });
+    // Switching to CLI account requests provider commands
+    let reqs = wire(&mut app);
+    assert!(reqs.iter().any(|r| r.contains(r#""type":"commands""#)), "{reqs:?}");
+
+    // Binding shows Antigravity CLI, never ChatGPT plan
+    let view = screen(&mut app, 70, 18);
+    assert!(view.contains("Antigravity CLI"), "{view}");
+    assert!(!view.contains("Using ChatGPT plan"), "{view}");
+
+    // Receiving provider commands populates palette
+    app.receive(Response::Commands {
+        account: "cli:agy".into(),
+        commands: vec![
+            crate::protocol::ProviderCommand {
+                name: "/grill-me".into(),
+                description: "Interactive design interview".into(),
+                source: "agy".into(),
+            },
+            crate::protocol::ProviderCommand {
+                name: "/plan".into(),
+                description: "Step-by-step planning".into(),
+                source: "agy".into(),
+            },
+        ],
+    });
+    ctrl(&mut app, 'p');
+    app.input(Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)));
+    let palette_view = screen(&mut app, 70, 18);
+    assert!(palette_view.contains("/grill-me"), "{palette_view}");
+    assert!(palette_view.contains("[agy]"), "{palette_view}");
+
+    // Selecting provider command from palette sends it directly to provider
+    key(&mut app, KeyCode::Enter);
+    let sent = wire(&mut app);
+    assert!(
+        sent.iter()
+            .any(|r| r.contains(r#""type":"send""#) && r.contains(r#""text":"/grill-me""#)),
+        "{sent:?}"
+    );
+
+    // Clear pending and verify unknown slash command is forwarded for CLI provider
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![],
+        more: false,
+        accepted: Some("a".into()),
+        theme: Theme::LucentOrange,
+        account: Some("cli:agy".into()),
+        model: Some("default".into()),
+        model_name: Some("Antigravity".into()),
+    });
+    app.input(Event::Paste("/custom-skill arg1".into()));
+    key(&mut app, KeyCode::Enter);
+    let forwarded = wire(&mut app);
+    assert!(
+        forwarded
+            .iter()
+            .any(|r| r.contains(r#""type":"send""#) && r.contains(r#""text":"/custom-skill arg1""#)),
+        "{forwarded:?}"
+    );
+}

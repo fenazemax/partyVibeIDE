@@ -4,10 +4,22 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 
 use crate::{
     history::History,
-    protocol::{Account, AccountStatus, MAX_BYTES, Model, Request, Response, Session, Status},
+    protocol::{
+        Account, AccountStatus, MAX_BYTES, Model, ProviderCommand, Request, Response, Session,
+        Status,
+    },
     text::{Draft, clean},
     theme::{THEMES, Theme},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub name: String,
+    pub label: String,
+    pub shortcut: String,
+    pub badge: String,
+    pub is_provider: bool,
+}
 
 // The same names drive exact slash commands and the searchable palette.
 type Command = (&'static str, &'static str, &'static str);
@@ -109,6 +121,7 @@ pub struct App {
     pub filter: String,
     pub accounts: Vec<Account>,
     pub models: Vec<Model>,
+    pub provider_commands: Vec<ProviderCommand>,
     pub models_account: String,
     pub models_label: String,
     pub chord: bool,
@@ -141,13 +154,71 @@ impl App {
         }
     }
 
-    pub fn commands(&self) -> impl Iterator<Item = Command> + '_ {
+    pub fn is_cli_account(&self) -> bool {
+        self.account
+            .as_deref()
+            .is_some_and(|a| a.starts_with("cli:"))
+    }
+
+    pub fn provider_label(&self) -> Option<&'static str> {
+        match self.account.as_deref()? {
+            "cli:agy" => Some("Antigravity"),
+            "cli:opencode" => Some("OpenCode"),
+            "cli:claude" => Some("Claude"),
+            "cli:codex" => Some("Codex"),
+            "cli:kimi" => Some("Kimi"),
+            "cli:cursor" => Some("Cursor"),
+            a if a.starts_with("cli:") => Some("CLI"),
+            _ => None,
+        }
+    }
+
+    pub fn commands(&self) -> Vec<PaletteCommand> {
         let query = self.filter.trim_start_matches('/');
-        COMMANDS.iter().copied().filter(move |(name, label, _)| {
-            name.contains(query)
-                || label.to_ascii_lowercase().contains(query)
-                || (*name == "/agents" && ("connect".contains(query) || "accounts".contains(query)))
-        })
+        let is_cli = self.is_cli_account();
+        let mut out = Vec::new();
+        for &(name, label, key) in COMMANDS {
+            if is_cli && name == "/inspect" {
+                continue;
+            }
+            let effective_label = if is_cli && name == "/usage" {
+                "Provider usage"
+            } else {
+                label
+            };
+            let matches = name.contains(query)
+                || effective_label.to_ascii_lowercase().contains(query)
+                || (name == "/agents" && ("connect".contains(query) || "accounts".contains(query)));
+            if matches {
+                out.push(PaletteCommand {
+                    name: name.to_string(),
+                    label: effective_label.to_string(),
+                    shortcut: key.to_string(),
+                    badge: "TUI".to_string(),
+                    is_provider: false,
+                });
+            }
+        }
+        if is_cli {
+            for cmd in &self.provider_commands {
+                if COMMANDS.iter().any(|(b, _, _)| *b == cmd.name) {
+                    continue;
+                }
+                let matches = cmd.name.to_ascii_lowercase().contains(query)
+                    || cmd.description.to_ascii_lowercase().contains(query)
+                    || cmd.source.to_ascii_lowercase().contains(query);
+                if matches {
+                    out.push(PaletteCommand {
+                        name: cmd.name.clone(),
+                        label: cmd.description.clone(),
+                        shortcut: String::new(),
+                        badge: cmd.source.clone(),
+                        is_provider: true,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn current(&self) -> Option<&Session> {
@@ -211,10 +282,17 @@ impl App {
                 for session in &mut sessions {
                     session.title = clean(&session.title, false);
                 }
+                let account_changed = self.account != account;
                 self.history.snapshot(messages, more, active == self.active);
                 self.worktree = clean(&worktree, false);
                 self.theme = theme;
                 self.account = account;
+                if account_changed {
+                    self.provider_commands.clear();
+                    if self.is_cli_account() {
+                        self.outbox.push(Request::Commands);
+                    }
+                }
                 self.model_name = model.as_deref().map(|slug| {
                     let name = model_name.as_deref().filter(|s| !s.trim().is_empty());
                     clean(name.unwrap_or(slug), false)
@@ -273,6 +351,21 @@ impl App {
                 self.models_label = clean(&label, false);
                 self.models = models;
                 self.panel(Panel::Models);
+            }
+            Response::Commands { account, mut commands } => {
+                if self.account.as_deref() != Some(account.as_str()) {
+                    return;
+                }
+                for item in &mut commands {
+                    item.name = clean(&item.name, false);
+                    item.description = clean(&item.description, false);
+                    item.source = clean(&item.source, false);
+                }
+                self.provider_commands = commands;
+                if self.panel == Some(Panel::Commands) {
+                    let len = self.commands().len();
+                    self.selected = self.selected.min(len.saturating_sub(1));
+                }
             }
             Response::Notice { message } => {
                 self.notify(&message);
@@ -401,7 +494,12 @@ impl App {
 
     fn command(&mut self, name: &str) {
         match name {
-            "/" => self.panel(Panel::Commands),
+            "/" => {
+                self.panel(Panel::Commands);
+                if self.is_cli_account() && self.provider_commands.is_empty() {
+                    self.outbox.push(Request::Commands);
+                }
+            }
             "/sessions" => self.panel(Panel::Sessions),
             "/help" => self.panel(Panel::Help),
             "/stop" => self.cancel(),
@@ -438,26 +536,31 @@ impl App {
             .strip_prefix("/inspect")
             .is_some_and(|s| s.starts_with(char::is_whitespace));
         if text.starts_with('/') && !inspection {
-            let command = match text {
-                "/" => "/",
-                "/connect" | "/accounts" => "/agents",
-                "/theme" => "/themes",
-                "/inspect" => {
+            let builtin = match text {
+                "/" => Some("/"),
+                "/connect" | "/accounts" => Some("/agents"),
+                "/theme" => Some("/themes"),
+                "/inspect" if !self.is_cli_account() => {
                     self.notify("Add a question after /inspect. File access requires approval.");
                     return;
                 }
-                _ => {
-                    let Some(&(name, _, _)) = COMMANDS.iter().find(|(name, _, _)| *name == text)
-                    else {
-                        self.notify("Unknown command. Use Ctrl+P to find a command.");
-                        return;
-                    };
-                    name
-                }
+                _ => COMMANDS
+                    .iter()
+                    .find(|(name, _, _)| *name == text && !(self.is_cli_account() && *name == "/inspect"))
+                    .map(|(name, _, _)| *name),
             };
-            self.drafts.get_mut(&self.active).unwrap().clear();
-            self.command(command);
-        } else if self.switch_failed() {
+            if let Some(command) = builtin {
+                self.drafts.get_mut(&self.active).unwrap().clear();
+                self.command(command);
+                return;
+            }
+            if !self.is_cli_account() {
+                self.notify("Unknown command. Use Ctrl+P to find a command.");
+                return;
+            }
+            // For CLI providers, unknown slash commands are forwarded directly to the provider.
+        }
+        if self.switch_failed() {
             self.notify("Switch failed. Check this session before sending.");
             self.keep_notice = true;
         } else if inspection && (self.account.is_none() || self.model.is_none()) {
@@ -490,8 +593,25 @@ impl App {
                 }
             }
             Panel::Commands => {
-                let (name, _, _) = self.commands().nth(self.selected).unwrap();
-                self.command(name);
+                if let Some(cmd) = self.commands().into_iter().nth(self.selected) {
+                    if cmd.is_provider {
+                        if self.switch_failed() {
+                            self.notify("Switch failed. Check this session before sending.");
+                            self.keep_notice = true;
+                        } else if self.pending.is_some() || self.running() {
+                            self.notify("Reply in progress. Esc to stop.");
+                        } else {
+                            let revision = self.drafts[&self.active].revision;
+                            self.pending = Some((self.active.clone(), revision));
+                            self.outbox.push(Request::Send {
+                                session: self.active.clone(),
+                                text: cmd.name,
+                            });
+                        }
+                    } else {
+                        self.command(&cmd.name);
+                    }
+                }
             }
             Panel::Themes => {
                 self.outbox.push(Request::Theme {
@@ -522,7 +642,7 @@ impl App {
     pub fn panel_len(&self, panel: Panel) -> usize {
         match panel {
             Panel::Sessions => self.sessions.len(),
-            Panel::Commands => self.commands().count(),
+            Panel::Commands => self.commands().len(),
             Panel::Help => HELP.len(),
             Panel::Themes => THEMES.len(),
             Panel::Accounts => self.accounts.len() + 1,
@@ -719,7 +839,12 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let draft = self.drafts.get_mut(&self.active).unwrap();
         match key.code {
-            Char('p' | 'P') if ctrl => self.panel(Panel::Commands),
+            Char('p' | 'P') if ctrl => {
+                self.panel(Panel::Commands);
+                if self.is_cli_account() && self.provider_commands.is_empty() {
+                    self.outbox.push(Request::Commands);
+                }
+            }
             Char('o' | 'O') if ctrl => {
                 self.history.toggle_tools_expanded();
             }

@@ -37,6 +37,7 @@ pub enum Request {
         model: String,
     },
     Usage,
+    Commands,
     Open {
         session: String,
     },
@@ -90,6 +91,10 @@ pub enum Response {
         label: String,
         models: Vec<Model>,
     },
+    Commands {
+        account: String,
+        commands: Vec<ProviderCommand>,
+    },
     Notice {
         message: String,
     },
@@ -136,6 +141,14 @@ pub enum AccountStatus {
 pub struct Model {
     pub slug: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ProviderCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Deserialize)]

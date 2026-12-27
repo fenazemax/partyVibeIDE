@@ -217,7 +217,9 @@ fn intro(frame: &mut Frame, app: &App, area: Rect, composer: u16, p: Palette) ->
         frame.render_widget(Line::from(wordmark).centered(), row(area, y));
     }
 
-    let first = if app.model.is_some() {
+    let first = if app.is_cli_account() {
+        ("/usage", "Check provider usage")
+    } else if app.model.is_some() {
         ("/inspect", "Ask about files")
     } else if area.width < 34 {
         ("/connect", "Use ChatGPT")
@@ -263,7 +265,11 @@ fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
         );
         return;
     };
-    let mut plan = vec!["Using ChatGPT plan".fg(p.muted), "  /usage".fg(p.secondary)];
+    let plan_label = match app.provider_label() {
+        Some(provider) => format!("{provider} CLI"),
+        None => "Using ChatGPT plan".to_string(),
+    };
+    let mut plan = vec![plan_label.fg(p.muted), "  /usage".fg(p.secondary)];
     if area.height == 2 {
         frame.render_widget(
             Span::raw(fit(name, area.width.into()))
