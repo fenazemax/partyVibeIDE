@@ -3,7 +3,9 @@ import websocket from '@fastify/websocket';
 import { join } from 'node:path';
 import type { WebSocket } from 'ws';
 import {
+  AgentEventRedactor,
   REMOTE_TERMINAL_BUFFER_LIMIT,
+  redactDraft,
   type CanvasPin,
   type CanvasStroke,
   type PartyWsClientMsg,
@@ -13,14 +15,17 @@ import {
   type WatcherActivity,
 } from '@partyvibe/shared';
 import type { AgentType, RemoteTerminalSnapshot } from '@partyvibe/shared';
-import { PartyServerStore, verifyToken } from './store.js';
+import { cachedThreads, PartyServerStore, verifyToken } from './store.js';
 import { parseClientMessage } from './messages.js';
+import { listenForUpdates, RestartWindow } from './restart.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
 const DATA_DIR = process.env.PARTYVIBE_DATA_DIR ?? join(process.cwd(), 'data');
+const SHUTDOWN_GRACE_MS = 3_000;
 
 const store = new PartyServerStore(DATA_DIR);
+let shuttingDown = false;
 
 // Live presence & routing maps (bounded in-memory caches)
 const socketsByUser = new Map<string, Set<WebSocket>>();
@@ -49,11 +54,17 @@ function clearTerminal(worktreeId: string): void {
   }
 }
 
-function pruneTerminals(): void {
+function pruneLiveState(): void {
   for (const id of Array.from(terminalByWorktree.keys())) {
     if (!store.isPublished(id) || store.getWorktreeById(id)?.visibility !== 'party') {
       clearTerminal(id);
     }
+  }
+  for (const [id, request] of activeExec) {
+    const wt = store.getWorktreeById(request.worktreeId);
+    if (!wt || wt.visibility !== 'party' || store.publisher(wt.id) !== request.owner ||
+        !store.getSpaceById(wt.spaceId)?.memberIds.includes(request.requester) ||
+        !wt.whitelistedScripts?.includes(request.script)) activeExec.delete(id);
   }
 }
 const routes = new Map<string, {
@@ -63,6 +74,35 @@ const routes = new Map<string, {
   worktreeId: string;
   timer: NodeJS.Timeout;
 }>();
+const activeExec = new Map<string, { owner: WebSocket; worktreeId: string; requester: string; script: string }>();
+const draftingUntil = new Map<WebSocket, number>();
+let pendingWrites = 0;
+
+function hasSharedCanvas(): boolean {
+  // Strokes and pins live only in this process. Don't clear a board out from
+  // under a connected member, even if they are looking at another worktree.
+  const visible = (id: string) => {
+    const wt = store.getWorktreeById(id);
+    return wt && store.getSpaceById(wt.spaceId)?.memberIds.some((uid) => socketsByUser.has(uid));
+  };
+  for (const [id, strokes] of canvasStrokesByWorktree) if (strokes.length && visible(id)) return true;
+  for (const [id, pins] of canvasPinsByWorktree) if (pins.length && visible(id)) return true;
+  return false;
+}
+
+const restart = new RestartWindow<WebSocket>(
+  () => Array.from(socketsByUser.values()).flatMap((set) => [...set]),
+  (notice) => {
+    const serverTime = Date.now();
+    for (const uid of socketsByUser.keys()) sendToUser(uid, { type: 'relay.restart', restart: notice, serverTime });
+  },
+  () => shuttingDown || routes.size > 0 || voiceBySpace.size > 0 || streamByWorktree.size > 0 ||
+    pendingWrites > 0 || activeExec.size > 0 || store.hasActiveAgent() || hasSharedCanvas() ||
+    Array.from(draftingUntil.values()).some((until) => until > Date.now()) ||
+    Array.from(terminalByWorktree).some(([id, terminal]) => terminal.active && watchersByWorktree.has(id)) ||
+    Array.from(socketsByUser.values()).some((set) => [...set].some((ws) => ws.readyState !== 1 || ws.bufferedAmount > 0)),
+  () => store.flushPendingSave(),
+);
 
 function sendToPublisher(worktreeId: string, msg: PartyWsServerMsg): void {
   const ws = store.publisher(worktreeId) as WebSocket | undefined;
@@ -136,6 +176,7 @@ function sendToUser(userId: string, msg: PartyWsServerMsg): void {
 }
 
 function broadcastStateToUsers(userIds: Iterable<string>): void {
+  if (shuttingDown) return;
   const online = getOnlineUsers();
   for (const uid of userIds) {
     if (!socketsByUser.has(uid)) continue;
@@ -188,7 +229,32 @@ function extractAuthUserId(authHeader?: string): string | null {
 // Older desktops include credentials in the WebSocket request URL.
 const app = Fastify({ logger: true, logController: new LogController({ disableRequestLogging: true }) });
 
-await app.register(websocket, { options: { maxPayload: 12 * 1024 * 1024 } });
+// Cover the whole request, including slow body uploads and aborted writes.
+app.addHook('onRequest', async (req, reply) => {
+  if (restart.paused && req.url !== '/health') {
+    return reply.code(503).send({ error: 'Relay restarting' });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    restart.cancel();
+    pendingWrites++;
+    reply.raw.once('close', () => { pendingWrites--; });
+  }
+});
+
+function closeForRestart(socket: WebSocket): void {
+  socket.close(1012, 'Service restart');
+}
+
+await app.register(websocket, {
+  options: { maxPayload: 12 * 1024 * 1024 },
+  preClose(done) {
+    const server = app.websocketServer;
+    for (const socket of server.clients) closeForRestart(socket);
+    // Let Fastify stop the HTTP listener without waiting for close handshakes.
+    server.close();
+    done();
+  },
+});
 
 app.get('/health', async () => ({
   status: 'ok',
@@ -364,7 +430,7 @@ app.delete<{ Params: { spaceId: string } }>('/spaces/:spaceId', async (req, repl
   const res = store.deleteSpace(userId, req.params.spaceId);
   if (!res.ok) return reply.code(400).send({ error: res.error });
   voiceBySpace.delete(req.params.spaceId);
-  pruneTerminals();
+  pruneLiveState();
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
   return { ok: true };
 });
@@ -376,13 +442,18 @@ app.post<{ Params: { spaceId: string } }>('/spaces/:spaceId/leave', async (req, 
   if (!res.ok) return reply.code(400).send({ error: res.error });
   const watched = activeWorktreeByUser.get(userId);
   if (watched && store.getWorktreeById(watched)?.spaceId === req.params.spaceId) setUserWatching(userId, null);
-  if (voiceBySpace.get(req.params.spaceId)?.delete(userId)) broadcastVoicePeers(req.params.spaceId);
-  pruneTerminals();
+  const room = voiceBySpace.get(req.params.spaceId);
+  if (room?.delete(userId)) {
+    if (!room.size) voiceBySpace.delete(req.params.spaceId);
+    broadcastVoicePeers(req.params.spaceId);
+  }
+  pruneLiveState();
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
   return { ok: true };
 });
 
 app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket, req) => {
+  if (shuttingDown || restart.paused) return closeForRestart(socket);
   const token = req.query?.token;
   const userId = extractAuthUserId(req.headers.authorization) ??
     (typeof token === 'string' ? verifyToken(token) : null);
@@ -392,13 +463,16 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     return;
   }
 
+  restart.cancel();
   if (!socketsByUser.has(userId)) {
     socketsByUser.set(userId, new Set());
   }
   socketsByUser.get(userId)!.add(socket);
+  const redactor = new AgentEventRedactor();
   broadcastStateToUsers(store.getRelatedUserIds(userId));
 
   socket.on('message', (raw) => {
+    if (shuttingDown) return;
     let msg: PartyWsClientMsg;
     try {
       const parsed = parseClientMessage(JSON.parse(raw.toString()));
@@ -412,6 +486,20 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       socket.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
       return;
     }
+    if (msg.type === 'relay.restart.vote') {
+      restart.vote(socket, msg.requestId, msg.agree);
+      return;
+    }
+    if (restart.paused) {
+      socket.send(JSON.stringify({ type: 'error', message: 'Relay restarting' }));
+      return;
+    }
+    if (msg.type === 'party.chat' || msg.type === 'side.comment' || msg.type === 'agent.event' ||
+        (msg.type === 'agent.draft' && msg.text) || msg.type === 'exec.request' ||
+        msg.type === 'rpc.request' || msg.type === 'tunnel.http.req' || msg.type === 'voice.join' ||
+        msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add') {
+      restart.cancel();
+    }
 
     if (msg.type === 'worktree.publish') {
       const space = store.publishWorktrees(userId, msg.spaceId, msg.worktrees, socket);
@@ -420,7 +508,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           streamByWorktree.delete(id);
         }
       }
-      pruneTerminals();
+      pruneLiveState();
       if (space) broadcastStateToUsers(store.getRelatedUserIds(userId));
       return;
     }
@@ -476,24 +564,44 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       return;
     }
 
-    if (msg.type === 'agent.event') {
+    if (msg.type === 'agent.history') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt || wt.visibility !== 'party' || !store.getSpaceById(wt.spaceId)?.memberIds.includes(userId)) return;
+      const history: PartyWsServerMsg = { type: 'agent.history', worktreeId: wt.id, events: wt.cachedEvents };
+      socket.send(JSON.stringify(history));
+      return;
+    }
+
+    if (msg.type === 'agent.event' || msg.type === 'agent.draft') {
       const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
-      if (!source || store.publisher(source.id) !== socket) return;
-      const wt = store.recordAgentEvent(userId, msg.spaceId, msg.localWorktreeId, msg.event);
-      if (!wt) return;
-      const space = store.getSpaceById(wt.spaceId);
-      if (!space) return;
+      if (!source || source.visibility !== 'party' || store.publisher(source.id) !== socket) return;
+      const space = store.getSpaceById(source.spaceId);
+      if (!space?.memberIds.includes(userId)) return;
+
+      let outgoing: PartyWsServerMsg;
+      let sync = false;
+      if (msg.type === 'agent.draft') {
+        // Drafts (including empty clears) are live only; never cache or replay them.
+        if (msg.text) draftingUntil.set(socket, Date.now() + 12_000);
+        else draftingUntil.delete(socket);
+        outgoing = {
+          type: 'agent.draft', worktreeId: source.id, thread: msg.thread,
+          text: redactDraft(msg.text),
+        };
+      } else {
+        const event = redactor.redact(msg.event, source.id);
+        const before = cachedThreads(source.cachedEvents);
+        const wt = store.recordAgentEvent(userId, msg.spaceId, msg.localWorktreeId, event);
+        if (!wt) return;
+        outgoing = { type: 'agent.event', worktreeId: wt.id, event };
+        const after = cachedThreads(wt.cachedEvents);
+        sync = event.type === 'status' || before.length !== after.length ||
+          before.some((t, i) => t.id !== after[i]?.id || t.agentType !== after[i]?.agentType);
+      }
       for (const memberId of space.memberIds) {
-        if (memberId === userId) continue;
-        sendToUser(memberId, {
-          type: 'agent.event',
-          worktreeId: wt.id,
-          event: msg.event,
-        });
+        if (memberId !== userId) sendToUser(memberId, outgoing);
       }
-      if (msg.event.type === 'status') {
-        broadcastStateToUsers(space.memberIds);
-      }
+      if (sync) broadcastStateToUsers(space.memberIds);
       return;
     }
 
@@ -768,6 +876,10 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!(wt.whitelistedScripts ?? []).includes(msg.scriptName)) return;
 
       const execId = `exec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      if (activeExec.size >= 4096) return;
+      activeExec.set(execId, {
+        owner: store.publisher(wt.id) as WebSocket, worktreeId: wt.id, requester: userId, script: msg.scriptName,
+      });
       sendToPublisher(wt.id, {
         type: 'exec.request',
         request: {
@@ -787,6 +899,10 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       const wt = store.getWorktreeById(msg.worktreeId);
       if (!wt || wt.visibility !== 'party' || store.publisher(wt.id) !== socket ||
           !store.getSpaceById(wt.spaceId)?.memberIds.includes(msg.requesterUserId)) return;
+      const request = activeExec.get(msg.execId);
+      if (!request || request.owner !== socket || request.worktreeId !== wt.id ||
+          request.requester !== msg.requesterUserId) return;
+      if (msg.type === 'exec.decision' ? !msg.approved : msg.done) activeExec.delete(msg.execId);
     }
     if (msg.type === 'exec.decision') {
       sendToUser(msg.requesterUserId, {
@@ -962,11 +1078,13 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
   });
 
   socket.on('close', () => {
+    restart.cancel();
+    draftingUntil.delete(socket);
     for (const [id, route] of routes) {
       if (route.requester === socket || store.publisher(route.worktreeId) === socket) dropRoute(id);
     }
     store.unpublish(socket);
-    pruneTerminals();
+    pruneLiveState();
     const set = socketsByUser.get(userId);
     if (set) {
       set.delete(socket);
@@ -985,5 +1103,46 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
   });
 });
 
+function shutdown(signal: NodeJS.Signals | 'approved-update'): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  restart.cancel();
+  closeUpdateSocket?.();
+  app.log.info({ signal }, 'Draining relay');
+  for (const id of routes.keys()) dropRoute(id);
+
+  // Neither deadline keeps a drained process alive. HTTP connection cleanup
+  // excludes upgraded sockets, so terminate unresponsive WebSockets separately.
+  setTimeout(() => {
+    app.log.warn('Closing remaining relay connections after grace period');
+    for (const socket of app.websocketServer.clients) socket.terminate();
+    app.server.closeAllConnections();
+  }, SHUTDOWN_GRACE_MS).unref();
+  setTimeout(() => {
+    app.log.error('Relay shutdown timed out');
+    process.exit(1);
+  }, SHUTDOWN_GRACE_MS + 1_000).unref();
+
+  // Fastify rejects new requests and drains already accepted HTTP requests.
+  app.close().catch((err) => {
+    app.log.error({ err }, 'Failed to close relay');
+    process.exitCode = 1;
+  });
+
+  // Only WebSocket messages queue saves, and those are now gated. Flush even
+  // if a peer stalls the drain; HTTP mutations still save synchronously.
+  try {
+    store.flushPendingSave();
+  } catch (err) {
+    app.log.error({ err }, 'Failed to flush queued agent events');
+    process.exitCode = 1;
+  }
+}
+
+const closeUpdateSocket = process.env.PARTYVIBE_UPDATE_SOCKET
+  ? await listenForUpdates(process.env.PARTYVIBE_UPDATE_SOCKET, restart, () => shutdown('approved-update'))
+  : undefined;
 await app.listen({ port: PORT, host: HOST });
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 app.log.info(`PartyVibe Relay Server v0.2 listening on http://${HOST}:${PORT}`);
