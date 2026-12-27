@@ -85,6 +85,8 @@ flowchart LR
 
 **环境要求（与发布 CI 一致）：** Node.js 22、`pnpm` 11.24.0、Git。
 
+开发和构建桌面端还需要最新稳定版 Rust 工具链（含 Cargo）来编译原生 TUI。打包后的桌面端已内置 TUI，用户无需额外安装运行时。仅运行中继服务器不需要 Rust。
+
 ```bash
 git clone https://github.com/fenazemax/partyVibeIDE.git
 cd partyVibeIDE
@@ -100,15 +102,20 @@ pnpm dev:server
 pnpm dev:desktop
 ```
 
-运行 `pnpm test` 可执行隔离的回归测试。在有图形界面的 POSIX 系统上，`pnpm test:desktop` 会启动两个真实的 Shell 来测试构建后的桌面应用。
+**TUI 预览（里程碑 1）：** 开发模式下，本地 worktree 默认显示 **TUI** 标签页。在运行 `pnpm dev:desktop` 前设置 `PARTYVIBE_TUI=0` 可禁用该标签页。此设置仅在运行时生效，构建仍需 Rust。打包后的桌面端只有在启动前设置 `PARTYVIBE_TUI=1` 才会启用该标签页。
+
+- TUI 仅模拟回复，不调用模型，也不修改项目文件。按 `Ctrl+P` 打开命令列表：`/new`、`/sessions`、`/help`、`/stop`。
+- 会话历史仅保存在 Electron 的本地 SQLite 数据库 `userData/tui/sessions.sqlite` 中，不与他人共享。关闭面板后，未发送的草稿会丢失。
+
+运行 `pnpm test` 可执行隔离的回归测试，运行 `pnpm test:tui` 可测试原生 TUI。在有图形界面的 POSIX 系统上，`pnpm test:desktop` 会启动两个真实的 Shell 和私有 TUI 来测试构建后的桌面应用。
 
 桌面端默认关闭远程调试（CDP），仅在启动前将 `PARTYVIBE_CDP_PORT` 设为有效端口（1–65535）时启用。
 
 ### 3. 打包桌面安装包
 
 ```bash
-pnpm dist:win   # 构建 Windows NSIS 安装包与便携版 .exe
-pnpm dist:mac   # 构建 macOS .dmg
+pnpm dist:win   # 在 Windows 上构建 NSIS 安装包与便携版 .exe
+pnpm dist:mac   # 在 macOS 上构建 .dmg
 ```
 
 ---
@@ -147,7 +154,8 @@ HOST=0.0.0.0 PORT=4780 node apps/server/dist/index.js
 partyVibeIDE/
 ├── apps/
 │   ├── desktop/              # Electron 35 + Vite + React 19 + Tailwind v4 + 本地 Node 守护进程
-│   └── server/               # Fastify + WebSocket 中继、认证、头像存储与 WebRTC 信令
+│   ├── server/               # Fastify + WebSocket 中继、认证、头像存储与 WebRTC 信令
+│   └── tui/                  # 用 Rust 编写的桌面端原生终端界面
 ├── packages/
 │   ├── shared/               # 共享 TypeScript 类型、Zod 协议校验与密钥脱敏
 │   └── agent-adapters/       # 本地 CLI Agent 自动检测与 NDJSON 输出标准化

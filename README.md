@@ -85,6 +85,8 @@ Grab the latest installer for **Windows** (`.exe` installer or portable) or **ma
 
 **Requirements (as in release CI):** Node.js 22, `pnpm` 11.24.0, Git.
 
+Desktop development and builds also require the current stable Rust toolchain with Cargo to compile the native TUI. The packaged app includes the TUI, so users need no extra runtime. Relay-only setups don’t require Rust.
+
 ```bash
 git clone https://github.com/fenazemax/partyVibeIDE.git
 cd partyVibeIDE
@@ -100,15 +102,20 @@ pnpm dev:server
 pnpm dev:desktop
 ```
 
-Run `pnpm test` for the isolated regression suites. On a POSIX desktop with a graphical session, `pnpm test:desktop` checks the built app with two real shells.
+**TUI preview (Milestone 1):** The **TUI** tab is on by default for local worktrees in development. Set `PARTYVIBE_TUI=0` before `pnpm dev:desktop` to disable it at runtime only; the build still needs Rust. In the packaged app, set `PARTYVIBE_TUI=1` before launch to enable it.
+
+- Replies are simulated: no model calls or project file edits. Press `Ctrl+P` for commands: `/new`, `/sessions`, `/help`, `/stop`.
+- Session history stays private in a local SQLite database at Electron’s `userData/tui/sessions.sqlite`. Closing the pane discards unsent drafts.
+
+Run `pnpm test` for the isolated regression suites and `pnpm test:tui` for the native TUI tests. On a POSIX desktop with a graphical session, `pnpm test:desktop` checks the built app with two real shells and the private TUI.
 
 Desktop remote debugging (CDP) is off unless you set `PARTYVIBE_CDP_PORT` to a valid port (1–65535) before launch.
 
 ### 3. Build Desktop Installers
 
 ```bash
-pnpm dist:win   # Windows NSIS installer + portable .exe
-pnpm dist:mac   # macOS .dmg
+pnpm dist:win   # Run on Windows: NSIS installer + portable .exe
+pnpm dist:mac   # Run on macOS: .dmg
 ```
 
 ---
@@ -147,7 +154,8 @@ For local testing, check `GET http://127.0.0.1:4780/health`, then enter `http://
 partyVibeIDE/
 ├── apps/
 │   ├── desktop/              # Electron 35 + Vite + React 19 + Tailwind v4 + local Node daemon
-│   └── server/               # Fastify + WebSocket relay, auth, avatars, WebRTC signaling
+│   ├── server/               # Fastify + WebSocket relay, auth, avatars, WebRTC signaling
+│   └── tui/                  # Native Rust terminal interface for the desktop app
 ├── packages/
 │   ├── shared/               # Shared TypeScript types, Zod schemas, secret redaction
 │   └── agent-adapters/       # CLI agent detection & NDJSON output normalization
