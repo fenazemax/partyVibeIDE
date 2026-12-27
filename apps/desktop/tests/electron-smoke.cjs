@@ -13,9 +13,10 @@ for (const path of ['home', 'userData', 'sessionData']) app.setPath(path, home);
 if (!childHome) {
   const { PATH, TMPDIR, LANG, DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, WAYLAND_DISPLAY } = process.env;
   const child = spawnSync(process.execPath, [__filename, '--smoke-child'], {
-    stdio: 'inherit', timeout: 40000,
+    stdio: 'inherit', timeout: 60000,
     env: { PATH, TMPDIR, LANG, DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, WAYLAND_DISPLAY,
       PARTYVIBE_SMOKE_HOME: home, HOME: home, USERPROFILE: home, ZDOTDIR: home,
+      PARTYVIBE_SMOKE_SCREENSHOTS: process.env.PARTYVIBE_SMOKE_SCREENSHOTS,
       GIT_CONFIG_NOSYSTEM: '1', PARTYVIBE_CDP_PORT: '0' },
   });
   rmSync(home, { recursive: true, force: true, maxRetries: 3 });
@@ -23,6 +24,7 @@ if (!childHome) {
   return app.exit(child.status ?? 1);
 }
 
+const checkProvider = require('./tui-smoke.cjs');
 const project = join(home, 'fixture');
 execFileSync('git', ['init', '-q', '-b', 'main', project]);
 execFileSync('git', ['-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.invalid',
@@ -32,7 +34,7 @@ writeFileSync(join(home, 'partyvibe-state.json'), JSON.stringify({
   projects: [{ id: 'fixture', name: 'fixture', rootPath: project, addedAt: Date.now() }],
 }));
 
-async function smoke() {
+async function smoke(screenshots) {
   const csp = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content;
   if (!csp?.split(';').some(rule => rule.trim() === "script-src 'self'")) {
     throw new Error(`Expected production script policy, got: ${csp}`);
@@ -380,13 +382,21 @@ async function smoke() {
   const press = (key, keyCode, extra = {}) => input().dispatchEvent(
     new KeyboardEvent('keydown', { key, keyCode, ...extra, bubbles: true, cancelable: true }));
   const enter = (shiftKey = false) => press('Enter', 13, { shiftKey });
+  const capture = async name => {
+    if (screenshots) await window.partyvibe.partyRefreshThreadHistory(`capture:${name}`);
+  };
+  const command = text => { paste(text); enter(); };
   const activity = [];
+  let paneId;
+  const offAppearance = window.partyvibe.onTuiAppearance(({ id }) => { paneId = id; });
   const unsubscribe = window.partyvibe.onTuiActivity(state => activity.push(state));
   tab('TUI').click();
   await wait('private TUI attached', () => selected('TUI') && /Newsession|fixture|main/i.test(terminalText()));
   const original = tui();
+  await capture('welcome');
   press('p', 80, { ctrlKey: true });
   await wait('TUI commands', () => terminalText().includes('/stop'));
+  await capture('commands');
   press('Escape', 27);
   await wait('TUI commands closed', () => !terminalText().includes('/stop'));
   const screenWidth = original.querySelector('.xterm-screen').offsetWidth;
@@ -440,9 +450,92 @@ async function smoke() {
   press('ArrowDown', 40);
   enter();
   await wait('previous session restored', () => terminalText().includes('returntothisone.') && !terminalText().includes('cancelled'));
+  await capture('history');
+  command('/themes');
+  await wait('TUI themes', () => terminalText().includes('Black') && terminalText().includes('White'));
+  await capture('themes');
+  press('ArrowDown', 40);
+  enter();
+  await wait('black theme', () => tui().style.backgroundColor === 'rgb(0, 0, 0)');
+  await capture('black');
+  command('/themes');
+  await wait('TUI theme chooser restored', () => terminalText().includes('White'));
+  press('ArrowDown', 40);
+  enter();
+  await wait('white theme', () => tui().style.backgroundColor === 'rgb(255, 255, 255)');
+  await capture('white');
+  command('/connect');
+  await wait('sign in action', () => terminalText().includes('ContinuewithChatGPT'));
+  await capture('accounts');
+  enter();
+  await wait('account model picker', () => terminalText().includes('Fixturemodel') && !terminalText().includes('Hiddenmodel'));
+  await capture('models');
+  enter();
+  await wait('new ChatGPT session', () => terminalText().includes('UsingChatGPTplan') && !terminalText().includes('Проба'));
+  command('Hello model');
+  await wait('private ChatGPT stream', () => terminalText().includes('Privatestreamcomplete.') &&
+    !terminalText().includes('offline-fixture') && !activity.at(-1)?.busy);
+  await capture('chatgpt');
+  tui().querySelector('[aria-label="Закрыть TUI"]').click();
+  await wait('hide model session', () => selected('Чат') && !tui());
+  // Submit before the binding is known. Preserve the edit, but require a fresh
+  // Enter once the user can see this is a real account.
+  await new Promise((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      if (!tui()?.querySelector('textarea')) return;
+      observer.disconnect();
+      if (!tui().innerText.includes('Открываем сессию')) return reject(new Error('Expected pending TUI binding'));
+      command('early draft');
+      resolve();
+    });
+    observer.observe(workspace, { subtree: true, childList: true });
+    tab('TUI').click();
+  });
+  await wait('model and theme survive reopen', () => tui()?.style.backgroundColor === 'rgb(255, 255, 255)' &&
+    terminalText().includes('Privatestreamcomplete.') && terminalText().includes('UsingChatGPTplan') &&
+    terminalText().includes('earlydraft') && activity.at(-1)?.dirtyWorktrees.length && !activity.at(-1)?.busy);
+  press('u', 85, { ctrlKey: true });
+  await wait('early draft cleared', () => !terminalText().includes('earlydraft'));
+  command('/usage');
+  command('/inspect read the change');
+  await wait('approved worktree read and second model response', () =>
+    terminalText().includes('Privatestreaminspected.') && !activity.at(-1)?.busy);
+  await capture('inspection');
+  command('/models');
+  await wait('catalog limit', () => terminalText().includes('ChatGPTusagelimit'));
+  command('paused');
+  await wait('catalog failure pauses inference', () => terminalText().includes('Review/usage') &&
+    activity.at(-1)?.dirtyWorktrees.length && !activity.at(-1)?.busy);
+  press('u', 85, { ctrlKey: true });
+  command('/models');
+  await wait('choose model after limit', () => terminalText().includes('Enterselect'));
+  enter();
+  await wait('return to private session', () => terminalText().includes('Privatestreaminspected.'));
+  command('/accounts');
+  await wait('account management', () => terminalText().includes('Ssignout'));
+  window.partyvibe.writePty(paneId, 's');
+  await wait('sign-out confirmation', () => terminalText().includes('SignoutofChatGPT?'));
+  window.partyvibe.writePty(paneId, 'y');
+  await wait('sign-out pending', () => terminalText().includes('Loadingaccounts'));
+  press('Escape', 27);
+  command('/accounts');
+  await wait('local sign-out precedes revocation', () => terminalText().includes('signedout'));
+  await window.partyvibe.partyRefreshThreadHistory('dismissed:logout');
+  press('Escape', 27);
+  command('/demo');
+  await wait('back to local demo', () => terminalText().includes('Newsession') && !terminalText().includes('UsingChatGPTplan'));
+  if (screenshots) {
+    await window.partyvibe.partyRefreshThreadHistory('viewport:wide');
+    await wait('wide workspace layout', () => tui().clientWidth > 760);
+    await capture('wide');
+    await window.partyvibe.partyRefreshThreadHistory('viewport:narrow');
+    await wait('narrow workspace layout', () => tui().clientWidth === 390);
+    await capture('narrow');
+  }
   tui().querySelector('[aria-label="Закрыть TUI"]').click();
   await wait('legacy chat after TUI', () => workspace.innerText.includes('imported history') && !tui());
   unsubscribe();
+  offAppearance();
   if (document.title !== 'private run') throw new Error('Unexpected agent or draft IPC');
   return { pids: ids, viewport: [innerWidth, innerHeight], controls: controls.length, columns: columns.map(c => c.width),
     screens: screens.map(s => [s.width, s.height]) };
@@ -538,7 +631,28 @@ app.once('browser-window-created', (_, win) => {
   let proposal;
   const notify = () => win.webContents.send('party:event', { type: 'relay.restart', restart: proposal });
   // Drive the offline relay fixture via a read-only stub. Real socket voting is tested in party.test.mts.
-  stub('party:refreshThreadHistory', (_, id) => {
+  const screenshots = process.env.PARTYVIBE_SMOKE_SCREENSHOTS;
+  stub('party:refreshThreadHistory', async (_, id) => {
+    if (id === 'dismissed:logout') return checkProvider.dismiss();
+    if (screenshots && id === 'viewport:wide') {
+      win.setContentSize(1536, 1040);
+      return;
+    }
+    if (screenshots && id === 'viewport:narrow') {
+      await win.webContents.executeJavaScript(`Object.assign(document.querySelector('[aria-label="PartyVibe TUI"]').style,
+        {width: '390px', height: '844px'})`);
+      return;
+    }
+    if (screenshots && /^capture:[a-z]+$/.test(id)) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const rect = await win.webContents.executeJavaScript(`(() => {
+        const { x, y, width, height } = document.querySelector('[aria-label="PartyVibe TUI"]').getBoundingClientRect();
+        return {x, y, width, height};
+      })()`);
+      const shot = await win.webContents.capturePage(rect);
+      writeFileSync(join(screenshots, `${id.slice(8)}.png`), shot.toPNG());
+      return;
+    }
     if (id === 'reconnected') {
       win.webContents.send('party:snapshot', { ...snapshot, connected: false });
       win.webContents.send('party:snapshot', snapshot);
@@ -586,12 +700,13 @@ app.once('browser-window-created', (_, win) => {
     win.destroy();
     app.exit(error ? 1 : 0);
   }
-  setTimeout(() => finish(new Error('Electron smoke test timed out')), 30000);
+  setTimeout(() => finish(new Error('Electron smoke test timed out')), 45000);
   win.webContents.once('did-finish-load', () => {
     const pid = win.webContents.getOSProcessId();
     const sandboxed = app.getAppMetrics().find(metric => metric.pid === pid)?.sandboxed;
     if (process.platform === 'darwin' && !sandboxed) return finish(new Error('Renderer sandbox not confirmed'));
-    win.webContents.executeJavaScript(`(${smoke})()`).then(result => finish(null, { sandboxed, ...result }), finish);
+    win.webContents.executeJavaScript(`(${smoke})(${Boolean(screenshots)})`)
+      .then(result => { checkProvider(); finish(null, { sandboxed, ...result }); }).catch(finish);
   });
 });
 require('../out/main/index.js');
