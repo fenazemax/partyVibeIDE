@@ -1,7 +1,8 @@
 name: Signed desktop update
-run-name: Desktop ${{ inputs.version }} · ${{ inputs.revision }}
+run-name: Signed desktop ${{ inputs.version }} · ${{ inputs.revision }}
 
 on:
+  # The production master push workflow is unsigned and lives in release.yml.
   workflow_dispatch:
     inputs:
       revision:
@@ -38,25 +39,26 @@ env:
 
 jobs:
   validate:
-    if: ${{ !inputs.renew && github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master' && github.sha == inputs.revision }}
+    name: Validate reserved signed build
+    if: github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch' && !inputs.renew
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.24.0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node ops/desktop-release.mjs check
+      - name: Require the dispatched master commit, version, fingerprint and public settings
+        run: node ops/desktop-release.mjs check
+      - uses: pnpm/action-setup@v4 # packageManager in package.json pins pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
 
   package:
+    if: github.event_name == 'workflow_dispatch' && !inputs.renew && github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master' && github.sha == inputs.revision
     needs: validate
     strategy:
       fail-fast: false
@@ -64,8 +66,12 @@ jobs:
         include:
           - os: macos-15
             target: mac-arm64
+            update: mac-arm64.zip
+            companion: mac-arm64.dmg
           - os: windows-latest
             target: win-x64
+            update: win-x64-setup.exe
+            companion: win-x64-portable.exe
     runs-on: ${{ matrix.os }}
     environment: desktop-sign-${{ matrix.target }}
     steps:
@@ -73,14 +79,21 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.24.0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Require native signing configuration before installing dependencies
+        env:
+          HAS_CSC_LINK: ${{ secrets.CSC_LINK != '' }}
+          HAS_CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD != '' }}
+          HAS_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+        run: node ops/desktop-release.mjs prepare
+      - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
-      - run: node ops/desktop-release.mjs prepare
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: rustup default stable
       - run: pnpm test:tui
       - name: Exercise TUI named pipes
         if: runner.os == 'Windows'
@@ -89,7 +102,7 @@ jobs:
       - name: Exercise the desktop with real terminals
         if: runner.os == 'macOS'
         run: pnpm test:desktop
-      - name: Sign and notarize macOS app
+      - name: Sign and notarize the macOS app and DMG
         if: runner.os == 'macOS'
         working-directory: apps/desktop
         env:
@@ -98,47 +111,72 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm exec electron-builder --config electron-builder.update.json --mac --arm64 --publish never
-      - name: Inspect the actual Mac update ZIP
+        run: |
+          set -euo pipefail
+          pnpm --config.verify-deps-before-run=error exec electron-builder --config electron-builder.update.json --mac --arm64 --publish never
+          image="release/PartyVibeIDE-${VERSION}-mac-arm64.dmg"
+          xcrun notarytool submit "$image" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" --wait --timeout 45m
+          xcrun stapler staple "$image"
+      - name: Verify the Mac update ZIP, native helpers and installer
         if: runner.os == 'macOS'
         working-directory: apps/desktop/release
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          verify_signer() {
+            codesign --verify --strict "$1"
+            codesign -dv --verbose=4 "$1" 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID" >/dev/null || {
+              echo "::error::Wrong Apple signing team for $1"
+              exit 1
+            }
+          }
           ditto -x -k "PartyVibeIDE-${VERSION}-mac-arm64.zip" "$RUNNER_TEMP/verify"
           bundle="$RUNNER_TEMP/verify/PartyVibeIDE.app"
           codesign --verify --deep --strict "$bundle"
-          codesign -dv --verbose=4 "$bundle" 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID"
+          verify_signer "$bundle"
           xcrun stapler validate "$bundle"
+          spctl --assess --type exec "$bundle"
           test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$VERSION"
+          test "$(plutil -extract CFBundleIdentifier raw "$bundle/Contents/Info.plist")" = dev.partyvibe.ide
           test -f "$bundle/Contents/Resources/app-update.yml"
-          test -x "$bundle/Contents/Resources/tui/partyvibe-tui"
-          codesign --verify --strict "$bundle/Contents/Resources/tui/partyvibe-tui"
-          test -x "$bundle/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper"
+          tui="$bundle/Contents/Resources/tui/partyvibe-tui"
+          pty="$bundle/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64"
+          test -x "$tui"
+          test -x "$pty/spawn-helper"
+          for binary in "$tui" "$pty/spawn-helper" "$pty/pty.node"; do
+            lipo -verify_arch arm64 "$binary"
+            verify_signer "$binary"
+          done
+          image="PartyVibeIDE-${VERSION}-mac-arm64.dmg"
+          verify_signer "$image"
+          xcrun stapler validate "$image"
           volume="$RUNNER_TEMP/installer"
-          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "PartyVibeIDE-${VERSION}-mac-arm64.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$image"
           trap 'hdiutil detach "$volume"' EXIT
           codesign --verify --deep --strict "$volume/PartyVibeIDE.app"
+          xcrun stapler validate "$volume/PartyVibeIDE.app"
           cmp "$bundle/Contents/_CodeSignature/CodeResources" "$volume/PartyVibeIDE.app/Contents/_CodeSignature/CodeResources"
           cmp "$bundle/Contents/MacOS/PartyVibeIDE" "$volume/PartyVibeIDE.app/Contents/MacOS/PartyVibeIDE"
       - name: Sign Windows installer and portable app
         if: runner.os == 'Windows'
         working-directory: apps/desktop
         env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-        run: pnpm exec electron-builder --config electron-builder.update.json --win --x64 --publish never
+          WIN_CSC_LINK: ${{ secrets.CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: pnpm --config.verify-deps-before-run=error exec electron-builder --config electron-builder.update.json --win --x64 --publish never
       - name: Verify Windows signatures and version
         if: runner.os == 'Windows'
         working-directory: apps/desktop/release
         shell: pwsh
         run: |
           if (!(Test-Path 'win-unpacked/resources/app-update.yml')) { throw 'Missing update configuration' }
+          if (!(Test-Path 'win-unpacked/resources/app.asar.unpacked/node_modules/node-pty/prebuilds/win32-x64/conpty.node')) { throw 'Missing Windows x64 PTY' }
           foreach ($name in @("PartyVibeIDE-$env:VERSION-win-x64-setup.exe", "PartyVibeIDE-$env:VERSION-win-x64-portable.exe", "win-unpacked/PartyVibeIDE.exe", "win-unpacked/resources/tui/partyvibe-tui.exe")) {
             $signature = Get-AuthenticodeSignature -LiteralPath $name
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -cne $env:WINDOWS_PUBLISHER) {
-              throw "Wrong signer for $name"
+            if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Subject -cne $env:WINDOWS_PUBLISHER) {
+              throw "Invalid signature, missing timestamp or WINDOWS_PUBLISHER mismatch for $name"
             }
           }
           $info = (Get-Item 'win-unpacked/PartyVibeIDE.exe').VersionInfo
@@ -153,11 +191,11 @@ jobs:
           retention-days: 7
           compression-level: 0
           path: |
-            apps/desktop/release/*.zip
-            apps/desktop/release/*.dmg
-            apps/desktop/release/*.exe
+            apps/desktop/release/PartyVibeIDE-${{ inputs.version }}-${{ matrix.update }}
+            apps/desktop/release/PartyVibeIDE-${{ inputs.version }}-${{ matrix.companion }}
 
   promote:
+    if: github.event_name == 'workflow_dispatch' && !inputs.renew && github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master' && github.sha == inputs.revision
     needs: package
     runs-on: ubuntu-latest
     environment: desktop-stable
@@ -171,17 +209,20 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@v4
         with:
-          pattern: signed-*
-          merge-multiple: true
+          name: signed-mac-arm64
           path: artifacts
-      - name: Verify both downloads and promote the signed manifest last
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-win-x64
+          path: artifacts
+      - name: Verify all four downloads and promote the signed manifest last
         env:
           UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
           UPDATE_UPLOAD_TOKEN: ${{ secrets.UPDATE_UPLOAD_TOKEN }}
         run: node ops/desktop-release.mjs promote
 
   renew:
-    if: inputs.renew && github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master'
+    if: github.event_name == 'workflow_dispatch' && inputs.renew && github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     environment: desktop-stable
     steps:
