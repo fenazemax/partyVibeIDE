@@ -1243,13 +1243,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             </div>
           </div>
 
-          {/* Agent HUD (todo list + background tasks) docked above scrollable chat (#23, #35) */}
-          <AgentHud
-            todos={activeTodos}
-            backgroundTasks={activeBgTasks}
-            isSpectator={isSpectator}
-          />
-
           {/* Full-width scrollable ChatUI with full-height Canvas & Figma Pins overlay */}
           <div className="relative min-h-[120px] flex-1 overflow-y-auto">
             <div className="relative min-h-full px-6 py-6">
@@ -1337,6 +1330,13 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             </div>
             </div>
           </div>
+
+          {/* Agent HUD (todo list + background tasks) docked directly above composer */}
+          <AgentHud
+            todos={activeTodos}
+            backgroundTasks={activeBgTasks}
+            isSpectator={isSpectator}
+          />
 
           {/* Pending question / permission dialog docked above composer (#23) */}
           {activeQuestions.length > 0 && (

@@ -14,9 +14,14 @@ extraResources:
     filter:
       - partyvibe-tui
       - partyvibe-tui.exe
+  - from: resources/tray
+    to: tray
+    filter:
+      - "*.png"
 asarUnpack:
   - "**/node-pty/**"
 win:
+  icon: resources/icon.ico
   target:
     - target: nsis
       arch:
@@ -31,6 +36,7 @@ nsis:
 portable:
   artifactName: "${productName}-${version}-win-${arch}-portable.${ext}"
 mac:
+  icon: resources/icon.png
   target:
     - dmg
   artifactName: "${productName}-${version}-mac-${arch}.${ext}"

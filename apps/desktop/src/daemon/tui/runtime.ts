@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const PAGE_SIZE = 50;
 const MAX_PROMPT_BYTES = 16_384;
-const THEMES = ['lucent-orng', 'black', 'white'] as const;
+const THEMES = ['lucent-orng', 'nord', 'dracula', 'cursor-dark', 'black', 'white'] as const;
 type Theme = typeof THEMES[number];
 type Binding = { account: string; model: string; modelName: string };
 
@@ -190,6 +190,15 @@ export class TuiRuntime {
     });
   }
 
+  setTheme(rawName: unknown): boolean {
+    const name = THEMES.find((item) => item === rawName);
+    if (!name) return false;
+    this.db.prepare("INSERT OR REPLACE INTO preferences(key, value) VALUES ('theme', ?)").run(name);
+    this.theme = name;
+    for (const target of this.panes.values()) target.emit({ type: 'theme', name });
+    return true;
+  }
+
   dispatch(client: string, input: unknown): void {
     const pane = this.panes.get(client);
     if (!pane) return;
@@ -198,11 +207,7 @@ export class TuiRuntime {
     const cmd = input as Record<string, unknown>;
     try {
       if (cmd.type === 'theme') {
-        const name = THEMES.find(item => item === cmd.name);
-        if (!name) return reject('Unknown theme');
-        this.db.prepare("INSERT OR REPLACE INTO preferences(key, value) VALUES ('theme', ?)").run(name);
-        this.theme = name;
-        for (const target of this.panes.values()) target.emit({ type: 'theme', name });
+        if (!this.setTheme(cmd.name)) return reject('Unknown theme');
         return;
       }
       if (cmd.type === 'new' || cmd.type === 'demo') {

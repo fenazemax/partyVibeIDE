@@ -72,7 +72,7 @@ export function AgentHud({ todos, backgroundTasks, isSpectator }: AgentHudProps)
   if (!showTodos && !showJobs) return null;
 
   return (
-    <div className="shrink-0 z-20 space-y-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-4 py-2 backdrop-blur-sm">
+    <div className="shrink-0 z-20 space-y-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-4 py-2 backdrop-blur-sm">
       {showTodos && (
         <div className="mx-auto max-w-[70ch] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/90">
           <button

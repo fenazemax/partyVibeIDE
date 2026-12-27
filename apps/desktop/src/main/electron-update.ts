@@ -1,8 +1,8 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import { autoUpdater, NsisUpdater, Provider, type ProgressInfo, type UpdateInfo } from 'electron-updater';
 import type { ProviderRuntimeOptions } from 'electron-updater/out/providers/Provider';
-import { execFile, spawn } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { execFile, spawn, type SpawnOptions } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -12,67 +12,94 @@ import {
   downloadGitHubRelease,
   latestGitHubRelease,
   type GitHubAsset,
+  type GitHubRelease,
 } from './github-release';
+import {
+  buildMacUpdateScript,
+  buildWindowsUpdateScript,
+  cleanupOldUpdateArtifacts,
+  consumeUpdateStatusOnStartup,
+  detectWindowsInstallScope,
+  updateLogPath,
+  updateStatusPath,
+  windowsInstallDirForExecPath,
+  writePendingUpdateStatus,
+} from './update-installer';
 import { readManifest, updateOrigin, verifyArtifact, verifyManifest } from './update-manifest';
 
-async function launchUnsignedInstallerAndQuit(file: string, asset: GitHubAsset): Promise<void> {
+function spawnDetached(command: string, args: string[], options: SpawnOptions): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { ...options, detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+async function launchUnsignedInstallerAndQuit(
+  file: string,
+  release: GitHubRelease,
+  asset: GitHubAsset,
+  updatesDir: string,
+  currentVersion: string,
+  beforeQuit?: () => void,
+): Promise<void> {
   const pid = process.pid;
+  const startedAt = new Date().toISOString();
+  const logFile = updateLogPath(updatesDir);
+  const statusFile = updateStatusPath(updatesDir);
+  mkdirSync(updatesDir, { recursive: true });
+  writeFileSync(
+    logFile,
+    `[${startedAt}] Preparing ${process.platform} update ${currentVersion} -> ${release.version} (${asset})\n`,
+    'utf8',
+  );
+  await writePendingUpdateStatus(updatesDir, {
+    previousVersion: currentVersion,
+    targetVersion: release.version,
+    platform: process.platform,
+    installerPath: file,
+    startedAt,
+  });
+
   if (process.platform === 'win32') {
     const root = process.env.SystemRoot || 'C:\\Windows';
     const powershell = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const scriptPath = join(tmpdir(), `partyvibe-update-${Date.now()}.ps1`);
     const portableTarget = asset === 'win-x64-portable.exe' ? process.env.PORTABLE_EXECUTABLE_FILE : undefined;
     const relaunchExe = portableTarget || process.execPath;
+    const installDir = windowsInstallDirForExecPath(relaunchExe);
+    const scope = detectWindowsInstallScope(installDir, process.env);
 
-    const psScript = portableTarget
-      ? `
-$ErrorActionPreference = 'Stop'
-$pidToWait = ${pid}
-for ($i = 0; $i -lt 60; $i++) {
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-for ($i = 0; $i -lt 20; $i++) {
-  try {
-    Copy-Item -LiteralPath $env:PV_UPDATE_FILE -Destination $env:PV_TARGET_EXE -Force
-    break
-  } catch {
-    Start-Sleep -Milliseconds 300
-  }
-}
-Start-Process -FilePath $env:PV_TARGET_EXE
-Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-`
-      : `
-$ErrorActionPreference = 'Stop'
-$pidToWait = ${pid}
-for ($i = 0; $i -lt 60; $i++) {
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-$proc = Start-Process -FilePath $env:PV_UPDATE_FILE -ArgumentList '/S' -PassThru -Wait
-if (Test-Path -LiteralPath $env:PV_RELAUNCH_EXE) {
-  Start-Process -FilePath $env:PV_RELAUNCH_EXE
-}
-Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-`;
-    writeFileSync(scriptPath, psScript, 'utf8');
-    const child = spawn(
+    const psScript = buildWindowsUpdateScript({
+      pid,
+      portable: Boolean(portableTarget),
+      scope,
+    });
+    // Prefix UTF-8 BOM so Windows PowerShell 5.1 always decodes non-ASCII paths cleanly.
+    writeFileSync(scriptPath, `\uFEFF${psScript}`, 'utf8');
+    await spawnDetached(
       powershell,
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
       {
-        detached: true,
-        stdio: 'ignore',
         windowsHide: true,
         env: {
           ...process.env,
           PV_UPDATE_FILE: file,
           PV_TARGET_EXE: portableTarget ?? '',
           PV_RELAUNCH_EXE: relaunchExe,
+          PV_INSTALL_DIR: installDir,
+          PV_LOG_FILE: logFile,
+          PV_STATUS_FILE: statusFile,
+          PV_TARGET_VERSION: release.version,
+          PV_PREVIOUS_VERSION: currentVersion,
+          PV_STARTED_AT: startedAt,
         },
       },
     );
-    child.unref();
+    beforeQuit?.();
     app.quit();
     return;
   }
@@ -81,40 +108,29 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
     const appPath = process.execPath.replace(/\/Contents\/MacOS\/[^/]+$/, '');
     if (appPath.endsWith('.app')) {
       const scriptPath = join(tmpdir(), `partyvibe-update-${Date.now()}.sh`);
-      const shScript = `#!/bin/sh
-set -e
-PID_TO_WAIT=${pid}
-i=0
-while kill -0 "$PID_TO_WAIT" 2>/dev/null && [ "$i" -lt 60 ]; do
-  sleep 0.25
-  i=$((i + 1))
-done
-MNT=$(mktemp -d /tmp/partyvibe-dmg.XXXXXX)
-trap 'hdiutil detach "$MNT" -quiet 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true; rm -f "$0"' EXIT
-hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$PV_UPDATE_FILE" >/dev/null
-rm -rf "$PV_APP_PATH"
-ditto "$MNT/PartyVibeIDE.app" "$PV_APP_PATH"
-xattr -cr "$PV_APP_PATH" 2>/dev/null || true
-hdiutil detach "$MNT" -quiet || true
-open -a "$PV_APP_PATH"
-`;
+      const shScript = buildMacUpdateScript({ pid });
       writeFileSync(scriptPath, shScript, { encoding: 'utf8', mode: 0o700 });
-      const child = spawn('/bin/sh', [scriptPath], {
-        detached: true,
-        stdio: 'ignore',
+      await spawnDetached('/bin/sh', [scriptPath], {
         env: {
           ...process.env,
           PV_UPDATE_FILE: file,
           PV_APP_PATH: appPath,
+          PV_LOG_FILE: logFile,
+          PV_STATUS_FILE: statusFile,
+          PV_TARGET_VERSION: release.version,
+          PV_PREVIOUS_VERSION: currentVersion,
+          PV_STARTED_AT: startedAt,
         },
       });
-      child.unref();
+      beforeQuit?.();
       app.quit();
       return;
     }
   }
 
-  await shell.openPath(file);
+  const openError = await shell.openPath(file);
+  if (openError) throw new Error(openError);
+  beforeQuit?.();
   app.quit();
 }
 
@@ -139,7 +155,12 @@ function checkWindowsPublisher(file: string, publisher: string): Promise<string 
   });
 }
 
-function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): UpdateDriver | GitHubUpdateDriver | null {
+function createDriver(
+  blocker: UpdateDriver['blocker'],
+  failed: () => void,
+  updatesDir: string,
+  beforeQuit?: () => void,
+): UpdateDriver | GitHubUpdateDriver | null {
   // Only the protected build embeds these public settings inside the packaged app.
   const config = app.isPackaged
     ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).partyvibeUpdate : undefined;
@@ -147,12 +168,13 @@ function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): Upd
     !!process.env.PORTABLE_EXECUTABLE_FILE, config);
   if (!source) return null;
   if (source.kind === 'github') {
-    const updatesDir = join(app.getPath('userData'), 'updates');
     return {
+      blocker,
       latestGitHub: currentVersion => latestGitHubRelease(source.asset, currentVersion),
       openExternal: page => shell.openExternal(page),
       downloadGitHub: (release, progress) => downloadGitHubRelease(release, updatesDir, progress),
-      installGitHub: file => launchUnsignedInstallerAndQuit(file, source.asset),
+      installGitHub: (file, release) =>
+        launchUnsignedInstallerAndQuit(file, release, source.asset, updatesDir, app.getVersion(), beforeQuit),
     };
   }
   const { target } = source;
@@ -229,7 +251,12 @@ function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): Upd
   };
 }
 
-export function registerDesktopUpdates(window: () => BrowserWindow | null, blocked: UpdateDriver['blocker']) {
+export function registerDesktopUpdates(
+  window: () => BrowserWindow | null,
+  blocked: UpdateDriver['blocker'],
+  beforeQuit?: () => void,
+) {
+  const updatesDir = join(app.getPath('userData'), 'updates');
   let driver: UpdateDriver | GitHubUpdateDriver | null = null;
   let installingFrame: Electron.WebFrameMain | null = null;
   try {
@@ -242,7 +269,7 @@ export function registerDesktopUpdates(window: () => BrowserWindow | null, block
       return blocked();
     }, () => {
       if (updates.state.phase === 'installing') updates.installFailed();
-    });
+    }, updatesDir, beforeQuit);
   } catch {
     console.warn('Desktop updates disabled: invalid packaged update configuration');
   }
@@ -251,16 +278,39 @@ export function registerDesktopUpdates(window: () => BrowserWindow | null, block
     if (win && !win.isDestroyed()) win.webContents.send('desktop-update:state', state);
   });
   for (const action of ['get', 'check', 'download', 'install', 'updateNow', 'openRelease'] as const) {
-    ipcMain.handle(`desktop-update:${action}`, (event) => {
+    ipcMain.handle(`desktop-update:${action}`, (event, arg?: unknown) => {
       const win = window();
       if (!win || win.isDestroyed() || event.sender !== win.webContents ||
           event.senderFrame !== win.webContents.mainFrame) throw new Error('Untrusted update request');
       if (action === 'get') return updates.state;
-      if ((action === 'install' || action === 'updateNow') && updates.state.phase === 'ready') {
-        installingFrame = event.senderFrame;
+      if (action === 'install' || action === 'updateNow') {
+        if (updates.state.phase === 'ready' || updates.state.phase === 'available') {
+          installingFrame = event.senderFrame;
+        }
+        return updates[action](arg === true);
       }
       return updates[action]();
     });
+  }
+  ipcMain.handle('desktop-update:openLog', async (event) => {
+    const win = window();
+    if (!win || win.isDestroyed() || event.sender !== win.webContents ||
+        event.senderFrame !== win.webContents.mainFrame) throw new Error('Untrusted update request');
+    const logFile = updateLogPath(updatesDir);
+    if (!existsSync(logFile)) return false;
+    const err = await shell.openPath(logFile);
+    return !err;
+  });
+
+  if (driver) {
+    void consumeUpdateStatusOnStartup(updatesDir, app.getVersion()).then((failedAttempt) => {
+      if (!failedAttempt) return;
+      const details = failedAttempt.error
+        ? `Не удалось установить v${failedAttempt.targetVersion} (${failedAttempt.error}). Откройте лог для подробностей.`
+        : `Обновление до v${failedAttempt.targetVersion} не завершилось. Откройте лог для подробностей.`;
+      updates.reportStartupFailure(failedAttempt.targetVersion, details, failedAttempt.logPath);
+    }).catch(() => {});
+    void cleanupOldUpdateArtifacts(updatesDir, app.getVersion(), tmpdir()).catch(() => {});
   }
   let checkedAt = 0;
   const refresh = () => {

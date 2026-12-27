@@ -453,6 +453,7 @@ export function AgentTurnBlock({
   }, [isLiveTurn]);
 
   const toolSteps = turn.steps.filter((s) => s.kind === 'tool');
+  const lastThinkingId = [...turn.steps].reverse().find((s) => s.kind === 'thinking')?.event.id;
   const durationMs = isLiveTurn
     ? Math.max(1000, nowTs - turn.startedAt)
     : Math.max(1000, turn.endedAt - turn.startedAt);
@@ -552,15 +553,30 @@ export function AgentTurnBlock({
             <div className="ml-1.5 space-y-1 border-l border-[var(--border-hairline)] pl-4">
               {turn.steps.map((step) => {
                 if (step.kind === 'thinking') {
+                  const preview = step.event.delta
+                    .split(/\r?\n/)
+                    .map((line) => line.trim())
+                    .find(Boolean)
+                    ?.slice(0, 90);
+                  const autoOpen = isLiveTurn && step.event.id === lastThinkingId;
                   return (
-                    <details key={step.event.id} className="text-[13px] text-[var(--text-secondary)]">
+                    <details
+                      key={step.event.id}
+                      open={autoOpen || undefined}
+                      className="text-[13px] text-[var(--text-secondary)]"
+                    >
                       <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-1.5 py-1 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
-                        <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                        <span>Рассуждения</span>
+                        <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]/80" />
+                        <span className="shrink-0 font-medium">Рассуждения</span>
+                        {preview && (
+                          <span className="min-w-0 truncate italic text-[12px] text-[var(--text-muted)]">
+                            · {preview}
+                          </span>
+                        )}
                       </summary>
-                      <pre className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-3 font-mono-code text-[13px] leading-relaxed text-[var(--text-muted)]">
+                      <div className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 p-3 text-[12.5px] italic leading-relaxed text-[var(--text-secondary)]">
                         {step.event.delta}
-                      </pre>
+                      </div>
                     </details>
                   );
                 }

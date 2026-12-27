@@ -8,6 +8,7 @@ export type RuntimeRequest =
   | { type: 'cli-delta'; id: number; text: string }
   | { type: 'cli-done'; id: number; error?: string }
   | { type: 'logout'; account: string }
+  | { type: 'theme'; name: string }
   | { type: 'command'; client: string; input: Record<string, unknown> };
 export type RuntimeResponse =
   | { type: 'event'; client: string; event: RuntimeEvent }
@@ -96,6 +97,9 @@ port.on('message', ({ data }: { data: RuntimeRequest }) => {
       break;
     case 'logout':
       runtime.logout(data.account);
+      break;
+    case 'theme':
+      runtime.setTheme(data.name);
       break;
     case 'attach':
       runtime.attach(data.client, data.tree, data.label, event => post({ type: 'event', client: data.client, event }), data.legacyTree);

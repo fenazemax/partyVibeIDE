@@ -1,0 +1,658 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import type { AgentBackgroundTask, AgentEvent, AgentTodoItem, PromptDelivery } from '@partyvibe/shared';
+import {
+  DEFAULT_IMAGE_ONLY_PROMPT,
+  extractBackgroundTaskFromToolCall,
+  extractQuestionFromToolInput,
+  extractTodoItemsFromToolInput,
+  resolveAgentLaunch,
+  summarizeToolInput,
+  type AgentEffort,
+} from '@partyvibe/agent-adapters';
+import type { SavedAttachment } from './attachments';
+import type { LocalStateStore } from './store';
+
+function makeId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export interface AcpTurnState {
+  askedQuestionInTurn: boolean;
+  emittedQuestionIds: Set<string>;
+  toolNamesByCallId: Map<string, string>;
+  bgTasks: Map<string, AgentBackgroundTask>;
+}
+
+export function createAcpTurnState(): AcpTurnState {
+  return {
+    askedQuestionInTurn: false,
+    emittedQuestionIds: new Set(),
+    toolNamesByCallId: new Map(),
+    bgTasks: new Map(),
+  };
+}
+
+function normalizeAcpPlanStatus(raw: unknown): AgentTodoItem['status'] {
+  const s = typeof raw === 'string' ? raw.toLowerCase() : '';
+  if (s === 'completed' || s === 'done') return 'completed';
+  if (s === 'in_progress' || s === 'in-progress' || s === 'running' || s === 'active') return 'in_progress';
+  if (s === 'cancelled' || s === 'canceled' || s === 'skipped') return 'cancelled';
+  return 'pending';
+}
+
+function extractTextFromAcpContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!content || typeof content !== 'object') return '';
+  if (Array.isArray(content)) {
+    return content.map(extractTextFromAcpContent).filter(Boolean).join('\n');
+  }
+  const rec = content as Record<string, unknown>;
+  if (typeof rec.text === 'string') return rec.text;
+  if (rec.content) return extractTextFromAcpContent(rec.content);
+  return '';
+}
+
+/**
+ * Maps a single ACP `session/update` payload into normalized PartyVibe AgentEvents.
+ */
+export function parseAcpSessionUpdate(
+  update: Record<string, unknown>,
+  messageId: string,
+  state: AcpTurnState,
+): AgentEvent[] {
+  const kind = String(update.sessionUpdate ?? '');
+  const ts = Date.now();
+  const events: AgentEvent[] = [];
+
+  if (kind === 'agent_thought_chunk') {
+    const text = extractTextFromAcpContent(update.content);
+    if (text) {
+      const thoughtMsgId =
+        typeof update.messageId === 'string' && update.messageId.trim()
+          ? `${messageId}:${update.messageId}`
+          : `${messageId}:thought`;
+      events.push({
+        id: makeId(),
+        ts,
+        type: 'thinking',
+        messageId: thoughtMsgId,
+        delta: text,
+        collapsed: false,
+      });
+    }
+    return events;
+  }
+
+  if (kind === 'agent_message_chunk') {
+    // When ask_question was emitted in this turn, agy ACP also emits a plain-text
+    // fallback list ("- [1] ...") right before end_turn; suppress it because the
+    // user already sees the interactive AgentQuestionDialog card.
+    if (state.askedQuestionInTurn) return events;
+    const text = extractTextFromAcpContent(update.content);
+    if (text) {
+      events.push({
+        id: makeId(),
+        ts,
+        type: 'assistant_text',
+        messageId,
+        delta: text,
+      });
+    }
+    return events;
+  }
+
+  if (kind === 'plan' && Array.isArray(update.entries)) {
+    const items: AgentTodoItem[] = [];
+    update.entries.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return;
+      const rec = entry as Record<string, unknown>;
+      const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+      if (!content) return;
+      items.push({
+        id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `plan-${idx + 1}`,
+        content: content.slice(0, 300),
+        status: normalizeAcpPlanStatus(rec.status),
+      });
+    });
+    if (items.length > 0) {
+      events.push({ id: makeId(), ts, type: 'todo_list', items });
+    }
+    return events;
+  }
+
+  if (kind === 'tool_call' || kind === 'tool_call_update') {
+    const callId = String(update.toolCallId ?? update.id ?? makeId());
+    const rawName =
+      (typeof update.name === 'string' && update.name.trim()) ||
+      state.toolNamesByCallId.get(callId) ||
+      (typeof update.title === 'string' && update.title.trim()) ||
+      'tool';
+    state.toolNamesByCallId.set(callId, rawName);
+
+    const rawInput = update.rawInput ?? update.args ?? update.input;
+    const statusRaw = String(update.status ?? '').toLowerCase();
+    const status: 'running' | 'done' | 'error' =
+      statusRaw === 'failed' || statusRaw === 'error'
+        ? 'error'
+        : statusRaw === 'completed' || statusRaw === 'done'
+          ? 'done'
+          : 'running';
+
+    const inputSummary =
+      summarizeToolInput(rawInput) ||
+      (typeof update.title === 'string' && update.title.trim() !== rawName ? update.title.trim() : '');
+
+    events.push({
+      id: makeId(),
+      ts,
+      type: 'tool_call',
+      callId,
+      name: rawName,
+      inputSummary,
+      status,
+    });
+
+    const todos = extractTodoItemsFromToolInput(rawName, rawInput);
+    if (todos && todos.length > 0) {
+      events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
+    }
+
+    if (!state.emittedQuestionIds.has(callId)) {
+      const questionEv = extractQuestionFromToolInput(rawName, rawInput, callId, {
+        id: makeId(),
+        ts,
+      });
+      if (questionEv) {
+        state.emittedQuestionIds.add(callId);
+        state.askedQuestionInTurn = true;
+        events.push(questionEv);
+        events.push({ id: makeId(), ts, type: 'status', state: 'waiting_input' });
+      }
+    }
+
+    const bgTask = extractBackgroundTaskFromToolCall(rawName, rawInput, callId, status, ts);
+    if (bgTask) {
+      const prev = state.bgTasks.get(callId);
+      state.bgTasks.set(callId, {
+        ...bgTask,
+        startedAt: prev?.startedAt ?? bgTask.startedAt,
+      });
+      events.push({
+        id: makeId(),
+        ts,
+        type: 'background_tasks',
+        tasks: Array.from(state.bgTasks.values()),
+      });
+    }
+
+    if (status === 'done' || status === 'error') {
+      const prevTask = state.bgTasks.get(callId);
+      if (prevTask && prevTask.status === 'running') {
+        state.bgTasks.set(callId, {
+          ...prevTask,
+          status: status === 'error' ? 'error' : 'completed',
+          completedAt: ts,
+        });
+        events.push({
+          id: makeId(),
+          ts,
+          type: 'background_tasks',
+          tasks: Array.from(state.bgTasks.values()),
+        });
+      }
+      const rawOut = update.rawOutput ?? update.output ?? update.content;
+      const outText =
+        typeof rawOut === 'string'
+          ? rawOut
+          : rawOut && typeof rawOut === 'object'
+            ? extractTextFromAcpContent(rawOut) || JSON.stringify(rawOut, null, 2)
+            : '';
+      if (outText.trim()) {
+        events.push({
+          id: makeId(),
+          ts,
+          type: 'tool_result',
+          callId,
+          outputSnippet: outText.slice(0, 2000),
+          ...(status === 'error' ? { exitCode: 1 } : {}),
+        });
+      }
+    }
+    return events;
+  }
+
+  return events;
+}
+
+export function splitAgyModelAndEffort(
+  model?: string,
+  effort?: AgentEffort,
+): { modelId?: string; thoughtLevel?: AgentEffort } {
+  const cleanModel = model?.trim() || undefined;
+  if (!cleanModel) {
+    return { thoughtLevel: effort };
+  }
+  const match = /^(.*)-(low|medium|high|xhigh)$/i.exec(cleanModel);
+  if (match && match[1]) {
+    return {
+      modelId: match[1],
+      thoughtLevel: effort ?? (match[2]!.toLowerCase() as AgentEffort),
+    };
+  }
+  return { modelId: cleanModel, thoughtLevel: effort };
+}
+
+interface PendingRpc {
+  resolve: (result: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingPermission {
+  chatId: string;
+  rpcId: number | string;
+  options: Array<{ optionId: string; kind?: string; name?: string }>;
+}
+
+interface ActiveRun {
+  worktreeId: string;
+  chatId: string;
+  sessionId: string;
+  messageId: string;
+  state: AcpTurnState;
+  emit: (event: AgentEvent) => void;
+}
+
+export class AgyAcpSessionManager {
+  private proc: ChildProcess | null = null;
+  private initialized: Promise<void> | null = null;
+  private nextRpcId = 1;
+  private pendingRpcs = new Map<number, PendingRpc>();
+  private stdoutBuf = '';
+  private activeByWorktree = new Map<string, ActiveRun>();
+  private activeBySession = new Map<string, ActiveRun>();
+  private pendingPermissions = new Map<string, PendingPermission>();
+
+  constructor(private readonly sessionStore?: LocalStateStore) {}
+
+  hasActiveRun(): boolean {
+    return this.activeByWorktree.size > 0;
+  }
+
+  hasPendingPermission(chatId: string, requestId: string): boolean {
+    const entry = this.pendingPermissions.get(requestId);
+    return Boolean(entry && entry.chatId === chatId);
+  }
+
+  replyPermission(chatId: string, requestId: string, decision: 'once' | 'always' | 'reject'): boolean {
+    const entry = this.pendingPermissions.get(requestId);
+    if (!entry || entry.chatId !== chatId) return false;
+    this.pendingPermissions.delete(requestId);
+    if (decision === 'reject') {
+      const rejectOpt = entry.options.find((o) => /reject|deny/i.test(o.kind ?? o.optionId));
+      this.sendJson({
+        jsonrpc: '2.0',
+        id: entry.rpcId,
+        result: rejectOpt
+          ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
+          : { outcome: { outcome: 'cancelled' } },
+      });
+    } else {
+      const targetPattern = decision === 'always' ? /allow_always|always/i : /allow_once|once|allow/i;
+      const opt =
+        entry.options.find((o) => targetPattern.test(o.kind ?? o.optionId)) ?? entry.options[0];
+      this.sendJson({
+        jsonrpc: '2.0',
+        id: entry.rpcId,
+        result: opt
+          ? { outcome: { outcome: 'selected', optionId: opt.optionId } }
+          : { outcome: { outcome: 'cancelled' } },
+      });
+    }
+    return true;
+  }
+
+  stop(worktreeId: string): boolean {
+    const active = this.activeByWorktree.get(worktreeId);
+    if (!active) return false;
+    if (active.sessionId) {
+      this.sendJson({
+        jsonrpc: '2.0',
+        method: 'session/cancel',
+        params: { sessionId: active.sessionId },
+      });
+    }
+    return true;
+  }
+
+  stopAll(): void {
+    for (const active of this.activeByWorktree.values()) {
+      if (active.sessionId) {
+        this.sendJson({
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId: active.sessionId },
+        });
+      }
+    }
+    this.activeByWorktree.clear();
+    this.activeBySession.clear();
+    this.pendingPermissions.clear();
+    for (const rpc of this.pendingRpcs.values()) {
+      rpc.reject(new Error('Antigravity ACP stopped'));
+    }
+    this.pendingRpcs.clear();
+    if (this.proc) {
+      try {
+        this.proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      this.proc = null;
+    }
+    this.initialized = null;
+  }
+
+  private sendJson(payload: unknown): void {
+    if (!this.proc?.stdin || this.proc.stdin.destroyed) return;
+    this.proc.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
+  }
+
+  private request<T = unknown>(method: string, params: unknown): Promise<T> {
+    const id = this.nextRpcId++;
+    return new Promise<T>((resolve, reject) => {
+      if (!this.proc?.stdin || this.proc.stdin.destroyed) {
+        reject(new Error('Antigravity ACP process is not running'));
+        return;
+      }
+      this.pendingRpcs.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      });
+      this.sendJson({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  private async ensureProcess(): Promise<void> {
+    if (this.proc && !this.proc.killed && this.initialized) {
+      return this.initialized;
+    }
+    const launch = await resolveAgentLaunch('agy');
+    const args = ['acp', '--stdio', '--dangerously-skip-permissions'];
+    const proc = spawn(launch.file, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: launch.useShell,
+      env: launch.env,
+      windowsHide: true,
+    });
+    this.proc = proc;
+    this.stdoutBuf = '';
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (this.proc !== proc) return;
+      this.stdoutBuf += chunk.toString('utf8');
+      const lines = this.stdoutBuf.split(/\r?\n/);
+      this.stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        this.handleMessage(trimmed);
+      }
+    });
+
+    proc.on('exit', () => {
+      if (this.proc === proc) {
+        this.proc = null;
+        this.initialized = null;
+      }
+      for (const rpc of this.pendingRpcs.values()) {
+        rpc.reject(new Error('Antigravity ACP process exited unexpectedly'));
+      }
+      this.pendingRpcs.clear();
+    });
+
+    proc.on('error', (err) => {
+      if (this.proc === proc) {
+        this.proc = null;
+        this.initialized = null;
+      }
+      for (const rpc of this.pendingRpcs.values()) {
+        rpc.reject(err);
+      }
+      this.pendingRpcs.clear();
+    });
+
+    this.initialized = this.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: 'partyvibe', version: '1.0.0' },
+    }).then(() => undefined);
+
+    return this.initialized;
+  }
+
+  private handleMessage(raw: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    // Response to one of our requests
+    if (typeof msg.id === 'number' && !msg.method) {
+      const pending = this.pendingRpcs.get(msg.id);
+      if (!pending) return;
+      this.pendingRpcs.delete(msg.id);
+      if (msg.error && typeof msg.error === 'object') {
+        const errObj = msg.error as { message?: string };
+        pending.reject(new Error(errObj.message || 'ACP request failed'));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Notification: session/update
+    if (msg.method === 'session/update' && msg.params && typeof msg.params === 'object') {
+      const params = msg.params as { sessionId?: string; update?: Record<string, unknown> };
+      const sid = params.sessionId;
+      if (!sid || !params.update) return;
+      const active = this.activeBySession.get(sid);
+      if (!active) return;
+      const events = parseAcpSessionUpdate(params.update, active.messageId, active.state);
+      for (const ev of events) {
+        active.emit(ev);
+      }
+      return;
+    }
+
+    // Server -> Client request: session/request_permission
+    if (msg.method === 'session/request_permission' && msg.id !== undefined && msg.params && typeof msg.params === 'object') {
+      const params = msg.params as {
+        sessionId?: string;
+        toolCall?: { toolCallId?: string; title?: string; name?: string; rawInput?: unknown };
+        options?: Array<{ optionId: string; kind?: string; name?: string }>;
+      };
+      const active = params.sessionId ? this.activeBySession.get(params.sessionId) : undefined;
+      if (!active) {
+        this.sendJson({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } });
+        return;
+      }
+      const requestId = params.toolCall?.toolCallId || `acp-perm-${makeId()}`;
+      this.pendingPermissions.set(requestId, {
+        chatId: active.chatId,
+        rpcId: msg.id as number | string,
+        options: params.options ?? [],
+      });
+      const title = params.toolCall?.title || params.toolCall?.name || 'Запрос разрешения';
+      const detail = summarizeToolInput(params.toolCall?.rawInput);
+      active.emit({
+        id: makeId(),
+        ts: Date.now(),
+        type: 'question',
+        requestId,
+        kind: 'permission',
+        header: 'Запрос разрешения',
+        question: detail ? `${title}\n${detail}` : title,
+        allowAlways: true,
+      });
+      active.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'waiting_approval' });
+    }
+  }
+
+  runPrompt(opts: {
+    worktreeId: string;
+    chatId: string;
+    cwd: string;
+    prompt: string;
+    emit: (event: AgentEvent) => void;
+    model?: string;
+    effort?: AgentEffort;
+    attachments?: SavedAttachment[];
+    delivery?: PromptDelivery;
+  }): boolean {
+    if (this.activeByWorktree.has(opts.worktreeId)) {
+      this.stop(opts.worktreeId);
+    }
+
+    const messageId = `msg-${makeId()}`;
+    const previewAttachments = (opts.attachments ?? []).map((a) => a.previewDataUrl);
+    opts.emit({
+      id: makeId(),
+      ts: Date.now(),
+      type: 'user_message',
+      text: opts.prompt,
+      ...(opts.delivery ? { delivery: opts.delivery } : {}),
+      ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
+    });
+    opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'thinking' });
+
+    void this.executePrompt(opts, messageId);
+    return true;
+  }
+
+  private async executePrompt(
+    opts: {
+      worktreeId: string;
+      chatId: string;
+      cwd: string;
+      prompt: string;
+      emit: (event: AgentEvent) => void;
+      model?: string;
+      effort?: AgentEffort;
+      attachments?: SavedAttachment[];
+    },
+    messageId: string,
+  ): Promise<void> {
+    try {
+      await this.ensureProcess();
+
+      const savedSessionId = this.sessionStore?.getAgentSession('agy', opts.chatId)?.sessionId;
+      let sessionId: string | undefined;
+
+      if (savedSessionId) {
+        try {
+          const resumed = await this.request<{ sessionId?: string }>('session/resume', {
+            sessionId: savedSessionId,
+            cwd: opts.cwd,
+            mcpServers: [],
+          });
+          sessionId = resumed?.sessionId || savedSessionId;
+        } catch {
+          this.sessionStore?.clearAgentSession(opts.chatId);
+        }
+      }
+
+      if (!sessionId) {
+        const created = await this.request<{ sessionId: string }>('session/new', {
+          cwd: opts.cwd,
+          mcpServers: [],
+        });
+        sessionId = created.sessionId;
+      }
+
+      if (sessionId && this.sessionStore) {
+        this.sessionStore.setAgentSession('agy', opts.chatId, sessionId, opts.cwd);
+      }
+
+      const { modelId, thoughtLevel } = splitAgyModelAndEffort(opts.model, opts.effort);
+      if (modelId) {
+        await this.request('session/set_config_option', {
+          sessionId,
+          configId: 'model',
+          value: modelId,
+        }).catch(() => {});
+      }
+      if (thoughtLevel) {
+        await this.request('session/set_config_option', {
+          sessionId,
+          configId: 'thought_level',
+          value: thoughtLevel,
+        }).catch(() => {});
+      }
+
+      const active: ActiveRun = {
+        worktreeId: opts.worktreeId,
+        chatId: opts.chatId,
+        sessionId,
+        messageId,
+        state: createAcpTurnState(),
+        emit: opts.emit,
+      };
+      this.activeByWorktree.set(opts.worktreeId, active);
+      this.activeBySession.set(sessionId, active);
+
+      const promptBlocks: Array<Record<string, unknown>> = [];
+      const cleanText = opts.prompt.trim() || (opts.attachments?.length ? DEFAULT_IMAGE_ONLY_PROMPT : '');
+      if (cleanText) {
+        promptBlocks.push({ type: 'text', text: cleanText });
+      }
+      for (const att of opts.attachments ?? []) {
+        try {
+          const buf = await readFile(att.filePath);
+          promptBlocks.push({
+            type: 'image',
+            data: buf.toString('base64'),
+            mimeType: att.mimeType,
+          });
+        } catch {
+          // If reading fails, append the path as text fallback
+          promptBlocks.push({ type: 'text', text: `Attached image: ${att.filePath}` });
+        }
+      }
+
+      try {
+        await this.request('session/prompt', {
+          sessionId,
+          prompt: promptBlocks,
+        });
+      } finally {
+        if (this.activeByWorktree.get(opts.worktreeId) === active) {
+          this.activeByWorktree.delete(opts.worktreeId);
+        }
+        if (this.activeBySession.get(sessionId) === active) {
+          this.activeBySession.delete(sessionId);
+        }
+      }
+
+      if (!active.state.askedQuestionInTurn) {
+        opts.emit({ id: makeId(), ts: Date.now(), type: 'assistant_text', messageId, delta: '', done: true });
+        opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'idle' });
+      } else {
+        opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'waiting_input' });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      opts.emit({
+        id: makeId(),
+        ts: Date.now(),
+        type: 'assistant_text',
+        messageId,
+        delta: `Ошибка Antigravity ACP: ${msg}`,
+        done: true,
+      });
+      opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
+    }
+  }
+}

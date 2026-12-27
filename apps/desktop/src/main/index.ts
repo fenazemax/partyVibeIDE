@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -59,6 +59,7 @@ import {
 } from '../daemon/spannercg-service';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
+import { AgyAcpSessionManager } from '../daemon/agy-acp-sessions';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
@@ -70,9 +71,12 @@ const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && request
 if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let openCode: OpenCodeSessions;
+let agyAcp: AgyAcpSessionManager;
 const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
@@ -270,6 +274,69 @@ function resyncSharedPtyForRemoteWorktree(remoteWorktreeId: string): void {
   publishSharedPtySnapshot(info, true);
 }
 
+function resolveTrayIcon(): Electron.NativeImage {
+  const filename = process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png';
+  const candidates = [
+    ...(app.isPackaged ? [join(process.resourcesPath, 'tray', filename)] : []),
+    join(__dirname, '../../resources/tray', filename),
+    join(__dirname, '../../resources/icon.png'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      const img = nativeImage.createFromPath(candidate);
+      if (!img.isEmpty()) {
+        if (process.platform === 'darwin') img.setTemplateImage(true);
+        return img;
+      }
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function resolveWindowIcon(): string | undefined {
+  if (process.platform === 'darwin') return undefined;
+  const filename = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const candidates = [
+    join(__dirname, '../../resources', filename),
+    ...(app.isPackaged ? [join(process.resourcesPath, 'tray', 'tray.png')] : []),
+    join(__dirname, '../../resources/tray/tray.png'),
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function ensureTray() {
+  if (tray) return;
+  const icon = resolveTrayIcon();
+  tray = new Tray(icon);
+  tray.setToolTip('PartyVibeIDE');
+  const menu = Menu.buildFromTemplate([
+    { label: 'Открыть PartyVibeIDE', click: () => showMainWindow() },
+    { type: 'separator' },
+    {
+      label: 'Выйти',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  if (process.platform !== 'darwin') {
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  }
+}
+
 function createWindow(): void {
   if (process.platform === 'darwin') {
     Menu.setApplicationMenu(
@@ -290,6 +357,7 @@ function createWindow(): void {
     minHeight: 640,
     backgroundColor: '#111210',
     title: 'PartyVibeIDE',
+    icon: resolveWindowIcon(),
     autoHideMenuBar: true,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
     ...(process.platform !== 'darwin'
@@ -297,7 +365,7 @@ function createWindow(): void {
           titleBarOverlay: {
             color: '#111210',
             symbolColor: '#f3f1ea',
-            height: 48,
+            height: 47,
           },
         }
       : {}),
@@ -348,30 +416,42 @@ function createWindow(): void {
     void mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
   }
 
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && stateStore?.getMinimizeToTray()) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
   mainWindow.on('closed', () => {
-    worktreeWatcher.stop();
-    tui.close();
-    agentManager.stopAll();
-    openCode.stopAll();
-    tunnelProxy.closeAll();
-    partyClient?.disconnectWs();
-    browserManager?.destroy();
-    browserManager = null;
-    for (const session of ptySessions.values()) {
-      session.kill();
-    }
-    ptySessions.clear();
-    ptyCwds.clear();
-    for (const box of sharedPtyOutbox.values()) {
-      if (box.timer) clearTimeout(box.timer);
-    }
-    sharedPtyOutbox.clear();
-    sharedPtySessions.clear();
-    sharedPtyByWorktree.clear();
+    cleanupRuntimeResources();
     mainWindow = null;
   });
   partyClient.initAutoConnect();
   desktopUpdates.refresh();
+}
+
+function cleanupRuntimeResources() {
+  worktreeWatcher.stop();
+  tui.close();
+  agentManager.stopAll();
+  agyAcp?.stopAll();
+  openCode.stopAll();
+  tunnelProxy.closeAll();
+  partyClient?.disconnectWs();
+  browserManager?.destroy();
+  browserManager = null;
+  for (const session of ptySessions.values()) {
+    session.kill();
+  }
+  ptySessions.clear();
+  ptyCwds.clear();
+  for (const box of sharedPtyOutbox.values()) {
+    if (box.timer) clearTimeout(box.timer);
+  }
+  sharedPtyOutbox.clear();
+  sharedPtySessions.clear();
+  sharedPtyByWorktree.clear();
 }
 
 function submitOpenCode(
@@ -778,6 +858,10 @@ function registerIpcHandlers(): void {
       },
     ) => {
       if (opts.kind === 'permission') {
+        if (agyAcp?.hasPendingPermission(opts.chatId, opts.requestId)) {
+          agyAcp.replyPermission(opts.chatId, opts.requestId, opts.decision ?? 'reject');
+          return { ok: true };
+        }
         await openCode.replyPermission(
           opts.chatId,
           opts.requestId,
@@ -788,6 +872,35 @@ function registerIpcHandlers(): void {
         await openCode.cancelForm(opts.chatId, opts.requestId, opts.message);
       } else {
         await openCode.replyForm(opts.chatId, opts.requestId, opts.answer ?? {}, opts.answerSummary);
+      }
+      return { ok: true };
+    },
+  );
+  ipcMain.handle('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
+  ipcMain.handle('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
+  ipcMain.handle(
+    'window:setTheme',
+    (_e, opts: { themeId?: string; backgroundColor?: string; symbolColor?: string }) => {
+      if (typeof opts?.themeId === 'string') {
+        tui.setTheme(opts.themeId);
+      }
+      if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+      const hex = /^#[0-9a-fA-F]{6}$/;
+      const bg = typeof opts?.backgroundColor === 'string' && hex.test(opts.backgroundColor)
+        ? opts.backgroundColor
+        : null;
+      const sym = typeof opts?.symbolColor === 'string' && hex.test(opts.symbolColor)
+        ? opts.symbolColor
+        : null;
+      if (bg) {
+        mainWindow.setBackgroundColor(bg);
+      }
+      if (process.platform !== 'darwin' && bg && sym && typeof mainWindow.setTitleBarOverlay === 'function') {
+        try {
+          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: 47 });
+        } catch {
+          // ignore on platforms without titleBarOverlay support
+        }
       }
       return { ok: true };
     },
@@ -864,6 +977,7 @@ function registerIpcHandlers(): void {
       };
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId);
+        agyAcp.stop(opts.worktreeId);
         return submitOpenCode(
           opts.worktreeId,
           opts.chatId,
@@ -875,6 +989,22 @@ function registerIpcHandlers(): void {
           share,
         );
       }
+      if (opts.agentType === 'agy') {
+        agentManager.stop(opts.worktreeId);
+        const ok = agyAcp.runPrompt({
+          worktreeId: opts.worktreeId,
+          chatId: opts.chatId,
+          cwd: opts.cwd,
+          prompt: opts.prompt,
+          emit,
+          model: opts.model,
+          effort: opts.effort,
+          attachments: savedAttachments,
+          delivery: opts.delivery,
+        });
+        return { ok };
+      }
+      agyAcp.stop(opts.worktreeId);
       const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
@@ -895,6 +1025,8 @@ function registerIpcHandlers(): void {
     if (run) {
       openCode.stop(run.chatId);
       await run.done;
+    } else if (agyAcp.stop(worktreeId)) {
+      partyClient.endAgentRun(worktreeId);
     } else if (agentManager.stop(worktreeId)) {
       partyClient.endAgentRun(worktreeId);
     }
@@ -1444,9 +1576,21 @@ function registerIpcHandlers(): void {
   );
 }
 
+const gotSingleInstanceLock = CDP_PORT ? true : app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  isQuitting = true;
+  app.quit();
+} else if (!CDP_PORT) {
+  app.on('second-instance', () => {
+    showMainWindow();
+  });
+}
+
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   stateStore = new LocalStateStore(app.getPath('userData'));
   agentManager.setSessionStore(stateStore);
+  agyAcp = new AgyAcpSessionManager(stateStore);
   openCode = new OpenCodeSessions(
     stateStore,
     async (cwd, action, resources) => {
@@ -1492,27 +1636,38 @@ app.whenReady().then(() => {
     announceSharedPtys,
   );
   desktopUpdates = registerDesktopUpdates(() => mainWindow, () => {
-    if (nativeRuns.size || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
+    if (nativeRuns.size || agyAcp.hasActiveRun() || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
     if (tui.dirtyWorktrees.length) return 'Отправьте или очистите черновики TUI во всех проектах.';
     if (ptySessions.size) return `Закройте терминалы во всех рабочих деревьях (открыто: ${ptySessions.size}).`;
     if (tunnelProxy.hasTunnels()) return 'Выйдите из PartyVibe, чтобы закрыть открытые туннели.';
     return partyClient.desktopUpdateBlocker();
+  }, () => {
+    isQuitting = true;
+    cleanupRuntimeResources();
+  });
+  app.on('before-quit', () => {
+    isQuitting = true;
+    cleanupRuntimeResources();
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
   });
   registerIpcHandlers();
+  ensureTray();
   createWindow();
 
   app.on('activate', () => {
-    if (!mainWindow) {
-      createWindow();
-    }
+    showMainWindow();
   });
 }).catch((error: unknown) => {
   dialog.showErrorBox('Не удалось запустить PartyVibe', error instanceof Error ? error.message : String(error));
+  isQuitting = true;
   app.quit();
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (isQuitting || (process.platform !== 'darwin' && !stateStore?.getMinimizeToTray())) {
     app.quit();
   }
 });

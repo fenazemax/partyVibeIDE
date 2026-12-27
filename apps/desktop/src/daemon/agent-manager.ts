@@ -169,6 +169,7 @@ export class AgentSessionManager {
       let stdoutBuf = '';
       let hasSubstantiveOutput = false;
       let hasToolActivity = false;
+      let pausedForQuestion = false;
       const bufferedStderr: string[] = [];
       const diagnosticLines: string[] = [];
       const bgTasks = new Map<string, AgentBackgroundTask>();
@@ -246,7 +247,15 @@ export class AgentSessionManager {
           }
           emit(worktreeId, ev);
           if (ev.type === 'question') {
+            pausedForQuestion = true;
             emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'waiting_input' });
+            // Stop the one-shot CLI process so it does not auto-answer with empty
+            // strings and hallucinate a follow-up before the user submits the dialog.
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // ignore
+            }
           }
         }
       };
@@ -344,6 +353,15 @@ export class AgentSessionManager {
           }
         }
         if (bgUpdated) emitBackgroundTasks();
+        if (pausedForQuestion) {
+          emit(worktreeId, {
+            id: makeId(),
+            ts: Date.now(),
+            type: 'status',
+            state: 'waiting_input',
+          });
+          return;
+        }
         emit(worktreeId, {
           id: makeId(),
           ts: Date.now(),

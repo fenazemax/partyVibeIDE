@@ -104,17 +104,17 @@ export function DesktopUpdateBanner() {
     }
   };
 
-  const runUpdateNow = async () => {
+  const runUpdateNow = async (force = false) => {
     if (busy) return;
     setBusy(true);
     try {
       if (update.phase === 'error') {
         const checked = await window.partyvibe.checkDesktopUpdate();
         if (checked.phase === 'available' || checked.phase === 'ready') {
-          await window.partyvibe.updateDesktopNow();
+          await window.partyvibe.updateDesktopNow(force);
         }
       } else {
-        await window.partyvibe.updateDesktopNow();
+        await window.partyvibe.updateDesktopNow(force);
       }
     } catch {
       useAdeStore.getState().setToast('Не удалось запустить обновление. Попробуйте открыть GitHub Releases.');
@@ -122,6 +122,17 @@ export function DesktopUpdateBanner() {
       setBusy(false);
     }
   };
+
+  const openLog = async () => {
+    try {
+      const opened = await window.partyvibe.openDesktopUpdateLog();
+      if (!opened) useAdeStore.getState().setToast('Файл update.log пока не найден.');
+    } catch {
+      useAdeStore.getState().setToast('Не удалось открыть лог обновления.');
+    }
+  };
+
+  const blockedInBanner = update.phase === 'ready' && Boolean(update.message);
 
   return (
     <div
@@ -150,7 +161,7 @@ export function DesktopUpdateBanner() {
           <span className="ml-2 tabular text-[var(--text-secondary)]">
             ({update.currentVersion} → {update.version})
           </span>
-          {update.phase === 'error' && update.message && (
+          {(update.phase === 'error' || blockedInBanner) && update.message && (
             <span className="ml-2 text-[var(--sem-warn)]">· {update.message}</span>
           )}
         </div>
@@ -170,11 +181,31 @@ export function DesktopUpdateBanner() {
           <>
             <button
               type="button"
-              onClick={() => void runUpdateNow()}
+              onClick={() => void runUpdateNow(false)}
               className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1 font-medium text-white hover:bg-[var(--accent-hover)]"
             >
               {update.phase === 'error' ? 'Повторить' : 'Обновить и перезапустить'}
             </button>
+            {blockedInBanner && update.canForceInstall && (
+              <button
+                type="button"
+                onClick={() => void runUpdateNow(true)}
+                className="rounded-md border border-[var(--sem-warn)]/50 px-2.5 py-1 text-[12px] font-medium text-[var(--sem-warn)] hover:bg-[var(--bg-hover)]"
+                title="Завершить активные терминалы и агентов и установить обновление"
+              >
+                Всё равно перезапустить
+              </button>
+            )}
+            {update.phase === 'error' && update.logPath && (
+              <button
+                type="button"
+                onClick={() => void openLog()}
+                className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                title={update.logPath}
+              >
+                Лог
+              </button>
+            )}
             {update.manualAsset && (
               <button
                 type="button"
@@ -254,13 +285,13 @@ export function DesktopUpdate({ onDialogChange }: { onDialogChange: (open: boole
   const label = installing ? 'Установка…' : phase === 'downloading' ? `${percent ?? 0}%`
     : phase === 'verifying' ? 'Проверка…' : phase === 'error' ? 'Ошибка' : version;
 
-  async function request(action: Action) {
+  async function request(action: Action, force = false) {
     if (busy.current || !update || latest.current !== update) return;
-    if (action === 'install' && (update.phase !== 'ready' || !dialog.current?.open || restartBlockers().length)) return;
+    if (action === 'install' && (update.phase !== 'ready' || !dialog.current?.open || (!force && restartBlockers().length))) return;
     busy.current = true;
     setPending(action);
     try {
-      const next = await (action === 'install' ? window.partyvibe.installDesktopUpdate()
+      const next = await (action === 'install' ? window.partyvibe.installDesktopUpdate(force)
         : action === 'download' ? window.partyvibe.downloadDesktopUpdate()
         : window.partyvibe.checkDesktopUpdate());
       // Progress events may precede the reply; don't overwrite a newer terminal
@@ -327,11 +358,26 @@ export function DesktopUpdate({ onDialogChange }: { onDialogChange: (open: boole
             )}
           </div>
           {!installing && (
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button type="button" onClick={() => setOpen(false)}
                 className="rounded-md border border-[var(--border-strong)] px-3 py-2 hover:bg-[var(--bg-elevated)]">
                 {loading ? 'Свернуть' : 'Позже'}
               </button>
+              {!loading && phase === 'error' && update.logPath && (
+                <button type="button" onClick={() => void window.partyvibe.openDesktopUpdateLog()}
+                  title={update.logPath}
+                  className="rounded-md border border-[var(--border-strong)] px-3 py-2 hover:bg-[var(--bg-elevated)]">
+                  Открыть лог
+                </button>
+              )}
+              {!loading && phase === 'ready' && (blockers.length > 0 || Boolean(message)) &&
+                (Boolean(update.manualAsset) || Boolean(update.canForceInstall)) && (
+                <button type="button" disabled={!!pending}
+                  onClick={() => void request('install', true)}
+                  className="rounded-md border border-[var(--sem-warn)]/50 px-3 py-2 font-medium text-[var(--sem-warn)] hover:bg-[var(--bg-elevated)] disabled:opacity-40">
+                  Всё равно перезапустить и установить
+                </button>
+              )}
               {!loading && (
                 <button type="button" disabled={!!pending || blockers.length > 0}
                   onClick={() => void request(phase === 'ready' ? 'install' : phase === 'error' ? 'check' : 'download')}

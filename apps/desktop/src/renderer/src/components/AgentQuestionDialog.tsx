@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, HelpCircle, ShieldAlert, Sparkles, X } from 'lucide-react';
 import type { AgentEvent, AgentQuestionField } from '@partyvibe/shared';
 
@@ -61,13 +61,17 @@ export function AgentQuestionDialog({
   const [customByKey, setCustomByKey] = useState<Record<string, string>>({});
   const [boolByKey, setBoolByKey] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setSelectedByKey({});
     setCustomByKey({});
     setBoolByKey({});
     setSubmitting(false);
-  }, [current?.requestId]);
+    if (current && !isSpectator) {
+      queueMicrotask(() => cardRef.current?.focus());
+    }
+  }, [current?.requestId, isSpectator]);
 
   if (!current) return null;
 
@@ -234,23 +238,15 @@ export function AgentQuestionDialog({
 
   const card = (
     <div
-      role={isSpectator ? 'region' : 'dialog'}
-      aria-modal={!isSpectator || undefined}
+      ref={cardRef}
+      role="region"
       aria-label={current.header ?? (isPermission ? 'Запрос разрешения' : 'Вопрос агента')}
       tabIndex={-1}
       onKeyDown={handleKeyDown}
-      className={
-        isSpectator
-          ? 'mx-auto max-w-[70ch] space-y-2 rounded-xl border border-[var(--accent)]/50 bg-[var(--bg-elevated)] p-3 shadow-lg focus:outline-none'
-          : 'flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-[var(--accent)]/50 bg-[var(--bg-elevated)] shadow-2xl focus:outline-none'
-      }
+      className="mx-auto flex max-h-[45vh] w-full max-w-[70ch] flex-col overflow-hidden rounded-xl border border-[var(--accent)]/50 bg-[var(--bg-elevated)] shadow-lg focus:outline-none"
     >
       {/* Header */}
-      <div
-        className={`flex items-start justify-between gap-2 ${
-          isSpectator ? '' : 'border-b border-[var(--border-hairline)] px-4 py-3'
-        }`}
-      >
+      <div className="flex items-start justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           {isPermission ? (
             <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--sem-warn)]" />
@@ -289,13 +285,7 @@ export function AgentQuestionDialog({
       </div>
 
       {/* Body */}
-      <div
-        className={
-          isSpectator
-            ? 'space-y-2'
-            : 'flex-1 space-y-4 overflow-y-auto px-4 py-3.5'
-        }
-      >
+      <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
         {(isPermission || !isMultiField) && (
           <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--text-primary)]">
             {current.question}
@@ -531,23 +521,8 @@ export function AgentQuestionDialog({
     </div>
   );
 
-  if (isSpectator) {
-    return (
-      <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/95 px-4 py-2.5">
-        {card}
-      </div>
-    );
-  }
-
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting) {
-          void handleCancel();
-        }
-      }}
-    >
+    <div className="shrink-0 z-20 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/95 px-4 py-2.5 backdrop-blur-sm">
       {card}
     </div>
   );

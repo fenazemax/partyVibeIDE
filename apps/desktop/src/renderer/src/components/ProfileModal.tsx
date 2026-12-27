@@ -3,6 +3,7 @@ import { Copy, Upload, X } from 'lucide-react';
 import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
+import { APP_THEMES } from '../themes';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { UserAvatar } from './UserAvatar';
 
@@ -97,7 +98,7 @@ async function compressAvatarFile(file: File): Promise<string> {
 }
 
 export function ProfileModal({ onClose }: { onClose: () => void }) {
-  const { party, partyUpdateProfile, busySendMode, setBusySendMode, setToast } = useAdeStore();
+  const { party, partyUpdateProfile, busySendMode, setBusySendMode, themeId, setThemeId, setToast } = useAdeStore();
   const user = party?.user;
 
   const [username, setUsername] = useState(user?.username ?? '');
@@ -105,9 +106,18 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
   const [avatarColor, setAvatarColor] = useState(user?.avatarColor ?? '#e85d2a');
   const [password, setPassword] = useState('');
   const [sendMode, setSendMode] = useState<BusySendMode>(busySendMode);
+  const [minimizeToTray, setMinimizeToTray] = useState(true);
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void window.partyvibe.getMinimizeToTray().then((enabled) => {
+      if (active) setMinimizeToTray(enabled);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   if (!user) return null;
 
@@ -127,6 +137,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     setSaving(true);
     try {
       setBusySendMode(sendMode);
+      await window.partyvibe.setMinimizeToTray(minimizeToTray);
       await partyUpdateProfile({
         username: username.trim() || user.username,
         statusText,
@@ -270,6 +281,53 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
           </div>
 
           <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                Тема оформления
+              </span>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                Применяется мгновенно
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {APP_THEMES.map((theme) => {
+                const active = themeId === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    onClick={() => setThemeId(theme.id)}
+                    aria-pressed={active}
+                    className={`flex flex-col items-start gap-1.5 rounded-lg border px-3 py-2 text-left transition-colors ${
+                      active
+                        ? 'border-[var(--accent)] bg-[var(--bg-elevated)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                        {theme.name}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1" aria-hidden="true">
+                        {theme.swatches.map((color, idx) => (
+                          <span
+                            key={`${theme.id}-sw-${idx}`}
+                            style={{ backgroundColor: color }}
+                            className="h-3 w-3 rounded-full border border-white/15"
+                          />
+                        ))}
+                      </span>
+                    </div>
+                    <span className="line-clamp-1 text-[11px] text-[var(--text-muted)]">
+                      {theme.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
             <div className="text-[13px] font-medium text-[var(--text-primary)]">
               Отправка во время работы агента
             </div>
@@ -302,6 +360,25 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
                 </label>
               ))}
             </div>
+          </div>
+
+          <div className="border-t border-[var(--border-hairline)] pt-3">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5 transition-colors hover:border-[var(--border-strong)]">
+              <input
+                type="checkbox"
+                checked={minimizeToTray}
+                onChange={(e) => setMinimizeToTray(e.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span className="space-y-0.5">
+                <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                  Сворачивать в трей при закрытии
+                </span>
+                <span className="block text-[11.5px] leading-snug text-[var(--text-muted)]">
+                  Крестик скрывает окно и оставляет агентов и пати работать в фоне. Полный выход — через меню иконки в трее.
+                </span>
+              </span>
+            </label>
           </div>
 
           <UpdateStatus />

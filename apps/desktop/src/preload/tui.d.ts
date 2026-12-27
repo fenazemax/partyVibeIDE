@@ -7,7 +7,7 @@ export interface TuiActivity {
 
 export interface TuiAppearance {
   id: string;
-  theme: 'lucent-orng' | 'black' | 'white';
+  theme: 'lucent-orng' | 'nord' | 'dracula' | 'cursor-dark' | 'black' | 'white';
   model?: string;
   account?: string;
 }

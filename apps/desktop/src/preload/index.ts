@@ -44,12 +44,16 @@ export type DesktopRestart = RelayRestart & { localVote?: boolean };
 
 export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
+  getMinimizeToTray: () => Promise<boolean>;
+  setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
+  setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
   openDesktopRelease: () => Promise<void>;
   downloadDesktopUpdate: () => Promise<DesktopUpdateState>;
-  installDesktopUpdate: () => Promise<DesktopUpdateState>;
-  updateDesktopNow: () => Promise<DesktopUpdateState>;
+  installDesktopUpdate: (force?: boolean) => Promise<DesktopUpdateState>;
+  updateDesktopNow: (force?: boolean) => Promise<DesktopUpdateState>;
+  openDesktopUpdateLog: () => Promise<boolean>;
   onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
@@ -321,12 +325,17 @@ export interface PartyVibeAPI {
 const api: PartyVibeAPI = {
   branchHealth: (cwd, base, fetchRemote) => ipcRenderer.invoke('git:branchHealth', cwd, base, fetchRemote),
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
+  getMinimizeToTray: () => ipcRenderer.invoke('settings:getMinimizeToTray'),
+  setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
+  setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
+    ipcRenderer.invoke('window:setTheme', opts),
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
   openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),
   downloadDesktopUpdate: () => ipcRenderer.invoke('desktop-update:download'),
-  installDesktopUpdate: () => ipcRenderer.invoke('desktop-update:install'),
-  updateDesktopNow: () => ipcRenderer.invoke('desktop-update:updateNow'),
+  installDesktopUpdate: (force?: boolean) => ipcRenderer.invoke('desktop-update:install', force === true),
+  updateDesktopNow: (force?: boolean) => ipcRenderer.invoke('desktop-update:updateNow', force === true),
+  openDesktopUpdateLog: () => ipcRenderer.invoke('desktop-update:openLog'),
   onDesktopUpdate: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state);
     ipcRenderer.on('desktop-update:state', listener);
