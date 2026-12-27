@@ -62,6 +62,7 @@ import { LocalStateStore } from '../daemon/store';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
+import { TuiHost } from './tui-host';
 
 const requestedPort = Number(process.env.PARTYVIBE_CDP_PORT);
 const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535
@@ -80,6 +81,15 @@ const worktreeWatcher = new WorktreeWatcher();
 const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
+const tuiEnabled = process.env.PARTYVIBE_TUI === '1' || (!app.isPackaged && process.env.PARTYVIBE_TUI !== '0');
+const tui = new TuiHost(
+  () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+  localWorktree,
+  () => {
+    desktopUpdates.assertCanStartWork();
+    if (partyClient.submissionsPaused()) throw new Error('Дождись подключения или выбери «Позже».');
+  },
+);
 
 interface SharedPtyInfo {
   localWorktreeId: string;
@@ -223,6 +233,10 @@ function createWindow(): void {
   });
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('render-process-gone', () => tui.detachAll());
+  mainWindow.webContents.on('did-start-navigation', ({ isSameDocument, isMainFrame }) => {
+    if (isMainFrame && !isSameDocument) tui.detachAll();
+  });
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
   browserManager = new EmbeddedBrowserManager(mainWindow, CDP_PORT, (state) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -259,6 +273,7 @@ function createWindow(): void {
 
   mainWindow.on('closed', () => {
     worktreeWatcher.stop();
+    tui.close();
     agentManager.stopAll();
     openCode.stopAll();
     tunnelProxy.closeAll();
@@ -318,11 +333,11 @@ function submitOpenCode(
   });
 }
 
-async function localWorktree(cwd: string) {
+async function localWorktree(cwd: string, worktreeId?: string) {
   for (const project of stateStore.getState().projects) {
     const trees = await listWorktrees(project.rootPath, project.id, (path) =>
       stateStore.getWorktreeVisibility(path)).catch(() => []);
-    const tree = trees.find((item) => item.path === cwd);
+    const tree = trees.find(item => item.path === cwd && (worktreeId === undefined || item.id === worktreeId));
     if (tree) return tree;
   }
   throw new Error('Выбери локальный worktree проекта');
@@ -336,6 +351,7 @@ function registerIpcHandlers(): void {
     node: process.versions.node,
     chrome: process.versions.chrome,
     cdpPort: CDP_PORT,
+    tuiEnabled,
   }));
 
   ipcMain.handle('clipboard:readText', () => clipboard.readText());
@@ -725,7 +741,21 @@ function registerIpcHandlers(): void {
     return shells;
   };
 
+  const fromDesktop = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
+    mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
+    event.senderFrame === mainWindow.webContents.mainFrame;
+
   ipcMain.handle('pty:shells', () => detectAvailableShells());
+  ipcMain.handle('tui:spawn', (event, opts) => {
+    if (!tuiEnabled) throw new Error('TUI disabled');
+    if (!fromDesktop(event)) throw new Error('Untrusted TUI request');
+    return tui.spawn(opts);
+  });
+  ipcMain.on('tui:paste', (event, id: string, text?: string) => {
+    if (!fromDesktop(event) || typeof id !== 'string') return;
+    const content = text === undefined ? clipboard.readText() : text;
+    if (typeof content === 'string') tui.input(id, content, true);
+  });
 
   ipcMain.handle(
     'pty:spawn',
@@ -743,6 +773,7 @@ function registerIpcHandlers(): void {
       },
     ) => {
       desktopUpdates.assertCanStartWork();
+      if (opts.id.startsWith('tui:')) throw new Error('Reserved terminal ID');
       const existing = ptySessions.get(opts.id);
       if (existing) {
         existing.kill();
@@ -846,16 +877,20 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.on('pty:write', (_event, payload: { id: string; data: string }) => {
-    ptySessions.get(payload.id)?.write(payload.data);
+  ipcMain.on('pty:write', (event, payload: { id: string; data: string }) => {
+    if (!fromDesktop(event) || typeof payload?.data !== 'string') return;
+    const term = ptySessions.get(payload.id);
+    if (term) term.write(payload.data);
+    else tui.input(payload.id, payload.data);
   });
 
   ipcMain.on(
     'pty:resize',
-    (_event, payload: { id: string; cols: number; rows: number }) => {
-      if (!Number.isInteger(payload.cols) || !Number.isInteger(payload.rows) ||
+    (event, payload: { id: string; cols: number; rows: number }) => {
+      if (!fromDesktop(event) || !Number.isInteger(payload?.cols) || !Number.isInteger(payload.rows) ||
           payload.cols < 2 || payload.rows < 1 || payload.cols > 4096 || payload.rows > 4096) return;
-      const term = ptySessions.get(payload.id);
+      if (tui.get(payload.id) && (payload.cols > 1024 || payload.rows > 512)) return;
+      const term = ptySessions.get(payload.id) ?? tui.get(payload.id);
       if (term && (term.cols !== payload.cols || term.rows !== payload.rows)) {
         term.resize(payload.cols, payload.rows);
       }
@@ -866,7 +901,9 @@ function registerIpcHandlers(): void {
     setActiveSharedPty(id);
   });
 
-  ipcMain.on('pty:kill', (_event, id: string) => {
+  ipcMain.on('pty:kill', (event, id: string) => {
+    if (!fromDesktop(event) || typeof id !== 'string') return;
+    if (id.startsWith('tui:')) return tui.stop(id);
     const term = ptySessions.get(id);
     if (term) {
       term.kill();
@@ -902,7 +939,7 @@ function registerIpcHandlers(): void {
   }));
   ipcMain.handle('party:voteRestart', (_e, requestId: string, agree: boolean) => {
     // A private run can block consent without announcing it to the party.
-    if (agree && (nativeRuns.size || agentManager.hasActiveRun())) return false;
+    if (agree && (nativeRuns.size || agentManager.hasActiveRun() || tui.busy)) return false;
     return partyClient.voteRestart(requestId, agree);
   });
   ipcMain.handle('party:getIceServers', () => partyClient.getIceServers());
@@ -1198,7 +1235,8 @@ app.whenReady().then(() => {
     announceSharedPtys,
   );
   desktopUpdates = registerDesktopUpdates(() => mainWindow, () => {
-    if (nativeRuns.size || agentManager.hasActiveRun()) return 'Дождитесь завершения работы агентов.';
+    if (nativeRuns.size || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
+    if (tui.dirtyWorktrees.length) return 'Отправьте или очистите черновики TUI во всех проектах.';
     if (ptySessions.size) return `Закройте терминалы во всех рабочих деревьях (открыто: ${ptySessions.size}).`;
     if (tunnelProxy.hasTunnels()) return 'Выйдите из PartyVibe, чтобы закрыть открытые туннели.';
     return partyClient.desktopUpdateBlocker();

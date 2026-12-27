@@ -5,6 +5,31 @@ import { connect } from 'node:net';
 import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { TuiChannel } from '../src/daemon/tui/channel.ts';
+import { TuiInput } from '../src/daemon/tui/input.ts';
+
+test('input waits for initial state and pasted newlines never pass through the PTY', () => {
+  const sent: string[] = [];
+  const input = new TuiInput(text => sent.push(`key:${text}`), text => sent.push(`paste:${text}`));
+  assert.equal(input.pending, false);
+  input.push('a', false);
+  input.push('b\r\nc', true);
+  input.push('\n', true);
+  input.push('\r', false);
+  assert.equal(input.pending, true);
+  input.acknowledge('pasted');
+  assert.deepEqual(sent, []);
+  input.acknowledge('ready');
+  input.acknowledge('ready');
+  assert.deepEqual(sent, ['key:a', 'paste:b\r\nc']);
+  input.acknowledge('pasted');
+  assert.deepEqual(sent, ['key:a', 'paste:b\r\nc', 'paste:\n']);
+  assert.equal(input.pending, true);
+  input.acknowledge('pasted');
+  assert.equal(sent.at(-1), 'key:\r');
+  assert.equal(input.pending, false);
+  assert.equal(input.push('x'.repeat(65_537), true), false);
+  assert.equal(input.pending, false);
+});
 
 test('TUI RPC requires a versioned one-use hello, handles split UTF-8 and drops oversized frames',
   { timeout: 5_000 }, async t => {

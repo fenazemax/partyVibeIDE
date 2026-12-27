@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopUpdateState } from './desktop-update';
+import type { TuiActivity, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type {
   AgentEvent,
@@ -35,6 +36,7 @@ export interface SystemInfo {
   node: string;
   chrome: string;
   cdpPort: number;
+  tuiEnabled: boolean;
 }
 
 export type DesktopRestart = RelayRestart & { localVote?: boolean };
@@ -137,6 +139,10 @@ export interface PartyVibeAPI {
   ) => () => void;
 
   // PTY
+  spawnTui: (opts: TuiLaunch) => Promise<{ ok: boolean; pid: number; shell: string }>;
+  pasteTui: (id: string, text?: string) => void;
+  onTuiNotice: (cb: (message: string) => void) => () => void;
+  onTuiActivity: (cb: (activity: TuiActivity) => void) => () => void;
   listShells: () => Promise<ShellOption[]>;
   spawnPty: (opts: {
     id: string;
@@ -153,7 +159,7 @@ export interface PartyVibeAPI {
   setActiveSharedPty: (id: string) => void;
   killPty: (id: string) => void;
   onPtyData: (cb: (payload: { id: string; data: string }) => void) => () => void;
-  onPtyExit: (cb: (payload: { id: string; exitCode: number }) => void) => () => void;
+  onPtyExit: (cb: (payload: { id: string; exitCode: number; message?: string }) => void) => () => void;
 
   // Embedded Browser
   setBrowserBounds: (rect: {
@@ -347,6 +353,18 @@ const api: PartyVibeAPI = {
     return () => ipcRenderer.removeListener('agents:event', listener);
   },
 
+  spawnTui: (opts) => ipcRenderer.invoke('tui:spawn', opts),
+  pasteTui: (id, text) => ipcRenderer.send('tui:paste', id, text),
+  onTuiNotice: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, message: string) => cb(message);
+    ipcRenderer.on('tui:notice', listener);
+    return () => ipcRenderer.removeListener('tui:notice', listener);
+  },
+  onTuiActivity: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, activity: TuiActivity) => cb(activity);
+    ipcRenderer.on('tui:activity', listener);
+    return () => ipcRenderer.removeListener('tui:activity', listener);
+  },
   listShells: () => ipcRenderer.invoke('pty:shells'),
   spawnPty: (opts) => ipcRenderer.invoke('pty:spawn', opts),
   writePty: (id, data) => ipcRenderer.send('pty:write', { id, data }),
