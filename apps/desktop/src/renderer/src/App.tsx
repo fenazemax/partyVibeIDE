@@ -27,6 +27,7 @@ export function App() {
   const {
     loadInitial,
     pushAgentEvent,
+    handleOpenCodeInbox,
     refreshDiffAndFiles,
     setSpannerStatus,
     setPartySnapshot,
@@ -141,6 +142,9 @@ export function App() {
     });
     const offTui = window.partyvibe.onTuiActivity(tuiActivity => useAdeStore.setState({ tuiActivity }));
     const offTuiNotice = window.partyvibe.onTuiNotice(message => useAdeStore.getState().setToast(message));
+    const offInbox = window.partyvibe.onOpenCodeInbox?.(({ chatId, update }) => {
+      handleOpenCodeInbox(chatId, update);
+    });
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();
     });
@@ -161,6 +165,7 @@ export function App() {
       offAgent();
       offTui();
       offTuiNotice();
+      offInbox?.();
       offWatch();
       offSpanner();
       offPartySnap();
@@ -170,6 +175,7 @@ export function App() {
   }, [
     loadInitial,
     pushAgentEvent,
+    handleOpenCodeInbox,
     refreshDiffAndFiles,
     setSpannerStatus,
     setPartySnapshot,

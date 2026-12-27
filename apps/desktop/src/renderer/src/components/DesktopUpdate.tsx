@@ -16,7 +16,9 @@ function restartBlockers(store = useAdeStore.getState(), drafts = useUpdateDraft
 
   // The status map also contains observed agents on other people's machines.
   const statuses = Object.values(store.worktreesByProject).flat().map(w => store.agentStatusByWorktree[w.id]);
-  if (statuses.includes('waiting_approval')) reasons.push('Ответь на запрос разрешения от агента.');
+  if (statuses.includes('waiting_approval') || statuses.includes('waiting_input')) {
+    reasons.push('Ответь на запрос разрешения или вопрос от агента.');
+  }
   if (store.tuiActivity.busy || statuses.some(s => s === 'thinking' || s === 'tool_running') ||
       Object.values(store.runningChatByWorktree).some(Boolean)) {
     reasons.push('Дождись завершения работы агентов или останови их во всех проектах.');

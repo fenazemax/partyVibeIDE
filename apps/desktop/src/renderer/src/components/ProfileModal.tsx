@@ -1,7 +1,26 @@
 import { useRef, useState } from 'react';
 import { Copy, Upload, X } from 'lucide-react';
 import { useAdeStore } from '../store/adeStore';
+import type { BusySendMode } from '../store/chatQueue';
 import { UserAvatar } from './UserAvatar';
+
+const BUSY_SEND_OPTIONS: Array<{ value: BusySendMode; label: string; hint: string }> = [
+  {
+    value: 'queue',
+    label: 'Всегда в очередь',
+    hint: 'Сообщение ждёт окончания текущего хода и уходит автоматически (по умолчанию).',
+  },
+  {
+    value: 'steer',
+    label: 'Всегда steer',
+    hint: 'Вмешаться в текущий ход (OpenCode нативно; для CLI остановит текущий ход и запустит новый).',
+  },
+  {
+    value: 'ask',
+    label: 'Спрашивать при отправке',
+    hint: 'Показывать выбор «В очередь» / «Steer» прямо в композере, пока агент работает.',
+  },
+];
 
 const COLOR_SWATCHES = ['#e85d2a', '#38c172', '#3b82f6', '#d9a036', '#ec4899', '#14b8a6'];
 
@@ -21,13 +40,14 @@ async function compressAvatarFile(file: File): Promise<string> {
 }
 
 export function ProfileModal({ onClose }: { onClose: () => void }) {
-  const { party, partyUpdateProfile, setToast } = useAdeStore();
+  const { party, partyUpdateProfile, busySendMode, setBusySendMode, setToast } = useAdeStore();
   const user = party?.user;
 
   const [username, setUsername] = useState(user?.username ?? '');
   const [statusText, setStatusText] = useState(user?.statusText ?? '');
   const [avatarColor, setAvatarColor] = useState(user?.avatarColor ?? '#e85d2a');
   const [password, setPassword] = useState('');
+  const [sendMode, setSendMode] = useState<BusySendMode>(busySendMode);
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -49,6 +69,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     e.preventDefault();
     setSaving(true);
     try {
+      setBusySendMode(sendMode);
       await partyUpdateProfile({
         username: username.trim() || user.username,
         statusText,
@@ -69,7 +90,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-5 shadow-2xl"
+        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-5 shadow-2xl"
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Профиль</h2>
@@ -189,6 +210,41 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
               placeholder={user.hasPassword ? '•••••••• (установлен)' : 'Задать пароль...'}
               className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
             />
+          </div>
+
+          <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              Отправка во время работы агента
+            </div>
+            <div className="space-y-1.5">
+              {BUSY_SEND_OPTIONS.map((opt) => (
+                <label
+                  key={opt.value}
+                  className={`flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors ${
+                    sendMode === opt.value
+                      ? 'border-[var(--accent)] bg-[var(--bg-elevated)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="busySendMode"
+                    value={opt.value}
+                    checked={sendMode === opt.value}
+                    onChange={() => setSendMode(opt.value)}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                      {opt.label}
+                    </span>
+                    <span className="block text-[11.5px] leading-snug text-[var(--text-muted)]">
+                      {opt.hint}
+                    </span>
+                  </span>
+                </label>
+              ))}
+            </div>
           </div>
 
           <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] pt-3">

@@ -16,6 +16,7 @@ import {
   type DesktopCaptureSource,
   type DiffFileStatus,
   type ProjectRecord,
+  type PromptDelivery,
   type PromptImageAttachment,
   type ShellOption,
   type StreamInfo,
@@ -640,6 +641,53 @@ function registerIpcHandlers(): void {
     return openCode.manage(tree.path, input);
   });
   ipcMain.handle('opencode:new', (_e, id: string) => openCode.reset(id));
+  ipcMain.handle(
+    'opencode:inboxUpdate',
+    async (_e, opts: { chatId: string; inboxId: string; delivery: PromptDelivery }) => {
+      await openCode.updateInboxDelivery(opts.chatId, opts.inboxId, opts.delivery);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'opencode:inboxCancel',
+    async (_e, opts: { chatId: string; inboxId: string }) => {
+      await openCode.cancelInboxItem(opts.chatId, opts.inboxId);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle('opencode:pending', (_e, opts: { chatId: string; cwd: string }) =>
+    openCode.listPending(opts.chatId, opts.cwd),
+  );
+  ipcMain.handle(
+    'agents:replyQuestion',
+    async (
+      _e,
+      opts: {
+        chatId: string;
+        requestId: string;
+        kind: 'question' | 'permission';
+        decision?: 'once' | 'always' | 'reject';
+        answer?: Record<string, string | number | boolean | string[]>;
+        answerSummary?: string;
+        cancelled?: boolean;
+        message?: string;
+      },
+    ) => {
+      if (opts.kind === 'permission') {
+        await openCode.replyPermission(
+          opts.chatId,
+          opts.requestId,
+          opts.decision ?? 'reject',
+          opts.message,
+        );
+      } else if (opts.cancelled) {
+        await openCode.cancelForm(opts.chatId, opts.requestId, opts.message);
+      } else {
+        await openCode.replyForm(opts.chatId, opts.requestId, opts.answer ?? {}, opts.answerSummary);
+      }
+      return { ok: true };
+    },
+  );
   ipcMain.handle('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);
     return { ok: true };
@@ -660,10 +708,10 @@ function registerIpcHandlers(): void {
         model?: string;
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
         contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
+        delivery?: PromptDelivery;
       },
     ) => {
       desktopUpdates.assertCanStartWork();
-      if (nativeRuns.has(opts.worktreeId)) throw new Error('OpenCode ещё работает в этом worktree');
       if (partyClient.submissionsPaused()) throw new Error('Дождись подключения или выбери «Позже».');
       const savedAttachments = validateAndSaveAttachments(
         app.getPath('userData'),
@@ -672,6 +720,23 @@ function registerIpcHandlers(): void {
       );
       if (!opts.prompt.trim() && savedAttachments.length === 0) {
         throw new Error('Введите сообщение или прикрепите изображение');
+      }
+      const existingNative = nativeRuns.get(opts.worktreeId);
+      if (existingNative) {
+        if (
+          opts.agentType === 'opencode' &&
+          existingNative.chatId === opts.chatId &&
+          opts.delivery
+        ) {
+          const submitted = await openCode.submitToRunning(
+            opts.chatId,
+            opts.prompt,
+            opts.delivery,
+            savedAttachments,
+          );
+          return { ok: true, inboxId: submitted.inboxId, delivery: submitted.delivery };
+        }
+        throw new Error('OpenCode ещё работает в этом worktree');
       }
       const runId = crypto.randomUUID();
       const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
@@ -709,7 +774,7 @@ function registerIpcHandlers(): void {
         opts.model,
         opts.effort,
         savedAttachments,
-        { chatId: opts.chatId, contextTurns: opts.contextTurns },
+        { chatId: opts.chatId, contextTurns: opts.contextTurns, delivery: opts.delivery },
       );
       return { ok };
     },
@@ -1263,15 +1328,27 @@ function registerIpcHandlers(): void {
 app.whenReady().then(() => {
   stateStore = new LocalStateStore(app.getPath('userData'));
   agentManager.setSessionStore(stateStore);
-  openCode = new OpenCodeSessions(stateStore, async (cwd, action, resources) => {
-    if (!mainWindow) return false;
-    const { response } = await dialog.showMessageBox(mainWindow, {
-      type: 'question', title: 'OpenCode', message: `Разрешить действие: ${action}?`,
-      detail: [cwd, ...resources].join('\n'), buttons: ['Отклонить', 'Разрешить один раз'],
-      defaultId: 0, cancelId: 0,
-    });
-    return response === 1;
-  });
+  openCode = new OpenCodeSessions(
+    stateStore,
+    async (cwd, action, resources) => {
+      if (!mainWindow) return false;
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'question', title: 'OpenCode', message: `Разрешить действие: ${action}?`,
+        detail: [cwd, ...resources].join('\n'), buttons: ['Отклонить', 'Разрешить один раз'],
+        defaultId: 0, cancelId: 0,
+      });
+      return response === 1;
+    },
+    undefined,
+    {
+      interactiveQuestions: true,
+      onInboxEvent: (chatId, update) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('opencode:inbox', { chatId, update });
+        }
+      },
+    },
+  );
   let connected = false;
   partyClient = new PartyNetworkClient(
     stateStore,

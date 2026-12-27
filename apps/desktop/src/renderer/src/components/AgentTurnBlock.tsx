@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Eye,
+  HelpCircle,
   MessageSquarePlus,
   RefreshCw,
-  Sparkles,
+  Search,
+  ShieldCheck,
   Terminal,
   Wrench,
   X,
@@ -25,10 +29,51 @@ export interface AgentTurn {
         event: Extract<AgentEvent, { type: 'tool_call' }>;
         result?: Extract<AgentEvent, { type: 'tool_result' }>;
       }
+    | { kind: 'question_resolved'; event: Extract<AgentEvent, { type: 'question_resolved' }> }
   >;
   assistantTexts: Extract<AgentEvent, { type: 'assistant_text' }>[];
   startedAt: number;
   endedAt: number;
+}
+
+export function describeToolStep(
+  name: string,
+  inputSummary: string,
+): { icon: 'read' | 'search' | 'shell' | 'tool'; label: string; detail: string } {
+  const lower = name.toLowerCase();
+  const trimmed = inputSummary.trim();
+  if (
+    lower === 'read' ||
+    lower === 'read_file' ||
+    lower === 'view_file' ||
+    lower === 'view_file_outline' ||
+    lower === 'view_code_item' ||
+    lower === 'cat'
+  ) {
+    const base = trimmed ? trimmed.split(/[\\/]/).pop() || trimmed : '';
+    return { icon: 'read', label: 'Прочитано', detail: base };
+  }
+  if (
+    lower === 'grep' ||
+    lower === 'grep_search' ||
+    lower === 'find_by_name' ||
+    lower === 'glob' ||
+    lower === 'search' ||
+    lower === 'ripgrep' ||
+    lower === 'list_dir'
+  ) {
+    return { icon: 'search', label: 'Ищет', detail: trimmed };
+  }
+  if (
+    lower === 'shell' ||
+    lower === 'run_command' ||
+    lower === 'bash' ||
+    lower === 'exec' ||
+    lower === 'terminal'
+  ) {
+    return { icon: 'shell', label: '', detail: trimmed || name };
+  }
+  return { icon: 'tool', label: name, detail: trimmed };
 }
 
 export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
@@ -74,7 +119,14 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       continue;
     }
 
-    if (ev.type === 'status' || ev.type === 'pty_chunk' || ev.type === 'tool_result') {
+    if (
+      ev.type === 'status' ||
+      ev.type === 'pty_chunk' ||
+      ev.type === 'tool_result' ||
+      ev.type === 'todo_list' ||
+      ev.type === 'background_tasks' ||
+      ev.type === 'question'
+    ) {
       if (current && ev.ts > current.endedAt) current.endedAt = ev.ts;
       continue;
     }
@@ -91,6 +143,8 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
         event: ev,
         result: resultsByCallId.get(`${ev.runId ?? ''}:${ev.callId}`),
       });
+    } else if (ev.type === 'question_resolved') {
+      turn.steps.push({ kind: 'question_resolved', event: ev });
     } else if (ev.type === 'assistant_text') {
       turn.assistantTexts.push(ev);
     }
@@ -331,7 +385,7 @@ export function AgentTurnBlock({
                   return (
                     <details key={step.event.id} className="text-[13px] text-[var(--text-secondary)]">
                       <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-1.5 py-1 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
-                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         <span>Рассуждения</span>
                       </summary>
                       <pre className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-3 font-mono-code text-[13px] leading-relaxed text-[var(--text-muted)]">
@@ -341,30 +395,66 @@ export function AgentTurnBlock({
                   );
                 }
 
+                if (step.kind === 'question_resolved') {
+                  const qev = step.event;
+                  const statusLabel =
+                    qev.answerSummary ??
+                    (qev.status === 'approved_always'
+                      ? 'Разрешено всегда'
+                      : qev.status === 'approved'
+                        ? 'Разрешено'
+                        : qev.status === 'rejected'
+                          ? 'Отклонено'
+                          : qev.status === 'cancelled'
+                            ? 'Отменено'
+                            : 'Отвечено');
+                  return (
+                    <div
+                      key={qev.id}
+                      className="flex items-center gap-2 rounded-md px-1.5 py-1 text-[12.5px] text-[var(--text-secondary)]"
+                    >
+                      {qev.kind === 'permission' ? (
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                      ) : (
+                        <HelpCircle className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                      )}
+                      <span className="truncate">
+                        {qev.question ? `${qev.question} → ` : ''}
+                        <span className="font-medium text-[var(--text-primary)]">{statusLabel}</span>
+                      </span>
+                    </div>
+                  );
+                }
+
                 const { event: ev, result } = step;
-                const isShell =
-                  ev.name === 'shell' || ev.name === 'run_command' || ev.name === 'bash';
+                const desc = describeToolStep(ev.name, ev.inputSummary);
                 const hasOutput = Boolean(result?.outputSnippet?.trim());
 
                 return (
                   <details key={ev.id} className="text-[13px]">
                     <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md px-1.5 py-1 transition-colors duration-150 hover:bg-[var(--bg-hover)]">
-                      <div className="flex min-w-0 items-center gap-2">
+                      <div className="flex min-w-0 items-center gap-2" title={ev.inputSummary || ev.name}>
                         {ev.status === 'running' ? (
                           <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
                         ) : ev.status === 'error' ? (
                           <X className="h-3.5 w-3.5 shrink-0 text-[var(--sem-del)]" />
-                        ) : isShell ? (
+                        ) : desc.icon === 'read' ? (
+                          <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        ) : desc.icon === 'search' ? (
+                          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        ) : desc.icon === 'shell' ? (
                           <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         ) : (
                           <Wrench className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         )}
-                        <span className="shrink-0 font-mono-code text-[13px] font-medium text-[var(--text-primary)]">
-                          {ev.name}
-                        </span>
-                        {ev.inputSummary && (
-                          <span className="min-w-0 truncate font-mono-code text-[13px] text-[var(--text-secondary)]">
-                            {ev.inputSummary}
+                        {desc.label && (
+                          <span className="shrink-0 text-[13px] font-medium text-[var(--text-primary)]">
+                            {desc.label}
+                          </span>
+                        )}
+                        {desc.detail && (
+                          <span className="min-w-0 truncate font-mono-code text-[12.5px] text-[var(--text-secondary)]">
+                            {desc.detail}
                           </span>
                         )}
                       </div>
@@ -374,7 +464,7 @@ export function AgentTurnBlock({
                             className={
                               result.exitCode === 0
                                 ? 'text-[var(--text-muted)]'
-                                : 'text-[var(--sem-del)]'
+                                : 'font-medium text-[var(--sem-del)]'
                             }
                           >
                             код {result.exitCode}

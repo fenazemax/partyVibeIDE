@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import type { AgentEvent, AgentType, DetectedAgent } from '@partyvibe/shared';
+import type { AgentEvent, AgentTodoItem, AgentType, DetectedAgent } from '@partyvibe/shared';
 
 const execFileAsync = promisify(execFile);
 
@@ -565,21 +565,28 @@ function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function summarizeToolInput(input: unknown): string {
+export function summarizeToolInput(input: unknown): string {
   if (typeof input === 'string') return input.slice(0, 220);
   if (input && typeof input === 'object') {
     const rec = input as Record<string, unknown>;
     const preferred =
       rec.command ??
       rec.CommandLine ??
+      rec.cmd ??
       rec.file_path ??
+      rec.filePath ??
+      rec.filepath ??
       rec.path ??
       rec.Path ??
       rec.AbsolutePath ??
       rec.TargetFile ??
+      rec.filename ??
       rec.pattern ??
+      rec.regex ??
+      rec.glob ??
       rec.query ??
       rec.Query ??
+      rec.search_term ??
       rec.url;
     if (typeof preferred === 'string' && preferred.trim()) {
       return preferred.trim().slice(0, 220);
@@ -592,6 +599,62 @@ function summarizeToolInput(input: unknown): string {
     }
   }
   return '';
+}
+
+const TODO_TOOL_RE = /^(?:todowrite|todo_write|write_todos|todo|update_plan|update_steps|task_write)$/i;
+
+function normalizeTodoStatus(raw: unknown): AgentTodoItem['status'] {
+  const s = String(raw ?? '').toLowerCase().trim();
+  if (s === 'in_progress' || s === 'in-progress' || s === 'running' || s === 'active') return 'in_progress';
+  if (s === 'completed' || s === 'done' || s === 'finished') return 'completed';
+  if (s === 'cancelled' || s === 'canceled' || s === 'skipped' || s === 'failed') return 'cancelled';
+  return 'pending';
+}
+
+export function extractTodoItemsFromToolInput(
+  toolName: string,
+  input: unknown,
+): AgentTodoItem[] | null {
+  if (!TODO_TOOL_RE.test(toolName.trim())) return null;
+  let parsed: unknown = input;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const rec = parsed as Record<string, unknown>;
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(rec.todos)
+      ? rec.todos
+      : Array.isArray(rec.items)
+        ? rec.items
+        : Array.isArray(rec.steps)
+          ? rec.steps
+          : Array.isArray(rec.plan)
+            ? rec.plan
+            : null;
+  if (!rawList) return null;
+
+  const items: AgentTodoItem[] = [];
+  rawList.forEach((entry, idx) => {
+    if (!entry || typeof entry !== 'object') return;
+    const item = entry as Record<string, unknown>;
+    const contentRaw =
+      item.content ?? item.title ?? item.text ?? item.step ?? item.task ?? item.description;
+    const content = typeof contentRaw === 'string' ? contentRaw.trim() : '';
+    if (!content) return;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `todo-${idx + 1}`;
+    items.push({
+      id,
+      content: content.slice(0, 300),
+      status: normalizeTodoStatus(item.status),
+    });
+  });
+  return items;
 }
 
 /**
@@ -622,22 +685,23 @@ export function parseAgentOutputLine(
         if (stepType === 'user_input') return [];
 
         const events: AgentEvent[] = [];
+        const stepThinkId = `${messageId}:step-${stepIndex}`;
         if (typeof su.thinking_delta === 'string' && su.thinking_delta) {
           events.push({
             id: makeId(),
             ts,
             type: 'thinking',
-            messageId,
+            messageId: stepThinkId,
             delta: su.thinking_delta,
             collapsed: true,
           });
         }
-        if (stepType === 'thinking' && typeof su.text_delta === 'string' && su.text_delta) {
+        if ((stepType === 'thinking' || stepType === 'thought' || stepType === 'reasoning') && typeof su.text_delta === 'string' && su.text_delta) {
           events.push({
             id: makeId(),
             ts,
             type: 'thinking',
-            messageId,
+            messageId: stepThinkId,
             delta: su.text_delta,
             collapsed: true,
           });
@@ -668,9 +732,8 @@ export function parseAgentOutputLine(
         // Any other agy step_type (tool execution: view_file, run_command, replace_file_content, etc.)
         if (stepType) {
           const toolName = String(su.tool_name ?? su.name ?? stepType);
-          const summary = summarizeToolInput(
-            su.input ?? su.args ?? su.arguments ?? su.summary ?? su.command ?? su.path,
-          );
+          const rawInput = su.input ?? su.args ?? su.arguments ?? su.summary ?? su.command ?? su.path;
+          const summary = summarizeToolInput(rawInput);
           const status = state === 'ERROR' || state === 'FAILED' ? 'error' : state === 'DONE' ? 'done' : 'running';
           events.push({
             id: makeId(),
@@ -681,6 +744,10 @@ export function parseAgentOutputLine(
             inputSummary: summary,
             status,
           });
+          const todos = extractTodoItemsFromToolInput(toolName, rawInput);
+          if (todos) {
+            events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
+          }
           const rawOut = su.output ?? su.result ?? su.error;
           if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
             const outStr =
@@ -715,14 +782,22 @@ export function parseAgentOutputLine(
         if (partType === 'text' && typeof part.text === 'string' && part.text) {
           return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: part.text }];
         }
-        if (partType === 'reasoning' && typeof part.text === 'string' && part.text) {
+        if (partType === 'reasoning') {
+          const reasoningText =
+            typeof part.text === 'string' && part.text
+              ? part.text
+              : typeof part.delta === 'string' && part.delta
+                ? part.delta
+                : '';
+          if (!reasoningText) return [];
+          const partKey = part.id ?? part.ordinal ?? makeId();
           return [
             {
               id: makeId(),
               ts,
               type: 'thinking',
-              messageId,
-              delta: part.text,
+              messageId: `${messageId}:reason-${String(partKey)}`,
+              delta: reasoningText,
               collapsed: true,
             },
           ];
@@ -748,6 +823,10 @@ export function parseAgentOutputLine(
               status,
             },
           ];
+          const todos = extractTodoItemsFromToolInput(name, st.input);
+          if (todos) {
+            events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
+          }
           const out = st.output ?? st.error;
           if ((status === 'done' || status === 'error') && typeof out === 'string' && out.trim()) {
             events.push({
@@ -768,10 +847,26 @@ export function parseAgentOutputLine(
       }
 
       // 3. Claude Code stream-json assistant & user (tool_result) blocks
+      if (obj.type === 'content_block_delta' && obj.delta && typeof obj.delta === 'object') {
+        const d = obj.delta as Record<string, unknown>;
+        if (d.type === 'thinking_delta' && typeof d.thinking === 'string' && d.thinking) {
+          const blockIdx = obj.index ?? 0;
+          return [
+            {
+              id: makeId(),
+              ts,
+              type: 'thinking',
+              messageId: `${messageId}:cb-${String(blockIdx)}`,
+              delta: d.thinking,
+              collapsed: true,
+            },
+          ];
+        }
+      }
       if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
-        const msg = obj.message as { content?: Array<Record<string, unknown>> };
+        const msg = obj.message as { id?: string; content?: Array<Record<string, unknown>> };
         const events: AgentEvent[] = [];
-        for (const block of msg.content ?? []) {
+        (msg.content ?? []).forEach((block, blockIdx) => {
           if (block.type === 'text' && typeof block.text === 'string') {
             events.push({
               id: makeId(),
@@ -780,27 +875,32 @@ export function parseAgentOutputLine(
               messageId,
               delta: block.text,
             });
-          } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+          } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
             events.push({
               id: makeId(),
               ts,
               type: 'thinking',
-              messageId,
+              messageId: `${messageId}:${msg.id ?? makeId()}:think-${blockIdx}`,
               delta: block.thinking,
               collapsed: true,
             });
           } else if (block.type === 'tool_use') {
+            const toolName = String(block.name ?? 'tool');
             events.push({
               id: makeId(),
               ts,
               type: 'tool_call',
               callId: String(block.id ?? makeId()),
-              name: String(block.name ?? 'tool'),
+              name: toolName,
               inputSummary: summarizeToolInput(block.input),
               status: 'running',
             });
+            const todos = extractTodoItemsFromToolInput(toolName, block.input);
+            if (todos) {
+              events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
+            }
           }
-        }
+        });
         return events;
       }
 
@@ -852,8 +952,24 @@ export function parseAgentOutputLine(
       }
       if (obj.item && typeof obj.item === 'object') {
         const item = obj.item as Record<string, unknown>;
-        if (item.type === 'reasoning' && typeof item.text === 'string') {
-          return [{ id: makeId(), ts, type: 'thinking', messageId, delta: item.text, collapsed: true }];
+        if (item.type === 'reasoning' && typeof item.text === 'string' && item.text) {
+          const itemKey = item.id ?? makeId();
+          return [
+            {
+              id: makeId(),
+              ts,
+              type: 'thinking',
+              messageId: `${messageId}:reason-${String(itemKey)}`,
+              delta: item.text,
+              collapsed: true,
+            },
+          ];
+        }
+        if (item.type === 'todo_list' && Array.isArray(item.items)) {
+          const todos = extractTodoItemsFromToolInput('todo', { items: item.items });
+          if (todos) {
+            return [{ id: makeId(), ts, type: 'todo_list', items: todos }];
+          }
         }
         if (typeof item.text === 'string') {
           return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: item.text + '\n' }];
