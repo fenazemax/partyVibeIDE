@@ -1,0 +1,164 @@
+name: Signed desktop update
+run-name: Desktop ${{ inputs.version }} · ${{ inputs.revision }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full upstream master commit
+        required: true
+        type: string
+      version:
+        description: Reserved stable version
+        required: true
+        type: string
+      fingerprint:
+        description: SHA-256 of tracked desktop inputs
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-stable
+  cancel-in-progress: false
+
+env:
+  REVISION: ${{ inputs.revision }}
+  VERSION: ${{ inputs.version }}
+  FINGERPRINT: ${{ inputs.fingerprint }}
+  UPDATE_ORIGIN: ${{ vars.UPDATE_ORIGIN }}
+  UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+  WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+
+jobs:
+  validate:
+    if: github.repository == 'fenazemax/partyVibeIDE' && github.ref == 'refs/heads/master' && github.sha == inputs.revision
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node ops/desktop-release.mjs check
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  package:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: mac-arm64
+          - os: windows-latest
+            target: win-x64
+    runs-on: ${{ matrix.os }}
+    environment: desktop-sign-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: node ops/desktop-release.mjs prepare
+      - run: pnpm build
+      - name: Exercise the desktop with real terminals
+        if: runner.os == 'macOS'
+        run: pnpm test:desktop
+      - name: Sign and notarize macOS app
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm exec electron-builder --config electron-builder.update.json --mac --arm64 --publish never
+      - name: Inspect the actual Mac update ZIP
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop/release
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          ditto -x -k "PartyVibeIDE-${VERSION}-mac-arm64.zip" "$RUNNER_TEMP/verify"
+          bundle="$RUNNER_TEMP/verify/PartyVibeIDE.app"
+          codesign --verify --deep --strict "$bundle"
+          codesign -dv --verbose=4 "$bundle" 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID"
+          xcrun stapler validate "$bundle"
+          test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$VERSION"
+          test -f "$bundle/Contents/Resources/app-update.yml"
+          test -x "$bundle/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper"
+          test -s "PartyVibeIDE-${VERSION}-mac-arm64.dmg"
+      - name: Sign Windows installer and portable app
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: pnpm exec electron-builder --config electron-builder.update.json --win --x64 --publish never
+      - name: Verify Windows signatures and version
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop/release
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'win-unpacked/resources/app-update.yml')) { throw 'Missing update configuration' }
+          foreach ($name in @("PartyVibeIDE-$env:VERSION-win-x64-setup.exe", "PartyVibeIDE-$env:VERSION-win-x64-portable.exe", "win-unpacked/PartyVibeIDE.exe")) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $name
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -cne $env:WINDOWS_PUBLISHER) {
+              throw "Wrong signer for $name"
+            }
+          }
+          if ((Get-Item 'win-unpacked/PartyVibeIDE.exe').VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw 'Wrong desktop version'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: |
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.exe
+
+  promote:
+    needs: package
+    runs-on: ubuntu-latest
+    environment: desktop-stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: signed-*
+          merge-multiple: true
+          path: artifacts
+      - name: Verify both downloads and promote the signed manifest last
+        env:
+          UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
+          UPDATE_UPLOAD_TOKEN: ${{ secrets.UPDATE_UPLOAD_TOKEN }}
+        run: node ops/desktop-release.mjs promote
