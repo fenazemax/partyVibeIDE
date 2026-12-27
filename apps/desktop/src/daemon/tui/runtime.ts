@@ -14,7 +14,7 @@ interface Message {
   status: Status;
 }
 interface Page { messages: Message[]; more: boolean }
-type RuntimeEvent =
+export type RuntimeEvent =
   | ({ type: 'state'; worktree: string; active: string; accepted?: string;
        sessions: { id: string; title: string; busy: boolean }[] } & Page)
   | ({ type: 'older'; session: string } & Page)
@@ -70,10 +70,16 @@ export class TuiRuntime {
   }
 
   attach(client: string, tree: string, label: string, emit: Pane['emit']): void {
-    const recent = this.db.prepare('SELECT id FROM sessions WHERE tree = ? ORDER BY visited DESC LIMIT 1').get(tree);
-    const pane = { tree, label, emit, session: recent ? String(recent.id) : this.create(tree) };
-    this.panes.set(client, pane);
-    this.snapshot(pane);
+    try {
+      const recent = this.db.prepare('SELECT id FROM sessions WHERE tree = ? ORDER BY visited DESC LIMIT 1').get(tree);
+      const pane = { tree, label, emit, session: recent ? String(recent.id) : this.create(tree) };
+      this.panes.set(client, pane);
+      this.snapshot(pane);
+    } catch {
+      // A failed session creation must not terminate other clients and their drafts.
+      this.detach(client);
+      emit({ type: 'error', message: 'Could not open local history. Check disk space and reopen this pane.' });
+    }
   }
 
   detach(client: string): void {

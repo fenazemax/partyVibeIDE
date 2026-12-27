@@ -3,6 +3,7 @@ import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { TuiRuntime } from '../src/daemon/tui/runtime.ts';
 
@@ -12,13 +13,19 @@ type Message = Extract<Event, { type: 'state' }>['messages'][number];
 function fixture(t: TestContext, activity?: (busy: boolean) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'partyvibe-tui-'));
   const file = join(dir, 'history.sqlite');
-  let runtime: TuiRuntime;
+  let runtime: TuiRuntime | undefined;
   t.after(() => {
     try { runtime?.close(); }
     finally { rmSync(dir, { recursive: true, force: true }); }
   });
-  function restart() {
+  function restart(setupSql?: string) {
     runtime?.close();
+    runtime = undefined;
+    if (setupSql) {
+      const db = new DatabaseSync(file);
+      try { db.exec(setupSql); }
+      finally { db.close(); }
+    }
     runtime = new TuiRuntime(file, activity);
     return runtime;
   }
@@ -200,6 +207,37 @@ test('worktree IDs isolate same-label clients and stale commands cannot target a
   await a.waitFor(session, assistant, 'cancelled');
   assert.equal(b.events.length, count);
   assert.deepEqual(a.open(other.active).messages, []);
+});
+
+test('session creation failure detaches only the affected client and leaves another worktree streaming', async (t) => {
+  const { restart } = fixture(t);
+  const runtime = restart(`
+    CREATE TRIGGER reject_b BEFORE INSERT ON sessions WHEN NEW.tree = 'B'
+    BEGIN SELECT RAISE(ABORT, 'injected session failure'); END;
+  `);
+  const a = attach(runtime, 'client-a', 'A');
+  const session = a.initial.active;
+  const { user, assistant } = a.send(session, 'keep streaming');
+  await a.waitFor(session, assistant, 'streaming');
+
+  // Reuse a client ID so a failed attach must also remove its previous binding.
+  const b: Event[] = [];
+  const emitB = (event: Event) => b.push(event);
+  runtime.attach('client-b', 'previous', 'main', emitB);
+  state(b[0]);
+  b.length = 0;
+  assert.doesNotThrow(() => runtime.attach('client-b', 'B', 'main', emitB));
+  assert.equal(b.length, 1);
+  assert.equal(b[0].type, 'error');
+  assert.match(b[0].message, /\S/);
+  runtime.dispatch('client-b', { type: 'new' });
+
+  assert.equal(a.open(session).sessions[0].busy, true);
+  const complete = await a.waitFor(session, assistant, 'complete');
+  assert.deepEqual(a.open(session).messages, [user, complete]);
+  assert.notEqual(state(a.dispatch({ type: 'new' })).active, session);
+  assert.ok(!a.events.some((event) => event.type === 'error'));
+  assert.equal(b.length, 1);
 });
 
 test('concurrent replies stream append-only deltas through completion even in the background', async (t) => {

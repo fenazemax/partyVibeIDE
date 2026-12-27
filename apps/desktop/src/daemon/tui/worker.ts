@@ -1,11 +1,11 @@
-import { TuiRuntime } from './runtime';
+import { TuiRuntime, type RuntimeEvent } from './runtime';
 
 export type RuntimeRequest =
   | { type: 'attach'; client: string; tree: string; label: string }
   | { type: 'detach'; client: string }
   | { type: 'command'; client: string; input: Record<string, unknown> };
 export type RuntimeResponse =
-  | { type: 'event'; client: string; event: unknown }
+  | { type: 'event'; client: string; event: RuntimeEvent }
   | { type: 'activity'; busy: boolean }
   | { type: 'submitted' };
 
