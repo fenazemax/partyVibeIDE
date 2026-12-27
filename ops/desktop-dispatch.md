@@ -1,16 +1,17 @@
 # Desktop build dispatch on the deployment host
 
-This is an **opt-in host step**, not a relay endpoint or an installer. It requests
-one Windows + macOS build via `.github/workflows/desktop-update.yml`. A successful
-request is **not** a successful publication.
+This **opt-in host step** requests a Windows and macOS build via
+`.github/workflows/desktop-update.yml`. It records publication separately once
+the signed release appears on the public channel.
 
 ## Install and integrate
 
 1. Protect upstream `master` and review the workflow before enabling it. Install a
-   reviewed copy of `desktop-dispatch.mjs` outside the checkout, e.g.
-   `/opt/partyvibe/bin/desktop-dispatch.mjs`. Update this copy when the build input
-   rules change. Do not run the freshly pulled script with deployment credentials.
-2. Use Node 22, Git and a dedicated **non-root** service account with read access
+   reviewed, root-owned copy of `ops/desktop-dispatch.mjs` and
+   `apps/desktop/src/main/update-manifest.ts` under `/opt/partyvibe-deploy/desktop/`,
+   preserving their relative paths. Update these copies when the build input
+   rules or signed format change. Keep deployment credentials away from freshly pulled code.
+2. Use Node 22.18 or later in the 22.x line, Git and a dedicated **non-root** service account with read access
    to the validated checkout. Pre-create a persistent private directory (0700)
    outside it, set `PARTYVIBE_DESKTOP_STATE_DIR` to its absolute path, and back up
    `desktop-dispatch.json`. Use one ledger across all polls and releases, never
@@ -20,19 +21,28 @@ request is **not** a successful publication.
    lock **every poll**, before skipping unchanged/relay-unrelated changes or asking
    for a relay restart. The helper checks the official GitHub HTTPS or Git SSH
    origin and requires local `master` HEAD to equal `refs/remotes/origin/master`.
-   It does not fetch, pull, build, restart or wait for Actions.
+   The helper returns after dispatch and leaves the relay running.
+4. The optional [service](partyvibe-desktop.service) runs as `partyvibe-desktop`
+   in `/opt/partyvibe-deploy/source`. Give it read-only access to the checkout
+   and allow that specific root-owned Git directory in its trusted Git configuration.
+   Set `GH_TOKEN`, `UPDATE_ORIGIN` and `UPDATE_PUBLIC_KEY` (multiline quoted PEM)
+   in root-only `/etc/partyvibe-desktop.env`. The public settings must match CI.
+   After testing the dry run, install the service under `/etc/systemd/system/`
+   and apply [the hook](partyvibe-desktop.patch) to the external updater. The
+   hook runs on automatic polls only. A dispatch failure is logged independently.
 
 ```sh
 export PARTYVIBE_DESKTOP_STATE_DIR=/var/lib/partyvibe-desktop
-node /opt/partyvibe/bin/desktop-dispatch.mjs --dry-run
+node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --dry-run
 ```
 
 Dry run only reads Git and the ledger; it prints the local plan, SHA, fingerprint,
 package version and reservations. It does not query GitHub or allocate a version.
-An empty ledger plans a **bootstrap build**, not a silent baseline.
-The helper does not read the signed feed. If stable updates already exist beyond
-the package and GitHub Releases, restore the corresponding ledger before enabling
-dispatch. Do not allocate versions independently from multiple hosts.
+An empty ledger plans a **bootstrap build**. With both public settings configured,
+dispatch first verifies the public `stable.json`, its source revision and inputs.
+It records newer signed releases before comparing against the checkout, including
+when a change was published and reverted between polls. Expired versions stay
+reserved. Use a single host for version allocation.
 
 To enable dispatch, inject `GH_TOKEN` only into this helper's environment (official
 repository only, Actions write and Contents read). Keep it out of the checkout,
@@ -41,7 +51,7 @@ credential. Call the following as the unprivileged account; alert on failure but
 continue the independent relay decision:
 
 ```sh
-if ! node /opt/partyvibe/bin/desktop-dispatch.mjs --dispatch; then
+if ! node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --dispatch; then
   echo 'Desktop dispatch needs attention' >&2
 fi
 ```
@@ -56,7 +66,8 @@ fi
   count. Test and documentation paths, generated outputs and `*.tsbuildinfo` do
   not. Tracked desktop build resources count. The entire lockfile counts
   conservatively. Local file edits do not affect the result.
-- The only network destination is the official repository on `api.github.com`.
+- Only the official repository on `api.github.com` receives the GitHub token.
+  The optional HTTPS manifest check is anonymous and rejects redirects.
   The helper scans paginated non-draft releases with `vX.Y.Z` or `X.Y.Z` tags,
   then increments the highest of those versions, the committed desktop package
   version and all local reservations (patch first, carrying at 65535). It saves
@@ -68,14 +79,13 @@ fi
   supersede it; reverting to the published fingerprint clears outstanding work
   without freeing a version. This does **not** cancel a running workflow. Enforce
   stale-build rejection and monotonic promotion separately at the publisher.
-- After independently verifying the signed public `/stable.json` and both
-  platforms' artifacts under `/v<version>/`, acknowledge the exact **pending**
-  version and revision, not necessarily today's HEAD. Use the values from
-  `--dry-run`. The helper does not fetch or verify the manifest. Wrong, superseded
-  or no-longer-current candidates cannot advance the ledger.
+- Without both public settings, omit both variables and acknowledge releases
+  manually. Independently verify the signed public `/stable.json` and both
+  platforms' artifacts under `/v<version>/` before acknowledging the exact
+  pending version and revision shown by `--dry-run`.
 
 ```sh
-node /opt/partyvibe/bin/desktop-dispatch.mjs --ack-published "$version" "$revision"
+node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --ack-published "$version" "$revision"
 ```
 
 Release lookup failures are retried on the next poll. Explicit HTTP rejections
@@ -87,7 +97,7 @@ when `master` advances mid-build. If a run failed or was never created,
 SHA and fingerprint. Never retry a running or published job. Then use:
 
 ```sh
-node /opt/partyvibe/bin/desktop-dispatch.mjs --retry "$version" "$revision"
+node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --retry "$version" "$revision"
 ```
 
 Retries reuse an available reservation for the same SHA. If only unrelated inputs

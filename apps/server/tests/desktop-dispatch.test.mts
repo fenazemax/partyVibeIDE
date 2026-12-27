@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import {
   mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -257,4 +258,47 @@ test('corrupt state or a moving upstream fails closed before posting', async t =
   await assert.rejects(f.run('--dispatch'), /master moved/);
   assert.equal(f.calls.length, 1);
   assert.deepEqual(readdirSync(f.stateDir), []);
+});
+
+test('a signed public channel reconciles a missed publication before handling a revert', async t => {
+  const f = fixture(t);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const channel = { origin: 'https://updates.example.org', publicKey: publicKey.export({ format: 'pem', type: 'spki' }).toString() };
+  const poll = () => runDesktopDispatch({ ...f, argv: ['--dispatch'], channel });
+  const current = () => {
+    const { version, fingerprint, revision } = f.read().pending;
+    const file = { size: 10, sha512: Buffer.alloc(64).toString('base64') };
+    const payload = Buffer.from(JSON.stringify({
+      schema: 1, channel: 'stable', version, fingerprint, revision, notes: '', expiresAt: Date.now() + 60_000,
+      artifacts: {
+        'mac-arm64': { ...file, name: `PartyVibeIDE-${version}-mac-arm64.zip` },
+        'win-x64': { ...file, name: `PartyVibeIDE-${version}-win-x64-setup.exe` },
+      },
+    }));
+    return Response.json({ payload: payload.toString('base64'), signature: sign(null, payload, privateKey).toString('base64') });
+  };
+  f.responses.push(new Response(null, { status: 404 }));
+  f.accept();
+  await poll();
+  assert.equal(f.calls[0].url, `${channel.origin}/stable.json`);
+  assert.equal(new Headers(f.calls[0].init.headers).has('authorization'), false);
+  assert.equal(f.calls[0].init.redirect, 'error');
+  const first = current();
+  f.responses.push(first.clone());
+  assert.equal((await poll()).action, 'unchanged');
+  assert.equal(f.read().published.version, '0.9.10');
+  f.commit({ [source]: 'two' });
+  f.responses.push(first.clone());
+  f.accept();
+  await poll();
+  const second = current();
+  f.commit({ [source]: 'one' });
+  f.responses.push(second);
+  f.accept();
+  await poll();
+  assert.equal(f.read().published.version, '0.9.11');
+  assert.equal(f.read().pending.version, '0.9.12');
+  f.responses.push(first);
+  await assert.rejects(poll(), /regressed/);
+  assert.equal(f.read().pending.version, '0.9.12');
 });

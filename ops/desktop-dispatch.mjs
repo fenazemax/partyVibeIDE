@@ -157,13 +157,42 @@ async function releaseFloor(request) {
   }
 }
 
-async function run(repo, dir, [mode, version, revision], token, fetchImpl) {
+// The GitHub token must never accompany the public channel request. Reconcile before
+// comparing inputs: the last build might have gone live just before a revert.
+async function reconcile(repo, state, channel, fetchImpl) {
+  const { updateOrigin, readManifest, verifyManifest } = await import('../apps/desktop/src/main/update-manifest.ts');
+  const response = await fetchImpl(`${updateOrigin(channel.origin)}/stable.json`, {
+    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000),
+  });
+  if (response.status === 404 && !state.published) return false;
+  // A signed version stays reserved even after the download window expires.
+  const { version, revision, fingerprint } = verifyManifest(await readManifest(response), channel.publicKey, 'mac-arm64', 0);
+  const matches = item => item?.version === version && item.revision === revision && item.fingerprint === fingerprint;
+  if (matches(state.published)) return false;
+  if (state.published && higher(state.published.version, version) === state.published.version) {
+    throw new Error('Stable manifest regressed or changed an existing version');
+  }
+  if (state.pending?.version === version && !matches(state.pending)) throw new Error('Conflicting desktop reservation');
+  git(repo, 'merge-base', '--is-ancestor', revision, 'HEAD');
+  if (desktopFingerprint(repo, revision) !== fingerprint) throw new Error('Published fingerprint mismatch');
+  state.highWater = higher(state.highWater, version);
+  state.published = { version, revision, fingerprint, runId: matches(state.pending) ? state.pending.runId : undefined };
+  if (state.pending && higher(version, state.pending.version) === version) state.pending = null;
+  return true;
+}
+
+async function run(repo, dir, [mode, version, revision], token, fetchImpl, channel) {
   const head = master(repo);
   const fingerprint = desktopFingerprint(repo, head);
   const packageVersion = JSON.parse(git(repo, 'cat-file', 'blob', `${head}:apps/desktop/package.json`).toString()).version;
   if (!validVersion(packageVersion)) throw new Error('Expected a three-part desktop package version');
   const file = join(dir, 'desktop-dispatch.json');
   const state = load(file);
+  if (channel && (mode === '--dispatch' || mode === '--retry')) {
+    if (!channel.origin || !channel.publicKey) throw new Error('Both UPDATE_ORIGIN and UPDATE_PUBLIC_KEY are required');
+    if (await reconcile(repo, state, channel, fetchImpl)) save(dir, file, state);
+    if (master(repo) !== head) throw new Error('master moved during channel check');
+  }
   const { pending, published } = state;
   const action = plan(state, fingerprint);
   const same = pending?.fingerprint === fingerprint;
@@ -235,7 +264,11 @@ async function run(repo, dir, [mode, version, revision], token, fetchImpl) {
   return { action: 'dispatched', ...state.pending };
 }
 
-export async function runDesktopDispatch({ checkoutPath, stateDir, argv, token, fetchImpl }) {
+/**
+ * @param {{checkoutPath:string, stateDir:string, argv:string[], token?:string,
+ *   fetchImpl:(url:string, init:RequestInit)=>Promise<Response>, channel?:{origin:string, publicKey:string}}} options
+ */
+export async function runDesktopDispatch({ checkoutPath, stateDir, argv, token, fetchImpl, channel }) {
   const [mode, version, revision] = argv;
   if (!(argv.length === 1 && ['--dry-run', '--dispatch'].includes(mode))
     && !(argv.length === 3 && ['--retry', '--ack-published'].includes(mode)
@@ -249,7 +282,7 @@ export async function runDesktopDispatch({ checkoutPath, stateDir, argv, token, 
   const lock = join(dir, 'desktop-dispatch.lock');
   mkdirSync(lock, { mode: 0o700 });
   try {
-    return await run(repo, dir, argv, token, fetchImpl);
+    return await run(repo, dir, argv, token, fetchImpl, channel);
   } finally {
     rmdirSync(lock);
   }
@@ -261,6 +294,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(JSON.stringify(await runDesktopDispatch({
       checkoutPath: process.cwd(), stateDir: process.env.PARTYVIBE_DESKTOP_STATE_DIR,
       argv: process.argv.slice(2), token: process.env.GH_TOKEN, fetchImpl: fetch,
+      channel: process.env.UPDATE_ORIGIN || process.env.UPDATE_PUBLIC_KEY
+        ? { origin: process.env.UPDATE_ORIGIN, publicKey: process.env.UPDATE_PUBLIC_KEY } : undefined,
     })));
   } catch (error) {
     console.error(error.message);
