@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createPublicKey, randomUUID } from 'node:crypto';
 import {
   closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync,
   renameSync, rmdirSync, writeFileSync,
@@ -124,7 +124,12 @@ function plan({ published, pending }, fingerprint) {
 function github(token, fetchImpl) {
   if (!token) throw new Error('GH_TOKEN required for dispatch');
   const signal = AbortSignal.timeout(20_000);
-  return async (path, inputs) => {
+  return async (path, reservation) => {
+    // Only the three build inputs belong to workflow_dispatch. In particular,
+    // never forward ledger status, attempts, run IDs or a renewal request.
+    const inputs = reservation && {
+      revision: reservation.revision, version: reservation.version, fingerprint: reservation.fingerprint,
+    };
     try {
       return await fetchImpl(api + path, {
         method: inputs ? 'POST' : 'GET', signal, redirect: 'error',
@@ -235,18 +240,17 @@ async function run(repo, dir, [mode, version, revision], token, fetchImpl, chann
   // Once a request could have reached CI, immutable objects may already exist.
   // Only a definitive dispatch rejection makes a version safe to reuse.
   const reuse = sameCommit && pending.status === 'rejected';
-  const inputs = {
-    revision: head, fingerprint,
-    version: reuse ? pending.version : nextVersion(higher(floor, state.highWater)),
-  };
   // A crash after the POST but before recording the response must not cause a
   // blind second POST. "sending" and ambiguous failures require reconciliation.
-  state.highWater = inputs.version;
-  state.pending = { ...inputs, attempts: same ? pending.attempts + 1 : 1, status: 'sending' };
+  state.highWater = reuse ? pending.version : nextVersion(higher(floor, state.highWater));
+  state.pending = {
+    revision: head, fingerprint, version: state.highWater,
+    attempts: same ? pending.attempts + 1 : 1, status: 'sending',
+  };
   save(dir, file, state);
   let failure = 'Unconfirmed GitHub workflow dispatch';
   try {
-    const response = await request('/actions/workflows/desktop-update.yml/dispatches', inputs);
+    const response = await request('/actions/workflows/desktop-update.yml/dispatches', state.pending);
     if (response.status === 200) {
       const id = (await response.json()).workflow_run_id;
       if (!Number.isSafeInteger(id) || id < 1) throw new Error('Invalid run ID');
@@ -274,15 +278,31 @@ async function run(repo, dir, [mode, version, revision], token, fetchImpl, chann
  */
 export async function runDesktopDispatch({ checkoutPath, stateDir, argv, token, fetchImpl, channel }) {
   const [mode, version, revision] = argv;
-  if (!(argv.length === 1 && ['--dry-run', '--dispatch'].includes(mode))
+  if (!(argv.length === 1 && ['--dry-run', '--dispatch', '--service'].includes(mode))
     && !(argv.length === 3 && ['--retry', '--ack-published'].includes(mode)
       && validVersion(version) && sha.test(revision)))
-    throw new Error('Use --dry-run | --dispatch | --retry VERSION SHA | --ack-published VERSION SHA');
+    throw new Error('Use --dry-run | --dispatch | --service | --retry VERSION SHA | --ack-published VERSION SHA');
   if (!stateDir || !isAbsolute(stateDir)) throw new Error('Set an absolute PARTYVIBE_DESKTOP_STATE_DIR');
   const repo = realpathSync(git(checkoutPath, 'rev-parse', '--show-toplevel').toString().replace(/\r?\n$/, ''));
   const dir = realpathSync(stateDir);
   if (dir === repo || dir.startsWith(repo + sep)) throw new Error('Keep the ledger outside the checkout');
   if (mode === '--dry-run') return run(repo, dir, argv);
+  if (mode === '--service') {
+    // Unlike an operator's --dispatch, unattended polls must never silently
+    // fall back to manual publication acknowledgement.
+    const settings = { GH_TOKEN: token, UPDATE_ORIGIN: channel?.origin, UPDATE_PUBLIC_KEY: channel?.publicKey };
+    const missing = Object.keys(settings).filter(name => !settings[name]?.trim());
+    if (missing.length) {
+      const plan = await run(repo, dir, ['--dry-run']);
+      return { ...plan, status: 'configuration required', missing };
+    }
+    // A bootstrap 404 has no signature to verify. Check the configured public
+    // key before allowing even the first version to be reserved.
+    if (!channel.publicKey.startsWith('-----BEGIN PUBLIC KEY-----')
+      || createPublicKey(channel.publicKey).asymmetricKeyType !== 'ed25519')
+      throw new Error('Expected an Ed25519 UPDATE_PUBLIC_KEY');
+    argv = ['--dispatch'];
+  }
   const lock = join(dir, 'desktop-dispatch.lock');
   mkdirSync(lock, { mode: 0o700 });
   try {

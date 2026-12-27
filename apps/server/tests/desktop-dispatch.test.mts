@@ -132,6 +132,68 @@ test('no implicit opt-in, network or state changes on dry run, invalid checkout 
   assert.deepEqual(readdirSync(f.stateDir), []);
 });
 
+test('unconfigured service reports a local plan from a no-checkout mirror without reserving or contacting either origin', async t => {
+  const f = fixture(t);
+  // The read-only mirror has Git objects and refs, not a checked-out package or index.
+  rmSync(join(f.checkoutPath, 'apps'), { recursive: true });
+  rmSync(join(f.checkoutPath, '.git/index'));
+  const argv = ['--service'];
+  const origin = 'https://updates.example.org';
+  const publicKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  for (const [credentials, missing] of [
+    [{ token: undefined }, ['GH_TOKEN', 'UPDATE_ORIGIN', 'UPDATE_PUBLIC_KEY']],
+    [{ token: ' ', channel: { origin, publicKey } }, ['GH_TOKEN']],
+    [{ token }, ['UPDATE_ORIGIN', 'UPDATE_PUBLIC_KEY']],
+    [{ token, channel: { origin: '', publicKey } }, ['UPDATE_ORIGIN']],
+    [{ token, channel: { origin, publicKey: '\n' } }, ['UPDATE_PUBLIC_KEY']],
+  ] as const) {
+    const result = await runDesktopDispatch({ ...f, argv, ...credentials });
+    assert.equal(result.status, 'configuration required');
+    assert.deepEqual(result.missing, missing);
+    assert.equal(result.action, 'dry-run');
+    assert.equal(result.plan, 'dispatch');
+    assert.equal(result.revision, f.initial);
+    assert.equal(result.fingerprint, f.hash(f.initial));
+    assert.ok(!JSON.stringify(result).includes(token));
+  }
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(readdirSync(f.stateDir), []);
+});
+
+test('service checks channel configuration before bootstrap and polls pending builds without sending ledger fields', async t => {
+  const f = fixture(t);
+  const channel = {
+    origin: 'https://updates.example.org',
+    publicKey: generateKeyPairSync('ed25519').publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  };
+  const poll = (settings = channel) => runDesktopDispatch({ ...f, argv: ['--service'], channel: settings });
+  await assert.rejects(poll({ ...channel, publicKey: 'invalid' }), /Ed25519/);
+  await assert.rejects(poll({ ...channel, origin: 'http://updates.example.org' }), /HTTPS/);
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(readdirSync(f.stateDir), []);
+
+  f.responses.push(new Response(null, { status: 404 }), Response.json([]), Response.json({ workflow_run_id: 123 }));
+  assert.equal((await poll()).action, 'dispatched');
+  assert.equal(f.calls[0].url, `${channel.origin}/stable.json`);
+  assert.equal(new Headers(f.calls[0].init.headers).has('authorization'), false);
+  assert.deepEqual(JSON.parse(String(f.calls[2].init.body)), {
+    ref: 'master', inputs: { revision: f.initial, fingerprint: f.hash(f.initial), version: '0.9.10' },
+  });
+  const reserved = f.read();
+  assert.equal(reserved.pending.runId, 123);
+  assert.equal(reserved.pending.status, 'dispatched');
+  f.responses.push(new Response(null, { status: 404 }));
+  assert.equal((await poll()).action, 'pending');
+  assert.equal(f.calls.length, 4);
+  assert.equal(f.calls[3].url, `${channel.origin}/stable.json`);
+  assert.equal((await f.run('--service')).plan, 'pending');
+  assert.equal(f.calls.length, 4);
+  f.responses.push(Response.json({ payload: 'e30=', signature: Buffer.alloc(64).toString('base64') }));
+  await assert.rejects(poll(), /signature/);
+  assert.equal(f.calls.length, 5);
+  assert.deepEqual(f.read(), reserved);
+});
+
 test('paginated release maximum, write-ahead reservation, exact dispatch and publication acknowledgement', async t => {
   const f = fixture(t);
   const inputs = { revision: f.initial, version: '0.10.11', fingerprint: f.hash(f.initial) };

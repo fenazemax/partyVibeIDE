@@ -1,0 +1,30 @@
+#!/bin/bash
+# Run from the trusted updater under its deployment lock, after verifying the
+# pull. The dispatch user only sees Git objects and refs in a separate mirror.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin GIT_TERMINAL_PROMPT=0
+umask 027
+base=/opt/partyvibe-deploy
+src=$base/source
+dst=$base/desktop/source
+revision=${1:-}
+[[ $revision =~ ^[0-9a-f]{40}$ && -d $dst && ! -L $dst ]] || exit 1
+gitcmd=(git -c core.hooksPath=/dev/null -c submodule.recurse=false)
+[[ $("${gitcmd[@]}" -C "$src" rev-parse refs/heads/master) == "$revision" &&
+   $("${gitcmd[@]}" -C "$src" rev-parse refs/remotes/origin/master) == "$revision" &&
+   $("${gitcmd[@]}" -C "$src" remote get-url origin) == git@github.com:fenazemax/partyVibeIDE.git ]] || exit 1
+if [[ ! -d $dst/.git ]]; then
+  "${gitcmd[@]}" init --quiet --template= --initial-branch=master "$dst"
+  "${gitcmd[@]}" -C "$dst" remote add origin https://github.com/fenazemax/partyVibeIDE.git
+fi
+cd "$dst"
+if [[ $("${gitcmd[@]}" rev-parse --verify -q HEAD) != "$revision" ||
+      $("${gitcmd[@]}" rev-parse --verify -q refs/remotes/origin/master) != "$revision" ]]; then
+  # There is deliberately no working tree content. The service reads ls-tree
+  # and cat-file, and needs ancestry for signed publication reconciliation.
+  "${gitcmd[@]}" fetch --quiet --atomic --no-tags --no-write-fetch-head --update-head-ok \
+    --no-recurse-submodules "$src" refs/heads/master:refs/heads/master \
+    refs/heads/master:refs/remotes/origin/master
+fi
+[[ $("${gitcmd[@]}" rev-parse HEAD) == "$revision" &&
+   $("${gitcmd[@]}" rev-parse refs/remotes/origin/master) == "$revision" ]]

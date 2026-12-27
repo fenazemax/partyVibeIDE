@@ -4,15 +4,18 @@ Description=Reconcile signed PartyVibeIDE releases and dispatch pending desktop 
 [Service]
 Type=oneshot
 User=partyvibe-desktop
-WorkingDirectory=/opt/partyvibe-deploy/source
-EnvironmentFile=/etc/partyvibe-desktop.env
+WorkingDirectory=/opt/partyvibe-deploy/desktop/source
+Environment=HOME=/opt/partyvibe-deploy/desktop
+EnvironmentFile=-/etc/partyvibe-desktop.env
 Environment=PARTYVIBE_DESKTOP_STATE_DIR=/var/lib/partyvibe-desktop
 StateDirectory=partyvibe-desktop
 StateDirectoryMode=0700
 UMask=0077
-ExecStart=/usr/bin/node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --dispatch
+ExecStart=/usr/bin/node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --service
 TimeoutStartSec=60
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
 NoNewPrivileges=true
