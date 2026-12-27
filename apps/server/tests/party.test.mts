@@ -62,7 +62,7 @@ async function fixture(t: TestContext) {
     return url;
   }
 
-  function desktop(name: string) {
+  function desktop(name: string, onPublished?: () => void) {
     const store = new LocalStateStore(join(dir, name));
     const chat: PartyChatMessage[] = [];
     const requests: RemoteExecRequest[] = [];
@@ -79,7 +79,7 @@ async function fixture(t: TestContext) {
       if (msg.type === 'pty.output') ptyOutput.push(msg);
       if (msg.type === 'pty.clear') ptyClears.push(msg.worktreeId);
       if (msg.type === 'worktree.history') history.push(msg);
-    }, () => {});
+    }, () => {}, onPublished);
     clients.push(client);
     const snapshot = () => client.getSnapshot();
     const connected = () => {
@@ -230,6 +230,118 @@ test('streams owner agent pty output to spectators with buffer, exit state and v
     const latest = bob.history.at(-1);
     return latest?.worktreeId === worktree.id && latest.terminal === null;
   });
+});
+
+test('announces already-open terminal buffer on party connect, agent switch and relay reconnect', async (t) => {
+  const relay = await fixture(t);
+  let activeSession: { localWorktreeId: string; sessionId: string; agentType: 'claude' | 'codex'; buffer: string } | null = null;
+  let ownerClient: PartyNetworkClient | null = null;
+  const alice = relay.desktop('alice', () => {
+    if (!activeSession || !ownerClient) return;
+    ownerClient.emitLocalPtyState(
+      activeSession.localWorktreeId,
+      activeSession.sessionId,
+      activeSession.agentType,
+      true,
+      null,
+      activeSession.buffer,
+    );
+  });
+  ownerClient = alice.client;
+  const bob = relay.desktop('bob');
+
+  // Set up the local project and an already-running PTY with buffered output BEFORE connecting to party.
+  const rootPath = join(relay.dir, 'preopen-project');
+  execFileSync('git', ['init', '--quiet', rootPath], {
+    cwd: relay.dir, env: { HOME: relay.dir, PATH: process.env.PATH },
+  });
+  alice.store.upsertProject({
+    id: 'preopen', name: 'preopen', rootPath, remoteUrl: null,
+    autoInitializedGit: false, addedAt: Date.now(),
+  });
+  alice.store.setWorktreeVisibility(rootPath, 'party');
+  const localWorktreeId = `preopen:${rootPath.toLowerCase()}`;
+  const claudeSession = {
+    localWorktreeId,
+    sessionId: 'agent:claude:preopen-1',
+    agentType: 'claude' as const,
+    buffer: 'booted before party\nsecret sk-123456789012345678901234567890\n',
+  };
+  const codexSession = {
+    localWorktreeId,
+    sessionId: 'agent:codex:preopen-2',
+    agentType: 'codex' as const,
+    buffer: 'codex ready\n',
+  };
+  activeSession = claudeSession;
+
+  // Connect both users and join the space; Alice publishes and announces her already-open PTY.
+  await alice.client.login(relay.url, 'alice');
+  await bob.client.login(relay.url, 'bob');
+  await waitFor('both connected', () => alice.connected() && bob.connected());
+  const { id, inviteCode } = alice.snapshot().spaces[0];
+  assert.equal(await bob.client.joinSpace(inviteCode), id);
+  await waitFor('membership sync', () => alice.space(id)?.members.length === 2 && bob.space(id));
+  await alice.client.publishAllLocalWorktrees();
+  const worktree = await waitFor('live worktree', () => bob.space(id)?.worktrees.find((w) => w.isOnline));
+
+  const initialAnnounce = await waitFor('initial buffered pty.state', () =>
+    bob.ptyStates.find((s) => s.worktreeId === worktree.id && s.sessionId === claudeSession.sessionId && s.data !== undefined));
+  assert.equal(initialAnnounce.active, true);
+  assert.equal(initialAnnounce.agentType, 'claude');
+  assert.match(initialAnnounce.data ?? '', /booted before party/);
+  assert.match(initialAnnounce.data ?? '', /\[REDACTED_SECRET\]/);
+  assert.ok(!(initialAnnounce.data ?? '').includes('sk-123456789012345678901234567890'));
+
+  // Switch active agent terminal to codex, then switch back to claude with updated background buffer.
+  activeSession = codexSession;
+  alice.client.emitLocalPtyState(
+    localWorktreeId,
+    codexSession.sessionId,
+    codexSession.agentType,
+    true,
+    null,
+    codexSession.buffer,
+  );
+  const switchedToCodex = await waitFor('switch to codex', () =>
+    bob.ptyStates.find((s) => s.sessionId === codexSession.sessionId && s.data === 'codex ready\n'));
+  assert.equal(switchedToCodex.agentType, 'codex');
+
+  claudeSession.buffer += 'background output while hidden\n';
+  activeSession = claudeSession;
+  alice.client.emitLocalPtyState(
+    localWorktreeId,
+    claudeSession.sessionId,
+    claudeSession.agentType,
+    true,
+    null,
+    claudeSession.buffer,
+  );
+  const switchedBack = await waitFor('switch back to claude', () =>
+    bob.ptyStates.find((s) =>
+      s.sessionId === claudeSession.sessionId && (s.data ?? '').includes('background output while hidden')));
+  assert.equal(switchedBack.agentType, 'claude');
+
+  // Reconnect after a relay restart restores the active terminal buffer without duplicating it.
+  const statesBeforeRestart = bob.ptyStates.length;
+  await relay.stop();
+  await waitFor('both retrying', () =>
+    alice.snapshot().connectionState === 'retrying' && bob.snapshot().connectionState === 'retrying');
+  await relay.start();
+  await waitFor('both reconnected', () => alice.connected() && bob.connected());
+
+  const reannounced = await waitFor('reannounced pty.state after reconnect', () =>
+    bob.ptyStates.slice(statesBeforeRestart).find((s) =>
+      s.worktreeId === worktree.id && s.sessionId === claudeSession.sessionId && s.data !== undefined));
+  assert.match(reannounced.data ?? '', /booted before party/);
+  assert.match(reannounced.data ?? '', /background output while hidden/);
+  assert.equal((reannounced.data ?? '').split('booted before party').length - 1, 1);
+
+  bob.client.watchRemoteWorktree(worktree.id);
+  const restoredHistory = await waitFor('restored history after reconnect', () =>
+    bob.history.at(-1)?.worktreeId === worktree.id ? bob.history.at(-1) : undefined);
+  assert.equal(restoredHistory.terminal?.sessionId, claudeSession.sessionId);
+  assert.equal(restoredHistory.terminal?.data, reannounced.data);
 });
 
 test('reopening both desktops restores the selected party, live files and two-way chat', async (t) => {

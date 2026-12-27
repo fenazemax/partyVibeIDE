@@ -5,6 +5,40 @@ const FALLBACK_ICE: IceServerConfig[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
+const STREAM_AUDIO_STORAGE_KEY = 'partyvibe:streamAudio:v1';
+
+export interface StreamAudioSettings {
+  volume: number;
+  muted: boolean;
+}
+
+function clampVolume(volume: number): number {
+  if (!Number.isFinite(volume)) return 100;
+  return Math.max(0, Math.min(100, Math.round(volume)));
+}
+
+function loadStreamAudio(): StreamAudioSettings {
+  try {
+    const raw = localStorage.getItem(STREAM_AUDIO_STORAGE_KEY);
+    if (!raw) return { volume: 100, muted: false };
+    const parsed = JSON.parse(raw) as Partial<StreamAudioSettings>;
+    return {
+      volume: clampVolume(typeof parsed.volume === 'number' ? parsed.volume : 100),
+      muted: Boolean(parsed.muted),
+    };
+  } catch {
+    return { volume: 100, muted: false };
+  }
+}
+
+function saveStreamAudio(settings: StreamAudioSettings): void {
+  try {
+    localStorage.setItem(STREAM_AUDIO_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 interface Watcher {
   worktreeId: string;
   pc?: RTCPeerConnection;
@@ -25,6 +59,29 @@ class WindowStreamManager {
   private viewerPendingIce: RTCIceCandidateInit[] = [];
   private viewerTracks: MediaStreamTrack[] = [];
   private onRemoteStreamCb: ((stream: MediaStream | null) => void) | null = null;
+  private streamAudio: StreamAudioSettings = loadStreamAudio();
+
+  getAudioSettings(): StreamAudioSettings {
+    return { ...this.streamAudio };
+  }
+
+  setVolume(volume: number): StreamAudioSettings {
+    this.streamAudio = { ...this.streamAudio, volume: clampVolume(volume) };
+    saveStreamAudio(this.streamAudio);
+    return this.getAudioSettings();
+  }
+
+  setMuted(muted: boolean): StreamAudioSettings {
+    this.streamAudio = { ...this.streamAudio, muted };
+    saveStreamAudio(this.streamAudio);
+    return this.getAudioSettings();
+  }
+
+  applyAudioSettings(video: HTMLVideoElement | null): void {
+    if (!video) return;
+    video.volume = clampVolume(this.streamAudio.volume) / 100;
+    video.muted = this.streamAudio.muted;
+  }
 
   async startBroadcast(opts: {
     localWorktreeId: string;
