@@ -141,6 +141,36 @@ pub struct App {
     outbox: Vec<Request>,
 }
 
+fn palette_rank(query: &str, name: &str, label: &str, extras: &[&str]) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let name = name.trim_start_matches('/').to_ascii_lowercase();
+    let label = label.to_ascii_lowercase();
+    if name == query {
+        return Some(0);
+    }
+    if name.starts_with(query) {
+        return Some(1);
+    }
+    if label.starts_with(query) {
+        return Some(2);
+    }
+    if name.contains(query) {
+        return Some(3);
+    }
+    if label.contains(query) {
+        return Some(4);
+    }
+    if extras
+        .iter()
+        .any(|text| text.to_ascii_lowercase().contains(query))
+    {
+        return Some(5);
+    }
+    None
+}
+
 impl App {
     pub fn switch_failed(&self) -> bool {
         self.switch == Switch::Failed
@@ -174,9 +204,10 @@ impl App {
     }
 
     pub fn commands(&self) -> Vec<PaletteCommand> {
-        let query = self.filter.trim_start_matches('/');
+        let query = self.filter.trim_start_matches('/').to_ascii_lowercase();
         let is_cli = self.is_cli_account();
-        let mut out = Vec::new();
+        let mut out: Vec<(u8, usize, PaletteCommand)> = Vec::new();
+        let mut order = 0usize;
         for &(name, label, key) in COMMANDS {
             if is_cli && name == "/inspect" {
                 continue;
@@ -186,39 +217,52 @@ impl App {
             } else {
                 label
             };
-            let matches = name.contains(query)
-                || effective_label.to_ascii_lowercase().contains(query)
-                || (name == "/agents" && ("connect".contains(query) || "accounts".contains(query)));
-            if matches {
-                out.push(PaletteCommand {
+            let aliases: &[&str] = if name == "/agents" {
+                &["connect", "accounts"]
+            } else {
+                &[]
+            };
+            let Some(rank) = palette_rank(&query, name, effective_label, aliases) else {
+                continue;
+            };
+            out.push((
+                rank,
+                order,
+                PaletteCommand {
                     name: name.to_string(),
                     label: effective_label.to_string(),
                     shortcut: key.to_string(),
                     badge: "TUI".to_string(),
                     is_provider: false,
-                });
-            }
+                },
+            ));
+            order += 1;
         }
         if is_cli {
             for cmd in &self.provider_commands {
                 if COMMANDS.iter().any(|(b, _, _)| *b == cmd.name) {
                     continue;
                 }
-                let matches = cmd.name.to_ascii_lowercase().contains(query)
-                    || cmd.description.to_ascii_lowercase().contains(query)
-                    || cmd.source.to_ascii_lowercase().contains(query);
-                if matches {
-                    out.push(PaletteCommand {
+                let extras = [cmd.description.as_str(), cmd.source.as_str()];
+                let Some(rank) = palette_rank(&query, &cmd.name, &cmd.description, &extras) else {
+                    continue;
+                };
+                out.push((
+                    rank,
+                    order,
+                    PaletteCommand {
                         name: cmd.name.clone(),
                         label: cmd.description.clone(),
                         shortcut: String::new(),
                         badge: cmd.source.clone(),
                         is_provider: true,
-                    });
-                }
+                    },
+                ));
+                order += 1;
             }
         }
-        out
+        out.sort_by_key(|(rank, order, _)| (*rank, *order));
+        out.into_iter().map(|(_, _, command)| command).collect()
     }
 
     pub fn current(&self) -> Option<&Session> {
