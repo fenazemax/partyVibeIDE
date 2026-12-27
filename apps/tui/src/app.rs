@@ -1,0 +1,433 @@
+use std::collections::{HashMap, VecDeque};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+
+use crate::{
+    history::History,
+    protocol::{MAX_BYTES, Request, Response, Session, Status},
+    text::{Draft, clean},
+};
+
+pub const COMMANDS: [(&str, &str); 4] = [
+    ("/sessions", "Switch session   Ctrl+X L"),
+    ("/new", "New session      Ctrl+X N"),
+    ("/stop", "Stop reply       Esc"),
+    ("/help", "Keyboard guide"),
+];
+
+pub const HELP: &[&str] = &[
+    "Enter         Send prompt",
+    "Ctrl+J        New line",
+    "Ctrl+U        Clear draft",
+    "PgUp / PgDn   Scroll history",
+    "End           Follow latest",
+    "Esc           Stop reply / close",
+    "Ctrl+P        Commands",
+    "Ctrl+X L      Switch session",
+    "Ctrl+X N      New session",
+    "/new  /sessions  /stop  /help",
+    "Local demo • Simulated replies",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Panel {
+    Sessions,
+    Commands,
+    Help,
+}
+
+struct Input {
+    event: Event,
+    acknowledge: bool,
+}
+
+impl Input {
+    fn adds_text(&self) -> bool {
+        match &self.event {
+            Event::Paste(text) => !text.is_empty(),
+            Event::Key(key) => match key.code {
+                KeyCode::Char('j' | 'J') | KeyCode::Tab => true,
+                KeyCode::Char(_) => {
+                    !key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::ALT)
+                }
+                KeyCode::Enter => !key.modifiers.is_empty(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct App {
+    pub worktree: String,
+    pub active: String,
+    pub sessions: Vec<Session>,
+    pub history: History,
+    pub drafts: HashMap<String, Draft>,
+    pub editor_width: usize,
+    pub panel_height: usize,
+    pub panel: Option<Panel>,
+    pub selected: usize,
+    pub chord: bool,
+    pub notice: String,
+    switching: bool,
+    deferred: VecDeque<Input>,
+    overflowed: bool,
+    pasted: usize,
+    pending: Option<(String, u64)>,
+    dirty: bool,
+    outbox: Vec<Request>,
+}
+
+impl App {
+    pub fn current(&self) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == self.active)
+    }
+
+    pub fn running(&self) -> bool {
+        self.current().is_some_and(|s| s.busy)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(id, _)| id == &self.active)
+    }
+
+    pub fn requests(&mut self) -> impl Iterator<Item = Request> + '_ {
+        let dirty = self.drafts.values().any(|draft| !draft.text.is_empty())
+            || self.deferred.iter().any(Input::adds_text);
+        if self.dirty != dirty {
+            self.dirty = dirty;
+            self.outbox.push(Request::Dirty { dirty });
+        }
+        // Publish the draft transition before releasing held PTY keys.
+        self.outbox
+            .extend((0..std::mem::take(&mut self.pasted)).map(|_| Request::Pasted));
+        self.outbox.drain(..)
+    }
+
+    pub fn receive(&mut self, response: Response) {
+        match response {
+            Response::Paste { text } => self.route(Input {
+                event: Event::Paste(text),
+                acknowledge: true,
+            }),
+            Response::State {
+                worktree,
+                active,
+                mut sessions,
+                messages,
+                more,
+                accepted,
+            } => {
+                if active.is_empty() || !sessions.iter().any(|s| s.id == active) {
+                    self.fail("Invalid local session state");
+                    return;
+                }
+                let initial = self.active.is_empty();
+                if let Some((id, revision)) = &self.pending
+                    && accepted.as_ref() == Some(id)
+                {
+                    if let Some(draft) = self.drafts.get_mut(id)
+                        && draft.revision == *revision
+                    {
+                        draft.clear();
+                    }
+                    self.pending = None;
+                }
+                for session in &mut sessions {
+                    session.title = clean(&session.title, false);
+                }
+                self.history.snapshot(messages, more, active == self.active);
+                self.worktree = clean(&worktree, false);
+                self.active = active;
+                self.sessions = sessions;
+                self.drafts.entry(self.active.clone()).or_default();
+                // A send acknowledgment can precede an already requested switch.
+                if accepted.is_none() {
+                    self.switching = false;
+                }
+                self.notice.clear();
+                if self.panel == Some(Panel::Sessions) {
+                    self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
+                }
+                if initial {
+                    self.outbox.push(Request::Ready);
+                }
+                if !self.switching && std::mem::take(&mut self.overflowed) {
+                    self.notice = "Input buffer full during switch • Please re-enter".into();
+                }
+                // Replaying a command may itself initiate another switch.
+                while !self.switching
+                    && let Some(input) = self.deferred.pop_front()
+                {
+                    self.apply(input);
+                }
+            }
+            Response::Delta {
+                session,
+                id,
+                run,
+                seq,
+                text,
+                status,
+            } => {
+                // Only the active transcript has a snapshot to validate against.
+                // Background sessions report ordered activity until reopened.
+                if session == self.active && !self.history.delta(id, &run, seq, &text, status) {
+                    return;
+                }
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
+                    s.busy = status == Status::Streaming;
+                }
+            }
+            Response::Older {
+                session,
+                messages,
+                more,
+            } => {
+                if session == self.active {
+                    self.history.prepend(messages, more);
+                }
+            }
+            Response::Error { message } => self.fail(&message),
+        }
+    }
+
+    fn fail(&mut self, message: &str) {
+        self.pending = None;
+        self.switching = false;
+        self.history.loading = false;
+        self.notice = clean(message, false);
+        // Never replay a failed switch's keystrokes against the old session.
+        if !self.deferred.is_empty() || self.overflowed {
+            self.pasted += self.deferred.drain(..).filter(|i| i.acknowledge).count();
+            self.overflowed = false;
+            self.notice.push_str(" • Queued input discarded");
+        }
+    }
+
+    fn panel(&mut self, panel: Panel) {
+        self.panel = Some(panel);
+        self.selected = if panel == Panel::Sessions {
+            self.sessions
+                .iter()
+                .position(|s| s.id == self.active)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+    }
+
+    fn cancel(&mut self) {
+        if self.running() {
+            self.outbox.push(Request::Cancel {
+                session: self.active.clone(),
+            });
+        } else {
+            self.notice = "No reply in progress".into();
+        }
+    }
+
+    fn command(&mut self, name: &str) {
+        match name {
+            "/sessions" => self.panel(Panel::Sessions),
+            "/help" => self.panel(Panel::Help),
+            "/stop" => self.cancel(),
+            "/new" => {
+                self.outbox.push(Request::New);
+                self.switching = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn submit(&mut self) {
+        let draft = &self.drafts[&self.active];
+        let text = draft.text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(&(command, _)) = COMMANDS.iter().find(|(name, _)| *name == text) {
+            self.drafts.get_mut(&self.active).unwrap().clear();
+            self.command(command);
+        } else if self.pending.is_some() || self.running() {
+            self.notice = "Reply in progress  •  Esc to stop".into();
+        } else {
+            self.pending = Some((self.active.clone(), draft.revision));
+            self.outbox.push(Request::Send {
+                session: self.active.clone(),
+                text: draft.text.clone(),
+            });
+        }
+    }
+
+    fn choose(&mut self) {
+        match self.panel.take() {
+            Some(Panel::Sessions) => {
+                if let Some(session) = self.sessions.get(self.selected)
+                    && session.id != self.active
+                {
+                    self.outbox.push(Request::Open {
+                        session: session.id.clone(),
+                    });
+                    self.switching = true;
+                }
+            }
+            Some(Panel::Commands) => self.command(COMMANDS[self.selected].0),
+            _ => {}
+        }
+    }
+
+    fn scroll(&mut self, down: bool, count: usize) {
+        if let Some(panel) = self.panel {
+            let len = match panel {
+                Panel::Sessions => self.sessions.len(),
+                Panel::Commands => COMMANDS.len(),
+                Panel::Help => HELP.len(),
+            };
+            self.selected = if down {
+                (self.selected + count).min(len.saturating_sub(1))
+            } else {
+                self.selected.saturating_sub(count)
+            };
+        } else if let Some(before) = self.history.scroll(down, count) {
+            self.outbox.push(Request::Older {
+                session: self.active.clone(),
+                before,
+            });
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        if !self.drafts.get_mut(&self.active).unwrap().insert(text) {
+            self.notice = "Not inserted  •  16 KiB prompt limit".into();
+        }
+    }
+
+    pub fn input(&mut self, event: Event) {
+        // Desktop inserts Ctrl+Y into the PTY at the exact position of a paste.
+        // It can only release a pending edit, never read the system clipboard.
+        if let Event::Key(key) = &event
+            && key.kind != KeyEventKind::Release
+            && matches!(key.code, KeyCode::Char('y' | 'Y'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.outbox.push(Request::Pull);
+            return;
+        }
+        self.route(Input {
+            event,
+            acknowledge: false,
+        });
+    }
+
+    fn route(&mut self, input: Input) {
+        if !self.active.is_empty() && !self.switching {
+            self.apply(input);
+            return;
+        }
+        match &input.event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {}
+            Event::Paste(_) => {}
+            _ => return,
+        }
+        // Drop the entire batch on overflow: a partial command followed by
+        // Enter is not necessarily the command the user intended.
+        if self.overflowed
+            || self.deferred.len() >= 256
+            || matches!(&input.event, Event::Paste(text) if text.len() > MAX_BYTES * 2)
+        {
+            self.overflowed = true;
+            self.pasted += usize::from(input.acknowledge)
+                + self.deferred.drain(..).filter(|i| i.acknowledge).count();
+        } else {
+            self.deferred.push_back(input);
+        }
+    }
+
+    fn apply(&mut self, input: Input) {
+        self.pasted += usize::from(input.acknowledge);
+        match input.event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Paste(text) if self.panel.is_none() => {
+                self.chord = false;
+                self.notice.clear();
+                self.insert(&text);
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll(false, 3),
+                MouseEventKind::ScrollDown => self.scroll(true, 3),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        self.notice.clear();
+        if std::mem::take(&mut self.chord) {
+            match key.code {
+                Char('l' | 'L') => self.command("/sessions"),
+                Char('n' | 'N') => self.command("/new"),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(panel) = self.panel {
+            let page = self.panel_height.saturating_sub(1).max(1);
+            match key.code {
+                Char('p' | 'P') if ctrl => {
+                    if panel == Panel::Commands {
+                        self.panel = None;
+                    } else {
+                        self.panel(Panel::Commands);
+                    }
+                }
+                Esc | Char('q') => self.panel = None,
+                Enter => self.choose(),
+                Up | Char('k') => self.scroll(false, 1),
+                Down | Char('j') => self.scroll(true, 1),
+                PageUp => self.scroll(false, page),
+                PageDown => self.scroll(true, page),
+                Home => self.selected = 0,
+                End => self.scroll(true, self.sessions.len().max(HELP.len())),
+                _ => {}
+            }
+            return;
+        }
+        let page = self.history.height.saturating_sub(1).max(1);
+        let draft = self.drafts.get_mut(&self.active).unwrap();
+        match key.code {
+            Char('p' | 'P') if ctrl => self.panel(Panel::Commands),
+            Char('x' | 'X') if ctrl => self.chord = true,
+            Char('j' | 'J') if ctrl => self.insert("\n"),
+            Char('u' | 'U') if ctrl => draft.clear(),
+            Char('a' | 'A') if ctrl => draft.line_edge(false),
+            Char('e' | 'E') if ctrl => draft.line_edge(true),
+            Char(c) if !ctrl && !alt || ctrl && alt => self.insert(c.encode_utf8(&mut [0; 4])),
+            Enter if alt || ctrl || key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.insert("\n")
+            }
+            Enter => self.submit(),
+            Tab => self.insert("\t"),
+            Backspace => draft.horizontal(false, true),
+            Delete => draft.horizontal(true, true),
+            Left => draft.horizontal(false, false),
+            Right => draft.horizontal(true, false),
+            Up => draft.vertical(false, self.editor_width),
+            Down => draft.vertical(true, self.editor_width),
+            Home => draft.line_edge(false),
+            End if !self.history.following() => self.history.follow(),
+            End => draft.line_edge(true),
+            PageUp => self.scroll(false, page),
+            PageDown => self.scroll(true, page),
+            Esc | Char('\x1b') if self.running() => self.cancel(),
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,174 @@
+//! Crossterm 0.29's Windows reader translates console records to individual
+//! keys. It never emits Paste and can pair a surrogate with its own key-up.
+//! Keep xterm's VT framing in ConPTY and translate just the keys this pane uses.
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+#[cfg(windows)]
+pub fn enable_vt_input() -> std::io::Result<()> {
+    use crossterm_winapi::{ConsoleMode, Handle};
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    // EnableMouseCapture replaces the mode, so this must follow it.
+    // DisableMouseCapture restores the recorded mode on exit.
+    let mode = ConsoleMode::from(Handle::current_in_handle()?);
+    mode.set_mode(mode.mode()? | ENABLE_VIRTUAL_TERMINAL_INPUT)
+}
+
+#[cfg(windows)]
+pub fn read_input(mut emit: impl FnMut(Event) -> bool) -> std::io::Result<()> {
+    use crossterm_winapi::{Console, EventFlags, Handle, InputRecord};
+    let console = Console::from(Handle::current_in_handle()?);
+    let mut decoder = Decoder::default();
+    loop {
+        let first = console.read_single_input_event()?;
+        for record in std::iter::once(first).chain(console.read_console_input()?) {
+            match record {
+                InputRecord::KeyEvent(key) => {
+                    for _ in 0..key.repeat_count.max(1) {
+                        if let Some(event) = decoder.unit(key.key_down, key.u_char)
+                            && !emit(event)
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                InputRecord::WindowBufferSizeEvent(_) => {
+                    let (w, h) = crossterm::terminal::size()?;
+                    if !emit(Event::Resize(w, h)) {
+                        return Ok(());
+                    }
+                }
+                InputRecord::MouseEvent(m) if m.event_flags == EventFlags::MouseWheeled => {
+                    if !emit(wheel(m.button_state.scroll_down())) {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Allow a fragmented escape sequence to continue. Never time out
+        // *inside* a paste, even if the terminal pauses for a long time.
+        if decoder.escape == "\x1b" {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if console.number_of_console_input_events()? == 0
+                && let Some(event) = decoder.finish_escape()
+                && !emit(event)
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn wheel(down: bool) -> Event {
+    Event::Mouse(MouseEvent {
+        kind: if down {
+            MouseEventKind::ScrollDown
+        } else {
+            MouseEventKind::ScrollUp
+        },
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    high: Option<u16>,
+    escape: String,
+    paste: Option<String>,
+}
+
+impl Decoder {
+    pub(super) fn unit(&mut self, down: bool, unit: u16) -> Option<Event> {
+        if !down || unit == 0 {
+            return None;
+        }
+        let high = self.high.take();
+        let ch = match unit {
+            0xd800..=0xdbff => {
+                self.high = Some(unit);
+                return None;
+            }
+            0xdc00..=0xdfff => char::decode_utf16([high?, unit]).next()?.ok()?,
+            _ => char::from_u32(unit.into())?,
+        };
+        if let Some(text) = &mut self.paste {
+            const END: &str = "\x1b[201~";
+            text.push(ch);
+            if text.ends_with(END) {
+                text.truncate(text.len() - END.len());
+                return self.paste.take().map(Event::Paste);
+            }
+            return None;
+        }
+        // A paste immediately after Escape must still reach the desktop queue.
+        if ch == '\x19' {
+            self.escape.clear();
+        } else if !self.escape.is_empty() {
+            return self.sequence(ch);
+        }
+        use KeyCode::*;
+        Some(match ch {
+            '\x1b' => {
+                self.escape.push(ch);
+                return None;
+            }
+            '\r' => key(Enter),
+            '\x08' | '\x7f' => key(Backspace),
+            '\t' => key(Tab),
+            // LF is Ctrl+J; a plain Enter sends CR.
+            '\x01'..='\x1a' => Event::Key(KeyEvent::new(
+                Char((ch as u8 + b'a' - 1) as char),
+                KeyModifiers::CONTROL,
+            )),
+            _ => key(Char(ch)),
+        })
+    }
+
+    pub(super) fn finish_escape(&mut self) -> Option<Event> {
+        if self.escape != "\x1b" {
+            return None;
+        }
+        self.escape.clear();
+        Some(key(KeyCode::Esc))
+    }
+
+    fn sequence(&mut self, ch: char) -> Option<Event> {
+        use KeyCode::*;
+        self.escape.push(ch);
+        if self.escape == "\x1b["
+            || self.escape == "\x1bO"
+            || (self.escape.len() < 48 && (' '..='?').contains(&ch))
+        {
+            return None;
+        }
+        let sequence = std::mem::take(&mut self.escape);
+        let code = match &sequence[1..] {
+            "[200~" => {
+                self.paste = Some(String::new());
+                return None;
+            }
+            "[A" | "OA" => Up,
+            "[B" | "OB" => Down,
+            "[C" | "OC" => Right,
+            "[D" | "OD" => Left,
+            "[H" | "OH" | "[1~" => Home,
+            "[F" | "OF" | "[4~" => End,
+            "[3~" => Delete,
+            "[5~" => PageUp,
+            "[6~" => PageDown,
+            "\r" => return Some(Event::Key(KeyEvent::new(Enter, KeyModifiers::ALT))),
+            "\x1b" => Esc,
+            mouse if mouse.starts_with("[<64;") => return Some(wheel(false)),
+            mouse if mouse.starts_with("[<65;") => return Some(wheel(true)),
+            _ => return None,
+        };
+        Some(key(code))
+    }
+}

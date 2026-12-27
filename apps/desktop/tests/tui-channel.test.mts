@@ -20,15 +20,35 @@ test('input waits for initial state and pasted newlines never pass through the P
   assert.deepEqual(sent, []);
   input.acknowledge('ready');
   input.acknowledge('ready');
-  assert.deepEqual(sent, ['key:a', 'paste:b\r\nc']);
+  assert.deepEqual(sent, ['key:a', 'key:\x19']);
+  input.acknowledge('pull');
+  assert.equal(sent.at(-1), 'paste:b\r\nc');
   input.acknowledge('pasted');
-  assert.deepEqual(sent, ['key:a', 'paste:b\r\nc', 'paste:\n']);
+  assert.equal(sent.at(-1), 'key:\x19');
+  input.acknowledge('pull');
+  assert.equal(sent.at(-1), 'paste:\n');
   assert.equal(input.pending, true);
   input.acknowledge('pasted');
   assert.equal(sent.at(-1), 'key:\r');
   assert.equal(input.pending, false);
   assert.equal(input.push('x'.repeat(65_537), true), false);
   assert.equal(input.pending, false);
+});
+
+test('a rejected session switch drops held input and cannot submit in the previous session', () => {
+  const sent: string[] = [];
+  const input = new TuiInput(text => sent.push(text), text => sent.push(text));
+  input.acknowledge('ready');
+  input.push('/new\r', false);
+  input.push('new session only', true);
+  input.push('\r', false);
+  assert.deepEqual(sent, ['/new\r', '\x19']);
+  input.discard();
+  input.acknowledge('pull');
+  assert.equal(input.pending, false);
+  assert.deepEqual(sent, ['/new\r', '\x19']);
+  input.push('next', false);
+  assert.equal(sent.at(-1), 'next');
 });
 
 test('TUI RPC requires a versioned one-use hello, handles split UTF-8 and drops oversized frames',

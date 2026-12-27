@@ -61,6 +61,10 @@ export class TuiHost {
           this.stop(msg.client, 1, 'Не удалось открыть историю TUI. Проверьте место на диске.');
           return;
         }
+        if (msg.event.type === 'error' && pane.input.pending) {
+          pane.input.discard();
+          this.notify();
+        }
         if (msg.event.type === 'state') pane.attached = true;
         pane.channel?.send(msg.event);
         return;
@@ -85,7 +89,7 @@ export class TuiHost {
 
   private command(client: string, pane: Pane, input: Record<string, unknown>): void {
     if (this.panes.get(client) !== pane) return;
-    if (input.type === 'ready' || input.type === 'pasted') {
+    if (input.type === 'ready' || input.type === 'pull' || input.type === 'pasted') {
       if (!pane.attached) return;
       const pending = pane.input.pending;
       pane.input.acknowledge(input.type);
