@@ -91,12 +91,12 @@ test('switching chats keeps the editor and routes late native, CLI and spectator
   push(other.id, { type: 'user_message', id: 'm3', ts: 9, text: 'three' }, other.id, 'opencode');
   state().setCenterMode('tui');
   await state().selectWorktree(wt);
-  assert.equal(state().centerMode, 'tui');
+  assert.equal(state().centerMode, 'chat', 'switching worktree restores that worktree’s own mode');
   assert.equal(state().selectedAgent, 'agy');
+  await state().selectWorktree(other);
+  assert.equal(state().centerMode, 'tui', 'switching back restores the other worktree’s TUI mode');
   state().setSelectedAgent('pty');
   assert.equal(state().centerMode, 'tui', 'late shell discovery cannot replace a private pane');
-  await state().selectWorktree(other);
-  assert.equal(state().centerMode, 'tui');
   state().setCenterMode('chat');
   assert.equal(state().selectedAgent, 'opencode', 'returning to chat restores the worktree’s own agent');
   assert.equal(state().activeSessionIdByWorktree.other, other.id);

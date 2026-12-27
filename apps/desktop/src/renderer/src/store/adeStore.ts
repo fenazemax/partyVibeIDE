@@ -56,9 +56,25 @@ import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
 import type { ThreadTarget } from '../../../preload/collaboration';
 import type { TuiActivity } from '../../../preload/tui';
 import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
+import {
+  createDefaultWorktreePrefs,
+  getActiveAgentForMode,
+  getModelForAgent,
+  loadPersistedWorktreePrefs,
+  reconcileWorktreePrefsWithAgents,
+  removeWorktreePrefs,
+  resolveFallbackAgent,
+  resolveTuiAgent,
+  savePersistedWorktreePrefs,
+  updateWorktreePrefs,
+  type CenterMode,
+  type EffortLevel,
+  type RemoteCenterMode,
+  type WorktreePrefs,
+} from './worktreePrefs';
 
 export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
-export type CenterMode = 'chat' | 'pty' | 'tui';
+export type { CenterMode, EffortLevel, RemoteCenterMode, WorktreePrefs };
 export type RestartPrompt = RelayRestart & { localVote?: boolean; sending?: boolean };
 
 export interface AgentChatSession {
@@ -159,6 +175,20 @@ function sessionAgent(session: AgentChatSession | undefined, agents: DetectedAge
 }
 
 const initialPersistedSessions = loadPersistedSessions();
+const initialPersistedWorktreePrefs = loadPersistedWorktreePrefs();
+
+function deriveActiveWorktreeView(
+  prefs: WorktreePrefs,
+  defaultOpenCodeModel: string,
+): Pick<AdeState, 'centerMode' | 'selectedAgent' | 'selectedModel' | 'selectedEffort'> {
+  const selectedAgent = getActiveAgentForMode(prefs);
+  return {
+    centerMode: prefs.centerMode,
+    selectedAgent,
+    selectedModel: getModelForAgent(prefs, selectedAgent, defaultOpenCodeModel),
+    selectedEffort: prefs.effort,
+  };
+}
 
 interface AdeState {
   projects: ProjectRecord[];
@@ -169,10 +199,14 @@ interface AdeState {
   activeRemoteWorktree: RemoteWorktree | null;
   agents: DetectedAgent[];
   agentUsage: AgentUsageSummary[];
+  worktreePrefsById: Record<string, WorktreePrefs>;
+  defaultAgent: AgentType;
+  defaultOpenCodeModel: string;
   selectedAgent: AgentType;
   selectedModel: string;
-  selectedEffort: 'low' | 'medium' | 'high' | 'xhigh';
+  selectedEffort: EffortLevel;
   centerMode: CenterMode;
+  remoteCenterMode: RemoteCenterMode;
   rightTab: RightTab;
 
   chatEventsByWorktree: Record<string, AgentEvent[]>;
@@ -239,10 +273,12 @@ interface AdeState {
 
   setToast: (msg: string | null) => void;
   setCenterMode: (mode: CenterMode) => void;
+  setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
   setSelectedAgent: (agent: AgentType) => void;
+  setWorktreeTuiAgent: (worktreeId: string, agent: AgentType) => void;
   setSelectedModel: (model: string) => void;
-  setSelectedEffort: (effort: 'low' | 'medium' | 'high' | 'xhigh') => void;
+  setSelectedEffort: (effort: EffortLevel) => void;
   setBusySendMode: (mode: BusySendMode) => void;
   setThemeId: (themeId: AppThemeId) => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
@@ -367,9 +403,12 @@ interface AdeState {
 }
 
 export function currentThreadTarget(state: AdeState): ThreadTarget | undefined {
-  const { activeWorktree: wt, party, selectedAgent } = state;
+  const { activeWorktree: wt, party } = state;
+  const chatAgent = wt
+    ? (state.worktreePrefsById[wt.id]?.chatAgent ?? state.selectedAgent)
+    : state.selectedAgent;
   if (state.relayRestart?.phase === 'approved' || state.relayRestart?.localVote !== undefined) return;
-  if (wt?.visibility !== 'party' || !party?.connected || !party.user || selectedAgent === 'pty') return;
+  if (wt?.visibility !== 'party' || !party?.connected || !party.user || chatAgent === 'pty') return;
   const space = party.spaces.find((item) => item.id === party.activeSpaceId);
   const remote = space?.worktrees.find((item) => item.ownerId === party.user!.id && item.localId === wt.id);
   if (!space || !remote?.isOnline || remote.visibility !== 'party') return;
@@ -377,7 +416,7 @@ export function currentThreadTarget(state: AdeState): ThreadTarget | undefined {
   if (!session?.threadId || session.privateChat) return;
   return {
     ownerId: party.user.id, serverUrl: party.serverUrl, spaceId: space.id, worktreeId: remote.id,
-    thread: { id: `${selectedAgent}_${session.threadId}`, agentType: selectedAgent },
+    thread: { id: `${chatAgent}_${session.threadId}`, agentType: chatAgent },
   };
 }
 
@@ -477,10 +516,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   activeRemoteWorktree: null,
   agents: [],
   agentUsage: [],
-  selectedAgent: 'agy',
-  selectedModel: '',
+  worktreePrefsById: initialPersistedWorktreePrefs.byWorktree,
+  defaultAgent: initialPersistedWorktreePrefs.lastAgent ?? 'agy',
+  defaultOpenCodeModel: initialPersistedWorktreePrefs.lastOpenCodeModel ?? '',
+  selectedAgent: initialPersistedWorktreePrefs.lastAgent ?? 'agy',
+  selectedModel:
+    (initialPersistedWorktreePrefs.lastAgent ?? 'agy') === 'opencode'
+      ? (initialPersistedWorktreePrefs.lastOpenCodeModel ?? '')
+      : '',
   selectedEffort: 'medium',
   centerMode: 'chat',
+  remoteCenterMode: 'chat',
   rightTab: 'diff',
 
   chatEventsByWorktree: {},
@@ -553,19 +599,177 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  setCenterMode: (centerMode) => set({ centerMode }),
+  setCenterMode: (mode) => {
+    const state = get();
+    if (state.activeRemoteWorktree) {
+      set({ remoteCenterMode: mode === 'pty' ? 'pty' : 'chat' });
+      return;
+    }
+    const wt = state.activeWorktree;
+    if (!wt) {
+      set({ centerMode: mode });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => ({
+        ...prev,
+        centerMode: mode,
+        ...(mode === 'tui' && prev.tuiAgent === 'pty'
+          ? { tuiAgent: resolveTuiAgent(state.agents, state.defaultAgent) }
+          : {}),
+      }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    const prefs = worktreePrefsById[wt.id]!;
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({
+      worktreePrefsById,
+      ...deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel),
+    });
+  },
+  setRemoteCenterMode: (remoteCenterMode) => set({ remoteCenterMode }),
   setRightTab: (rightTab) => set({ rightTab }),
   setSelectedAgent: (selectedAgent) => {
-    localStorage.setItem('partyvibe:agent', selectedAgent);
-    set({ selectedAgent, selectedModel: selectedAgent === 'opencode'
-      ? localStorage.getItem('partyvibe:openCodeModel') ?? '' : '',
-      ...(selectedAgent === 'pty' && get().centerMode !== 'tui' ? { centerMode: 'pty' as const } : {}) });
+    const state = get();
+    const nextDefaultAgent = selectedAgent;
+    const wt = state.activeWorktree;
+    if (!wt) {
+      savePersistedWorktreePrefs({
+        byWorktree: state.worktreePrefsById,
+        lastAgent: nextDefaultAgent,
+        lastOpenCodeModel: state.defaultOpenCodeModel,
+      });
+      set({
+        defaultAgent: nextDefaultAgent,
+        selectedAgent,
+        selectedModel: selectedAgent === 'opencode' ? state.defaultOpenCodeModel : '',
+        ...(selectedAgent === 'pty' && state.centerMode !== 'tui' ? { centerMode: 'pty' as const } : {}),
+      });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => {
+        if (prev.centerMode === 'tui') {
+          if (selectedAgent === 'pty') return prev;
+          return { ...prev, tuiAgent: selectedAgent };
+        }
+        if (prev.centerMode === 'pty') {
+          return { ...prev, ptyAgent: selectedAgent };
+        }
+        if (selectedAgent === 'pty') {
+          return { ...prev, centerMode: 'pty', ptyAgent: 'pty' };
+        }
+        return { ...prev, chatAgent: selectedAgent };
+      },
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    const prefs = worktreePrefsById[wt.id]!;
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: nextDefaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({
+      worktreePrefsById,
+      defaultAgent: nextDefaultAgent,
+      ...deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel),
+    });
+  },
+  setWorktreeTuiAgent: (worktreeId, agent) => {
+    if (agent === 'pty') return;
+    const state = get();
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      worktreeId,
+      (prev) => (prev.tuiAgent === agent ? prev : { ...prev, tuiAgent: agent }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    if (worktreePrefsById === state.worktreePrefsById) return;
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    const isActiveTui = state.activeWorktree?.id === worktreeId && !state.activeRemoteWorktree;
+    set({
+      worktreePrefsById,
+      ...(isActiveTui
+        ? deriveActiveWorktreeView(worktreePrefsById[worktreeId]!, state.defaultOpenCodeModel)
+        : {}),
+    });
   },
   setSelectedModel: (selectedModel) => {
-    if (get().selectedAgent === 'opencode') localStorage.setItem('partyvibe:openCodeModel', selectedModel);
-    set({ selectedModel });
+    const state = get();
+    const nextDefaultOpenCodeModel =
+      state.selectedAgent === 'opencode' ? selectedModel : state.defaultOpenCodeModel;
+    const wt = state.activeWorktree;
+    if (!wt) {
+      if (state.selectedAgent === 'opencode') {
+        savePersistedWorktreePrefs({
+          byWorktree: state.worktreePrefsById,
+          lastAgent: state.defaultAgent,
+          lastOpenCodeModel: nextDefaultOpenCodeModel,
+        });
+      }
+      set({ selectedModel, defaultOpenCodeModel: nextDefaultOpenCodeModel });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => {
+        const activeAgent = getActiveAgentForMode(prev);
+        return {
+          ...prev,
+          modelByAgent: { ...prev.modelByAgent, [activeAgent]: selectedModel },
+        };
+      },
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      nextDefaultOpenCodeModel,
+    );
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: nextDefaultOpenCodeModel,
+    });
+    set({
+      worktreePrefsById,
+      defaultOpenCodeModel: nextDefaultOpenCodeModel,
+      selectedModel,
+    });
   },
-  setSelectedEffort: (selectedEffort) => set({ selectedEffort }),
+  setSelectedEffort: (selectedEffort) => {
+    const state = get();
+    const wt = state.activeWorktree;
+    if (!wt) {
+      set({ selectedEffort });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => ({ ...prev, effort: selectedEffort }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({ worktreePrefsById, selectedEffort });
+  },
   setBusySendMode: (mode) => {
     saveBusySendMode(mode);
     set({ busySendMode: mode });
@@ -1001,17 +1205,75 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }).catch((err) => get().setToast(String(err)));
     void window.partyvibe.getAgentsUsage().then((agentUsage) => set({ agentUsage })).catch(() => {});
     void window.partyvibe.detectAgents().then((agents) => {
-      const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
-      const saved = agents.find((a) => a.available && a.type === localStorage.getItem('partyvibe:agent'));
-      // Discovery may finish after the last worktree and chat have been restored.
-      const { activeWorktree, activeSessionIdByWorktree, sessionsByWorktree } = get();
-      const id = activeWorktree?.id;
-      const session = id ? sessionsByWorktree[id]?.find((item) => item.id === activeSessionIdByWorktree[id]) : undefined;
-      set({ agents });
-      get().setSelectedAgent(sessionAgent(session, agents) ?? saved?.type ?? firstAvailable);
+      const state = get();
+      const resolvedDefault = resolveFallbackAgent(agents, state.defaultAgent);
+      const resolvedTuiDefault = resolveTuiAgent(agents, resolvedDefault);
+      const wt = state.activeWorktree;
+      if (!wt) {
+        set({
+          agents,
+          defaultAgent: resolvedDefault,
+          selectedAgent: resolvedDefault,
+          selectedModel: resolvedDefault === 'opencode' ? state.defaultOpenCodeModel : '',
+        });
+        return;
+      }
+      const existing = state.worktreePrefsById[wt.id];
+      const session = state.sessionsByWorktree[wt.id]?.find(
+        (item) => item.id === state.activeSessionIdByWorktree[wt.id],
+      );
+      const nextPrefs = existing
+        ? reconcileWorktreePrefsWithAgents(existing, agents, resolvedDefault)
+        : createDefaultWorktreePrefs(resolvedDefault, {
+            chatAgent: sessionAgent(session, agents) ?? resolvedDefault,
+            tuiFallbackAgent: resolvedTuiDefault,
+            fallbackOpenCodeModel: state.defaultOpenCodeModel,
+          });
+      const worktreePrefsById =
+        existing && nextPrefs === existing
+          ? state.worktreePrefsById
+          : { ...state.worktreePrefsById, [wt.id]: nextPrefs };
+      if (worktreePrefsById !== state.worktreePrefsById) {
+        savePersistedWorktreePrefs({
+          byWorktree: worktreePrefsById,
+          lastAgent: resolvedDefault,
+          lastOpenCodeModel: state.defaultOpenCodeModel,
+        });
+      }
+      set({
+        agents,
+        defaultAgent: resolvedDefault,
+        worktreePrefsById,
+        ...deriveActiveWorktreeView(nextPrefs, state.defaultOpenCodeModel),
+      });
     }).catch((err) => {
-      set({ agents: [{ type: 'pty', command: '', label: 'Universal PTY Shell', available: true }] });
-      get().setSelectedAgent('pty');
+      const fallbackAgents: DetectedAgent[] = [
+        { type: 'pty', command: '', label: 'Universal PTY Shell', available: true },
+      ];
+      const state = get();
+      const wt = state.activeWorktree;
+      if (wt) {
+        const worktreePrefsById = updateWorktreePrefs(
+          state.worktreePrefsById,
+          wt.id,
+          (prev) => ({
+            ...prev,
+            centerMode: prev.centerMode === 'tui' ? 'tui' : 'pty',
+            chatAgent: 'pty',
+            ptyAgent: 'pty',
+          }),
+          'pty',
+          state.defaultOpenCodeModel,
+        );
+        set({
+          agents: fallbackAgents,
+          defaultAgent: 'pty',
+          worktreePrefsById,
+          ...deriveActiveWorktreeView(worktreePrefsById[wt.id]!, state.defaultOpenCodeModel),
+        });
+      } else {
+        set({ agents: fallbackAgents, defaultAgent: 'pty', selectedAgent: 'pty', selectedModel: '' });
+      }
       get().setToast(String(err));
     });
     const projects = await window.partyvibe.listProjects();
@@ -1101,7 +1363,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
     const projects = await window.partyvibe.removeProject(projectId);
     const active = get().activeWorktree;
-    set({ projects });
+    const removedIds = (worktreesByProject[projectId] ?? []).map((w) => w.id);
+    const nextPrefs = removeWorktreePrefs(get().worktreePrefsById, removedIds);
+    if (nextPrefs !== get().worktreePrefsById) {
+      savePersistedWorktreePrefs({
+        byWorktree: nextPrefs,
+        lastAgent: get().defaultAgent,
+        lastOpenCodeModel: get().defaultOpenCodeModel,
+      });
+    }
+    set({ projects, worktreePrefsById: nextPrefs });
     void window.partyvibe.partyPublishWorktrees();
     if (active && active.projectId === projectId) {
       set({ openFileDirty: false });
@@ -1190,8 +1461,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         return;
       }
     }
+    const nextPrefs = tree
+      ? removeWorktreePrefs(get().worktreePrefsById, [tree.id])
+      : get().worktreePrefsById;
+    if (nextPrefs !== get().worktreePrefsById) {
+      savePersistedWorktreePrefs({
+        byWorktree: nextPrefs,
+        lastAgent: get().defaultAgent,
+        lastOpenCodeModel: get().defaultOpenCodeModel,
+      });
+    }
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
+      worktreePrefsById: nextPrefs,
     }));
     void window.partyvibe.partyPublishWorktrees();
     if (get().activeWorktree?.path === worktreePath) {
@@ -1225,34 +1507,70 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     let sessionsByWorktree = state.sessionsByWorktree;
     let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
+    let worktreePrefsById = state.worktreePrefsById;
+    let activePrefs: WorktreePrefs | undefined;
+
     if (wt) {
+      const fallbackAgent = resolveFallbackAgent(state.agents, state.defaultAgent);
+      const tuiFallbackAgent = resolveTuiAgent(state.agents, fallbackAgent);
+      const existingPrefs = worktreePrefsById[wt.id];
       const list = sessionsByWorktree[wt.id] ?? [];
       const wanted = chat === 'new' ? undefined : chat?.id ?? activeSessionIdByWorktree[wt.id];
       let session = list.find((item) => item.id === wanted);
       if (chat && chat !== 'new' && !session) return;
       if (!session && chat !== 'new') session = list[0];
+
+      let prefs: WorktreePrefs = existingPrefs
+        ? reconcileWorktreePrefsWithAgents(existingPrefs, state.agents, fallbackAgent)
+        : createDefaultWorktreePrefs(fallbackAgent, {
+            chatAgent: sessionAgent(session, state.agents) ?? fallbackAgent,
+            tuiFallbackAgent,
+            fallbackOpenCodeModel: state.defaultOpenCodeModel,
+          });
+
       if (!session) {
         const now = Date.now();
         session = {
           // The first chat keeps the OpenCode mapping used before multi-session support.
           id: list.length ? `sess_${crypto.randomUUID()}` : wt.id,
           threadId: crypto.randomUUID(),
-          worktreeId: wt.id, title: 'Новая сессия', agentType: state.selectedAgent,
+          worktreeId: wt.id, title: 'Новая сессия', agentType: prefs.chatAgent,
           createdAt: now, updatedAt: now,
         };
         sessionsByWorktree = { ...sessionsByWorktree, [wt.id]: [session, ...list] };
-      } else if (chat || state.centerMode !== 'pty') {
+      } else if (chat && chat !== 'new') {
         const agent = sessionAgent(session, state.agents);
-        if (agent && agent !== state.selectedAgent) state.setSelectedAgent(agent);
+        if (agent && agent !== prefs.chatAgent) {
+          prefs = { ...prefs, chatAgent: agent };
+        }
       }
+
+      if (chat) {
+        prefs = { ...prefs, centerMode: 'chat' };
+      }
+
+      if (existingPrefs !== prefs) {
+        worktreePrefsById = { ...worktreePrefsById, [wt.id]: prefs };
+        savePersistedWorktreePrefs({
+          byWorktree: worktreePrefsById,
+          lastAgent: state.defaultAgent,
+          lastOpenCodeModel: state.defaultOpenCodeModel,
+        });
+      }
+      activePrefs = prefs;
+
       if (activeSessionIdByWorktree[wt.id] !== session.id) {
         activeSessionIdByWorktree = { ...activeSessionIdByWorktree, [wt.id]: session.id };
         savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
       }
     }
-    const selection = { sessionsByWorktree, activeSessionIdByWorktree,
-      ...(chat ? { centerMode: 'chat' as const }
-        : wt && state.centerMode !== 'tui' && get().selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) };
+
+    const selection = {
+      sessionsByWorktree,
+      activeSessionIdByWorktree,
+      worktreePrefsById,
+      ...(activePrefs ? deriveActiveWorktreeView(activePrefs, state.defaultOpenCodeModel) : {}),
+    };
     if (sameWorktree) {
       // Changing chats must not close the editor, restart file watches or discard edits.
       set(selection);
@@ -1296,8 +1614,24 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       [wt.id]: [session, ...(state.sessionsByWorktree[wt.id] ?? [])] };
     const activeSessionIdByWorktree = { ...state.activeSessionIdByWorktree, [wt.id]: chatId };
     savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
-    state.setSelectedAgent('opencode');
-    set({ sessionsByWorktree, activeSessionIdByWorktree, centerMode: 'chat' });
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => ({ ...prev, centerMode: 'chat', chatAgent: 'opencode' }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({
+      sessionsByWorktree,
+      activeSessionIdByWorktree,
+      worktreePrefsById,
+      ...deriveActiveWorktreeView(worktreePrefsById[wt.id]!, state.defaultOpenCodeModel),
+    });
   },
   setChatPrivate: (wt, chatId, value) => {
     const state = get();
@@ -1344,15 +1678,33 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         chatEventsBySession: nextBySession,
       };
     });
-    if (active && get().centerMode !== 'pty') {
-      const agent = sessionAgent(get().sessionsByWorktree[worktreeId]?.[0], get().agents);
-      if (agent && agent !== get().selectedAgent) get().setSelectedAgent(agent);
+    if (active && get().centerMode === 'chat') {
+      const nextState = get();
+      const agent = sessionAgent(nextState.sessionsByWorktree[worktreeId]?.[0], nextState.agents);
+      if (agent && agent !== nextState.selectedAgent) {
+        const worktreePrefsById = updateWorktreePrefs(
+          nextState.worktreePrefsById,
+          worktreeId,
+          (prev) => ({ ...prev, chatAgent: agent }),
+          resolveFallbackAgent(nextState.agents, nextState.defaultAgent),
+          nextState.defaultOpenCodeModel,
+        );
+        savePersistedWorktreePrefs({
+          byWorktree: worktreePrefsById,
+          lastAgent: nextState.defaultAgent,
+          lastOpenCodeModel: nextState.defaultOpenCodeModel,
+        });
+        set({
+          worktreePrefsById,
+          ...deriveActiveWorktreeView(worktreePrefsById[worktreeId]!, nextState.defaultOpenCodeModel),
+        });
+      }
     }
   },
 
   selectRemoteWorktree: async (rwt, threadId) => {
     if (get().activeRemoteWorktree?.id === rwt.id) {
-      set({ remoteThreadId: threadId ?? null, centerMode: 'chat' });
+      set({ remoteThreadId: threadId ?? null, remoteCenterMode: 'chat' });
       return;
     }
     if (!(await canDiscardFile(get()))) return;
@@ -1363,7 +1715,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
       remoteThreadId: threadId ?? null,
-      centerMode: 'chat',
+      remoteCenterMode: 'chat',
       ...(rwt.visibility !== 'party'
         ? { remoteTerminalByWorktree: withoutKey(get().remoteTerminalByWorktree, rwt.id) }
         : {}),
@@ -2088,7 +2440,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           [worktreeId]: sessionsByWorktree[worktreeId]!.map((item) => item.id === chatId ? {
             ...item,
             title: item.title === 'Новая сессия' ? autoTitle : item.title,
-            agentType: source ?? state.selectedAgent,
+            agentType: source ?? state.worktreePrefsById[worktreeId]?.chatAgent ?? state.selectedAgent,
             updatedAt: Date.now(),
           } : item),
         };

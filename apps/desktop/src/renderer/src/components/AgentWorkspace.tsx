@@ -138,6 +138,8 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     setSelectedEffort,
     centerMode,
     setCenterMode,
+    remoteCenterMode,
+    setRemoteCenterMode,
     setRightTab,
     openFile,
     chatEventsByWorktree,
@@ -654,7 +656,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const remoteTerminalAvailable = Boolean(
     activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
   );
-  const showRemoteTerminal = isSpectator && centerMode === 'pty' && remoteTerminalAvailable;
+  const showRemoteTerminal = isSpectator && remoteCenterMode === 'pty' && remoteTerminalAvailable;
   const pendingApprovals = pendingExecRequests.flatMap((req) => {
     const target = activeSpace?.worktrees.find((w) => w.id === req.worktreeId);
     return target ? [{ req, target }] : [];
@@ -895,7 +897,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 type="button"
                 role="tab"
                 aria-selected={!showRemoteTerminal}
-                onClick={() => setCenterMode('chat')}
+                onClick={() => setRemoteCenterMode('chat')}
                 className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
                   !showRemoteTerminal
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -909,7 +911,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 role="tab"
                 aria-selected={showRemoteTerminal}
                 disabled={!remoteTerminalAvailable}
-                onClick={() => setCenterMode('pty')}
+                onClick={() => setRemoteCenterMode('pty')}
                 title={
                   remoteTerminalAvailable
                     ? 'Смотреть терминал агента владельца (только просмотр)'
@@ -943,7 +945,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             >
               {!agents.length && <option>Поиск агентов…</option>}
               {agents.map((a) => (
-                <option key={a.type} value={a.type}>
+                <option key={a.type} value={a.type} disabled={isTui && a.type === 'pty'}>
                   {a.label} {a.available ? '' : '(не найден)'}
                 </option>
               ))}
