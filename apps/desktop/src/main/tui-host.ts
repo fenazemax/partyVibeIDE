@@ -1,5 +1,5 @@
 /// <reference types="electron-vite/node" />
-import { app, shell, utilityProcess, type BrowserWindow } from 'electron';
+import { app, clipboard, shell, utilityProcess, type BrowserWindow } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as pty from 'node-pty';
@@ -252,6 +252,12 @@ export class TuiHost {
     if (input.type === 'dirty') {
       pane.dirty = input.dirty === true;
       this.notify();
+      return;
+    }
+    if (input.type === 'copy') {
+      if (typeof input.text === 'string' && input.text.length > 0 && input.text.length <= 16_384) {
+        clipboard.writeText(input.text);
+      }
       return;
     }
     if (input.type === 'abortlogin') {

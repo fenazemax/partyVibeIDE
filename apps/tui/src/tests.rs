@@ -1047,3 +1047,96 @@ fn narrow_welcome_and_palette_have_unbroken_accents_and_room_for_selection() {
         );
     }
 }
+
+#[test]
+fn draft_word_navigation_selection_replace_and_copy() {
+    let mut app = app();
+    app.input(Event::Paste("hello world, foo_bar!".into()));
+    // Ctrl+Left jumps over punctuation then word
+    app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)));
+    app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)));
+    // Ctrl+Shift+Right selects "foo_bar"
+    app.input(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert_eq!(app.drafts["a"].selected_text(), Some("foo_bar"));
+
+    // Ctrl+Shift+C emits Request::Copy
+    app.input(Event::Key(KeyEvent::new(
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    let reqs = wire(&mut app);
+    assert!(
+        reqs.iter()
+            .any(|v| v.contains(r#""type":"copy""#) && v.contains(r#""text":"foo_bar""#)),
+        "{reqs:?}"
+    );
+
+    // Typing replaces the selected text
+    app.input(Event::Paste("baz".into()));
+    assert_eq!(app.drafts["a"].text, "hello world, baz!");
+    assert_eq!(app.drafts["a"].selection(), None);
+
+    // Shift+Left selects "!" and Backspace deletes it
+    app.input(Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
+    app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
+    assert_eq!(app.drafts["a"].selected_text(), Some("!"));
+    key(&mut app, KeyCode::Backspace);
+    assert_eq!(app.drafts["a"].text, "hello world, baz");
+
+    // Esc clears selection without sending Cancel
+    app.input(Event::Key(KeyEvent::new(
+        KeyCode::Left,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert_eq!(app.drafts["a"].selected_text(), Some("baz"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.drafts["a"].selection(), None);
+    assert!(wire(&mut app).is_empty());
+}
+
+#[test]
+fn conpty_decodes_modified_arrow_and_copy_csi_sequences() {
+    let mut dec = crate::conpty::Decoder::default();
+    let feed = |dec: &mut crate::conpty::Decoder, s: &str| -> Option<Event> {
+        let mut last = None;
+        for u in s.encode_utf16() {
+            if let Some(ev) = dec.unit(true, u) {
+                last = Some(ev);
+            }
+        }
+        last
+    };
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;5C"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;5D"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;6C"),
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;2A"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[2;5~"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[67;6u"),
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )))
+    );
+}

@@ -54,6 +54,9 @@ pub enum Request {
     Dirty {
         dirty: bool,
     },
+    Copy {
+        text: String,
+    },
 }
 
 #[derive(Deserialize)]

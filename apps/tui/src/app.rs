@@ -28,9 +28,12 @@ pub const HELP: &[(&str, &str)] = &[
     ("Enter", "Send prompt"),
     ("Ctrl+J", "New line"),
     ("Ctrl+U", "Clear draft"),
+    ("Ctrl+←/→", "Jump by word"),
+    ("Shift+Arrows", "Select text"),
+    ("Ctrl+Shift+C", "Copy selection"),
     ("PgUp/PgDn", "Scroll history"),
     ("End", "Follow latest"),
-    ("Esc", "Stop reply or close"),
+    ("Esc", "Clear selection / stop"),
     ("Ctrl+P", "Search commands"),
     ("Ctrl+X L", "Switch session"),
     ("Ctrl+X N", "New session"),
@@ -702,31 +705,45 @@ impl App {
             return;
         }
         let page = self.history.height.saturating_sub(1).max(1);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let draft = self.drafts.get_mut(&self.active).unwrap();
         match key.code {
             Char('p' | 'P') if ctrl => self.panel(Panel::Commands),
             Char('x' | 'X') if ctrl => self.chord = true,
+            Char('c' | 'C') if ctrl && shift => {
+                if let Some(text) = draft.selected_text().map(str::to_string) {
+                    self.outbox.push(Request::Copy { text });
+                    self.notify("Copied selection");
+                }
+            }
+            Insert if ctrl => {
+                if let Some(text) = draft.selected_text().map(str::to_string) {
+                    self.outbox.push(Request::Copy { text });
+                    self.notify("Copied selection");
+                }
+            }
             Char('j' | 'J') if ctrl => self.insert("\n"),
             Char('u' | 'U') if ctrl => draft.clear(),
-            Char('a' | 'A') if ctrl => draft.line_edge(false),
-            Char('e' | 'E') if ctrl => draft.line_edge(true),
+            Char('a' | 'A') if ctrl => draft.move_line_edge(false, shift),
+            Char('e' | 'E') if ctrl => draft.move_line_edge(true, shift),
             Char(c) if !ctrl && !alt || ctrl && alt => self.insert(c.encode_utf8(&mut [0; 4])),
-            Enter if alt || ctrl || key.modifiers.contains(KeyModifiers::SHIFT) => {
+            Enter if alt || ctrl || shift => {
                 self.insert("\n")
             }
             Enter => self.submit(),
             Tab => self.insert("\t"),
             Backspace => draft.horizontal(false, true),
             Delete => draft.horizontal(true, true),
-            Left => draft.horizontal(false, false),
-            Right => draft.horizontal(true, false),
-            Up => draft.vertical(false, self.editor_width),
-            Down => draft.vertical(true, self.editor_width),
-            Home => draft.line_edge(false),
-            End if !self.history.following() => self.history.follow(),
-            End => draft.line_edge(true),
+            Left => draft.move_horizontal(false, ctrl, shift),
+            Right => draft.move_horizontal(true, ctrl, shift),
+            Up => draft.move_vertical(false, self.editor_width, shift),
+            Down => draft.move_vertical(true, self.editor_width, shift),
+            Home => draft.move_line_edge(false, shift),
+            End if !shift && !self.history.following() => self.history.follow(),
+            End => draft.move_line_edge(true, shift),
             PageUp => self.scroll(false, page),
             PageDown => self.scroll(true, page),
+            Esc | Char('\x1b') if draft.clear_selection() => {}
             Esc | Char('\x1b') if self.switch_failed() => self.switch = Switch::Idle,
             Esc | Char('\x1b') if self.running() => self.cancel(),
             _ => {}

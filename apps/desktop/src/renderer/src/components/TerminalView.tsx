@@ -275,6 +275,13 @@ function TerminalView({
         window.partyvibe.pasteTui(sessionId, '\n');
         return false;
       }
+      if (tui && ev.type === 'keydown' && !ev.isComposing && !term.hasSelection() &&
+          ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey &&
+          (ev.code === 'KeyC' || ev.key.toLowerCase() === 'c')) {
+        ev.preventDefault();
+        window.partyvibe.writePty(sessionId, '\x1b[67;6u');
+        return false;
+      }
       const decision = classifyTerminalKeyEvent(ev, {
         isMac: IS_MAC,
         hasSelection: term.hasSelection(),

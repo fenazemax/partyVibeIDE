@@ -138,17 +138,40 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     );
     let editor = Rect::new(area.x + 2, y + pad, area.width - 3, lines);
     let draft = &app.drafts[&app.active];
+    let selection = draft.selection();
     let start = (cursor + 1).saturating_sub(lines as usize);
+    let sel_style = Style::new().bg(p.primary).fg(p.base);
     for i in 0..lines {
-        let text = draft.rows.line(&draft.text, start + i as usize);
-        let content = if draft.text.is_empty() {
-            "Write a message…".fg(p.muted)
-        } else if text.starts_with('/') && start + i as usize == 0 {
-            text.fg(p.secondary)
+        let row_idx = start + i as usize;
+        let (row_start, row_end) = draft.rows.line_range(&draft.text, row_idx);
+        let text = &draft.text[row_start..row_end];
+        if draft.text.is_empty() {
+            frame.render_widget("Write a message…".fg(p.muted), row(editor, i));
+            continue;
+        }
+        let base_style = if text.starts_with('/') && row_idx == 0 {
+            Style::new().fg(p.secondary)
         } else {
-            Span::raw(text)
+            Style::new()
         };
-        frame.render_widget(content, row(editor, i));
+        if let Some((sel_start, sel_end)) = selection
+            && sel_start < row_end
+            && sel_end > row_start
+        {
+            let a = sel_start.max(row_start);
+            let b = sel_end.min(row_end);
+            let mut spans = Vec::with_capacity(3);
+            if a > row_start {
+                spans.push(Span::styled(&draft.text[row_start..a], base_style));
+            }
+            spans.push(Span::styled(&draft.text[a..b], sel_style));
+            if b < row_end {
+                spans.push(Span::styled(&draft.text[b..row_end], base_style));
+            }
+            frame.render_widget(Line::from(spans), row(editor, i));
+        } else {
+            frame.render_widget(Span::styled(text, base_style), row(editor, i));
+        }
     }
     if context > 0 {
         let area = Rect::new(editor.x, y + height - context, editor.width, context);
