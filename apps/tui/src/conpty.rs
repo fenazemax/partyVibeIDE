@@ -139,6 +139,61 @@ impl Decoder {
         Some(key(KeyCode::Esc))
     }
 
+fn decode_modifiers(param: u8) -> KeyModifiers {
+    let bits = param.saturating_sub(1);
+    let mut mods = KeyModifiers::NONE;
+    if bits & 1 != 0 {
+        mods |= KeyModifiers::SHIFT;
+    }
+    if bits & 2 != 0 {
+        mods |= KeyModifiers::ALT;
+    }
+    if bits & 4 != 0 {
+        mods |= KeyModifiers::CONTROL;
+    }
+    mods
+}
+
+fn decode_csi_modified(body: &str) -> Option<Event> {
+    use KeyCode::*;
+    let rest = body.strip_prefix('[')?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let final_ch = rest.as_bytes()[rest.len() - 1] as char;
+    let params = &rest[..rest.len() - 1];
+    let mut parts = params.split(';');
+    let first = parts.next()?.parse::<u16>().ok()?;
+    let second = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mods = Self::decode_modifiers(second);
+    let code = match final_ch {
+        'A' => Up,
+        'B' => Down,
+        'C' => Right,
+        'D' => Left,
+        'H' => Home,
+        'F' => End,
+        '~' => match first {
+            1 | 7 => Home,
+            2 => Insert,
+            3 => Delete,
+            4 | 8 => End,
+            5 => PageUp,
+            6 => PageDown,
+            _ => return None,
+        },
+        'u' => {
+            let ch = char::from_u32(u32::from(first))?;
+            Char(ch)
+        }
+        _ => return None,
+    };
+    Some(Event::Key(KeyEvent::new(code, mods)))
+}
+
     fn sequence(&mut self, ch: char) -> Option<Event> {
         use KeyCode::*;
         self.escape.push(ch);
@@ -149,7 +204,8 @@ impl Decoder {
             return None;
         }
         let sequence = std::mem::take(&mut self.escape);
-        let code = match &sequence[1..] {
+        let body = &sequence[1..];
+        let code = match body {
             "[200~" => {
                 self.paste = Some(String::new());
                 return None;
@@ -158,8 +214,9 @@ impl Decoder {
             "[B" | "OB" => Down,
             "[C" | "OC" => Right,
             "[D" | "OD" => Left,
-            "[H" | "OH" | "[1~" => Home,
-            "[F" | "OF" | "[4~" => End,
+            "[H" | "OH" | "[1~" | "[7~" => Home,
+            "[F" | "OF" | "[4~" | "[8~" => End,
+            "[2~" => Insert,
             "[3~" => Delete,
             "[5~" => PageUp,
             "[6~" => PageDown,
@@ -167,7 +224,7 @@ impl Decoder {
             "\x1b" => Esc,
             mouse if mouse.starts_with("[<64;") => return Some(wheel(false)),
             mouse if mouse.starts_with("[<65;") => return Some(wheel(true)),
-            _ => return None,
+            _ => return Self::decode_csi_modified(body),
         };
         Some(key(code))
     }

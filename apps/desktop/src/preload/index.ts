@@ -4,16 +4,21 @@ import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type {
   AgentEvent,
+  AgentNotificationPayload,
+  AgentNotificationTarget,
   AgentType,
   AgentUsageSummary,
   BrowserState,
   CanvasStroke,
+  ComposerCommandOption,
   DesktopCaptureSource,
   DetectedAgent,
   FileDiffDetail,
   DiffFileStatus,
   DiffFileSummary,
   FileTreeEntry,
+  GitCommitResult,
+  GitCommitSummary,
   IceServerConfig,
   PartySessionSnapshot,
   PartyWsServerMsg,
@@ -27,6 +32,7 @@ import type {
   StreamInfo,
   WatcherActivity,
   WorktreeInfo,
+  WorktreeMention,
   WorktreeVisibility,
 } from '@partyvibe/shared';
 
@@ -57,6 +63,10 @@ export interface PartyVibeAPI {
   onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
+  showNotification: (payload: AgentNotificationPayload) => Promise<boolean>;
+  closeNotification: (id: string) => Promise<{ ok: boolean }>;
+  onNotificationClick: (cb: (target: AgentNotificationTarget) => void) => () => void;
+  takePendingNotificationClick: () => Promise<AgentNotificationTarget | null>;
 
   // Projects & Worktrees
   listProjects: () => Promise<ProjectRecord[]>;
@@ -95,6 +105,12 @@ export interface PartyVibeAPI {
   // Git & Files
   branchHealth: (cwd: string, base?: string, fetchRemote?: boolean) => Promise<BranchHealthInfo>;
   getDiffSummary: (worktreePath: string) => Promise<DiffFileSummary[]>;
+  gitLog: (cwd: string) => Promise<GitCommitSummary[]>;
+  gitCommit: (opts: {
+    cwd: string;
+    message: string;
+    stageAll?: boolean;
+  }) => Promise<GitCommitResult>;
   getFileDiff: (
     worktreePath: string,
     relPath: string,
@@ -132,6 +148,11 @@ export interface PartyVibeAPI {
   ) => Promise<Array<{ id: string; label: string }>>;
   openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
   openCodeCommands: (cwd: string) => Promise<Array<{ name: string; description?: string }>>;
+  composerCommands: (
+    agentType: AgentType,
+    cwd: string,
+  ) => Promise<ComposerCommandOption[]>;
+  composerFiles: (cwd: string) => Promise<WorktreeMention[]>;
   openCodeSessions: (cwd: string, archived: boolean, search: string) =>
     Promise<Array<{ id: string; title: string; updated: number; busy: boolean }>>;
   manageOpenCodeSession: (cwd: string, input: OpenCodeSessionAction) => Promise<void>;
@@ -343,6 +364,14 @@ const api: PartyVibeAPI = {
   },
   readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
+  showNotification: (payload) => ipcRenderer.invoke('notifications:show', payload),
+  closeNotification: (id) => ipcRenderer.invoke('notifications:close', id),
+  onNotificationClick: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, target: AgentNotificationTarget) => cb(target);
+    ipcRenderer.on('notifications:clicked', listener);
+    return () => ipcRenderer.removeListener('notifications:clicked', listener);
+  },
+  takePendingNotificationClick: () => ipcRenderer.invoke('notifications:takePendingClick'),
 
   listProjects: () => ipcRenderer.invoke('projects:list'),
   pickAndAddProject: () => ipcRenderer.invoke('projects:pickAndAdd'),
@@ -376,6 +405,8 @@ const api: PartyVibeAPI = {
   },
 
   getDiffSummary: (worktreePath) => ipcRenderer.invoke('git:diffSummary', worktreePath),
+  gitLog: (cwd) => ipcRenderer.invoke('git:log', cwd),
+  gitCommit: (opts) => ipcRenderer.invoke('git:commit', opts),
   getFileDiff: (worktreePath, relPath, status) =>
     ipcRenderer.invoke('git:fileDiff', { worktreePath, relPath, status }),
   getFileTree: (worktreePath) => ipcRenderer.invoke('fs:tree', worktreePath),
@@ -397,6 +428,9 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('agents:models', { agentType, forceRefresh, cwd }),
   openCodeHistory: (id, cwd) => ipcRenderer.invoke('opencode:history', id, cwd),
   openCodeCommands: (cwd) => ipcRenderer.invoke('opencode:commands', cwd),
+  composerCommands: (agentType, cwd) =>
+    ipcRenderer.invoke('composer:commands', { agentType, cwd }),
+  composerFiles: (cwd) => ipcRenderer.invoke('composer:files', cwd),
   openCodeSessions: (cwd, archived, search) => ipcRenderer.invoke('opencode:sessions', cwd, archived, search),
   manageOpenCodeSession: (cwd, input) => ipcRenderer.invoke('opencode:manage', cwd, input),
   newOpenCodeSession: (id) => ipcRenderer.invoke('opencode:new', id),

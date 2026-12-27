@@ -44,6 +44,7 @@ import {
   type ComposerImageAttachment,
 } from '../utils/imageAttachments';
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
+import { ComposerSuggestions, useComposerSuggestions } from './ComposerSuggestions';
 import { OpenCodeControls } from './OpenCodeControls';
 import { BranchHealth } from './BranchHealth';
 import { AgentHud } from './AgentHud';
@@ -138,6 +139,8 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     setSelectedEffort,
     centerMode,
     setCenterMode,
+    remoteCenterMode,
+    setRemoteCenterMode,
     setRightTab,
     openFile,
     chatEventsByWorktree,
@@ -477,6 +480,18 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const activeTodos = hudKey ? todosByChat[hudKey] ?? [] : [];
   const activeBgTasks = hudKey ? backgroundTasksByChat[hudKey] ?? [] : [];
   const activeQuestions = hudKey ? pendingQuestionsByChat[hudKey] ?? [] : [];
+  const selectedCliAgent = selectedAgent === 'pty' ? null : selectedAgent;
+  const suggestionsEnabled = Boolean(
+    !isSpectator && selectedCliAgent && activeWorktree && centerMode === 'chat' && activeQuestions.length === 0,
+  );
+  const suggestions = useComposerSuggestions({
+    textareaRef: inputRef,
+    worktreePath: suggestionsEnabled ? activeWorktree?.path ?? null : null,
+    agentType: suggestionsEnabled ? selectedCliAgent : null,
+    value: prompt,
+    setValue: setPrompt,
+    enabled: suggestionsEnabled,
+  });
   const activeQueue = !isSpectator && chatId ? promptQueueByChat[chatId] ?? [] : [];
   const activeQueuePause = !isSpectator && chatId ? queuePausedByChat[chatId] : undefined;
 
@@ -654,7 +669,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const remoteTerminalAvailable = Boolean(
     activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
   );
-  const showRemoteTerminal = isSpectator && centerMode === 'pty' && remoteTerminalAvailable;
+  const showRemoteTerminal = isSpectator && remoteCenterMode === 'pty' && remoteTerminalAvailable;
   const pendingApprovals = pendingExecRequests.flatMap((req) => {
     const target = activeSpace?.worktrees.find((w) => w.id === req.worktreeId);
     return target ? [{ req, target }] : [];
@@ -895,7 +910,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 type="button"
                 role="tab"
                 aria-selected={!showRemoteTerminal}
-                onClick={() => setCenterMode('chat')}
+                onClick={() => setRemoteCenterMode('chat')}
                 className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
                   !showRemoteTerminal
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -909,7 +924,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 role="tab"
                 aria-selected={showRemoteTerminal}
                 disabled={!remoteTerminalAvailable}
-                onClick={() => setCenterMode('pty')}
+                onClick={() => setRemoteCenterMode('pty')}
                 title={
                   remoteTerminalAvailable
                     ? 'Смотреть терминал агента владельца (только просмотр)'
@@ -943,7 +958,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             >
               {!agents.length && <option>Поиск агентов…</option>}
               {agents.map((a) => (
-                <option key={a.type} value={a.type}>
+                <option key={a.type} value={a.type} disabled={isTui && a.type === 'pty'}>
                   {a.label} {a.available ? '' : '(не найден)'}
                 </option>
               ))}
@@ -1338,7 +1353,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             isSpectator={isSpectator}
           />
 
-          {/* Pending question / permission dialog docked above composer (#23) */}
+          {/* Pending question / permission dialog replaces composer for local user (#23, Orca-style) */}
           {activeQuestions.length > 0 && (
             <AgentQuestionDialog
               questions={activeQuestions}
@@ -1351,7 +1366,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
           )}
 
           {/* Prompt Queue bar above composer (#22) */}
-          {!isSpectator && chatId && (activeQueue.length > 0 || activeQueuePause) && (
+          {!isSpectator && activeQuestions.length === 0 && chatId && (activeQueue.length > 0 || activeQueuePause) && (
             <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-4 py-2">
               <div className="mx-auto max-w-[70ch] space-y-1.5">
                 <div className="flex items-center justify-between gap-2 text-[11.5px]">
@@ -1454,7 +1469,9 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             </div>
           )}
 
-          {/* Resizable horizontal splitter for Composer height (#18) */}
+          {/* Resizable horizontal splitter and Composer — hidden while local question dialog is active */}
+          {(isSpectator || activeQuestions.length === 0) && (
+          <>
           <div
             role="separator"
             aria-orientation="horizontal"
@@ -1541,7 +1558,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               )}
               {activeWorktree && selectedAgent === 'opencode' && (
                 <OpenCodeControls key={localKey} worktree={activeWorktree} prompt={prompt}
-                  setPrompt={setPrompt} busy={isRunning} inputRef={inputRef} />
+                  busy={isRunning} onShowCommands={() => suggestions.openCommandsAtCursor()} />
               )}
               {!isSpectator && attachments.length > 0 && (
                 <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -1575,6 +1592,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                   ))}
                 </div>
               )}
+              <ComposerSuggestions state={suggestions} agentType={selectedCliAgent} />
               <textarea
                 ref={inputRef}
                 rows={composerExpanded || composerHeight !== null ? undefined : 2}
@@ -1583,6 +1601,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 disabled={!isSpectator && (!agents.length || selectedAgent === 'pty')}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
+                  if (suggestions.handleKeyDown(e)) return;
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSubmit();
@@ -1814,6 +1833,8 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               </div>
             </div>
           </div>
+          </>
+          )}
         </>
       )}
 

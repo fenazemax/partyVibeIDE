@@ -18,6 +18,7 @@ fn message(id: u64, text: impl Into<String>) -> Message {
         status: Status::Complete,
         model: None,
         text: text.into(),
+        tools: vec![],
     }
 }
 
@@ -1046,4 +1047,328 @@ fn narrow_welcome_and_palette_have_unbroken_accents_and_room_for_selection() {
             "{view}"
         );
     }
+}
+
+#[test]
+fn draft_word_navigation_selection_replace_and_copy() {
+    let mut app = app();
+    app.input(Event::Paste("hello world, foo_bar!".into()));
+    // Ctrl+Left jumps over punctuation then word
+    app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)));
+    app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)));
+    // Ctrl+Shift+Right selects "foo_bar"
+    app.input(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert_eq!(app.drafts["a"].selected_text(), Some("foo_bar"));
+
+    // Ctrl+Shift+C emits Request::Copy
+    app.input(Event::Key(KeyEvent::new(
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    let reqs = wire(&mut app);
+    assert!(
+        reqs.iter()
+            .any(|v| v.contains(r#""type":"copy""#) && v.contains(r#""text":"foo_bar""#)),
+        "{reqs:?}"
+    );
+
+    // Typing replaces the selected text
+    app.input(Event::Paste("baz".into()));
+    assert_eq!(app.drafts["a"].text, "hello world, baz!");
+    assert_eq!(app.drafts["a"].selection(), None);
+
+    // Shift+Left selects "!" and Backspace deletes it
+    app.input(Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
+    app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
+    assert_eq!(app.drafts["a"].selected_text(), Some("!"));
+    key(&mut app, KeyCode::Backspace);
+    assert_eq!(app.drafts["a"].text, "hello world, baz");
+
+    // Esc clears selection without sending Cancel
+    app.input(Event::Key(KeyEvent::new(
+        KeyCode::Left,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert_eq!(app.drafts["a"].selected_text(), Some("baz"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.drafts["a"].selection(), None);
+    assert!(wire(&mut app).is_empty());
+}
+
+#[test]
+fn conpty_decodes_modified_arrow_and_copy_csi_sequences() {
+    let mut dec = crate::conpty::Decoder::default();
+    let feed = |dec: &mut crate::conpty::Decoder, s: &str| -> Option<Event> {
+        let mut last = None;
+        for u in s.encode_utf16() {
+            if let Some(ev) = dec.unit(true, u) {
+                last = Some(ev);
+            }
+        }
+        last
+    };
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;5C"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;5D"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;6C"),
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;2A"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[2;5~"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[67;6u"),
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )))
+    );
+}
+
+#[test]
+fn structured_tool_events_and_scroll_pinning_during_streaming() {
+    let mut app = app();
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: true,
+        }],
+        messages: vec![
+            message(1, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6"),
+            Message {
+                id: 2,
+                run: "run-2".into(),
+                seq: 0,
+                role: Role::Assistant,
+                status: Status::Streaming,
+                model: Some("Claude".into()),
+                text: "Working...".into(),
+                tools: vec![],
+            },
+        ],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:claude".into()),
+        model: Some("default".into()),
+        model_name: Some("Claude".into()),
+    });
+
+    app.receive(Response::Tool {
+        session: "a".into(),
+        id: 2,
+        run: "run-2".into(),
+        tool: crate::protocol::ToolCall {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "npm test".into(),
+            status: crate::protocol::ToolStatus::Running,
+            output: String::new(),
+            truncated: false,
+            duration_ms: None,
+        },
+    });
+    let live = screen(&mut app, 70, 14);
+    assert!(live.contains("bash"), "{live}");
+    assert!(live.contains("npm test"), "{live}");
+
+    // Scroll up: position stays pinned while new deltas arrive, footer shows indicator
+    key(&mut app, KeyCode::PageUp);
+    assert!(!app.history.following());
+    let pinned_view = screen(&mut app, 70, 14);
+    assert!(pinned_view.contains("↑ history"), "{pinned_view}");
+    assert!(pinned_view.contains("line 1"), "{pinned_view}");
+
+    app.receive(Response::Delta {
+        session: "a".into(),
+        id: 2,
+        run: "run-2".into(),
+        seq: 1,
+        text: "\nmore streamed tokens\nmore lines".into(),
+        status: Status::Streaming,
+    });
+    let still_pinned = screen(&mut app, 70, 14);
+    assert!(still_pinned.contains("line 1"), "{still_pinned}");
+
+    // End returns to live tail
+    key(&mut app, KeyCode::End);
+    assert!(app.history.following());
+}
+
+#[test]
+fn tool_calls_collapse_by_default_and_toggle_with_ctrl_o() {
+    let mut app = app();
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![Message {
+            id: 1,
+            run: "run-1".into(),
+            seq: 1,
+            role: Role::Assistant,
+            status: Status::Complete,
+            model: Some("Claude".into()),
+            text: "Summary answer".into(),
+            tools: vec![
+                crate::protocol::ToolCall {
+                    call_id: "t1".into(),
+                    name: "read_file".into(),
+                    summary: "src/main.rs".into(),
+                    status: crate::protocol::ToolStatus::Done,
+                    output: "fn main() {}".into(),
+                    truncated: false,
+                    duration_ms: Some(40),
+                },
+                crate::protocol::ToolCall {
+                    call_id: "t2".into(),
+                    name: "bash".into(),
+                    summary: "cargo test".into(),
+                    status: crate::protocol::ToolStatus::Error,
+                    output: "assertion failed\u{001b}[31m".into(),
+                    truncated: false,
+                    duration_ms: Some(1200),
+                },
+            ],
+        }],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:claude".into()),
+        model: Some("default".into()),
+        model_name: Some("Claude".into()),
+    });
+
+    // Collapsed by default: compact summary with error count and exact hint
+    assert!(!app.history.tools_expanded());
+    let collapsed = screen(&mut app, 80, 18);
+    assert!(collapsed.contains("1 done, 1 error"), "{collapsed}");
+    assert!(collapsed.contains("ctrl + o to expand"), "{collapsed}");
+    assert!(!collapsed.contains("fn main() {}"), "{collapsed}");
+    assert!(collapsed.contains("Summary answer"), "{collapsed}");
+
+    // Ctrl+O expands full tool log (and strips ANSI escapes)
+    ctrl(&mut app, 'o');
+    assert!(app.history.tools_expanded());
+    let expanded = screen(&mut app, 80, 22);
+    assert!(expanded.contains("read_file"), "{expanded}");
+    assert!(expanded.contains("fn main() {}"), "{expanded}");
+    assert!(expanded.contains("assertion failed"), "{expanded}");
+    assert!(!expanded.contains('\x1b'), "{expanded}");
+    assert!(expanded.contains("ctrl + o to collapse"), "{expanded}");
+
+    // Ctrl+O again collapses back
+    ctrl(&mut app, 'o');
+    assert!(!app.history.tools_expanded());
+}
+
+#[test]
+fn cli_provider_commands_palette_forwarding_and_binding() {
+    let mut app = app();
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:agy".into()),
+        model: Some("default".into()),
+        model_name: Some("Antigravity".into()),
+    });
+    // Switching to CLI account requests provider commands
+    let reqs = wire(&mut app);
+    assert!(reqs.iter().any(|r| r.contains(r#""type":"commands""#)), "{reqs:?}");
+
+    // Binding shows Antigravity CLI, never ChatGPT plan
+    let view = screen(&mut app, 70, 18);
+    assert!(view.contains("Antigravity CLI"), "{view}");
+    assert!(!view.contains("Using ChatGPT plan"), "{view}");
+
+    // Receiving provider commands populates palette
+    app.receive(Response::Commands {
+        account: "cli:agy".into(),
+        commands: vec![
+            crate::protocol::ProviderCommand {
+                name: "/grill-me".into(),
+                description: "Interactive design interview".into(),
+                source: "agy".into(),
+            },
+            crate::protocol::ProviderCommand {
+                name: "/plan".into(),
+                description: "Step-by-step planning".into(),
+                source: "agy".into(),
+            },
+        ],
+    });
+    ctrl(&mut app, 'p');
+    app.input(Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)));
+    let palette_view = screen(&mut app, 70, 18);
+    assert!(palette_view.contains("/grill-me"), "{palette_view}");
+    assert!(palette_view.contains("[agy]"), "{palette_view}");
+
+    // Selecting provider command from palette sends it directly to provider
+    key(&mut app, KeyCode::Enter);
+    let sent = wire(&mut app);
+    assert!(
+        sent.iter()
+            .any(|r| r.contains(r#""type":"send""#) && r.contains(r#""text":"/grill-me""#)),
+        "{sent:?}"
+    );
+
+    // Clear pending and verify unknown slash command is forwarded for CLI provider
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![],
+        more: false,
+        accepted: Some("a".into()),
+        theme: Theme::LucentOrange,
+        account: Some("cli:agy".into()),
+        model: Some("default".into()),
+        model_name: Some("Antigravity".into()),
+    });
+    app.input(Event::Paste("/custom-skill arg1".into()));
+    key(&mut app, KeyCode::Enter);
+    let forwarded = wire(&mut app);
+    assert!(
+        forwarded
+            .iter()
+            .any(|r| r.contains(r#""type":"send""#) && r.contains(r#""text":"/custom-skill arg1""#)),
+        "{forwarded:?}"
+    );
 }

@@ -9,8 +9,8 @@ import {
   REGISTERED_AGENTS,
   resolveAgentLaunch,
 } from '@partyvibe/agent-adapters';
-import type { AgentType } from '@partyvibe/shared';
-import { AgentError } from './runtime';
+import { redactSecrets, type AgentType } from '@partyvibe/shared';
+import { AgentError, type ToolCallRecord } from './runtime';
 
 const CLI_PREFIX = 'cli:';
 const CLI_AGENT_TYPES = new Set<string>(REGISTERED_AGENTS.map((a) => a.type));
@@ -91,6 +91,7 @@ export async function runCliTurn(opts: {
   signal: AbortSignal;
   onSessionId: (sid: string) => void;
   onDelta: (text: string) => void;
+  onTool?: (tool: ToolCallRecord) => void;
 }): Promise<void> {
   const descriptor = getAgentDescriptor(opts.agentType);
   if (!descriptor) throw new AgentError(`Unknown agent: ${opts.agentType}`);
@@ -121,6 +122,7 @@ export async function runCliTurn(opts: {
     let stderrBuf = '';
     let emitted = false;
     let settled = false;
+    const toolMeta = new Map<string, { name: string; summary: string; startedAt: number }>();
 
     const finish = (err?: Error) => {
       if (settled) return;
@@ -145,14 +147,50 @@ export async function runCliTurn(opts: {
       for (const ev of events) {
         if (ev.type === 'assistant_text' && ev.delta) {
           emitted = true;
-          opts.onDelta(ev.delta);
+          opts.onDelta(redactSecrets(ev.delta));
         } else if (ev.type === 'tool_call' && ev.name) {
           emitted = true;
-          const summary = ev.inputSummary ? `: ${ev.inputSummary.replace(/\s+/g, ' ').slice(0, 100)}` : '';
-          opts.onDelta(`\n[⚙ ${ev.name}${summary}]\n`);
+          const summary = ev.inputSummary
+            ? redactSecrets(ev.inputSummary).replace(/\s+/g, ' ').slice(0, 240)
+            : '';
+          const startedAt = toolMeta.get(ev.callId)?.startedAt ?? Date.now();
+          toolMeta.set(ev.callId, { name: ev.name, summary, startedAt });
+          if (opts.onTool) {
+            opts.onTool({
+              callId: ev.callId,
+              name: ev.name,
+              summary,
+              status: ev.status,
+              startedAt,
+              ...(ev.status !== 'running' ? { durationMs: Math.max(0, Date.now() - startedAt) } : {}),
+            });
+          } else {
+            const suffix = summary ? `: ${summary.slice(0, 100)}` : '';
+            opts.onDelta(`\n[⚙ ${ev.name}${suffix}]\n`);
+          }
+        } else if (ev.type === 'tool_result') {
+          emitted = true;
+          const prev = toolMeta.get(ev.callId);
+          const startedAt = prev?.startedAt ?? Date.now();
+          const rawOut = redactSecrets(ev.outputSnippet ?? '');
+          const truncated = rawOut.length > 2000;
+          const output = truncated ? rawOut.slice(0, 2000) : rawOut;
+          const status = ev.exitCode && ev.exitCode !== 0 ? 'error' : 'done';
+          if (opts.onTool) {
+            opts.onTool({
+              callId: ev.callId,
+              name: prev?.name ?? 'tool',
+              summary: prev?.summary ?? '',
+              status,
+              ...(output ? { output } : {}),
+              ...(truncated ? { truncated: true } : {}),
+              startedAt,
+              durationMs: Math.max(0, Date.now() - startedAt),
+            });
+          }
         } else if (ev.type === 'pty_chunk' && ev.data.trim()) {
           emitted = true;
-          opts.onDelta(ev.data);
+          opts.onDelta(redactSecrets(ev.data));
         }
       }
     };
@@ -185,11 +223,25 @@ export async function runCliTurn(opts: {
       if (stdoutBuf.trim()) handleLine(stdoutBuf.replace(/\r$/, ''));
       if (opts.signal.aborted) return finish(new AgentError('Cancelled.'));
       if (code !== 0) {
-        const detail = stderrBuf.trim().split(/\r?\n/).slice(-3).join(' ');
+        const detail = redactSecrets(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' '));
         if (!emitted) {
           return finish(new AgentError(detail || `${descriptor.label} exited with code ${code ?? 'unknown'}.`));
         }
-        if (detail) opts.onDelta(`\n[${detail}]\n`);
+        if (detail) {
+          if (opts.onTool) {
+            opts.onTool({
+              callId: `stderr-${Date.now().toString(36)}`,
+              name: 'stderr',
+              summary: `exit ${code ?? 'unknown'}`,
+              status: 'error',
+              output: detail,
+              startedAt: Date.now(),
+              durationMs: 0,
+            });
+          } else {
+            opts.onDelta(`\n[${detail}]\n`);
+          }
+        }
       }
       finish();
     });

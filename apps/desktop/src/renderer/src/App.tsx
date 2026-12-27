@@ -9,6 +9,7 @@ import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { UserAvatar } from './components/UserAvatar';
 import { voiceManager } from './services/voiceManager';
+import { unlockNotificationSounds } from './services/notificationSounds';
 import { useAdeStore } from './store/adeStore';
 import { applyThemeToDocument } from './themes';
 
@@ -47,6 +48,7 @@ export function App() {
     setStreamPiPMode,
     stopWatchingStream,
     setVoiceSpeakingUserIds,
+    openNotificationTarget,
     toast,
     setToast,
   } = useAdeStore();
@@ -166,6 +168,15 @@ export function App() {
     const offSpeaking = voiceManager.onSpeakingChange((ids) => {
       setVoiceSpeakingUserIds(ids);
     });
+    const offNotification = window.partyvibe.onNotificationClick?.((target) => {
+      void openNotificationTarget(target);
+    });
+    void window.partyvibe.takePendingNotificationClick?.().then((target) => {
+      if (target) void openNotificationTarget(target);
+    }).catch(() => {});
+    const unlockSounds = () => unlockNotificationSounds();
+    window.addEventListener('pointerdown', unlockSounds, { capture: true, once: true });
+    window.addEventListener('keydown', unlockSounds, { capture: true, once: true });
 
     return () => {
       offAgent();
@@ -177,6 +188,9 @@ export function App() {
       offPartySnap();
       offPartyEv();
       offSpeaking();
+      offNotification?.();
+      window.removeEventListener('pointerdown', unlockSounds, { capture: true });
+      window.removeEventListener('keydown', unlockSounds, { capture: true });
     };
   }, [
     loadInitial,
@@ -187,6 +201,7 @@ export function App() {
     setPartySnapshot,
     handlePartyEvent,
     setVoiceSpeakingUserIds,
+    openNotificationTarget,
   ]);
 
   const activeProject = activeWorktree
@@ -286,6 +301,14 @@ export function App() {
                 size="xs"
               />
               <span className="max-w-[16vw] truncate">{party.user.handle}</span>
+              {party.incomingRequests.length > 0 && (
+                <span
+                  className="rounded-full bg-[var(--accent)] px-1.5 py-0.2 font-mono-code text-[10.5px] font-semibold text-white"
+                  title={`Входящие заявки в друзья: ${party.incomingRequests.length}`}
+                >
+                  {party.incomingRequests.length}
+                </span>
+              )}
               <span
                 className={`h-2 w-2 rounded-full ${
                   party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'

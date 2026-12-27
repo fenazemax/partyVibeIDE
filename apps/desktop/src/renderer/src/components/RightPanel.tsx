@@ -24,6 +24,8 @@ import { useAdeStore, type RightTab } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { CodeViewer } from './CodeViewer';
+import { DiffChangesTree } from './DiffChangesTree';
+import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
 import { WorktreeTerminals } from './TerminalView';
 import { PinnedActivity } from './PartyThreads';
@@ -108,6 +110,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
     selectedDiffFile,
     fileDiffDetail,
     remoteDiffError,
+    vscodeDiffTree,
     selectDiffFile,
     refreshDiffAndFiles,
     fileTree,
@@ -150,6 +153,42 @@ export function RightPanel({ visible }: { visible: boolean }) {
     }
   });
   const [draggingDiffList, setDraggingDiffList] = useState(false);
+  const [sourcePanelWidth, setSourcePanelWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:diffSourcePanelWidth'));
+      return Number.isFinite(n) && n >= 180 && n <= 460 ? n : 260;
+    } catch {
+      return 260;
+    }
+  });
+  const [draggingSourcePanel, setDraggingSourcePanel] = useState(false);
+
+  const startSourcePanelResize = (startX: number) => {
+    const startW = sourcePanelWidth;
+    setDraggingSourcePanel(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.min(460, Math.max(180, Math.round(startW + ev.clientX - startX)));
+      setSourcePanelWidth(next);
+      try {
+        localStorage.setItem('partyvibe:diffSourcePanelWidth', String(next));
+      } catch {
+        // ignore
+      }
+    };
+    const onUp = () => {
+      setDraggingSourcePanel(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
 
   const startDiffListResize = (startY: number) => {
     const maxHeight = Math.min(440, Math.floor(window.innerHeight / 2));
@@ -284,16 +323,27 @@ export function RightPanel({ visible }: { visible: boolean }) {
   );
   const hasLiveStream = Boolean(
     remoteVideoStream ||
+      watchingStreamWorktreeId ||
       activeRemoteWorktree?.streamInfo?.active ||
       activeSpaceLiveStreams.length > 0,
   );
+  useEffect(() => {
+    if (rightTab === 'stream' && !hasLiveStream) {
+      setRightTab('diff');
+    }
+  }, [rightTab, hasLiveStream, setRightTab]);
   const tabs: { id: RightTab; label: string; count?: number; pulse?: boolean }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
     { id: 'browser', label: 'Браузер' },
     { id: 'terminal', label: 'Терминал' },
-    { id: 'stream', label: 'Стрим', pulse: hasLiveStream },
-    { id: 'party', label: 'Пати', count: activeSpace?.chatMessages.length },
+    ...(hasLiveStream ? [{ id: 'stream' as const, label: 'Стрим', pulse: true }] : []),
+    {
+      id: 'party',
+      label: 'Пати',
+      count: activeSpace?.chatMessages.length,
+      pulse: activeSpaceLiveStreams.length > 0,
+    },
   ];
 
   return (
@@ -373,6 +423,52 @@ export function RightPanel({ visible }: { visible: boolean }) {
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               Выбери worktree слева для просмотра изменений.
             </div>
+          ) : vscodeDiffTree && activeWorktree && !activeRemoteWorktree ? (
+            <div className="flex min-h-0 flex-1">
+              <div
+                style={{ width: sourcePanelWidth, maxWidth: '65%' }}
+                className="flex min-w-0 shrink-0 flex-col border-r border-[var(--border-hairline)]"
+              >
+                <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                  {overlaps.size > 0 && (
+                    <div className="px-2 py-1 text-[12px] text-[var(--sem-warn)]">
+                      Общих файлов по последним данным: {overlaps.size}. Проверь изменения перед слиянием.
+                    </div>
+                  )}
+                  <DiffSourceControlPanel
+                    worktree={activeWorktree}
+                    files={diffSummary}
+                    selectedPath={selectedDiffFile?.path ?? null}
+                    overlaps={overlaps}
+                    onSelect={(file) => void selectDiffFile(file)}
+                    onCommitted={() => refreshDiffAndFiles()}
+                  />
+                </div>
+              </div>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Изменить ширину панели изменений"
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  startSourcePanelResize(e.clientX);
+                }}
+                className={`w-1 shrink-0 cursor-col-resize transition-colors duration-150 ${
+                  draggingSourcePanel
+                    ? 'bg-[var(--accent)]'
+                    : 'bg-transparent hover:bg-[var(--accent)]/60'
+                }`}
+              />
+              <DiffViewer
+                detail={fileDiffDetail}
+                fallbackPath={selectedDiffFile?.path}
+                remoteError={remoteDiffError}
+                diffOnly={diffOnly}
+                mode={diffMode}
+                onModeChange={setDiffMode}
+              />
+            </div>
           ) : diffSummary.length === 0 ? (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               {activeRemoteWorktree && !activeRemoteWorktree.isOnline
@@ -390,7 +486,14 @@ export function RightPanel({ visible }: { visible: boolean }) {
                     Общих файлов по последним данным: {overlaps.size}. Проверь изменения перед слиянием.
                   </div>
                 )}
-                {diffSummary.map((f) => (
+                {vscodeDiffTree ? (
+                  <DiffChangesTree
+                    files={diffSummary}
+                    selectedPath={selectedDiffFile?.path ?? null}
+                    overlaps={overlaps}
+                    onSelect={(file) => void selectDiffFile(file)}
+                  />
+                ) : diffSummary.map((f) => (
                   <button
                     key={f.path}
                     type="button"
@@ -813,6 +916,39 @@ export function RightPanel({ visible }: { visible: boolean }) {
             </div>
           ) : (
             <>
+              {activeSpaceLiveStreams.length > 0 && (
+                <div className="shrink-0 space-y-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/70 px-3.5 py-2.5">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--accent)]">
+                    <Radio className="h-3.5 w-3.5 animate-pulse" />
+                    <span>Активные стримы ({activeSpaceLiveStreams.length})</span>
+                  </div>
+                  {activeSpaceLiveStreams.map((wt) => {
+                    const streamLabel = `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`;
+                    return (
+                      <div
+                        key={wt.id}
+                        className="flex items-center justify-between gap-2 rounded-md border border-[var(--accent)]/30 bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 text-[12.5px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[var(--text-primary)]">
+                            {streamLabel}
+                          </div>
+                          <div className="truncate text-[11px] text-[var(--text-muted)]">
+                            {wt.projectName} ({wt.branch}) · {wt.streamInfo!.quality}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => watchRemoteStream(wt.id, streamLabel, true)}
+                          className="shrink-0 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
+                        >
+                          Смотреть
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               <PinnedActivity />
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
                 {activeSpace.chatMessages.length === 0 ? (

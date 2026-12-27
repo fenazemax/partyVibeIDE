@@ -8,6 +8,8 @@ import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
   type AgentBackgroundTask,
   type AgentEvent,
+  type AgentNotificationPayload,
+  type AgentNotificationTarget,
   type AgentStatus,
   type AgentTodoItem,
   type AgentType,
@@ -52,13 +54,44 @@ import {
 } from './chatQueue';
 import { streamManager } from '../services/streamManager';
 import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
+import {
+  playAgentDone,
+  playAgentQuestion,
+  playVoiceJoin,
+  playVoiceLeave,
+} from '../services/notificationSounds';
 import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
+import {
+  buildAgentDoneNotification,
+  buildAgentQuestionNotification,
+  questionNotificationId,
+  shouldShowSystemNotification,
+  type NotificationContext,
+  type NotificationVisibility,
+} from '../utils/agentNotifications';
+import { diffVoiceRoster, voiceRosterIds } from '../utils/voiceRoster';
 import type { ThreadTarget } from '../../../preload/collaboration';
 import type { TuiActivity } from '../../../preload/tui';
 import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
+import {
+  createDefaultWorktreePrefs,
+  getActiveAgentForMode,
+  getModelForAgent,
+  loadPersistedWorktreePrefs,
+  reconcileWorktreePrefsWithAgents,
+  removeWorktreePrefs,
+  resolveFallbackAgent,
+  resolveTuiAgent,
+  savePersistedWorktreePrefs,
+  updateWorktreePrefs,
+  type CenterMode,
+  type EffortLevel,
+  type RemoteCenterMode,
+  type WorktreePrefs,
+} from './worktreePrefs';
 
 export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
-export type CenterMode = 'chat' | 'pty' | 'tui';
+export type { CenterMode, EffortLevel, RemoteCenterMode, WorktreePrefs };
 export type RestartPrompt = RelayRestart & { localVote?: boolean; sending?: boolean };
 
 export interface AgentChatSession {
@@ -159,6 +192,20 @@ function sessionAgent(session: AgentChatSession | undefined, agents: DetectedAge
 }
 
 const initialPersistedSessions = loadPersistedSessions();
+const initialPersistedWorktreePrefs = loadPersistedWorktreePrefs();
+
+function deriveActiveWorktreeView(
+  prefs: WorktreePrefs,
+  defaultOpenCodeModel: string,
+): Pick<AdeState, 'centerMode' | 'selectedAgent' | 'selectedModel' | 'selectedEffort'> {
+  const selectedAgent = getActiveAgentForMode(prefs);
+  return {
+    centerMode: prefs.centerMode,
+    selectedAgent,
+    selectedModel: getModelForAgent(prefs, selectedAgent, defaultOpenCodeModel),
+    selectedEffort: prefs.effort,
+  };
+}
 
 interface AdeState {
   projects: ProjectRecord[];
@@ -169,10 +216,14 @@ interface AdeState {
   activeRemoteWorktree: RemoteWorktree | null;
   agents: DetectedAgent[];
   agentUsage: AgentUsageSummary[];
+  worktreePrefsById: Record<string, WorktreePrefs>;
+  defaultAgent: AgentType;
+  defaultOpenCodeModel: string;
   selectedAgent: AgentType;
   selectedModel: string;
-  selectedEffort: 'low' | 'medium' | 'high' | 'xhigh';
+  selectedEffort: EffortLevel;
   centerMode: CenterMode;
+  remoteCenterMode: RemoteCenterMode;
   rightTab: RightTab;
 
   chatEventsByWorktree: Record<string, AgentEvent[]>;
@@ -188,6 +239,7 @@ interface AdeState {
   runningChatByWorktree: Record<string, string | undefined>;
   tuiActivity: TuiActivity;
   busySendMode: BusySendMode;
+  vscodeDiffTree: boolean;
   themeId: AppThemeId;
   promptQueueByChat: Record<string, QueuedPromptItem[]>;
   queuePausedByChat: Record<string, QueuePauseReason | undefined>;
@@ -239,11 +291,14 @@ interface AdeState {
 
   setToast: (msg: string | null) => void;
   setCenterMode: (mode: CenterMode) => void;
+  setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
   setSelectedAgent: (agent: AgentType) => void;
+  setWorktreeTuiAgent: (worktreeId: string, agent: AgentType) => void;
   setSelectedModel: (model: string) => void;
-  setSelectedEffort: (effort: 'low' | 'medium' | 'high' | 'xhigh') => void;
+  setSelectedEffort: (effort: EffortLevel) => void;
   setBusySendMode: (mode: BusySendMode) => void;
+  setVscodeDiffTree: (enabled: boolean) => void;
   setThemeId: (themeId: AppThemeId) => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
   setSpannerStatus: (projectRoot: string, status: SpannerCgStatus) => void;
@@ -304,7 +359,8 @@ interface AdeState {
   requestRemoteExec: (scriptName: string) => Promise<void>;
   respondRemoteExec: (request: RemoteExecRequest, approved: boolean) => Promise<void>;
   joinVoice: () => Promise<void>;
-  leaveVoice: () => void;
+  leaveVoice: (options?: { silent?: boolean }) => void;
+  openNotificationTarget: (target: AgentNotificationTarget) => Promise<void>;
   toggleVoiceMute: () => void;
   toggleVoiceDeafen: () => void;
   setVoicePeerVolume: (userId: string, volume: number) => void;
@@ -367,9 +423,12 @@ interface AdeState {
 }
 
 export function currentThreadTarget(state: AdeState): ThreadTarget | undefined {
-  const { activeWorktree: wt, party, selectedAgent } = state;
+  const { activeWorktree: wt, party } = state;
+  const chatAgent = wt
+    ? (state.worktreePrefsById[wt.id]?.chatAgent ?? state.selectedAgent)
+    : state.selectedAgent;
   if (state.relayRestart?.phase === 'approved' || state.relayRestart?.localVote !== undefined) return;
-  if (wt?.visibility !== 'party' || !party?.connected || !party.user || selectedAgent === 'pty') return;
+  if (wt?.visibility !== 'party' || !party?.connected || !party.user || chatAgent === 'pty') return;
   const space = party.spaces.find((item) => item.id === party.activeSpaceId);
   const remote = space?.worktrees.find((item) => item.ownerId === party.user!.id && item.localId === wt.id);
   if (!space || !remote?.isOnline || remote.visibility !== 'party') return;
@@ -377,7 +436,7 @@ export function currentThreadTarget(state: AdeState): ThreadTarget | undefined {
   if (!session?.threadId || session.privateChat) return;
   return {
     ownerId: party.user.id, serverUrl: party.serverUrl, spaceId: space.id, worktreeId: remote.id,
-    thread: { id: `${selectedAgent}_${session.threadId}`, agentType: selectedAgent },
+    thread: { id: `${chatAgent}_${session.threadId}`, agentType: chatAgent },
   };
 }
 
@@ -448,10 +507,67 @@ function extractConversationTurns(events: AgentEvent[]): Array<{ role: 'user' | 
 
 let fileRequest = 0;
 let diffRequest = 0;
+const VSCODE_DIFF_STORAGE_KEY = 'partyvibe:diffAsVscode:v1';
+
+function loadVscodeDiffTree(): boolean {
+  try {
+    return localStorage.getItem(VSCODE_DIFF_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 let refreshRequest = 0;
 let voiceRequest = 0;
 let streamRequest = 0;
 const draftExpiry = new Map<string, ReturnType<typeof setTimeout>>();
+const stoppedAgentRuns = new Set<string>();
+const notifiedQuestionRuns = new Set<string>();
+const voiceRosterBaseline = new Map<string, Set<string>>();
+
+function runNotificationKey(worktreeId: string, chatId: string | undefined): string {
+  return `${worktreeId}:${chatId ?? ''}`;
+}
+
+function markUserStoppedAgent(worktreeId: string, chatId: string | undefined): void {
+  if (chatId) stoppedAgentRuns.add(runNotificationKey(worktreeId, chatId));
+}
+
+function notificationContext(state: AdeState): NotificationContext {
+  return {
+    projects: state.projects,
+    worktreesByProject: state.worktreesByProject,
+    sessionsByWorktree: state.sessionsByWorktree,
+  };
+}
+
+function notificationVisibility(state: AdeState): NotificationVisibility {
+  const windowFocused =
+    typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+      ? document.hasFocus()
+      : false;
+  const activeWorktree = state.activeWorktree;
+  return {
+    windowFocused,
+    activeWorktreeId: activeWorktree?.id ?? null,
+    activeChatId: activeWorktree
+      ? state.activeSessionIdByWorktree[activeWorktree.id] ?? null
+      : null,
+    centerMode: state.centerMode,
+  };
+}
+
+function showSystemNotification(payload: AgentNotificationPayload): void {
+  const api = typeof window !== 'undefined' ? window.partyvibe : undefined;
+  if (!api || typeof api.showNotification !== 'function') return;
+  void Promise.resolve(api.showNotification(payload)).catch(() => {});
+}
+
+function closeSystemNotification(id: string): void {
+  const api = typeof window !== 'undefined' ? window.partyvibe : undefined;
+  if (!api || typeof api.closeNotification !== 'function') return;
+  void Promise.resolve(api.closeNotification(id)).catch(() => {});
+}
 
 function cancelDraftExpiry(id: string) {
   clearTimeout(draftExpiry.get(id));
@@ -477,10 +593,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   activeRemoteWorktree: null,
   agents: [],
   agentUsage: [],
-  selectedAgent: 'agy',
-  selectedModel: '',
+  worktreePrefsById: initialPersistedWorktreePrefs.byWorktree,
+  defaultAgent: initialPersistedWorktreePrefs.lastAgent ?? 'agy',
+  defaultOpenCodeModel: initialPersistedWorktreePrefs.lastOpenCodeModel ?? '',
+  selectedAgent: initialPersistedWorktreePrefs.lastAgent ?? 'agy',
+  selectedModel:
+    (initialPersistedWorktreePrefs.lastAgent ?? 'agy') === 'opencode'
+      ? (initialPersistedWorktreePrefs.lastOpenCodeModel ?? '')
+      : '',
   selectedEffort: 'medium',
   centerMode: 'chat',
+  remoteCenterMode: 'chat',
   rightTab: 'diff',
 
   chatEventsByWorktree: {},
@@ -496,6 +619,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   runningChatByWorktree: {},
   tuiActivity: { busy: false, dirtyWorktrees: [] },
   busySendMode: loadBusySendMode(),
+  vscodeDiffTree: loadVscodeDiffTree(),
   themeId: loadSavedThemeId(),
   promptQueueByChat: {},
   queuePausedByChat: {},
@@ -553,22 +677,188 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  setCenterMode: (centerMode) => set({ centerMode }),
+  setCenterMode: (mode) => {
+    const state = get();
+    if (state.activeRemoteWorktree) {
+      set({ remoteCenterMode: mode === 'pty' ? 'pty' : 'chat' });
+      return;
+    }
+    const wt = state.activeWorktree;
+    if (!wt) {
+      set({ centerMode: mode });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => ({
+        ...prev,
+        centerMode: mode,
+        ...(mode === 'tui' && prev.tuiAgent === 'pty'
+          ? { tuiAgent: resolveTuiAgent(state.agents, state.defaultAgent) }
+          : {}),
+      }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    const prefs = worktreePrefsById[wt.id]!;
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({
+      worktreePrefsById,
+      ...deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel),
+    });
+  },
+  setRemoteCenterMode: (remoteCenterMode) => set({ remoteCenterMode }),
   setRightTab: (rightTab) => set({ rightTab }),
   setSelectedAgent: (selectedAgent) => {
-    localStorage.setItem('partyvibe:agent', selectedAgent);
-    set({ selectedAgent, selectedModel: selectedAgent === 'opencode'
-      ? localStorage.getItem('partyvibe:openCodeModel') ?? '' : '',
-      ...(selectedAgent === 'pty' && get().centerMode !== 'tui' ? { centerMode: 'pty' as const } : {}) });
+    const state = get();
+    const nextDefaultAgent = selectedAgent;
+    const wt = state.activeWorktree;
+    if (!wt) {
+      savePersistedWorktreePrefs({
+        byWorktree: state.worktreePrefsById,
+        lastAgent: nextDefaultAgent,
+        lastOpenCodeModel: state.defaultOpenCodeModel,
+      });
+      set({
+        defaultAgent: nextDefaultAgent,
+        selectedAgent,
+        selectedModel: selectedAgent === 'opencode' ? state.defaultOpenCodeModel : '',
+        ...(selectedAgent === 'pty' && state.centerMode !== 'tui' ? { centerMode: 'pty' as const } : {}),
+      });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => {
+        if (prev.centerMode === 'tui') {
+          if (selectedAgent === 'pty') return prev;
+          return { ...prev, tuiAgent: selectedAgent };
+        }
+        if (prev.centerMode === 'pty') {
+          return { ...prev, ptyAgent: selectedAgent };
+        }
+        if (selectedAgent === 'pty') {
+          return { ...prev, centerMode: 'pty', ptyAgent: 'pty' };
+        }
+        return { ...prev, chatAgent: selectedAgent };
+      },
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    const prefs = worktreePrefsById[wt.id]!;
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: nextDefaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({
+      worktreePrefsById,
+      defaultAgent: nextDefaultAgent,
+      ...deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel),
+    });
+  },
+  setWorktreeTuiAgent: (worktreeId, agent) => {
+    if (agent === 'pty') return;
+    const state = get();
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      worktreeId,
+      (prev) => (prev.tuiAgent === agent ? prev : { ...prev, tuiAgent: agent }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    if (worktreePrefsById === state.worktreePrefsById) return;
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    const isActiveTui = state.activeWorktree?.id === worktreeId && !state.activeRemoteWorktree;
+    set({
+      worktreePrefsById,
+      ...(isActiveTui
+        ? deriveActiveWorktreeView(worktreePrefsById[worktreeId]!, state.defaultOpenCodeModel)
+        : {}),
+    });
   },
   setSelectedModel: (selectedModel) => {
-    if (get().selectedAgent === 'opencode') localStorage.setItem('partyvibe:openCodeModel', selectedModel);
-    set({ selectedModel });
+    const state = get();
+    const nextDefaultOpenCodeModel =
+      state.selectedAgent === 'opencode' ? selectedModel : state.defaultOpenCodeModel;
+    const wt = state.activeWorktree;
+    if (!wt) {
+      if (state.selectedAgent === 'opencode') {
+        savePersistedWorktreePrefs({
+          byWorktree: state.worktreePrefsById,
+          lastAgent: state.defaultAgent,
+          lastOpenCodeModel: nextDefaultOpenCodeModel,
+        });
+      }
+      set({ selectedModel, defaultOpenCodeModel: nextDefaultOpenCodeModel });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => {
+        const activeAgent = getActiveAgentForMode(prev);
+        return {
+          ...prev,
+          modelByAgent: { ...prev.modelByAgent, [activeAgent]: selectedModel },
+        };
+      },
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      nextDefaultOpenCodeModel,
+    );
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: nextDefaultOpenCodeModel,
+    });
+    set({
+      worktreePrefsById,
+      defaultOpenCodeModel: nextDefaultOpenCodeModel,
+      selectedModel,
+    });
   },
-  setSelectedEffort: (selectedEffort) => set({ selectedEffort }),
+  setSelectedEffort: (selectedEffort) => {
+    const state = get();
+    const wt = state.activeWorktree;
+    if (!wt) {
+      set({ selectedEffort });
+      return;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => ({ ...prev, effort: selectedEffort }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({ worktreePrefsById, selectedEffort });
+  },
   setBusySendMode: (mode) => {
     saveBusySendMode(mode);
     set({ busySendMode: mode });
+  },
+  setVscodeDiffTree: (enabled) => {
+    try {
+      localStorage.setItem(VSCODE_DIFF_STORAGE_KEY, enabled ? '1' : '0');
+    } catch {
+      // Keep the setting for this session when storage is unavailable.
+    }
+    set({ vscodeDiffTree: enabled });
   },
   setThemeId: (themeId) => {
     const applied = applyThemeToDocument(themeId);
@@ -587,6 +877,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const updatedRemote = space?.worktrees.find((w) => w.id === currentRemote?.id) ?? null;
     const roomChanged = snapshot.activeSpaceId !== state.party?.activeSpaceId ||
       snapshot.user?.id !== state.party?.user?.id || snapshot.serverUrl !== state.party?.serverUrl;
+    const firstSnapshot = !state.party;
     const reset = !snapshot.connected || roomChanged;
     const reconnected = !roomChanged && snapshot.connected && !state.party?.connected;
     const clearRemote = currentRemote && (!updatedRemote?.isOnline ||
@@ -597,7 +888,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       ++refreshRequest;
     }
     if (reset) {
-      state.leaveVoice();
+      state.leaveVoice({ silent: true });
       state.stopWindowStream();
       if (state.watchingStreamWorktreeId) state.stopWatchingStream();
     }
@@ -605,6 +896,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     for (const sp of snapshot.spaces) {
       if (sp.voiceParticipants) {
         voiceMap[sp.id] = sp.voiceParticipants;
+      }
+    }
+    if (firstSnapshot || reset || roomChanged || reconnected) {
+      voiceRosterBaseline.clear();
+      for (const sp of snapshot.spaces) {
+        voiceRosterBaseline.set(sp.id, voiceRosterIds(sp.voiceParticipants, snapshot.user?.id));
+      }
+    } else {
+      for (const sp of snapshot.spaces) {
+        if (!voiceRosterBaseline.has(sp.id)) {
+          voiceRosterBaseline.set(sp.id, voiceRosterIds(sp.voiceParticipants, snapshot.user?.id));
+        }
       }
     }
     let remoteTerminalByWorktree = reset || roomChanged ? {} : state.remoteTerminalByWorktree;
@@ -946,10 +1249,22 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'voice.peers') {
+      const current = get();
+      const previous = voiceRosterBaseline.get(msg.spaceId);
+      const { diff, next } = diffVoiceRoster(
+        previous ?? new Set<string>(),
+        msg.participants,
+        current.party?.user?.id,
+      );
+      voiceRosterBaseline.set(msg.spaceId, next);
       set((s) => ({
         voicePeersBySpace: { ...s.voicePeersBySpace, [msg.spaceId]: msg.participants },
       }));
       void voiceManager.syncPeers(msg.spaceId, msg.participants);
+      if (current.voiceSpaceId === msg.spaceId && previous !== undefined) {
+        for (const _userId of diff.joined) playVoiceJoin();
+        for (const _userId of diff.left) playVoiceLeave();
+      }
       return;
     }
 
@@ -1001,17 +1316,75 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }).catch((err) => get().setToast(String(err)));
     void window.partyvibe.getAgentsUsage().then((agentUsage) => set({ agentUsage })).catch(() => {});
     void window.partyvibe.detectAgents().then((agents) => {
-      const firstAvailable = agents.find((a) => a.available && a.type !== 'pty')?.type ?? 'pty';
-      const saved = agents.find((a) => a.available && a.type === localStorage.getItem('partyvibe:agent'));
-      // Discovery may finish after the last worktree and chat have been restored.
-      const { activeWorktree, activeSessionIdByWorktree, sessionsByWorktree } = get();
-      const id = activeWorktree?.id;
-      const session = id ? sessionsByWorktree[id]?.find((item) => item.id === activeSessionIdByWorktree[id]) : undefined;
-      set({ agents });
-      get().setSelectedAgent(sessionAgent(session, agents) ?? saved?.type ?? firstAvailable);
+      const state = get();
+      const resolvedDefault = resolveFallbackAgent(agents, state.defaultAgent);
+      const resolvedTuiDefault = resolveTuiAgent(agents, resolvedDefault);
+      const wt = state.activeWorktree;
+      if (!wt) {
+        set({
+          agents,
+          defaultAgent: resolvedDefault,
+          selectedAgent: resolvedDefault,
+          selectedModel: resolvedDefault === 'opencode' ? state.defaultOpenCodeModel : '',
+        });
+        return;
+      }
+      const existing = state.worktreePrefsById[wt.id];
+      const session = state.sessionsByWorktree[wt.id]?.find(
+        (item) => item.id === state.activeSessionIdByWorktree[wt.id],
+      );
+      const nextPrefs = existing
+        ? reconcileWorktreePrefsWithAgents(existing, agents, resolvedDefault)
+        : createDefaultWorktreePrefs(resolvedDefault, {
+            chatAgent: sessionAgent(session, agents) ?? resolvedDefault,
+            tuiFallbackAgent: resolvedTuiDefault,
+            fallbackOpenCodeModel: state.defaultOpenCodeModel,
+          });
+      const worktreePrefsById =
+        existing && nextPrefs === existing
+          ? state.worktreePrefsById
+          : { ...state.worktreePrefsById, [wt.id]: nextPrefs };
+      if (worktreePrefsById !== state.worktreePrefsById) {
+        savePersistedWorktreePrefs({
+          byWorktree: worktreePrefsById,
+          lastAgent: resolvedDefault,
+          lastOpenCodeModel: state.defaultOpenCodeModel,
+        });
+      }
+      set({
+        agents,
+        defaultAgent: resolvedDefault,
+        worktreePrefsById,
+        ...deriveActiveWorktreeView(nextPrefs, state.defaultOpenCodeModel),
+      });
     }).catch((err) => {
-      set({ agents: [{ type: 'pty', command: '', label: 'Universal PTY Shell', available: true }] });
-      get().setSelectedAgent('pty');
+      const fallbackAgents: DetectedAgent[] = [
+        { type: 'pty', command: '', label: 'Universal PTY Shell', available: true },
+      ];
+      const state = get();
+      const wt = state.activeWorktree;
+      if (wt) {
+        const worktreePrefsById = updateWorktreePrefs(
+          state.worktreePrefsById,
+          wt.id,
+          (prev) => ({
+            ...prev,
+            centerMode: prev.centerMode === 'tui' ? 'tui' : 'pty',
+            chatAgent: 'pty',
+            ptyAgent: 'pty',
+          }),
+          'pty',
+          state.defaultOpenCodeModel,
+        );
+        set({
+          agents: fallbackAgents,
+          defaultAgent: 'pty',
+          worktreePrefsById,
+          ...deriveActiveWorktreeView(worktreePrefsById[wt.id]!, state.defaultOpenCodeModel),
+        });
+      } else {
+        set({ agents: fallbackAgents, defaultAgent: 'pty', selectedAgent: 'pty', selectedModel: '' });
+      }
       get().setToast(String(err));
     });
     const projects = await window.partyvibe.listProjects();
@@ -1101,7 +1474,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
     const projects = await window.partyvibe.removeProject(projectId);
     const active = get().activeWorktree;
-    set({ projects });
+    const removedIds = (worktreesByProject[projectId] ?? []).map((w) => w.id);
+    const nextPrefs = removeWorktreePrefs(get().worktreePrefsById, removedIds);
+    if (nextPrefs !== get().worktreePrefsById) {
+      savePersistedWorktreePrefs({
+        byWorktree: nextPrefs,
+        lastAgent: get().defaultAgent,
+        lastOpenCodeModel: get().defaultOpenCodeModel,
+      });
+    }
+    set({ projects, worktreePrefsById: nextPrefs });
     void window.partyvibe.partyPublishWorktrees();
     if (active && active.projectId === projectId) {
       set({ openFileDirty: false });
@@ -1190,8 +1572,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         return;
       }
     }
+    const nextPrefs = tree
+      ? removeWorktreePrefs(get().worktreePrefsById, [tree.id])
+      : get().worktreePrefsById;
+    if (nextPrefs !== get().worktreePrefsById) {
+      savePersistedWorktreePrefs({
+        byWorktree: nextPrefs,
+        lastAgent: get().defaultAgent,
+        lastOpenCodeModel: get().defaultOpenCodeModel,
+      });
+    }
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
+      worktreePrefsById: nextPrefs,
     }));
     void window.partyvibe.partyPublishWorktrees();
     if (get().activeWorktree?.path === worktreePath) {
@@ -1225,34 +1618,70 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     let sessionsByWorktree = state.sessionsByWorktree;
     let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
+    let worktreePrefsById = state.worktreePrefsById;
+    let activePrefs: WorktreePrefs | undefined;
+
     if (wt) {
+      const fallbackAgent = resolveFallbackAgent(state.agents, state.defaultAgent);
+      const tuiFallbackAgent = resolveTuiAgent(state.agents, fallbackAgent);
+      const existingPrefs = worktreePrefsById[wt.id];
       const list = sessionsByWorktree[wt.id] ?? [];
       const wanted = chat === 'new' ? undefined : chat?.id ?? activeSessionIdByWorktree[wt.id];
       let session = list.find((item) => item.id === wanted);
       if (chat && chat !== 'new' && !session) return;
       if (!session && chat !== 'new') session = list[0];
+
+      let prefs: WorktreePrefs = existingPrefs
+        ? reconcileWorktreePrefsWithAgents(existingPrefs, state.agents, fallbackAgent)
+        : createDefaultWorktreePrefs(fallbackAgent, {
+            chatAgent: sessionAgent(session, state.agents) ?? fallbackAgent,
+            tuiFallbackAgent,
+            fallbackOpenCodeModel: state.defaultOpenCodeModel,
+          });
+
       if (!session) {
         const now = Date.now();
         session = {
           // The first chat keeps the OpenCode mapping used before multi-session support.
           id: list.length ? `sess_${crypto.randomUUID()}` : wt.id,
           threadId: crypto.randomUUID(),
-          worktreeId: wt.id, title: 'Новая сессия', agentType: state.selectedAgent,
+          worktreeId: wt.id, title: 'Новая сессия', agentType: prefs.chatAgent,
           createdAt: now, updatedAt: now,
         };
         sessionsByWorktree = { ...sessionsByWorktree, [wt.id]: [session, ...list] };
-      } else if (chat || state.centerMode !== 'pty') {
+      } else if (chat && chat !== 'new') {
         const agent = sessionAgent(session, state.agents);
-        if (agent && agent !== state.selectedAgent) state.setSelectedAgent(agent);
+        if (agent && agent !== prefs.chatAgent) {
+          prefs = { ...prefs, chatAgent: agent };
+        }
       }
+
+      if (chat) {
+        prefs = { ...prefs, centerMode: 'chat' };
+      }
+
+      if (existingPrefs !== prefs) {
+        worktreePrefsById = { ...worktreePrefsById, [wt.id]: prefs };
+        savePersistedWorktreePrefs({
+          byWorktree: worktreePrefsById,
+          lastAgent: state.defaultAgent,
+          lastOpenCodeModel: state.defaultOpenCodeModel,
+        });
+      }
+      activePrefs = prefs;
+
       if (activeSessionIdByWorktree[wt.id] !== session.id) {
         activeSessionIdByWorktree = { ...activeSessionIdByWorktree, [wt.id]: session.id };
         savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
       }
     }
-    const selection = { sessionsByWorktree, activeSessionIdByWorktree,
-      ...(chat ? { centerMode: 'chat' as const }
-        : wt && state.centerMode !== 'tui' && get().selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) };
+
+    const selection = {
+      sessionsByWorktree,
+      activeSessionIdByWorktree,
+      worktreePrefsById,
+      ...(activePrefs ? deriveActiveWorktreeView(activePrefs, state.defaultOpenCodeModel) : {}),
+    };
     if (sameWorktree) {
       // Changing chats must not close the editor, restart file watches or discard edits.
       set(selection);
@@ -1296,8 +1725,24 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       [wt.id]: [session, ...(state.sessionsByWorktree[wt.id] ?? [])] };
     const activeSessionIdByWorktree = { ...state.activeSessionIdByWorktree, [wt.id]: chatId };
     savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
-    state.setSelectedAgent('opencode');
-    set({ sessionsByWorktree, activeSessionIdByWorktree, centerMode: 'chat' });
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wt.id,
+      (prev) => ({ ...prev, centerMode: 'chat', chatAgent: 'opencode' }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    set({
+      sessionsByWorktree,
+      activeSessionIdByWorktree,
+      worktreePrefsById,
+      ...deriveActiveWorktreeView(worktreePrefsById[wt.id]!, state.defaultOpenCodeModel),
+    });
   },
   setChatPrivate: (wt, chatId, value) => {
     const state = get();
@@ -1344,15 +1789,33 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         chatEventsBySession: nextBySession,
       };
     });
-    if (active && get().centerMode !== 'pty') {
-      const agent = sessionAgent(get().sessionsByWorktree[worktreeId]?.[0], get().agents);
-      if (agent && agent !== get().selectedAgent) get().setSelectedAgent(agent);
+    if (active && get().centerMode === 'chat') {
+      const nextState = get();
+      const agent = sessionAgent(nextState.sessionsByWorktree[worktreeId]?.[0], nextState.agents);
+      if (agent && agent !== nextState.selectedAgent) {
+        const worktreePrefsById = updateWorktreePrefs(
+          nextState.worktreePrefsById,
+          worktreeId,
+          (prev) => ({ ...prev, chatAgent: agent }),
+          resolveFallbackAgent(nextState.agents, nextState.defaultAgent),
+          nextState.defaultOpenCodeModel,
+        );
+        savePersistedWorktreePrefs({
+          byWorktree: worktreePrefsById,
+          lastAgent: nextState.defaultAgent,
+          lastOpenCodeModel: nextState.defaultOpenCodeModel,
+        });
+        set({
+          worktreePrefsById,
+          ...deriveActiveWorktreeView(worktreePrefsById[worktreeId]!, nextState.defaultOpenCodeModel),
+        });
+      }
     }
   },
 
   selectRemoteWorktree: async (rwt, threadId) => {
     if (get().activeRemoteWorktree?.id === rwt.id) {
-      set({ remoteThreadId: threadId ?? null, centerMode: 'chat' });
+      set({ remoteThreadId: threadId ?? null, remoteCenterMode: 'chat' });
       return;
     }
     if (!(await canDiscardFile(get()))) return;
@@ -1363,7 +1826,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
       remoteThreadId: threadId ?? null,
-      centerMode: 'chat',
+      remoteCenterMode: 'chat',
       ...(rwt.visibility !== 'party'
         ? { remoteTerminalByWorktree: withoutKey(get().remoteTerminalByWorktree, rwt.id) }
         : {}),
@@ -1656,11 +2119,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const spaceId = get().party?.activeSpaceId;
     const myUserId = get().party?.user?.id;
     if (!spaceId || !myUserId || !get().party?.connected) return;
+    const alreadyInVoice = get().voiceSpaceId === spaceId;
     const request = ++voiceRequest;
     try {
       await voiceManager.join(spaceId, myUserId);
       if (request !== voiceRequest || get().party?.activeSpaceId !== spaceId || !get().party?.connected) return;
+      const current = get();
+      voiceRosterBaseline.set(spaceId, voiceRosterIds(current.voicePeersBySpace[spaceId], myUserId));
       set({ voiceSpaceId: spaceId, voiceMuted: false, voiceDeafened: false });
+      if (!alreadyInVoice) playVoiceJoin();
       get().setToast('Подключён к голосовому каналу (WebRTC)');
     } catch (err: unknown) {
       if (request !== voiceRequest) return;
@@ -1670,10 +2137,53 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  leaveVoice: () => {
+  leaveVoice: (options) => {
+    const spaceId = get().voiceSpaceId;
+    const wasInVoice = Boolean(spaceId);
     ++voiceRequest;
     voiceManager.leave();
+    if (spaceId) voiceRosterBaseline.delete(spaceId);
     set({ voiceSpaceId: null, voiceMuted: false, voiceDeafened: false });
+    if (wasInVoice && !options?.silent) playVoiceLeave();
+  },
+
+  openNotificationTarget: async (target) => {
+    const state = get();
+    const worktree =
+      state.activeWorktree?.id === target.worktreeId
+        ? state.activeWorktree
+        : Object.values(state.worktreesByProject)
+            .flat()
+            .find((item) => item.id === target.worktreeId);
+    if (!worktree) return;
+    const chat = target.chatId
+      ? state.sessionsByWorktree[worktree.id]?.find((item) => item.id === target.chatId)
+      : undefined;
+    await get().selectWorktree(worktree, chat ? { id: chat.id } : undefined);
+    if (!get().activeRemoteWorktree) {
+      if (get().centerMode !== 'chat') get().setCenterMode('chat');
+      if (
+        chat?.agentType &&
+        chat.agentType !== 'pty' &&
+        get().selectedAgent !== chat.agentType
+      ) {
+        get().setSelectedAgent(chat.agentType);
+      }
+      if (target.requestId && chat) {
+        const key = chatKey(chat.id, get().selectedAgent);
+        const pending = get().pendingQuestionsByChat[key];
+        const index = pending?.findIndex((item) => item.requestId === target.requestId) ?? -1;
+        if (pending && index > 0) {
+          const question = pending[index]!;
+          set((s) => ({
+            pendingQuestionsByChat: {
+              ...s.pendingQuestionsByChat,
+              [key]: [question, ...pending.filter((item) => item.requestId !== target.requestId)],
+            },
+          }));
+        }
+      }
+    }
   },
 
   toggleVoiceMute: () => {
@@ -1940,6 +2450,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   pushAgentEvent: (worktreeId, event, chatId, source) => {
     let shouldDrainChatId: string | null = null;
+    let notificationToShow: AgentNotificationPayload | null = null;
+    let soundToPlay: 'done' | 'question' | null = null;
+    const notificationsToClose: string[] = [];
     set((state) => {
       // Local replies stay with the chat that sent the prompt, even if the user
       // switched cards mid-turn. Spectator events stay outside local persisted sessions.
@@ -1947,7 +2460,35 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const key = chatId ? chatKey(chatId, source) : worktreeId;
 
       if (event.type === 'status') {
-        const isFinished = event.state === 'idle' || event.state === 'error';
+        const isFinished =
+          event.state === 'idle' || event.state === 'error' || event.state === 'waiting_input';
+        const wasRunning = Boolean(
+          chatId && state.runningChatByWorktree[worktreeId] === chatId,
+        );
+        const runKey = chatId ? runNotificationKey(worktreeId, chatId) : '';
+        if (chatId && (event.state === 'idle' || event.state === 'error')) {
+          const userStopped = runKey ? stoppedAgentRuns.delete(runKey) : false;
+          if (wasRunning && !userStopped) {
+            if (
+              shouldShowSystemNotification(
+                notificationVisibility(state),
+                worktreeId,
+                chatId,
+              )
+            ) {
+              notificationToShow = buildAgentDoneNotification({
+                worktreeId,
+                chatId,
+                eventId: event.id,
+                state: event.state,
+                context: notificationContext(state),
+              });
+            }
+            soundToPlay = 'done';
+          }
+        } else if (runKey && event.state !== 'waiting_input') {
+          stoppedAgentRuns.delete(runKey);
+        }
         let queuePausedByChat = state.queuePausedByChat;
         if (chatId) {
           const queued = state.promptQueueByChat[chatId] ?? [];
@@ -1990,6 +2531,29 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const existing = (state.pendingQuestionsByChat[key] ?? []).filter(
           (q) => q.requestId !== event.requestId,
         );
+        if (chatId) {
+          const questionKey = `${worktreeId}:${chatId}:${event.requestId}`;
+          if (!notifiedQuestionRuns.has(questionKey)) {
+            notifiedQuestionRuns.add(questionKey);
+            if (
+              shouldShowSystemNotification(
+                notificationVisibility(state),
+                worktreeId,
+                chatId,
+              )
+            ) {
+              notificationToShow = buildAgentQuestionNotification({
+                worktreeId,
+                chatId,
+                requestId: event.requestId,
+                kind: event.kind,
+                question: event.question,
+                context: notificationContext(state),
+              });
+            }
+            soundToPlay = 'question';
+          }
+        }
         return {
           pendingQuestionsByChat: {
             ...state.pendingQuestionsByChat,
@@ -2006,6 +2570,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             ...state.pendingQuestionsByChat,
             [key]: existing.filter((q) => q.requestId !== event.requestId),
           };
+        }
+        if (chatId) {
+          notificationsToClose.push(questionNotificationId(worktreeId, chatId, event.requestId));
+          notifiedQuestionRuns.delete(`${worktreeId}:${chatId}:${event.requestId}`);
         }
       }
 
@@ -2088,7 +2656,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           [worktreeId]: sessionsByWorktree[worktreeId]!.map((item) => item.id === chatId ? {
             ...item,
             title: item.title === 'Новая сессия' ? autoTitle : item.title,
-            agentType: source ?? state.selectedAgent,
+            agentType: source ?? state.worktreePrefsById[worktreeId]?.chatAgent ?? state.selectedAgent,
             updatedAt: Date.now(),
           } : item),
         };
@@ -2101,6 +2669,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
       return { sessionsByWorktree, chatEventsBySession, pendingQuestionsByChat };
     });
+
+    for (const id of notificationsToClose) closeSystemNotification(id);
+    if (notificationToShow) showSystemNotification(notificationToShow);
+    if (soundToPlay === 'done') playAgentDone();
+    else if (soundToPlay === 'question') playAgentQuestion();
 
     if (shouldDrainChatId) {
       const targetChatId = shouldDrainChatId;
@@ -2231,6 +2804,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
 
       // CLI steer fallback: interrupt current process and immediately start the new prompt
+      markUserStoppedAgent(activeWorktree.id, chatId);
       await window.partyvibe.stopAgent(activeWorktree.id);
       if (!audienceMatches(get(), audience)) {
         set((s) => stoppedAgentState(s, activeWorktree.id, chatId));
@@ -2306,6 +2880,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     // Keep the item queued while stopping: the audience can change during IPC.
     set((s) => ({ queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'stopped' } }));
+    markUserStoppedAgent(target.worktreeId, chatId);
     await window.partyvibe.stopAgent(target.worktreeId);
     const { removed, queue: remaining } = removeQueuedPromptItem(get().promptQueueByChat[chatId] ?? [], itemId);
     if (!removed || !audienceMatches(get(), target.audience)) {
@@ -2476,7 +3051,25 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     const replyPrompt = (opts.replyText ?? opts.answerSummary ?? '').trim();
     if (!opts.cancelled && replyPrompt) {
-      await get().sendPrompt(replyPrompt);
+      // Question answers must never be placed into the prompt queue:
+      // if the worktree is still winding down a turn, steer immediately;
+      // otherwise send directly as the next turn.
+      const stillRunning = Boolean(
+        worktreeId && get().runningChatByWorktree[worktreeId] === opts.chatId,
+      );
+      await get().sendPrompt(
+        replyPrompt,
+        false,
+        undefined,
+        stillRunning ? 'steer' : undefined,
+      );
+    } else if (opts.cancelled && worktreeId) {
+      const remaining = get().pendingQuestionsByChat[key] ?? [];
+      if (remaining.length === 0 && get().agentStatusByWorktree[worktreeId] === 'waiting_input') {
+        set((s) => ({
+          agentStatusByWorktree: { ...s.agentStatusByWorktree, [worktreeId]: 'idle' },
+        }));
+      }
     }
   },
 
@@ -2502,6 +3095,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const { activeWorktree, runningChatByWorktree } = get();
     if (!activeWorktree) return;
     const chatId = runningChatByWorktree[activeWorktree.id];
+    markUserStoppedAgent(activeWorktree.id, chatId);
     await window.partyvibe.stopAgent(activeWorktree.id);
     set((s) => stoppedAgentState(s, activeWorktree.id, chatId));
   },

@@ -13,6 +13,31 @@ export const AgentTypeSchema = z.enum([
 ]);
 export type AgentType = z.infer<typeof AgentTypeSchema>;
 
+export interface ComposerCommandOption {
+  name: string;
+  description?: string;
+  kind: 'command' | 'skill';
+  provider: Exclude<AgentType, 'pty'>;
+}
+
+export interface WorktreeMention {
+  path: string;
+  kind: 'file' | 'dir';
+}
+
+export interface AgentNotificationTarget {
+  worktreeId: string;
+  chatId: string;
+  requestId?: string;
+}
+
+export interface AgentNotificationPayload extends AgentNotificationTarget {
+  id: string;
+  kind: 'done' | 'question';
+  title: string;
+  body: string;
+}
+
 export const AgentStatusSchema = z.enum([
   'idle',
   'thinking',
@@ -308,6 +333,19 @@ export interface FileTreeEntry {
   type: 'file' | 'dir';
   isSecret: boolean;
   children?: FileTreeEntry[];
+}
+
+export interface GitCommitSummary {
+  hash: string;
+  parents: string[];
+  author: string;
+  date: string;
+  subject: string;
+  refs: string[];
+}
+
+export interface GitCommitResult {
+  hash: string;
 }
 
 export interface BrowserState {

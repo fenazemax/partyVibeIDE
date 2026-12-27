@@ -1,5 +1,5 @@
 /// <reference types="electron-vite/node" />
-import { app, shell, utilityProcess, type BrowserWindow } from 'electron';
+import { app, clipboard, shell, utilityProcess, type BrowserWindow } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as pty from 'node-pty';
@@ -15,6 +15,8 @@ import {
   resolveCliModelName,
   runCliTurn,
 } from '../daemon/tui/cli-runner';
+import { formatProviderUsage, listProviderCommands } from '../daemon/tui/provider-commands';
+import { getAgentsUsage } from '../daemon/agent-usage-service';
 import { TuiInput } from '../daemon/tui/input';
 import type { RuntimeRequest, RuntimeResponse } from '../daemon/tui/worker';
 import workerPath from '../daemon/tui/worker?modulePath';
@@ -59,6 +61,7 @@ export class TuiHost {
     private readonly assertCanStart: () => void,
     private readonly share?: TuiShareCallbacks,
     private readonly onTurnComplete?: (worktreeId: string, cwd: string) => void,
+    private readonly openCodeCommands?: (cwd: string) => Promise<Array<{ name: string; description?: string }>>,
   ) {}
 
   get busy(): boolean { return this.running || this.submissions > 0; }
@@ -146,6 +149,11 @@ export class TuiHost {
             onDelta: (text) => {
               if (worker === this.worker && !controller.signal.aborted) {
                 this.post({ type: 'cli-delta', id, text });
+              }
+            },
+            onTool: (tool) => {
+              if (worker === this.worker && !controller.signal.aborted) {
+                this.post({ type: 'cli-tool', id, tool });
               }
             },
           });
@@ -254,12 +262,18 @@ export class TuiHost {
       this.notify();
       return;
     }
+    if (input.type === 'copy') {
+      if (typeof input.text === 'string' && input.text.length > 0 && input.text.length <= 16_384) {
+        clipboard.writeText(input.text);
+      }
+      return;
+    }
     if (input.type === 'abortlogin') {
       pane.request?.abort();
       return;
     }
     if (input.type === 'accounts' || input.type === 'login' || input.type === 'models' ||
-        input.type === 'logout' || input.type === 'usage') {
+        input.type === 'logout' || input.type === 'usage' || input.type === 'commands') {
       void this.accountCommand(pane, this.provider, input);
       return;
     }
@@ -312,7 +326,32 @@ export class TuiHost {
     const { signal } = request;
     try {
       if (input.type === 'usage') {
+        const activeAccount = pane.state?.account;
+        if (isCliAccount(activeAccount)) {
+          const agentType = parseCliAgentType(activeAccount);
+          if (agentType) {
+            const summaries = await getAgentsUsage(true).catch(() => []);
+            if (!signal.aborted) {
+              channel.send({ type: 'notice', message: formatProviderUsage(agentType, summaries) });
+            }
+          }
+          return;
+        }
         await shell.openExternal('https://chatgpt.com/settings/usage');
+        return;
+      }
+      if (input.type === 'commands') {
+        const activeAccount = pane.state?.account;
+        const commands = await listProviderCommands(activeAccount, pane.cwd, {
+          openCodeCommands: this.openCodeCommands,
+        });
+        if (!signal.aborted) {
+          channel.send({
+            type: 'commands',
+            account: activeAccount ?? '',
+            commands,
+          });
+        }
         return;
       }
       if (input.type === 'accounts') {

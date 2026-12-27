@@ -37,6 +37,7 @@ pub enum Request {
         model: String,
     },
     Usage,
+    Commands,
     Open {
         session: String,
     },
@@ -53,6 +54,9 @@ pub enum Request {
     },
     Dirty {
         dirty: bool,
+    },
+    Copy {
+        text: String,
     },
 }
 
@@ -87,6 +91,10 @@ pub enum Response {
         label: String,
         models: Vec<Model>,
     },
+    Commands {
+        account: String,
+        commands: Vec<ProviderCommand>,
+    },
     Notice {
         message: String,
     },
@@ -97,6 +105,12 @@ pub enum Response {
         seq: u64,
         text: String,
         status: Status,
+    },
+    Tool {
+        session: String,
+        id: u64,
+        run: String,
+        tool: ToolCall,
     },
     Older {
         session: String,
@@ -129,11 +143,43 @@ pub struct Model {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ProviderCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub source: String,
+}
+
 #[derive(Deserialize)]
 pub struct Session {
     pub id: String,
     pub title: String,
     pub busy: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatus {
+    Running,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ToolCall {
+    #[serde(rename = "callId")]
+    pub call_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    pub status: ToolStatus,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +191,8 @@ pub struct Message {
     pub text: String,
     pub status: Status,
     pub model: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<ToolCall>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]

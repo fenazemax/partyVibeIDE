@@ -10,6 +10,8 @@ import {
   type FileDiffDetail,
   type DiffFileStatus,
   type DiffFileSummary,
+  type GitCommitResult,
+  type GitCommitSummary,
   type WorktreeInfo,
   type WorktreeSnapshot,
   type WorktreeVisibility,
@@ -335,6 +337,74 @@ export async function getFileDiff(
     newContent,
     isBinary,
   };
+}
+
+export async function getGitLog(
+  worktreePath: string,
+  maxCount = 80,
+): Promise<GitCommitSummary[]> {
+  const count = Math.max(1, Math.min(200, Math.floor(maxCount)));
+  const format = '%H%x1f%P%x1f%an%x1f%aI%x1f%s%x1f%D%x1e';
+  const result = await runGit(
+    worktreePath,
+    ['log', '--all', '--date-order', `--max-count=${count}`, `--pretty=format:${format}`],
+    true,
+  );
+  if (result.code !== 0) return [];
+  const commits: GitCommitSummary[] = [];
+  for (const rawRecord of result.stdout.split('\x1e')) {
+    const record = rawRecord.replace(/^\r?\n/, '');
+    if (!record.trim()) continue;
+    const [hash, parents, author, date, subject, decorate] = record.split('\x1f');
+    if (!hash) continue;
+    commits.push({
+      hash: hash.trim(),
+      parents: (parents ?? '').split(' ').filter(Boolean),
+      author: (author ?? '').trim(),
+      date: (date ?? '').trim(),
+      subject: (subject ?? '').trim(),
+      refs: (decorate ?? '')
+        .split(',')
+        .map((ref) => ref.trim())
+        .filter(Boolean),
+    });
+  }
+  return commits;
+}
+
+export async function commitWorktreeChanges(
+  worktreePath: string,
+  message: string,
+  stageAll = true,
+): Promise<GitCommitResult> {
+  const trimmed = message.trim();
+  if (!trimmed) throw new Error('Введите сообщение коммита');
+  if (trimmed.length > 10_000) throw new Error('Слишком длинное сообщение коммита');
+  if (trimmed.includes('\0')) throw new Error('Недопустимые символы в сообщении коммита');
+
+  if (stageAll) {
+    const addRes = await runGit(worktreePath, ['add', '-A'], true);
+    if (addRes.code !== 0) {
+      throw new Error(addRes.stderr.trim() || 'Не удалось проиндексировать изменения');
+    }
+  }
+
+  const staged = await runGit(worktreePath, ['diff', '--cached', '--quiet'], true);
+  if (staged.code === 0) {
+    throw new Error(stageAll ? 'Нет изменений для коммита' : 'Нет проиндексированных изменений');
+  }
+  if (staged.code !== 1) {
+    throw new Error(staged.stderr.trim() || 'Не удалось проверить проиндексированные изменения');
+  }
+
+  const commitRes = await runGit(worktreePath, ['commit', '-m', trimmed], true);
+  if (commitRes.code !== 0) {
+    throw new Error(
+      commitRes.stderr.trim() || commitRes.stdout.trim() || 'Не удалось создать коммит',
+    );
+  }
+  const hashRes = await runGit(worktreePath, ['rev-parse', '--short', 'HEAD'], true);
+  return { hash: hashRes.code === 0 ? hashRes.stdout.trim() : '' };
 }
 
 export function readPackageScripts(worktreePath: string): string[] {

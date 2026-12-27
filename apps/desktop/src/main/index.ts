@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -11,6 +11,8 @@ import {
 import {
   sensitivePrompt,
   type AgentEvent,
+  type AgentNotificationPayload,
+  type AgentNotificationTarget,
   type AgentType,
   type CanvasStroke,
   type DesktopCaptureSource,
@@ -33,6 +35,10 @@ import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaborati
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
+  discoverComposerCommands,
+  listWorktreeMentions,
+} from '../daemon/composer-context-service';
+import {
   disconnectOpenCode,
   fetchOpenCodeGoUsage,
   openOpenCodeLoginWindow,
@@ -44,10 +50,12 @@ import {
   writeWorktreeFile,
 } from '../daemon/fs-service';
 import {
+  commitWorktreeChanges,
   createWorktree,
   ensureGitRepo,
   getDiffSummary,
   getFileDiff,
+  getGitLog,
   listWorktrees,
   materializeWorktreeSnapshot,
   removeWorktree,
@@ -69,6 +77,7 @@ const requestedPort = Number(process.env.PARTYVIBE_CDP_PORT);
 const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535
   ? requestedPort : 0;
 if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
+if (process.platform === 'win32') app.setAppUserModelId('dev.partyvibe.ide');
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -81,6 +90,9 @@ const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
 let activeWatchedWorktreeId: string | null = null;
+let pendingNotificationClick: AgentNotificationTarget | null = null;
+let pendingNotificationClickTimer: NodeJS.Timeout | null = null;
+const activeNotifications = new Map<string, Notification>();
 const worktreeWatcher = new WorktreeWatcher();
 const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
@@ -132,6 +144,7 @@ const tui = new TuiHost(
   (worktreeId, cwd) => {
     partyClient?.refreshPublishedDiff(worktreeId, cwd);
   },
+  (cwd) => openCode.commands(cwd),
 );
 
 interface SharedPtyInfo {
@@ -314,6 +327,68 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+function closeAgentNotification(id: string): void {
+  const notification = activeNotifications.get(id);
+  if (!notification) return;
+  activeNotifications.delete(id);
+  try {
+    notification.close();
+  } catch {
+    // Notification may already be closed by the OS.
+  }
+}
+
+function showAgentNotification(raw: AgentNotificationPayload): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const id = typeof raw.id === 'string' ? raw.id.slice(0, 300) : '';
+  const title = typeof raw.title === 'string' ? raw.title.slice(0, 160) : '';
+  const body = typeof raw.body === 'string' ? raw.body.slice(0, 600) : '';
+  const worktreeId = typeof raw.worktreeId === 'string' ? raw.worktreeId : '';
+  const chatId = typeof raw.chatId === 'string' ? raw.chatId : '';
+  if (!id || !title || !worktreeId || !chatId) return false;
+  if (!Notification.isSupported()) return false;
+
+  closeAgentNotification(id);
+  const notification = new Notification({ title, body, silent: true });
+  const target: AgentNotificationTarget = {
+    worktreeId,
+    chatId,
+    ...(typeof raw.requestId === 'string' && raw.requestId ? { requestId: raw.requestId } : {}),
+  };
+  activeNotifications.set(id, notification);
+  notification.on('click', () => {
+    if (activeNotifications.get(id) === notification) activeNotifications.delete(id);
+    focusMainWindowForNotification(target);
+  });
+  notification.on('close', () => {
+    if (activeNotifications.get(id) === notification) activeNotifications.delete(id);
+  });
+  notification.show();
+  return true;
+}
+
+function focusMainWindowForNotification(target: AgentNotificationTarget): void {
+  pendingNotificationClick = target;
+  if (pendingNotificationClickTimer) clearTimeout(pendingNotificationClickTimer);
+  pendingNotificationClickTimer = setTimeout(() => {
+    pendingNotificationClick = null;
+    pendingNotificationClickTimer = null;
+  }, 5000);
+  showMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    const send = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('notifications:clicked', target);
+      }
+    };
+    if (mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', send);
+    else send();
+  }
+}
+
 function ensureTray() {
   if (tray) return;
   const icon = resolveTrayIcon();
@@ -374,10 +449,32 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
 
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    if (frameName === 'partyvibe-stream-popout' && (url === 'about:blank' || url === '')) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 960,
+          height: 540,
+          minWidth: 420,
+          minHeight: 260,
+          backgroundColor: '#000000',
+          autoHideMenuBar: true,
+          title: 'PartyVibe Stream',
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false,
+          },
+        },
+      };
+    }
+    return { action: 'deny' };
+  });
   mainWindow.webContents.on('render-process-gone', () => tui.detachAll());
   mainWindow.webContents.on('did-start-navigation', ({ isSameDocument, isMainFrame }) => {
     if (isMainFrame && !isSameDocument) tui.detachAll();
@@ -517,6 +614,21 @@ function registerIpcHandlers(): void {
   ipcMain.handle('clipboard:writeText', (_e, text: string) => {
     clipboard.writeText(typeof text === 'string' ? text : '');
     return { ok: true };
+  });
+  ipcMain.handle('notifications:show', (_e, payload: AgentNotificationPayload) =>
+    showAgentNotification(payload));
+  ipcMain.handle('notifications:close', (_e, id: string) => {
+    if (typeof id === 'string') closeAgentNotification(id);
+    return { ok: true };
+  });
+  ipcMain.handle('notifications:takePendingClick', () => {
+    const target = pendingNotificationClick;
+    pendingNotificationClick = null;
+    if (pendingNotificationClickTimer) {
+      clearTimeout(pendingNotificationClickTimer);
+      pendingNotificationClickTimer = null;
+    }
+    return target;
   });
 
   // --- Projects & Worktrees ---
@@ -690,6 +802,17 @@ function registerIpcHandlers(): void {
   ipcMain.handle('git:diffSummary', async (_e, worktreePath: string) => {
     return getDiffSummary(worktreePath);
   });
+  ipcMain.handle('git:log', async (_e, cwd: string) => {
+    const tree = await localWorktree(cwd);
+    return getGitLog(tree.path);
+  });
+  ipcMain.handle(
+    'git:commit',
+    async (_e, opts: { cwd: string; message: string; stageAll?: boolean }) => {
+      const tree = await localWorktree(opts.cwd);
+      return commitWorktreeChanges(tree.path, opts.message, opts.stageAll !== false);
+    },
+  );
 
   ipcMain.handle(
     'git:fileDiff',
@@ -776,7 +899,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('agents:detect', async () => detectInstalledAgents());
   ipcMain.handle('agents:usage', async (_e, forceRefresh?: boolean) => {
     const [base, openCode] = await Promise.all([
-      getAgentsUsage(),
+      getAgentsUsage(Boolean(forceRefresh)),
       fetchOpenCodeGoUsage(Boolean(forceRefresh)),
     ]);
     return base.map((item) => {
@@ -817,6 +940,25 @@ function registerIpcHandlers(): void {
   ipcMain.handle('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
   ipcMain.handle('opencode:commands', async (_e, cwd: string) =>
     openCode.commands((await localWorktree(cwd)).path));
+  ipcMain.handle(
+    'composer:commands',
+    async (_e, opts: { agentType: AgentType; cwd: string }) => {
+      if (!opts || !['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor'].includes(opts.agentType)) {
+        return [];
+      }
+      const agentType = opts.agentType as Exclude<AgentType, 'pty'>;
+      const tree = await localWorktree(opts.cwd);
+      return discoverComposerCommands(agentType, tree.path, {
+        openCodeCommands: agentType === 'opencode'
+          ? () => openCode.commands(tree.path)
+          : undefined,
+      });
+    },
+  );
+  ipcMain.handle('composer:files', async (_e, cwd: string) => {
+    const tree = await localWorktree(cwd);
+    return listWorktreeMentions(tree.path);
+  });
   ipcMain.handle('opencode:sessions', async (_e, cwd: string, archived: boolean, search: string) =>
     openCode.sessions((await localWorktree(cwd)).path, archived, search));
   ipcMain.handle('opencode:manage', async (_e, cwd: string, input: OpenCodeSessionAction) => {
@@ -1647,6 +1789,7 @@ app.whenReady().then(() => {
   });
   app.on('before-quit', () => {
     isQuitting = true;
+    for (const id of [...activeNotifications.keys()]) closeAgentNotification(id);
     cleanupRuntimeResources();
     if (tray) {
       tray.destroy();

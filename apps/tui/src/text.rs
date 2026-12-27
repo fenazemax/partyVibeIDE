@@ -99,8 +99,84 @@ impl Rows {
     }
 
     pub fn line<'a>(&self, text: &'a str, row: usize) -> &'a str {
-        let end = self.starts.get(row + 1).copied().unwrap_or(text.len());
-        text[self.start(row)..end].trim_end_matches('\n')
+        let (start, end) = self.line_range(text, row);
+        &text[start..end]
+    }
+
+    pub fn line_range(&self, text: &str, row: usize) -> (usize, usize) {
+        let start = self.start(row);
+        let mut end = self.starts.get(row + 1).copied().unwrap_or(text.len());
+        while end > start && text.as_bytes()[end - 1] == b'\n' {
+            end -= 1;
+        }
+        (start, end)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Word,
+    Punct,
+}
+
+fn classify_grapheme(g: &str) -> CharClass {
+    if g.chars().all(char::is_whitespace) {
+        CharClass::Whitespace
+    } else if g.chars().any(|c| c.is_alphanumeric() || c == '_') {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn word_boundary(text: &str, cursor: usize, right: bool) -> usize {
+    if right {
+        let mut iter = text[cursor..].grapheme_indices(true).peekable();
+        // Skip leading whitespace if starting on whitespace
+        while let Some(&(_, g)) = iter.peek() {
+            if classify_grapheme(g) == CharClass::Whitespace {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let Some(&(_, first)) = iter.peek() else {
+            return text.len();
+        };
+        let target = classify_grapheme(first);
+        while let Some(&(_, g)) = iter.peek() {
+            if classify_grapheme(g) == target {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        iter.peek()
+            .map_or(text.len(), |&(offset, _)| cursor + offset)
+    } else {
+        let mut iter = text[..cursor].grapheme_indices(true).rev().peekable();
+        while let Some(&(_, g)) = iter.peek() {
+            if classify_grapheme(g) == CharClass::Whitespace {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let Some(&(_, first)) = iter.peek() else {
+            return 0;
+        };
+        let target = classify_grapheme(first);
+        let mut pos = cursor;
+        while let Some(&(offset, g)) = iter.peek() {
+            if classify_grapheme(g) == target {
+                pos = offset;
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        pos
     }
 }
 
@@ -110,18 +186,58 @@ pub struct Draft {
     pub revision: u64,
     pub rows: Rows,
     cursor: usize,
+    anchor: Option<usize>,
     preferred_column: Option<usize>,
 }
 
 impl Draft {
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        if anchor == self.cursor {
+            None
+        } else {
+            Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selection().map(|(start, end)| &self.text[start..end])
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        let had = self.selection().is_some();
+        self.anchor = None;
+        had
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.text.drain(start..end);
+        self.anchor = None;
+        self.changed(start);
+        true
+    }
+
     pub fn insert(&mut self, raw: &str) -> bool {
         let text = clean(raw, true);
-        if self.text.len() + text.len() > MAX_BYTES {
+        let sel_len = self.selection().map_or(0, |(a, b)| b - a);
+        if self.text.len() - sel_len + text.len() > MAX_BYTES {
             return false;
         }
         if !text.is_empty() {
-            self.text.insert_str(self.cursor, &text);
-            self.changed(self.cursor + text.len());
+            if let Some((start, end)) = self.selection() {
+                self.text.drain(start..end);
+                self.anchor = None;
+                self.text.insert_str(start, &text);
+                self.changed(start + text.len());
+            } else {
+                self.anchor = None;
+                self.text.insert_str(self.cursor, &text);
+                self.changed(self.cursor + text.len());
+            }
         }
         true
     }
@@ -129,6 +245,7 @@ impl Draft {
     fn changed(&mut self, byte: usize) {
         self.revision += 1;
         self.preferred_column = None;
+        self.anchor = None;
         self.rows.width = 0;
         // Editing next to combining marks or a joiner can merge two clusters.
         self.cursor = if byte == self.text.len() {
@@ -147,6 +264,13 @@ impl Draft {
     }
 
     pub fn horizontal(&mut self, right: bool, delete: bool) {
+        if delete && self.delete_selection() {
+            return;
+        }
+        if !delete {
+            self.move_horizontal(right, false, false);
+            return;
+        }
         let next = if right {
             self.cursor
                 + self.text[self.cursor..]
@@ -160,17 +284,56 @@ impl Draft {
                 .map_or(0, |(i, _)| i)
         };
         self.preferred_column = None;
-        if delete && next != self.cursor {
+        if next != self.cursor {
             let first = self.cursor.min(next);
             self.text.drain(first..self.cursor.max(next));
             self.changed(first);
+        }
+    }
+
+    pub fn move_horizontal(&mut self, right: bool, word: bool, select: bool) {
+        self.preferred_column = None;
+        if !select && !word && let Some((start, end)) = self.selection() {
+            self.cursor = if right { end } else { start };
+            self.anchor = None;
+            return;
+        }
+        if select {
+            self.anchor.get_or_insert(self.cursor);
         } else {
-            self.cursor = next;
+            self.anchor = None;
+        }
+        let next = if word {
+            word_boundary(&self.text, self.cursor, right)
+        } else if right {
+            self.cursor
+                + self.text[self.cursor..]
+                    .graphemes(true)
+                    .next()
+                    .map_or(0, str::len)
+        } else {
+            self.text[..self.cursor]
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(i, _)| i)
+        };
+        self.cursor = next;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
         }
     }
 
     pub fn line_edge(&mut self, end: bool) {
+        self.move_line_edge(end, false);
+    }
+
+    pub fn move_line_edge(&mut self, end: bool, select: bool) {
         self.preferred_column = None;
+        if select {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
         self.cursor = if end {
             self.cursor
                 + self.text[self.cursor..]
@@ -179,6 +342,9 @@ impl Draft {
         } else {
             self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
         };
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
     }
 
     pub fn position(&mut self, width: usize) -> (usize, usize) {
@@ -189,10 +355,22 @@ impl Draft {
     }
 
     pub fn vertical(&mut self, down: bool, width: usize) {
+        self.move_vertical(down, width, false);
+    }
+
+    pub fn move_vertical(&mut self, down: bool, width: usize, select: bool) {
         let (row, column) = self.position(width);
         let target = if down { row + 1 } else { row.wrapping_sub(1) };
         if target >= self.rows.len() {
+            if !select {
+                self.anchor = None;
+            }
             return;
+        }
+        if select {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
         }
         let desired = *self.preferred_column.get_or_insert(column);
         let mut used = 0;
@@ -204,6 +382,9 @@ impl Draft {
                 break;
             }
             self.cursor = next;
+        }
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
         }
     }
 }
