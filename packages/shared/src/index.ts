@@ -8,6 +8,7 @@ export const AgentTypeSchema = z.enum([
   'agy',
   'opencode',
   'kimi',
+  'cursor',
   'pty',
 ]);
 export type AgentType = z.infer<typeof AgentTypeSchema>;

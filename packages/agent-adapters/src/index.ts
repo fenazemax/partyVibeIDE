@@ -122,6 +122,15 @@ export function findOrcaOpenCodeExecutable(): string | null {
 }
 
 export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
+  if (command === 'cursor-agent' && process.platform !== 'win32') {
+    const direct = [
+      ...(process.env.PATH ?? '').split(':').filter(Boolean).map((dir) => join(dir, command)),
+      join(homedir(), '.local', 'bin', command),
+      '/opt/homebrew/bin/cursor-agent',
+      '/usr/local/bin/cursor-agent',
+    ].find((path): path is string => existsSync(path));
+    if (direct) return { file: direct, useShell: false };
+  }
   if (command === 'opencode' && process.platform !== 'win32') {
     // Finder-launched apps may have a minimal PATH.
     const direct = [
@@ -346,6 +355,24 @@ export function extractAgentSessionId(
     }
   }
 
+  if (!agentType || agentType === 'cursor') {
+    if (
+      obj.type === 'system' ||
+      obj.type === 'result' ||
+      obj.type === 'assistant' ||
+      obj.type === 'user' ||
+      obj.type === 'thinking' ||
+      obj.type === 'tool_call' ||
+      'session_id' in obj
+    ) {
+      const id =
+        cleanSessionId(obj.session_id) ??
+        cleanSessionId(obj.sessionId) ??
+        cleanSessionId(nestedData?.session_id);
+      if (id) return id;
+    }
+  }
+
   if (!agentType || agentType === 'opencode') {
     const id = cleanSessionId(obj.sessionID) ?? cleanSessionId(obj.session_id);
     if (id) return id;
@@ -495,6 +522,26 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       buildPromptWithImagePaths(prompt, imagePaths),
     ],
   },
+  {
+    type: 'cursor',
+    label: 'Cursor CLI',
+    command: 'cursor-agent',
+    versionArgs: ['--version'],
+    interactiveArgs: [],
+    models: [
+      { id: '', label: 'По умолчанию' },
+    ],
+    buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
+      ...(sessionId ? ['--resume', sessionId] : []),
+      '-p',
+      buildPromptWithImagePaths(prompt, imagePaths),
+      ...(model ? ['--model', model] : []),
+      '--output-format',
+      'stream-json',
+      '--stream-partial-output',
+      '--force',
+    ],
+  },
 ] as const;
 
 export function getAgentDescriptor(type: AgentType): AgentDescriptor | null {
@@ -575,6 +622,43 @@ export async function fetchAgentModels(
       }
     } catch {
       // fall through
+    }
+  }
+
+  if (type === 'cursor') {
+    try {
+      const resolved = await resolveAgentLaunch(descriptor.command);
+      const { stdout } = await execFileAsync(resolved.file, ['models'], {
+        timeout: 12_000,
+        shell: resolved.useShell,
+        windowsHide: true,
+        env: resolved.env,
+      });
+      const parsed: AgentModelOption[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || /^available models|^fetching/i.test(line)) continue;
+        const tabIdx = line.indexOf('\t');
+        const dashMatch = line.match(/^([a-z0-9][a-z0-9._:/-]+)\s+-\s+(.+)$/i);
+        if (tabIdx > 0) {
+          const id = line.slice(0, tabIdx).trim();
+          const label = line.slice(tabIdx + 1).trim();
+          if (id) parsed.push({ id, label: label || id });
+        } else if (dashMatch) {
+          const id = dashMatch[1]!.trim();
+          const label = dashMatch[2]!.trim().replace(/\s*\([^)]*default[^)]*\)/i, '');
+          if (id) parsed.push({ id, label: label || id });
+        } else if (/^[a-z0-9][a-z0-9._:/-]+$/i.test(line)) {
+          parsed.push({ id: line, label: line });
+        }
+      }
+      if (parsed.length > 0) {
+        const result = [...base, ...parsed];
+        modelsCache.set(type, { ts: Date.now(), models: result });
+        return result;
+      }
+    } catch {
+      // fall through to fallback
     }
   }
 
@@ -990,6 +1074,92 @@ export function parseAgentOutputLine(
               callId,
               outputSnippet: snippet.slice(0, 1500),
               exitCode: block.is_error ? 1 : 0,
+            });
+          }
+        }
+        return events;
+      }
+
+      // 3b. Cursor CLI stream-json thinking & tool_call events
+      if (obj.type === 'thinking') {
+        if (typeof obj.text === 'string' && obj.text) {
+          return [
+            {
+              id: makeId(),
+              ts,
+              type: 'thinking',
+              messageId: `${messageId}:cursor-think`,
+              delta: obj.text,
+              collapsed: true,
+            },
+          ];
+        }
+        return [];
+      }
+      if (obj.type === 'tool_call') {
+        const callId = String(obj.call_id ?? obj.tool_call_id ?? makeId());
+        const subtype = String(obj.subtype ?? '');
+        const nested =
+          obj.tool_call && typeof obj.tool_call === 'object'
+            ? (obj.tool_call as Record<string, unknown>)
+            : null;
+        let toolName = String(obj.name ?? '');
+        let rawInput: unknown = obj.arguments ?? obj.args ?? obj.input;
+        let rawResult: unknown = obj.result ?? obj.output;
+        if (nested) {
+          const entry = Object.entries(nested).find(
+            ([, v]) => v && typeof v === 'object',
+          );
+          if (entry) {
+            const [key, val] = entry;
+            if (!toolName) toolName = key.replace(/ToolCall$/, '');
+            const inner = val as Record<string, unknown>;
+            if (rawInput === undefined) rawInput = inner.args ?? inner.arguments ?? inner.input;
+            if (rawResult === undefined) rawResult = inner.result ?? inner.output ?? inner.error;
+          }
+        }
+        if (!toolName) toolName = 'tool';
+        const isDone = subtype === 'completed' || subtype === 'done' || subtype === 'error';
+        const hasError =
+          subtype === 'error' ||
+          Boolean(obj.is_error || obj.error) ||
+          Boolean(
+            rawResult &&
+              typeof rawResult === 'object' &&
+              ('error' in (rawResult as Record<string, unknown>) ||
+                'rejected' in (rawResult as Record<string, unknown>)),
+          );
+        const status = hasError ? 'error' : isDone ? 'done' : 'running';
+        const events: AgentEvent[] = [
+          {
+            id: makeId(),
+            ts,
+            type: 'tool_call',
+            callId,
+            name: toolName,
+            inputSummary: summarizeToolInput(rawInput),
+            status,
+          },
+        ];
+        const todos = extractTodoItemsFromToolInput(toolName, rawInput);
+        if (todos) {
+          events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
+        }
+        if (isDone && rawResult !== undefined) {
+          const outStr =
+            typeof rawResult === 'string'
+              ? rawResult
+              : rawResult && typeof rawResult === 'object'
+                ? JSON.stringify(rawResult, null, 2)
+                : '';
+          if (outStr.trim()) {
+            events.push({
+              id: makeId(),
+              ts,
+              type: 'tool_result',
+              callId,
+              outputSnippet: outStr.slice(0, 1500),
+              exitCode: hasError ? 1 : 0,
             });
           }
         }

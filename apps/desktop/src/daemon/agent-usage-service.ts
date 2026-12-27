@@ -371,6 +371,17 @@ export async function getAgentsUsage(): Promise<AgentUsageSummary[]> {
       resetLabel: null,
       detail: byType.get('kimi')?.available ? 'Подключён' : 'CLI не установлен',
     },
+    {
+      type: 'cursor',
+      label: 'Cursor',
+      available: Boolean(byType.get('cursor')?.available),
+      todayTokens: 0,
+      weekTokens: 0,
+      sessionsToday: 0,
+      limitPercent: null,
+      resetLabel: null,
+      detail: byType.get('cursor')?.available ? 'Подключён' : 'CLI не установлен',
+    },
   ];
 
   return list.sort((a, b) => Number(b.available) - Number(a.available));

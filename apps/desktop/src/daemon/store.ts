@@ -47,7 +47,7 @@ function isRecord(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi']);
+const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor']);
 
 function validAgentSession(value: unknown): value is PersistedAgentSession {
   if (!isRecord(value)) return false;
