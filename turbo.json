@@ -5,10 +5,16 @@
       "dependsOn": ["^build"],
       "outputs": ["dist/**", "out/**"]
     },
+    "@partyvibe/desktop#build": {
+      "dependsOn": ["^build"],
+      "passThroughEnv": ["CARGO_HOME", "RUSTUP_HOME"],
+      "cache": false
+    },
     "typecheck": {
       "dependsOn": ["^build"]
     },
     "dev": {
+      "passThroughEnv": ["PARTYVIBE_TUI", "CARGO_HOME", "RUSTUP_HOME"],
       "cache": false,
       "persistent": true
     },

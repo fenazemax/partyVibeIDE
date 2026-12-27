@@ -5,8 +5,8 @@
   "main": "./out/main/index.js",
   "scripts": {
     "postinstall": "node scripts/prepare-pty.cjs",
-    "dev": "node scripts/prepare-pty.cjs && electron-vite dev",
-    "build": "node scripts/prepare-pty.cjs && electron-vite build",
+    "dev": "node scripts/prepare-pty.cjs && node scripts/build-tui.cjs && electron-vite dev",
+    "build": "node scripts/prepare-pty.cjs && node scripts/build-tui.cjs --release && electron-vite build",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
   },

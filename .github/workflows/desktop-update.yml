@@ -81,6 +81,10 @@ jobs:
           node-version: 22
       - run: pnpm install --frozen-lockfile
       - run: node ops/desktop-release.mjs prepare
+      - run: pnpm test:tui
+      - name: Exercise TUI named pipes
+        if: runner.os == 'Windows'
+        run: pnpm --filter @partyvibe/server exec tsx --test ../desktop/tests/tui-channel.test.mts
       - run: pnpm build
       - name: Exercise the desktop with real terminals
         if: runner.os == 'macOS'
@@ -109,6 +113,8 @@ jobs:
           xcrun stapler validate "$bundle"
           test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$VERSION"
           test -f "$bundle/Contents/Resources/app-update.yml"
+          test -x "$bundle/Contents/Resources/tui/partyvibe-tui"
+          codesign --verify --strict "$bundle/Contents/Resources/tui/partyvibe-tui"
           test -x "$bundle/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper"
           volume="$RUNNER_TEMP/installer"
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" "PartyVibeIDE-${VERSION}-mac-arm64.dmg"
@@ -129,7 +135,7 @@ jobs:
         shell: pwsh
         run: |
           if (!(Test-Path 'win-unpacked/resources/app-update.yml')) { throw 'Missing update configuration' }
-          foreach ($name in @("PartyVibeIDE-$env:VERSION-win-x64-setup.exe", "PartyVibeIDE-$env:VERSION-win-x64-portable.exe", "win-unpacked/PartyVibeIDE.exe")) {
+          foreach ($name in @("PartyVibeIDE-$env:VERSION-win-x64-setup.exe", "PartyVibeIDE-$env:VERSION-win-x64-portable.exe", "win-unpacked/PartyVibeIDE.exe", "win-unpacked/resources/tui/partyvibe-tui.exe")) {
             $signature = Get-AuthenticodeSignature -LiteralPath $name
             if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -cne $env:WINDOWS_PUBLISHER) {
               throw "Wrong signer for $name"

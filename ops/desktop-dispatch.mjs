@@ -29,10 +29,11 @@ function git(cwd, ...args) {
 
 function desktopInput(path) {
   if (/(^|\/)(docs?|tests?|__tests__|node_modules|\.turbo)\//i.test(path)
+    || path.startsWith('apps/tui/target/') || path === 'apps/tui/src/tests.rs'
     || /^(apps\/desktop|packages\/(shared|agent-adapters))\/(dist|out|release|coverage)\//.test(path)
     || /\.(mdx?|rst|tsbuildinfo)$/i.test(path) || /\.(test|spec)\.[^/]+$/i.test(path)) return false;
   return rootInputs.has(path) || /^tsconfig[^/]*\.json$/.test(path)
-    || /^(apps\/desktop|packages\/(shared|agent-adapters)|patches)\//.test(path)
+    || /^(apps\/(desktop|tui)|packages\/(shared|agent-adapters)|patches)\//.test(path)
     || /^\.github\/workflows\/(release|desktop-update|desktop-release)\.ya?ml$/.test(path)
     || /^scripts\/(desktop|release)[-./]/.test(path);
 }

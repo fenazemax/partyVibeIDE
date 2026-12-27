@@ -79,12 +79,14 @@ test('fingerprint uses committed paths, modes and objects, including packaging, 
     'apps/desktop/tsconfig.web.tsbuildinfo': '', 'apps/desktop/out/index.js': '',
     'apps/desktop/docs/usage.html': '', 'packages/shared/src/index.spec.ts': '',
     'packages/agent-adapters/src/__tests__/fixture.ts': '', 'packages/shared/dist/main.js': '',
+    'apps/tui/target/debug/partyvibe-tui': '', 'apps/tui/tests/render.rs': '', 'apps/tui/src/tests.rs': '',
   });
   assert.equal(f.hash(head), initial);
   for (const path of [
     'packages/shared/src/index.ts', 'packages/agent-adapters/src/index.ts', 'pnpm-lock.yaml',
     'pnpm-workspace.yaml', 'patches/pty.patch', 'package.json', 'tsconfig.base.json',
     'apps/desktop/electron-builder.yml', 'apps/desktop/build/icon.icns',
+    'apps/tui/src/main.rs', 'apps/tui/Cargo.toml', 'apps/tui/Cargo.lock',
     'ops/desktop-release.mjs', '.github/workflows/desktop-update.yml', '.github/workflows/release.yml',
   ]) {
     const next = f.commit({ [path]: 'new' });

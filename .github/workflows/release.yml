@@ -47,6 +47,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test native TUI
+        run: pnpm test:tui
+
+      - name: Exercise TUI local transport
+        run: pnpm --filter @partyvibe/server exec tsx --test ../desktop/tests/tui-channel.test.mts
+
       - name: Build packages & desktop app
         run: pnpm build
 

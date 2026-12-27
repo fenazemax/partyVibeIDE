@@ -7,6 +7,7 @@
     "dev:desktop": "pnpm --filter @partyvibe/desktop dev",
     "dev:server": "pnpm --filter @partyvibe/server dev",
     "build": "turbo run build",
+    "test:tui": "cargo test --locked --manifest-path apps/tui/Cargo.toml",
     "typecheck": "turbo run typecheck",
     "test": "turbo run build --filter=@partyvibe/server --filter=@partyvibe/agent-adapters && pnpm --filter @partyvibe/server exec tsx --test \"tests/*.test.mts\" \"../desktop/tests/*.test.mts\"",
     "test:desktop": "turbo run build --filter=@partyvibe/desktop && pnpm --filter @partyvibe/desktop exec electron tests/electron-smoke.cjs",
