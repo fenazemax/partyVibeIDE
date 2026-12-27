@@ -111,10 +111,10 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
           ptyId={session.id}
           cwd={wt.path}
           visible={show}
-          agentType={session.agent}
+          agentType={session.tui ? selectedAgent : session.agent}
           localWorktreeId={session.worktree}
           tui={session.tui}
-          shareWithParty={panel === 'agent' && !session.tui}
+          shareWithParty={panel === 'agent'}
           onBackToChat={panel === 'agent' ? () => setCenterMode('chat') : undefined}
           onClose={() => {
             if (panel === 'agent') setCenterMode('chat');
@@ -154,9 +154,18 @@ function TerminalView({
   const [shellsLoaded, setShellsLoaded] = useState(tui);
   const [appearance, setAppearance] = useState<TuiAppearance>();
   const displayedPane = useRef<string | undefined>(undefined);
+  const initialTuiAgentRef = useRef<AgentType | undefined>(agentType);
   useEffect(() => {
     displayedPane.current = appearance?.id;
   }, [appearance]);
+  useEffect(() => {
+    if (!tui || !agentType || agentType === 'pty') return;
+    initialTuiAgentRef.current = agentType;
+    const id = sessionIdRef.current;
+    if (!id) return;
+    void window.partyvibe.selectTuiAgent(id, agentType).catch(() => {});
+    if (visible) termRef.current?.focus();
+  }, [tui, agentType, visible]);
   const palette = TUI_THEMES[appearance?.theme ?? 'lucent-orng'];
   const [exited, setExited] = useState(false);
   const [restartTick, setRestartTick] = useState(0);
@@ -278,6 +287,7 @@ function TerminalView({
     });
     const offAppearance = tui && window.partyvibe.onTuiAppearance(next => {
       if (next.id !== sessionId) return;
+      displayedPane.current = next.id;
       term.options.theme = TUI_THEMES[next.theme];
       setAppearance(next);
     });
@@ -299,7 +309,13 @@ function TerminalView({
     setExited(false);
     const launch = tui
       ? window.partyvibe.spawnTui({
-        id: sessionId, cwd, cols: term.cols, rows: term.rows, worktreeId: localWorktreeId,
+        id: sessionId,
+        cwd,
+        cols: term.cols,
+        rows: term.rows,
+        worktreeId: localWorktreeId,
+        agentType: initialTuiAgentRef.current,
+        shareWithParty,
       })
       : window.partyvibe.spawnPty({
         id: sessionId,
@@ -341,7 +357,7 @@ function TerminalView({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [ptyId, cwd, agentType, localWorktreeId, tui, shareWithParty, selectedShell, shellsLoaded, restartTick]);
+  }, [ptyId, cwd, tui ? undefined : agentType, localWorktreeId, tui, shareWithParty, selectedShell, shellsLoaded, restartTick]);
 
   useEffect(() => {
     if (!visible || !shellsLoaded) return;
@@ -364,8 +380,13 @@ function TerminalView({
         <div className="flex items-center gap-2 border-b border-current/15 px-3 py-1.5 text-[13px]">
           <TerminalIcon className="size-3.5 shrink-0" style={{ color: palette.cursor }} />
           <span role="status" title={status} className="min-w-0 flex-1 truncate">
-            {exited ? status : !appearance ? 'Открываем сессию…' : appearance.model
-              ? 'ChatGPT · чат не публикуется в пати' : 'Локальное демо · /connect для ChatGPT'}
+            {exited
+              ? status
+              : !appearance
+                ? 'Открываем сессию…'
+                : appearance.model
+                  ? `${appearance.model} · ${shareWithParty ? 'read-only стрим в пати (если worktree открыт)' : 'приватный режим'}`
+                  : 'Выбери агента в шапке или /agents'}
           </span>
           {exited && <button type="button" onClick={() => setRestartTick(t => t + 1)}
             className="shrink-0 underline">Перезапустить TUI</button>}
@@ -431,6 +452,7 @@ function TerminalView({
       </div>}
       <div
         ref={containerRef}
+        onMouseDown={() => termRef.current?.focus()}
         onPasteCapture={tui ? event => {
           event.preventDefault();
           event.stopPropagation();

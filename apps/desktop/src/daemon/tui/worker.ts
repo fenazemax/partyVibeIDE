@@ -5,11 +5,15 @@ export type RuntimeRequest =
   | { type: 'attach'; client: string; tree: string; legacyTree: string; label: string }
   | { type: 'detach'; client: string }
   | { type: 'answer'; id: number; value?: string; error?: string }
+  | { type: 'cli-delta'; id: number; text: string }
+  | { type: 'cli-done'; id: number; error?: string }
   | { type: 'logout'; account: string }
   | { type: 'command'; client: string; input: Record<string, unknown> };
 export type RuntimeResponse =
   | { type: 'event'; client: string; event: RuntimeEvent }
   | { type: 'consult'; id: number; call: HostCall }
+  | { type: 'cli-turn'; id: number; account: string; model: string; tree: string; session: string; prompt: string }
+  | { type: 'cli-abort'; id: number }
   | { type: 'withdraw'; id: number }
   | { type: 'limit'; account: string }
   | { type: 'activity'; busy: boolean }
@@ -21,6 +25,7 @@ const post = (message: RuntimeResponse) => port.postMessage(message);
 // from the terminal protocol; neither a bearer nor a tool result is a UI event.
 let counter = 0;
 const pending = new Map<number, (answer: Extract<RuntimeRequest, { type: 'answer' }>) => void>();
+const cliTurns = new Map<number, { delta: (text: string) => void; done: (error?: string) => void }>();
 const agent = chatGptAgent((call, signal) => new Promise((resolve, reject) => {
   signal.throwIfAborted();
   const id = ++counter;
@@ -39,6 +44,38 @@ const agent = chatGptAgent((call, signal) => new Promise((resolve, reject) => {
   post({ type: 'consult', id, call });
 }));
 const runtime = new TuiRuntime(process.argv[2], busy => post({ type: 'activity', busy }), async (turn, delta) => {
+  if (turn.account.startsWith('cli:')) {
+    const prompt = turn.input[turn.input.length - 1]?.content ?? '';
+    await new Promise<void>((resolve, reject) => {
+      turn.signal.throwIfAborted();
+      const id = ++counter;
+      const onAbort = () => {
+        cliTurns.delete(id);
+        post({ type: 'cli-abort', id });
+        reject(new AgentError('Cancelled.'));
+      };
+      cliTurns.set(id, {
+        delta,
+        done: (error) => {
+          turn.signal.removeEventListener('abort', onAbort);
+          cliTurns.delete(id);
+          if (error) reject(new AgentError(error));
+          else resolve();
+        },
+      });
+      turn.signal.addEventListener('abort', onAbort, { once: true });
+      post({
+        type: 'cli-turn',
+        id,
+        account: turn.account,
+        model: turn.model,
+        tree: turn.tree,
+        session: turn.session,
+        prompt,
+      });
+    });
+    return;
+  }
   try {
     await agent(turn, delta);
   } catch (error) {
@@ -50,6 +87,12 @@ port.on('message', ({ data }: { data: RuntimeRequest }) => {
   switch (data.type) {
     case 'answer':
       pending.get(data.id)?.(data);
+      break;
+    case 'cli-delta':
+      cliTurns.get(data.id)?.delta(data.text);
+      break;
+    case 'cli-done':
+      cliTurns.get(data.id)?.done(data.error);
       break;
     case 'logout':
       runtime.logout(data.account);

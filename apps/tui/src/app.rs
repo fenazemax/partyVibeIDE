@@ -15,7 +15,7 @@ const COMMANDS: &[Command] = &[
     ("/sessions", "Switch session", "Ctrl+X L"),
     ("/new", "New session", "Ctrl+X N"),
     ("/stop", "Stop reply", "Esc"),
-    ("/accounts", "ChatGPT accounts", "Ctrl+X A"),
+    ("/agents", "Agents & accounts", "Ctrl+X A"),
     ("/models", "Choose a model", "Ctrl+X M"),
     ("/usage", "Manage usage", ""),
     ("/themes", "Change theme", "Ctrl+X T"),
@@ -34,7 +34,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Ctrl+P", "Search commands"),
     ("Ctrl+X L", "Switch session"),
     ("Ctrl+X N", "New session"),
-    ("Ctrl+X A", "ChatGPT accounts"),
+    ("Ctrl+X A", "Agents & accounts"),
     ("Ctrl+X M", "Choose a model"),
     ("Ctrl+X T", "Change theme"),
     ("/inspect", "Ask about files"),
@@ -142,7 +142,7 @@ impl App {
         COMMANDS.iter().copied().filter(move |(name, label, _)| {
             name.contains(query)
                 || label.to_ascii_lowercase().contains(query)
-                || (*name == "/accounts" && "connect".contains(query))
+                || (*name == "/agents" && ("connect".contains(query) || "accounts".contains(query)))
         })
     }
 
@@ -394,7 +394,7 @@ impl App {
             "/new" => self.switch(Request::New),
             "/demo" => self.switch(Request::Demo),
             "/themes" => self.panel(Panel::Themes),
-            "/accounts" => self.accounts(),
+            "/agents" | "/accounts" => self.accounts(),
             "/models" => match &self.account {
                 Some(account) => self.models(account.clone()),
                 None => self.accounts(),
@@ -426,7 +426,7 @@ impl App {
         if text.starts_with('/') && !inspection {
             let command = match text {
                 "/" => "/",
-                "/connect" => "/accounts",
+                "/connect" | "/accounts" => "/agents",
                 "/theme" => "/themes",
                 "/inspect" => {
                     self.notify("Add a question after /inspect. File access requires approval.");
@@ -486,6 +486,10 @@ impl App {
             }
             Panel::Accounts => match self.accounts.get(self.selected) {
                 Some(a) if a.status == AccountStatus::Ready => self.models(a.id.clone()),
+                Some(a) if a.id.starts_with("cli:") => {
+                    let msg = format!("{} is not installed on this machine.", a.label);
+                    self.notify(&msg);
+                }
                 account => self.login(account.map(|a| a.id.clone())),
             },
             Panel::Models => {
@@ -651,7 +655,9 @@ impl App {
             }
             match key.code {
                 Char('r' | 'R') if panel == Panel::Accounts => {
-                    if let Some(a) = self.accounts.get(self.selected) {
+                    if let Some(a) = self.accounts.get(self.selected)
+                        && !a.id.starts_with("cli:")
+                    {
                         self.login(Some(a.id.clone()));
                     }
                 }
@@ -659,7 +665,7 @@ impl App {
                     if self
                         .accounts
                         .get(self.selected)
-                        .is_some_and(|a| a.status != AccountStatus::SignedOut)
+                        .is_some_and(|a| !a.id.starts_with("cli:") && a.status != AccountStatus::SignedOut)
                     {
                         self.panel = Some(Panel::ConfirmLogout);
                     }

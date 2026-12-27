@@ -41,12 +41,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, panel: Panel, area: Rect, p
         Panel::Sessions => ("Sessions", "↑↓ move   Enter open   Esc close"),
         Panel::Help => ("Keyboard guide", "↑↓ scroll   Esc close"),
         Panel::Themes => ("Themes", "↑↓ preview  Enter apply  Esc back"),
-        Panel::LoadingAccounts => ("Accounts", "Esc back"),
+        Panel::LoadingAccounts => ("Agents & Accounts", "Esc back"),
         Panel::Accounts => (
-            "Accounts",
-            match app.accounts.get(app.selected).map(|a| &a.status) {
-                Some(AccountStatus::Ready) => "↵ models  R reconnect  S sign out",
-                Some(AccountStatus::Disabled) => "Enter reconnect   S sign out",
+            "Agents & Accounts",
+            match app.accounts.get(app.selected) {
+                Some(a) if a.id.starts_with("cli:") && a.status == AccountStatus::Ready => {
+                    "↵ models   Esc close"
+                }
+                Some(a) if a.id.starts_with("cli:") => "CLI not found   Esc close",
+                Some(a) if a.status == AccountStatus::Ready => "↵ models  R reconnect  S sign out",
+                Some(a) if a.status == AccountStatus::Disabled => "Enter reconnect   S sign out",
                 _ => "Enter sign in",
             },
         ),
@@ -148,13 +152,16 @@ fn entry(app: &App, panel: Panel, i: usize, width: usize, p: Palette) -> (Line<'
             spans.push(Span::raw(fit(&session.title, width.saturating_sub(used))));
             Line::from(spans)
         }
-        Panel::LoadingAccounts => Line::from("Loading accounts…".fg(p.muted)),
+        Panel::LoadingAccounts => Line::from("Loading agents & accounts…".fg(p.muted)),
         Panel::Accounts => {
             if let Some(account) = app.accounts.get(i) {
                 let active = Some(&account.id) == app.account.as_ref();
                 right = match account.status {
                     AccountStatus::Ready if active => "current".fg(p.secondary),
                     AccountStatus::Ready => "ready".fg(p.muted),
+                    AccountStatus::Disabled if account.id.starts_with("cli:") => {
+                        "not found".fg(p.warning)
+                    }
                     AccountStatus::Disabled => "disabled".fg(p.warning),
                     AccountStatus::SignedOut => "signed out".fg(p.muted),
                 };

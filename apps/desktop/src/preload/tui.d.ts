@@ -1,3 +1,5 @@
+import type { AgentType } from '@partyvibe/shared';
+
 export interface TuiActivity {
   busy: boolean;
   dirtyWorktrees: string[];
@@ -7,6 +9,7 @@ export interface TuiAppearance {
   id: string;
   theme: 'lucent-orng' | 'black' | 'white';
   model?: string;
+  account?: string;
 }
 
 export interface TuiLaunch {
@@ -15,4 +18,6 @@ export interface TuiLaunch {
   cwd: string;
   cols: number;
   rows: number;
+  agentType?: AgentType;
+  shareWithParty?: boolean;
 }

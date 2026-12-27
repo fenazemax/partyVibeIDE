@@ -925,7 +925,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
 
         {!isSpectator && activeWorktree && (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {!isTui && <select
+            <select
               value={selectedAgent}
               disabled={isRunning || !agents.length}
               onChange={(e) => setSelectedAgent(e.target.value as AgentType)}
@@ -938,7 +938,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                   {a.label} {a.available ? '' : '(не найден)'}
                 </option>
               ))}
-            </select>}
+            </select>
 
             <div
               role="tablist"
@@ -962,7 +962,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 role="tab"
                 aria-selected={isTui}
                 onClick={() => setCenterMode('tui')}
-                title="PartyVibe TUI · приватные сессии ChatGPT и локальное демо"
+                title="PartyVibe TUI · Claude, Antigravity, OpenCode, Codex, Kimi"
                 className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
                   isTui
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'

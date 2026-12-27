@@ -1,0 +1,197 @@
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  detectInstalledAgents,
+  extractAgentSessionId,
+  fetchAgentModels,
+  getAgentDescriptor,
+  parseAgentOutputLine,
+  REGISTERED_AGENTS,
+  resolveAgentLaunch,
+} from '@partyvibe/agent-adapters';
+import type { AgentType } from '@partyvibe/shared';
+import { AgentError } from './runtime';
+
+const CLI_PREFIX = 'cli:';
+const CLI_AGENT_TYPES = new Set<string>(REGISTERED_AGENTS.map((a) => a.type));
+
+export function isCliAccount(account: unknown): account is `cli:${AgentType}` {
+  if (typeof account !== 'string' || !account.startsWith(CLI_PREFIX)) return false;
+  return CLI_AGENT_TYPES.has(account.slice(CLI_PREFIX.length));
+}
+
+export function parseCliAgentType(account: string): AgentType | null {
+  if (!isCliAccount(account)) return null;
+  return account.slice(CLI_PREFIX.length) as AgentType;
+}
+
+export function cliAccountId(agentType: AgentType): `cli:${AgentType}` {
+  return `cli:${agentType}`;
+}
+
+export async function listCliAccounts(): Promise<
+  Array<{ id: string; label: string; status: 'ready' | 'disabled' }>
+> {
+  const detected = await detectInstalledAgents();
+  return detected.map((agent) => ({
+    id: cliAccountId(agent.type),
+    label: `${agent.label} (${agent.command})`,
+    status: agent.available ? 'ready' : 'disabled',
+  }));
+}
+
+export async function listCliModels(agentType: AgentType): Promise<{
+  type: 'models';
+  account: string;
+  label: string;
+  models: Array<{ slug: string; name: string }>;
+}> {
+  const descriptor = getAgentDescriptor(agentType);
+  if (!descriptor) throw new AgentError(`Unknown agent: ${agentType}`);
+  const models = await fetchAgentModels(agentType).catch(() => [...descriptor.models]);
+  const mapped = (models.length ? models : [{ id: '', label: 'По умолчанию' }]).map((m) => ({
+    slug: m.id || 'default',
+    name: m.id ? m.label : `${descriptor.label} (default)`,
+  }));
+  return {
+    type: 'models',
+    account: cliAccountId(agentType),
+    label: descriptor.label,
+    models: mapped,
+  };
+}
+
+export function resolveCliModelName(agentType: AgentType, slug: string): string {
+  const descriptor = getAgentDescriptor(agentType);
+  if (!descriptor) throw new AgentError(`Unknown agent: ${agentType}`);
+  if (!slug || slug === 'default') return descriptor.label;
+  const found = descriptor.models.find((m) => m.id === slug);
+  return `${descriptor.label} · ${found?.label ?? slug}`;
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // ignore already exited
+  }
+}
+
+export async function runCliTurn(opts: {
+  agentType: AgentType;
+  model: string;
+  cwd: string;
+  prompt: string;
+  sessionId?: string;
+  signal: AbortSignal;
+  onSessionId: (sid: string) => void;
+  onDelta: (text: string) => void;
+}): Promise<void> {
+  const descriptor = getAgentDescriptor(opts.agentType);
+  if (!descriptor) throw new AgentError(`Unknown agent: ${opts.agentType}`);
+  if (opts.signal.aborted) throw new AgentError('Cancelled.');
+
+  const launch = await resolveAgentLaunch(descriptor.command);
+  if (opts.signal.aborted) throw new AgentError('Cancelled.');
+  const modelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
+  const args = descriptor.buildPromptArgs(opts.prompt, modelArg, undefined, undefined, opts.sessionId);
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(launch.env ?? {}),
+    CI: 'true',
+  };
+  const messageId = randomUUID();
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(launch.file, args, {
+      cwd: opts.cwd,
+      env,
+      shell: launch.useShell,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let emitted = false;
+    let settled = false;
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      opts.signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onAbort = () => {
+      killProcessTree(child.pid);
+      finish(new AgentError('Cancelled.'));
+    };
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+
+    const handleLine = (line: string) => {
+      if (!line.trim()) return;
+      const sid = extractAgentSessionId(line, opts.agentType);
+      if (sid) opts.onSessionId(sid);
+
+      const events = parseAgentOutputLine(line, messageId);
+      for (const ev of events) {
+        if (ev.type === 'assistant_text' && ev.delta) {
+          emitted = true;
+          opts.onDelta(ev.delta);
+        } else if (ev.type === 'tool_call' && ev.name) {
+          emitted = true;
+          const summary = ev.inputSummary ? `: ${ev.inputSummary.replace(/\s+/g, ' ').slice(0, 100)}` : '';
+          opts.onDelta(`\n[⚙ ${ev.name}${summary}]\n`);
+        } else if (ev.type === 'pty_chunk' && ev.data.trim()) {
+          emitted = true;
+          opts.onDelta(ev.data);
+        }
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      let nl = stdoutBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).replace(/\r$/, '');
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        handleLine(line);
+        nl = stdoutBuf.indexOf('\n');
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        finish(new AgentError(`${descriptor.label} (${descriptor.command}) не найден в PATH.`));
+      } else {
+        finish(new AgentError(`${descriptor.label}: ${err.message}`));
+      }
+    });
+
+    child.on('close', (code) => {
+      if (stdoutBuf.trim()) handleLine(stdoutBuf.replace(/\r$/, ''));
+      if (opts.signal.aborted) return finish(new AgentError('Cancelled.'));
+      if (code !== 0) {
+        const detail = stderrBuf.trim().split(/\r?\n/).slice(-3).join(' ');
+        if (!emitted) {
+          return finish(new AgentError(detail || `${descriptor.label} exited with code ${code ?? 'unknown'}.`));
+        }
+        if (detail) opts.onDelta(`\n[${detail}]\n`);
+      }
+      finish();
+    });
+  });
+}

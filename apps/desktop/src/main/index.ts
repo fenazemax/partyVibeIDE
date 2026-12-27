@@ -82,13 +82,51 @@ const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 const ptyCwds = new Map<string, string>();
-const tuiEnabled = process.env.PARTYVIBE_TUI === '1' || (!app.isPackaged && process.env.PARTYVIBE_TUI !== '0');
+const tuiEnabled = process.env.PARTYVIBE_TUI !== '0';
 const tui = new TuiHost(
   () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
   localWorktree,
   () => {
     desktopUpdates.assertCanStartWork();
     if (partyClient.submissionsPaused()) throw new Error('Дождись подключения или выбери «Позже».');
+  },
+  {
+    onSpawn({ id, worktreeId, agentType, cols, rows }) {
+      const mirror = new SharedTerminalMirror(cols, rows);
+      const info: SharedPtyInfo = {
+        localWorktreeId: worktreeId,
+        sessionId: id,
+        ...(agentType && agentType !== 'pty' ? { agentType } : {}),
+        mirror,
+        bytesSinceSnapshot: 0,
+      };
+      clearSharedPtyOutbox(info.localWorktreeId);
+      sharedPtySessions.set(info.sessionId, info);
+      sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
+      partyClient?.emitLocalPtyState(
+        info.localWorktreeId,
+        info.sessionId,
+        info.agentType,
+        true,
+        null,
+        '',
+        { cols: mirror.cols, rows: mirror.rows, seq: mirror.seq },
+      );
+    },
+    onData(id, data) {
+      const shared = sharedPtySessions.get(id);
+      if (!shared) return;
+      shared.mirror.write(data);
+      if (sharedPtyByWorktree.get(shared.localWorktreeId) === shared.sessionId) {
+        queueSharedPtyOutput(shared, data);
+      }
+    },
+    onExit(id, exitCode) {
+      unsharePty(id, exitCode);
+    },
+  },
+  (worktreeId, cwd) => {
+    partyClient?.refreshPublishedDiff(worktreeId, cwd);
   },
 );
 
@@ -930,6 +968,11 @@ function registerIpcHandlers(): void {
     if (!tuiEnabled) throw new Error('TUI disabled');
     if (!fromDesktop(event)) throw new Error('Untrusted TUI request');
     return tui.spawn(opts);
+  });
+  ipcMain.handle('tui:selectAgent', (event, id: string, agentType: AgentType) => {
+    if (!tuiEnabled) throw new Error('TUI disabled');
+    if (!fromDesktop(event) || typeof id !== 'string') throw new Error('Untrusted TUI request');
+    tui.selectAgent(id, agentType);
   });
   ipcMain.on('tui:paste', (event, id: string, text?: string) => {
     if (!fromDesktop(event) || typeof id !== 'string') return;

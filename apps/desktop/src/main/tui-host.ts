@@ -3,15 +3,30 @@ import { app, shell, utilityProcess, type BrowserWindow } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as pty from 'node-pty';
-import type { WorktreeInfo } from '@partyvibe/shared';
+import type { AgentType, WorktreeInfo } from '@partyvibe/shared';
 import type { TuiActivity, TuiLaunch } from '../preload/tui';
 import { TuiChannel } from '../daemon/tui/channel';
+import {
+  cliAccountId,
+  isCliAccount,
+  listCliAccounts,
+  listCliModels,
+  parseCliAgentType,
+  resolveCliModelName,
+  runCliTurn,
+} from '../daemon/tui/cli-runner';
 import { TuiInput } from '../daemon/tui/input';
 import type { RuntimeRequest, RuntimeResponse } from '../daemon/tui/worker';
 import workerPath from '../daemon/tui/worker?modulePath';
 import { AgentError, type RuntimeEvent } from '../daemon/tui/runtime';
 import { providerMessage, TuiProvider } from './tui-provider';
 import { checkoutKey } from './tui-inspect';
+
+export interface TuiShareCallbacks {
+  onSpawn(opts: { id: string; worktreeId: string; agentType?: AgentType; cols: number; rows: number }): void;
+  onData(id: string, data: string): void;
+  onExit(id: string, exitCode: number): void;
+}
 
 interface Pane {
   term?: pty.IPty;
@@ -23,13 +38,16 @@ interface Pane {
   dirty: boolean;
   tree: string;
   checkout?: string;
+  initialAgent?: AgentType;
+  shared: boolean;
 }
 
-// Private native clients are deliberately outside the shared terminal registry.
-// The renderer can choose a known worktree and dimensions, never an executable,
-// environment, account, RPC endpoint or sharing destination.
+// Private native clients stay isolated for local input; when shareWithParty is enabled,
+// only read-only terminal output is mirrored to party spectators through SharedTerminalMirror.
 export class TuiHost {
   private readonly panes = new Map<string, Pane>();
+  private readonly cliControllers = new Map<number, AbortController>();
+  private readonly cliSessions = new Map<string, string>();
   private worker?: Electron.UtilityProcess;
   private provider?: TuiProvider;
   private running = false;
@@ -39,6 +57,8 @@ export class TuiHost {
     private readonly window: () => BrowserWindow | null,
     private readonly localTree: (cwd: string, id: string) => Promise<WorktreeInfo>,
     private readonly assertCanStart: () => void,
+    private readonly share?: TuiShareCallbacks,
+    private readonly onTurnComplete?: (worktreeId: string, cwd: string) => void,
   ) {}
 
   get busy(): boolean { return this.running || this.submissions > 0; }
@@ -80,6 +100,54 @@ export class TuiHost {
         }).then(value => answer({ value }), error => answer({ error: providerMessage(error) }));
         return;
       }
+      if (msg.type === 'cli-turn') {
+        const { id, account, model, tree, session, prompt } = msg;
+        const controller = new AbortController();
+        this.cliControllers.set(id, controller);
+        void (async () => {
+          const agentType = parseCliAgentType(account);
+          if (!agentType) throw new AgentError('Unsupported CLI agent.');
+          const pane = Array.from(this.panes.values()).find((p) => p.checkout === tree);
+          if (!pane) throw new AgentError('Open the worktree pane to run this agent.');
+          const resolvedTree = await this.localTree(pane.cwd, pane.tree);
+          if (resolvedTree.path !== pane.cwd || resolvedTree.id !== pane.tree) {
+            throw new AgentError('Worktree changed.');
+          }
+          const sessionKey = `${session}:${agentType}`;
+          await runCliTurn({
+            agentType,
+            model,
+            cwd: resolvedTree.path,
+            prompt,
+            sessionId: this.cliSessions.get(sessionKey),
+            signal: controller.signal,
+            onSessionId: (sid) => this.cliSessions.set(sessionKey, sid),
+            onDelta: (text) => {
+              if (worker === this.worker && !controller.signal.aborted) {
+                this.post({ type: 'cli-delta', id, text });
+              }
+            },
+          });
+          this.onTurnComplete?.(resolvedTree.id, resolvedTree.path);
+        })().then(
+          () => {
+            this.cliControllers.delete(id);
+            if (worker === this.worker) this.post({ type: 'cli-done', id });
+          },
+          (error) => {
+            this.cliControllers.delete(id);
+            if (worker === this.worker) {
+              this.post({ type: 'cli-done', id, error: providerMessage(error) });
+            }
+          },
+        );
+        return;
+      }
+      if (msg.type === 'cli-abort') {
+        this.cliControllers.get(msg.id)?.abort();
+        this.cliControllers.delete(msg.id);
+        return;
+      }
       if (msg.type === 'withdraw') return provider.withdraw(msg.id);
       if (msg.type === 'limit') return provider.limit(msg.account);
       if (msg.type === 'event') {
@@ -92,13 +160,32 @@ export class TuiHost {
         if (msg.event.type === 'error') return this.reject(pane, msg.event.message);
         if (msg.event.type === 'state') {
           const { active, account, model, modelName, theme } = msg.event;
+          const isInitial = !pane.state;
           pane.state = { active, account, model, modelName, theme };
+          if (isInitial && !account && pane.initialAgent && pane.initialAgent !== 'pty') {
+            const agentType = pane.initialAgent;
+            pane.initialAgent = undefined;
+            this.post({
+              type: 'command',
+              client: msg.client,
+              input: {
+                type: 'select',
+                session: active,
+                account: cliAccountId(agentType),
+                model: 'default',
+                name: resolveCliModelName(agentType, 'default'),
+              },
+            });
+          }
         } else if (msg.event.type === 'theme' && pane.state) {
           pane.state.theme = msg.event.name;
         }
         if (msg.event.type === 'theme' || msg.event.type === 'state') {
           this.window()?.webContents.send('tui:appearance', {
-            id: msg.client, theme: pane.state?.theme, model: pane.state?.modelName,
+            id: msg.client,
+            theme: pane.state?.theme,
+            model: pane.state?.modelName,
+            account: pane.state?.account,
           });
         }
         pane.channel?.send(msg.event);
@@ -168,7 +255,10 @@ export class TuiHost {
       try {
         const { account, model } = input;
         if (typeof account !== 'string' || typeof model !== 'string') throw new AgentError('Invalid model.');
-        const name = this.provider.select(account, model);
+        const agentType = parseCliAgentType(account);
+        const name = agentType
+          ? resolveCliModelName(agentType, model)
+          : this.provider.select(account, model);
         input = { type: 'select', session: input.session, account, model, name };
       } catch (error) {
         return this.reject(pane, providerMessage(error));
@@ -181,7 +271,9 @@ export class TuiHost {
         return this.reject(pane, 'Sending is paused during an update or relay restart.');
       }
       try {
-        if (pane.state.account && pane.state.model) this.provider.checkSend(pane.state.account, pane.state.model);
+        if (pane.state.account && pane.state.model && !isCliAccount(pane.state.account)) {
+          this.provider.checkSend(pane.state.account, pane.state.model);
+        }
       } catch (error) {
         return this.reject(pane, providerMessage(error));
       }
@@ -203,8 +295,20 @@ export class TuiHost {
         return;
       }
       if (input.type === 'accounts') {
-        const accounts = await provider.accountsForPicker();
-        if (!signal.aborted) channel.send({ type: 'accounts', accounts });
+        const [cliAccounts, chatGptAccounts] = await Promise.all([
+          listCliAccounts().catch(() => []),
+          provider.accountsForPicker().catch(() => []),
+        ]);
+        if (!signal.aborted) {
+          channel.send({ type: 'accounts', accounts: [...cliAccounts, ...chatGptAccounts] });
+        }
+        return;
+      }
+      if (input.type === 'models' && account && isCliAccount(account)) {
+        const agentType = parseCliAgentType(account);
+        if (!agentType) throw new AgentError('Unsupported CLI agent.');
+        const catalog = await listCliModels(agentType);
+        if (!signal.aborted) channel.send(catalog);
         return;
       }
       if (input.type === 'logout' && account) {
@@ -227,8 +331,26 @@ export class TuiHost {
     }
   }
 
+  selectAgent(id: string, agentType: AgentType): void {
+    const pane = this.panes.get(id);
+    if (!pane || !pane.state || agentType === 'pty') return;
+    const account = cliAccountId(agentType);
+    if (pane.state.account === account) return;
+    this.post({
+      type: 'command',
+      client: id,
+      input: {
+        type: 'select',
+        session: pane.state.active,
+        account,
+        model: 'default',
+        name: resolveCliModelName(agentType, 'default'),
+      },
+    });
+  }
+
   async spawn(opts: TuiLaunch) {
-    const { id, cols, rows, worktreeId, cwd } = opts;
+    const { id, cols, rows, worktreeId, cwd, agentType, shareWithParty } = opts;
     if (typeof id !== 'string' || !/^tui:[\da-f-]{36}$/.test(id) || typeof worktreeId !== 'string' ||
         typeof cwd !== 'string' || !Number.isInteger(cols) || !Number.isInteger(rows) ||
         cols < 2 || rows < 1 || cols > 1024 || rows > 512 || this.panes.has(id) ||
@@ -236,7 +358,11 @@ export class TuiHost {
       throw new Error('Invalid or duplicate TUI pane');
     }
     const pane: Pane = {
-      tree: worktreeId, cwd, dirty: false,
+      tree: worktreeId,
+      cwd,
+      dirty: false,
+      initialAgent: agentType && agentType !== 'pty' ? agentType : undefined,
+      shared: Boolean(shareWithParty),
       input: new TuiInput(
         text => pane.term?.write(text),
         text => pane.channel?.send({ type: 'paste', text }),
@@ -274,8 +400,20 @@ export class TuiHost {
         },
       });
       pane.term = term;
+      if (pane.shared) {
+        this.share?.onSpawn({
+          id,
+          worktreeId,
+          agentType: pane.initialAgent,
+          cols,
+          rows,
+        });
+      }
       term.onData(data => {
-        if (this.panes.get(id) === pane) this.window()?.webContents.send('pty:data', { id, data });
+        if (this.panes.get(id) === pane) {
+          this.window()?.webContents.send('pty:data', { id, data });
+          if (pane.shared) this.share?.onData(id, data);
+        }
       });
       term.onExit(({ exitCode }) => {
         if (this.panes.get(id) !== pane) return;
@@ -310,6 +448,7 @@ export class TuiHost {
     pane.channel?.close();
     this.post({ type: 'detach', client: id });
     pane.term?.kill();
+    if (pane.shared) this.share?.onExit(id, exitCode ?? 0);
     if (exitCode !== undefined) this.window()?.webContents.send('pty:exit', { id, exitCode, message });
     if (pane.dirty || pane.input.pending) this.notify();
   }
@@ -319,6 +458,8 @@ export class TuiHost {
   }
 
   close(): void {
+    for (const controller of this.cliControllers.values()) controller.abort();
+    this.cliControllers.clear();
     this.detachAll();
     this.provider?.close();
     this.provider = undefined;

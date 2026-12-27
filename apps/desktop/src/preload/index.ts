@@ -182,6 +182,7 @@ export interface PartyVibeAPI {
 
   // PTY
   spawnTui: (opts: TuiLaunch) => Promise<{ ok: boolean; pid: number; shell: string }>;
+  selectTuiAgent: (id: string, agentType: AgentType) => Promise<void>;
   pasteTui: (id: string, text?: string) => void;
   onTuiNotice: (cb: (message: string) => void) => () => void;
   onTuiAppearance: (cb: (appearance: TuiAppearance) => void) => () => void;
@@ -420,6 +421,7 @@ const api: PartyVibeAPI = {
   },
 
   spawnTui: (opts) => ipcRenderer.invoke('tui:spawn', opts),
+  selectTuiAgent: (id, agentType) => ipcRenderer.invoke('tui:selectAgent', id, agentType),
   pasteTui: (id, text) => ipcRenderer.send('tui:paste', id, text),
   onTuiNotice: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, message: string) => cb(message);
