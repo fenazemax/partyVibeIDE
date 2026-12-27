@@ -1340,7 +1340,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             isSpectator={isSpectator}
           />
 
-          {/* Pending question / permission dialog docked above composer (#23) */}
+          {/* Pending question / permission dialog replaces composer for local user (#23, Orca-style) */}
           {activeQuestions.length > 0 && (
             <AgentQuestionDialog
               questions={activeQuestions}
@@ -1353,7 +1353,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
           )}
 
           {/* Prompt Queue bar above composer (#22) */}
-          {!isSpectator && chatId && (activeQueue.length > 0 || activeQueuePause) && (
+          {!isSpectator && activeQuestions.length === 0 && chatId && (activeQueue.length > 0 || activeQueuePause) && (
             <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-4 py-2">
               <div className="mx-auto max-w-[70ch] space-y-1.5">
                 <div className="flex items-center justify-between gap-2 text-[11.5px]">
@@ -1456,7 +1456,9 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             </div>
           )}
 
-          {/* Resizable horizontal splitter for Composer height (#18) */}
+          {/* Resizable horizontal splitter and Composer — hidden while local question dialog is active */}
+          {(isSpectator || activeQuestions.length === 0) && (
+          <>
           <div
             role="separator"
             aria-orientation="horizontal"
@@ -1816,6 +1818,8 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               </div>
             </div>
           </div>
+          </>
+          )}
         </>
       )}
 

@@ -2299,7 +2299,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const key = chatId ? chatKey(chatId, source) : worktreeId;
 
       if (event.type === 'status') {
-        const isFinished = event.state === 'idle' || event.state === 'error';
+        const isFinished =
+          event.state === 'idle' || event.state === 'error' || event.state === 'waiting_input';
         let queuePausedByChat = state.queuePausedByChat;
         if (chatId) {
           const queued = state.promptQueueByChat[chatId] ?? [];
@@ -2828,7 +2829,25 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     const replyPrompt = (opts.replyText ?? opts.answerSummary ?? '').trim();
     if (!opts.cancelled && replyPrompt) {
-      await get().sendPrompt(replyPrompt);
+      // Question answers must never be placed into the prompt queue:
+      // if the worktree is still winding down a turn, steer immediately;
+      // otherwise send directly as the next turn.
+      const stillRunning = Boolean(
+        worktreeId && get().runningChatByWorktree[worktreeId] === opts.chatId,
+      );
+      await get().sendPrompt(
+        replyPrompt,
+        false,
+        undefined,
+        stillRunning ? 'steer' : undefined,
+      );
+    } else if (opts.cancelled && worktreeId) {
+      const remaining = get().pendingQuestionsByChat[key] ?? [];
+      if (remaining.length === 0 && get().agentStatusByWorktree[worktreeId] === 'waiting_input') {
+        set((s) => ({
+          agentStatusByWorktree: { ...s.agentStatusByWorktree, [worktreeId]: 'idle' },
+        }));
+      }
     }
   },
 
