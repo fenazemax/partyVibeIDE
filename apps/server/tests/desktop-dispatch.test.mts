@@ -17,7 +17,7 @@ const source = 'apps/desktop/src/main/index.ts';
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'desktop dispatch '));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const checkoutPath = join(root, 'repo');
+  const checkoutPath = join(root, 'source');
   const stateDir = join(root, 'state');
   const ledger = join(stateDir, 'desktop-dispatch.json');
   mkdirSync(checkoutPath);
@@ -131,6 +131,34 @@ test('no implicit opt-in, network or state changes on dry run, invalid checkout 
   assert.equal(f.calls.length, 0);
   assert.deepEqual(readdirSync(f.stateDir), []);
 });
+
+test('deployment sync mirrors only validated refs without checking out or executing desktop code',
+  { skip: process.platform === 'win32' }, async t => {
+    const f = fixture(t);
+    const root = dirname(f.checkoutPath);
+    const checkoutPath = join(root, 'desktop/source');
+    mkdirSync(checkoutPath, { recursive: true });
+    const syncScript = readFileSync(new URL('../../../ops/partyvibe-desktop-sync', import.meta.url), 'utf8')
+      .replace('base=/opt/partyvibe-deploy', 'base="$PWD"');
+    assert.ok(!syncScript.includes('/opt/partyvibe-deploy'));
+    const sync = (revision: string) => execFileSync('bash', ['-s', '--', revision], {
+      cwd: root, input: syncScript, stdio: 'pipe', env: { HOME: root, GIT_CONFIG_NOSYSTEM: '1' },
+    });
+    const inspect = () => runDesktopDispatch({ ...f, checkoutPath, argv: ['--dry-run'] });
+    assert.throws(() => sync(f.initial)); // Wrong deployment origin.
+    f.git('remote', 'set-url', 'origin', 'git@github.com:fenazemax/partyVibeIDE.git');
+    sync(f.initial);
+    sync(f.initial);
+    assert.equal((await inspect()).fingerprint, f.hash(f.initial));
+    assert.deepEqual(readdirSync(checkoutPath), ['.git']);
+    const next = f.commit({ [source]: 'two' });
+    assert.throws(() => sync(f.initial));
+    assert.equal((await inspect()).revision, f.initial);
+    sync(next);
+    assert.equal((await inspect()).fingerprint, f.hash(next));
+    assert.deepEqual(readdirSync(checkoutPath), ['.git']);
+    assert.equal(f.calls.length, 0);
+  });
 
 test('unconfigured service reports a local plan from a no-checkout mirror without reserving or contacting either origin', async t => {
   const f = fixture(t);
