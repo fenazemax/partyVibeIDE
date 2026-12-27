@@ -8,6 +8,7 @@ import {
   extractAgentSessionId,
   getAgentDescriptor,
   isStaleSessionError,
+  parseAgentOutputLine,
 } from '@partyvibe/agent-adapters';
 import type { AgentEvent } from '@partyvibe/shared';
 import { AgentSessionManager } from '../src/daemon/agent-manager.ts';
@@ -80,11 +81,18 @@ test('extractAgentSessionId extracts session/conversation/thread IDs for agy, cl
     ),
     'codex-thread-99',
   );
+  assert.equal(
+    extractAgentSessionId(
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cursor-sess-77' }),
+      'cursor',
+    ),
+    'cursor-sess-77',
+  );
   assert.equal(extractAgentSessionId('plain text output', 'agy'), null);
   assert.equal(extractAgentSessionId('{"event":"init","conversation_id":"   "}', 'agy'), null);
 });
 
-test('buildPromptArgs builds fresh and resumed CLI args for agy, claude, codex, opencode, kimi', () => {
+test('buildPromptArgs builds fresh and resumed CLI args for agy, claude, codex, opencode, kimi, cursor', () => {
   const agy = getAgentDescriptor('agy')!;
   assert.ok(!agy.buildPromptArgs('hello').includes('--resume'));
   const agyResumed = agy.buildPromptArgs('hello', 'model-x', 'high', undefined, 'conv-1');
@@ -127,6 +135,87 @@ test('buildPromptArgs builds fresh and resumed CLI args for agy, claude, codex, 
     '-p',
     'hello',
   ]);
+
+  const cursor = getAgentDescriptor('cursor')!;
+  assert.equal(cursor.command, 'cursor-agent');
+  assert.ok(!cursor.buildPromptArgs('hello').includes('--resume'));
+  assert.deepEqual(cursor.buildPromptArgs('hello', 'composer-1', undefined, ['/tmp/a.png'], 'cur-1'), [
+    '--resume',
+    'cur-1',
+    '-p',
+    'hello\n\nAttached image files (inspect them with your file/image reading tool):\n- /tmp/a.png',
+    '--model',
+    'composer-1',
+    '--output-format',
+    'stream-json',
+    '--stream-partial-output',
+    '--force',
+  ]);
+});
+
+test('parseAgentOutputLine handles Cursor CLI stream-json thinking, tool_call, and assistant events', () => {
+  assert.deepEqual(
+    parseAgentOutputLine(
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cur-1' }),
+      'msg-1',
+    ),
+    [],
+  );
+
+  const thinkEvents = parseAgentOutputLine(
+    JSON.stringify({ type: 'thinking', subtype: 'delta', text: 'Checking files...' }),
+    'msg-1',
+  );
+  assert.equal(thinkEvents.length, 1);
+  assert.equal(thinkEvents[0]?.type, 'thinking');
+  assert.equal(thinkEvents[0]?.type === 'thinking' ? thinkEvents[0].delta : '', 'Checking files...');
+
+  assert.deepEqual(
+    parseAgentOutputLine(JSON.stringify({ type: 'thinking', subtype: 'completed' }), 'msg-1'),
+    [],
+  );
+
+  const startTool = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'tool_call',
+      subtype: 'started',
+      call_id: 'tc-1',
+      tool_call: { readToolCall: { args: { path: 'src/index.ts' } } },
+    }),
+    'msg-1',
+  );
+  assert.equal(startTool.length, 1);
+  assert.equal(startTool[0]?.type, 'tool_call');
+  if (startTool[0]?.type === 'tool_call') {
+    assert.equal(startTool[0].callId, 'tc-1');
+    assert.equal(startTool[0].name, 'read');
+    assert.equal(startTool[0].inputSummary, 'src/index.ts');
+    assert.equal(startTool[0].status, 'running');
+  }
+
+  const doneTool = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'tool_call',
+      subtype: 'completed',
+      call_id: 'tc-1',
+      tool_call: { readToolCall: { args: { path: 'src/index.ts' }, result: 'export {};' } },
+    }),
+    'msg-1',
+  );
+  assert.equal(doneTool.length, 2);
+  assert.equal(doneTool[0]?.type === 'tool_call' ? doneTool[0].status : '', 'done');
+  assert.equal(doneTool[1]?.type === 'tool_result' ? doneTool[1].outputSnippet : '', 'export {};');
+  assert.equal(doneTool[1]?.type === 'tool_result' ? doneTool[1].exitCode : -1, 0);
+
+  const assistantEvents = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Done!' }] },
+    }),
+    'msg-1',
+  );
+  assert.equal(assistantEvents.length, 1);
+  assert.equal(assistantEvents[0]?.type === 'assistant_text' ? assistantEvents[0].delta : '', 'Done!');
 });
 
 test('buildPromptWithConversationContext formats prior turns and isStaleSessionError detects stale IDs', () => {
