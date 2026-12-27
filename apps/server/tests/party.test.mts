@@ -423,6 +423,26 @@ test('an online owner in another space does not make the cached worktree live', 
   await assert.rejects(bob.client.callRpc(cached.id, 'fs.tree', {}), /офлайн|offline/i);
 });
 
+test('desktop installation waits for shared ports, script approval and the process even after disconnect', async (t) => {
+  const { alice, bob, worktree } = await sharedProject(t);
+  assert.equal(alice.client.desktopUpdateBlocker(), undefined);
+  alice.client.sharePort(worktree.localId, 3000);
+  assert.match(alice.client.desktopUpdateBlocker()!, /портам/);
+  alice.client.unsharePort(worktree.localId, 3000);
+  assert.equal(alice.client.desktopUpdateBlocker(), undefined);
+
+  bob.client.requestRemoteExec(worktree.id, 'test');
+  const request = await waitFor('owner approval prompt', () => alice.requests[0]);
+  assert.equal(request.worktreeId, worktree.id);
+  assert.equal(request.localWorktreeId, worktree.localId);
+  assert.equal(request.scriptName, 'test');
+  assert.match(alice.client.desktopUpdateBlocker()!, /запросы запуска/);
+  assert.equal(alice.client.respondRemoteExec(request.execId, true), true);
+  alice.client.disconnectWs();
+  assert.match(alice.client.desktopUpdateBlocker()!, /завершения.*скриптов/);
+  await waitFor('test script to exit', () => !alice.client.desktopUpdateBlocker());
+});
+
 test('a declined script request or a request from a former member cannot be approved later', async (t) => {
   const { alice, bob, id, worktree } = await sharedProject(t);
   bob.client.requestRemoteExec(worktree.id, 'test');
