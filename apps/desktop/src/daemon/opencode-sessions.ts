@@ -10,6 +10,7 @@ import {
 import { Service } from '@opencode/client/service';
 import {
   DEFAULT_IMAGE_ONLY_PROMPT,
+  extractBackgroundTaskFromToolCall,
   extractTodoItemsFromToolInput,
   resolveAgentLaunch,
   summarizeToolInput,
@@ -200,7 +201,9 @@ export function mapFormToQuestionEvent(
       type: fieldType,
       ...(rawField.required ? { required: true } : {}),
       ...(options && options.length > 0 ? { options } : {}),
-      ...(fieldType === 'string' || ('allowOther' in rawField && Boolean((rawField as { allowOther?: unknown }).allowOther))
+      ...(fieldType === 'string' ||
+      ('custom' in rawField && Boolean((rawField as { custom?: unknown }).custom)) ||
+      ('allowOther' in rawField && Boolean((rawField as { allowOther?: unknown }).allowOther))
         ? { allowCustom: true }
         : {}),
     });
@@ -818,6 +821,22 @@ export class OpenCodeSessions {
             if (todos) {
               emit({ id: crypto.randomUUID(), ts: event.created, type: 'todo_list', items: todos });
             }
+            const bgTask = extractBackgroundTaskFromToolCall(
+              toolName,
+              event.data.input,
+              event.data.id,
+              'running',
+              event.created,
+            );
+            if (bgTask && !run.jobs.has(bgTask.id)) {
+              run.jobs.set(bgTask.id, bgTask);
+              emit({
+                id: crypto.randomUUID(),
+                ts: event.created,
+                type: 'background_tasks',
+                tasks: Array.from(run.jobs.values()),
+              });
+            }
             break;
           }
           case 'session.tool.success':
@@ -825,6 +844,20 @@ export class OpenCodeSessions {
             const failed = event.type === 'session.tool.failed';
             emit({ ...base, type: 'tool_result', callId: event.data.id,
               exitCode: failed ? 1 : 0, outputSnippet: failed ? 'Ошибка инструмента' : 'Готово' });
+            const existingJob = run.jobs.get(event.data.id);
+            if (existingJob && existingJob.status === 'running') {
+              run.jobs.set(event.data.id, {
+                ...existingJob,
+                status: failed ? 'error' : 'completed',
+                completedAt: event.created,
+              });
+              emit({
+                id: crypto.randomUUID(),
+                ts: event.created,
+                type: 'background_tasks',
+                tasks: Array.from(run.jobs.values()),
+              });
+            }
             status('thinking');
             break;
           }

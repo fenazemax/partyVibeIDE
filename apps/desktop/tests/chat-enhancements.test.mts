@@ -3,6 +3,8 @@ import { test, type TestContext } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
 import {
+  extractBackgroundTaskUpdateFromLine,
+  extractQuestionFromToolInput,
   extractTodoItemsFromToolInput,
   parseAgentOutputLine,
 } from '@partyvibe/agent-adapters';
@@ -605,4 +607,217 @@ test('#22 & #23 OpenCodeSessions supports interactive questions, jobs, reasoning
   assert.equal(events.some((e) => e.type === 'question_resolved' && e.requestId === 'form-1' && e.status === 'answered'), true);
   assert.equal(events.some((e) => e.type === 'user_message' && e.text === 'follow-up' && e.delivery === 'steer'), true);
   assert.equal(inboxUpdates.some((u) => u.type === 'delivered' && u.inboxId === 'inb-2'), true);
+});
+
+test('#35 parses agy tool_info.parameters for update_steps, ask_question, invoke_subagent, and tool_info.output', () => {
+  const stepsLine = JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      step_index: 2,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'update_steps',
+      tool_info: {
+        name: 'update_steps',
+        parameters: {
+          steps: [
+            { status: 'in_progress', title: 'Inspect Canvas overlay' },
+            { status: 'pending', title: 'Fix scroll container' },
+          ],
+        },
+        output: 'OK',
+      },
+    },
+  });
+  const stepEvents = parseAgentOutputLine(stepsLine, 'm-agy-1');
+  const todoEv = stepEvents.find((e) => e.type === 'todo_list');
+  assert.ok(todoEv && todoEv.type === 'todo_list');
+  assert.deepEqual(todoEv.items, [
+    { id: 'todo-1', content: 'Inspect Canvas overlay', status: 'in_progress' },
+    { id: 'todo-2', content: 'Fix scroll container', status: 'pending' },
+  ]);
+  const resEv = stepEvents.find((e) => e.type === 'tool_result');
+  assert.ok(resEv && resEv.type === 'tool_result');
+  assert.equal(resEv.outputSnippet, 'OK');
+
+  const askLine = JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      step_index: 3,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'ask_question',
+      tool_info: {
+        name: 'ask_question',
+        parameters: {
+          questions: [
+            {
+              question: 'Choose UI mode',
+              is_multi_select: false,
+              options: ['(Recommended) Modal', 'Inline'],
+            },
+            {
+              question: 'Pick features',
+              is_multi_select: true,
+              options: ['Canvas', 'HUD'],
+            },
+          ],
+        },
+      },
+    },
+  });
+  const askEvents = parseAgentOutputLine(askLine, 'm-agy-1');
+  const qEv = askEvents.find((e) => e.type === 'question');
+  assert.ok(qEv && qEv.type === 'question');
+  assert.equal(qEv.fields?.length, 2);
+  assert.equal(qEv.fields?.[0]?.type, 'select');
+  assert.equal(qEv.fields?.[0]?.allowCustom, true);
+  assert.equal(qEv.fields?.[1]?.type, 'multiselect');
+
+  const subagentLine = JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      step_index: 4,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'invoke_subagent',
+      tool_info: {
+        name: 'invoke_subagent',
+        parameters: {
+          Role: 'Codebase Researcher',
+          TypeName: 'research',
+          Prompt: 'Inspect canvas layout',
+        },
+      },
+    },
+  });
+  const bg = extractBackgroundTaskUpdateFromLine(subagentLine, 5000);
+  assert.ok(bg);
+  assert.equal(bg.kind, 'subagent');
+  assert.equal(bg.title, 'Codebase Researcher');
+  assert.equal(bg.status, 'running');
+});
+
+test('#35 parses Claude AskUserQuestion and background Task/Bash tools, and OpenCode custom form fields', () => {
+  const claudeAskLine = JSON.stringify({
+    type: 'assistant',
+    message: {
+      id: 'msg-ask',
+      content: [
+        {
+          type: 'tool_use',
+          id: 'toolu_ask_1',
+          name: 'AskUserQuestion',
+          input: {
+            questions: [
+              {
+                header: 'Storage',
+                question: 'Which backend should we use?',
+                multiSelect: false,
+                options: [
+                  { label: 'SQLite (Recommended)', description: 'Zero setup' },
+                  { label: 'Postgres', description: 'Remote server' },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  const events = parseAgentOutputLine(claudeAskLine, 'm-claude-1');
+  const qEv = events.find((e) => e.type === 'question');
+  assert.ok(qEv && qEv.type === 'question');
+  assert.equal(qEv.requestId, 'toolu_ask_1');
+  assert.equal(qEv.options?.length, 2);
+  assert.equal(qEv.allowCustom, true);
+
+  const claudeBgLine = JSON.stringify({
+    type: 'assistant',
+    message: {
+      id: 'msg-bg',
+      content: [
+        {
+          type: 'tool_use',
+          id: 'toolu_bg_1',
+          name: 'Bash',
+          input: {
+            command: 'pnpm test',
+            description: 'Run test suite',
+            run_in_background: true,
+          },
+        },
+      ],
+    },
+  });
+  const bgTask = extractBackgroundTaskUpdateFromLine(claudeBgLine, 1234);
+  assert.ok(bgTask);
+  assert.equal(bgTask.kind, 'shell');
+  assert.equal(bgTask.title, 'Run test suite');
+  assert.equal(bgTask.command, 'pnpm test');
+
+  const formEv = mapFormToQuestionEvent(
+    {
+      id: 'f-multi',
+      sessionID: 's1',
+      title: 'Grill me',
+      fields: [
+        {
+          key: 'q1',
+          title: 'Scope',
+          type: 'string',
+          options: [{ label: 'Minimal', value: 'minimal' }],
+          custom: true,
+        } as never,
+        {
+          key: 'q2',
+          title: 'Platforms',
+          type: 'multiselect',
+          options: [{ label: 'Windows', value: 'win' }, { label: 'macOS', value: 'mac' }],
+          custom: true,
+        } as never,
+      ],
+    },
+    { id: 'ev-f', ts: 20 },
+  );
+  assert.equal(formEv.fields?.length, 2);
+  assert.equal(formEv.fields?.[0]?.allowCustom, true);
+  assert.equal(formEv.fields?.[1]?.allowCustom, true);
+  assert.equal(extractQuestionFromToolInput('read_file', { path: 'a.ts' }, 'c1', { id: 'e1', ts: 1 }), null);
+});
+
+test('#35 replyAgentQuestion resolves CLI agent questions locally and sends formatted answers back', async (t) => {
+  const { state, sent, idle } = await busyChat(t, 'claude');
+  await idle();
+  state().pushAgentEvent(
+    'wt',
+    {
+      id: 'q-cli-1',
+      ts: 10,
+      type: 'question',
+      requestId: 'toolu_q1',
+      kind: 'question',
+      header: 'Вопросы агента (2)',
+      question: 'Ответьте на вопросы агента (2)',
+      fields: [
+        { key: 'q1', title: 'Mode', type: 'select', options: [{ label: 'Modal', value: 'Modal' }], allowCustom: true },
+        { key: 'q2', title: 'Scope', type: 'multiselect', options: [{ label: 'HUD', value: 'HUD' }], allowCustom: true },
+      ],
+    },
+    'chat',
+    'claude',
+  );
+  assert.equal(state().pendingQuestionsByChat.chat?.length, 1);
+
+  await state().replyAgentQuestion({
+    chatId: 'chat',
+    requestId: 'toolu_q1',
+    kind: 'question',
+    answer: { q1: 'Modal', q2: ['HUD'] },
+    answerSummary: '1. Modal · 2. HUD',
+    replyText: '1. Mode: Modal\n2. Scope: HUD',
+  });
+  assert.equal(state().pendingQuestionsByChat.chat?.length ?? 0, 0);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.prompt, '1. Mode: Modal\n2. Scope: HUD');
 });

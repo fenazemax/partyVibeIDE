@@ -264,6 +264,15 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const [drawTool, setDrawTool] = useState<DrawTool>('off');
   const [drawColor, setDrawColor] = useState(CANVAS_COLORS[0]!);
   const [hideDrawings, setHideDrawings] = useState(false);
+  const selectDrawTool = (next: DrawTool) => {
+    setDrawTool(next);
+    if (next !== 'off') {
+      setHideDrawings(false);
+    }
+    if (next === 'pen') {
+      updateWatcherActivity('drawing');
+    }
+  };
   const [showPortForm, setShowPortForm] = useState(false);
   const [showStreamPicker, setShowStreamPicker] = useState(false);
   const [portInput, setPortInput] = useState('5173');
@@ -1121,7 +1130,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               >
                 <button
                   type="button"
-                  onClick={() => setDrawTool('off')}
+                  onClick={() => selectDrawTool('off')}
                   className={`rounded px-2 py-0.5 ${
                     drawTool === 'off'
                       ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -1132,10 +1141,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                  setDrawTool('pen');
-                  updateWatcherActivity('drawing');
-                }}
+                  onClick={() => selectDrawTool('pen')}
                   className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
                     drawTool === 'pen'
                       ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -1147,7 +1153,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDrawTool('laser')}
+                  onClick={() => selectDrawTool('laser')}
                   className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
                     drawTool === 'laser'
                       ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -1159,7 +1165,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDrawTool('pin')}
+                  onClick={() => selectDrawTool('pin')}
                   className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
                     drawTool === 'pin'
                       ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -1237,39 +1243,42 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             </div>
           </div>
 
-          {/* Full-width scrollable ChatUI with full-width Canvas & Figma Pins overlay */}
-          <div className="relative min-h-[120px] flex-1 overflow-y-auto px-6 py-6">
-            <AgentHud
-              todos={activeTodos}
-              backgroundTasks={activeBgTasks}
-              isSpectator={isSpectator}
-            />
-            <ChatCanvasOverlay
-              globalWorktreeId={globalCanvasWorktreeId}
-              tool={drawTool}
-              color={drawColor}
-              hidden={hideDrawings}
-              strokes={canvasStrokes}
-              cursors={canvasCursors}
-              pins={canvasPins}
-              onCommitStroke={commitCanvasStroke}
-              onMoveCursor={(x, y) => {
-                if (globalCanvasWorktreeId && party?.connected) {
-                  window.partyvibe.partyCanvasCursor(globalCanvasWorktreeId, x, y);
-                }
-              }}
-              onAddPin={(x, y, text) => {
-                if (globalCanvasWorktreeId) {
-                  addCanvasPin(globalCanvasWorktreeId, x, y, text);
-                }
-              }}
-              onDeletePin={(pinId) => {
-                if (globalCanvasWorktreeId) {
-                  deleteCanvasPin(globalCanvasWorktreeId, pinId);
-                }
-              }}
-            />
-            <div className="relative z-10 mx-auto max-w-[70ch] space-y-5 [overflow-wrap:anywhere]">
+          {/* Agent HUD (todo list + background tasks) docked above scrollable chat (#23, #35) */}
+          <AgentHud
+            todos={activeTodos}
+            backgroundTasks={activeBgTasks}
+            isSpectator={isSpectator}
+          />
+
+          {/* Full-width scrollable ChatUI with full-height Canvas & Figma Pins overlay */}
+          <div className="relative min-h-[120px] flex-1 overflow-y-auto">
+            <div className="relative min-h-full px-6 py-6">
+              <ChatCanvasOverlay
+                globalWorktreeId={globalCanvasWorktreeId}
+                tool={drawTool}
+                color={drawColor}
+                hidden={hideDrawings}
+                strokes={canvasStrokes}
+                cursors={canvasCursors}
+                pins={canvasPins}
+                onCommitStroke={commitCanvasStroke}
+                onMoveCursor={(x, y) => {
+                  if (globalCanvasWorktreeId && party?.connected) {
+                    window.partyvibe.partyCanvasCursor(globalCanvasWorktreeId, x, y);
+                  }
+                }}
+                onAddPin={(x, y, text) => {
+                  if (globalCanvasWorktreeId) {
+                    addCanvasPin(globalCanvasWorktreeId, x, y, text);
+                  }
+                }}
+                onDeletePin={(pinId) => {
+                  if (globalCanvasWorktreeId) {
+                    deleteCanvasPin(globalCanvasWorktreeId, pinId);
+                  }
+                }}
+              />
+              <div className="relative z-10 mx-auto max-w-[70ch] space-y-5 [overflow-wrap:anywhere]">
               {activeRemoteWorktree && activeRemoteWorktree.visibility === 'diff_only' ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">
                   Владелец открыл этот worktree в режиме <b>Только Diff</b>. Изменённые строки
@@ -1325,6 +1334,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               )}
               {visibleDraft && <DraftPreview draft={visibleDraft} />}
               <div ref={bottomRef} />
+            </div>
             </div>
           </div>
 

@@ -63,6 +63,7 @@ export function ChatCanvasOverlay({
   const lastCursorSentRef = useRef(0);
 
   useEffect(() => {
+    if (hidden) return;
     const el = containerRef.current;
     if (!el) return;
     const update = () => setBoxWidth(el.clientWidth || 800);
@@ -70,7 +71,7 @@ export function ChatCanvasOverlay({
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [hidden]);
 
   const hasEphemeral =
     strokes.some((s) => s.mode === 'laser') || cursors.length > 0;

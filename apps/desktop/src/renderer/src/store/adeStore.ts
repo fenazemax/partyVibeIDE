@@ -352,6 +352,7 @@ interface AdeState {
     decision?: 'once' | 'always' | 'reject';
     answer?: Record<string, string | number | boolean | string[]>;
     answerSummary?: string;
+    replyText?: string;
     cancelled?: boolean;
     message?: string;
   }) => Promise<void>;
@@ -2411,18 +2412,60 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   replyAgentQuestion: async (opts) => {
-    await window.partyvibe.replyAgentQuestion(opts);
-    set((s) => {
-      const ocKey = chatKey(opts.chatId, 'opencode');
-      const next = { ...s.pendingQuestionsByChat };
-      if (next[ocKey]) {
-        next[ocKey] = next[ocKey]!.filter((q) => q.requestId !== opts.requestId);
-      }
-      if (next[opts.chatId]) {
-        next[opts.chatId] = next[opts.chatId]!.filter((q) => q.requestId !== opts.requestId);
-      }
-      return { pendingQuestionsByChat: next };
-    });
+    const state = get();
+    const isOpenCode = state.selectedAgent === 'opencode';
+    const worktreeId = state.activeWorktree?.id;
+
+    if (isOpenCode || opts.kind === 'permission') {
+      await window.partyvibe.replyAgentQuestion(opts);
+      set((s) => {
+        const ocKey = chatKey(opts.chatId, 'opencode');
+        const next = { ...s.pendingQuestionsByChat };
+        if (next[ocKey]) {
+          next[ocKey] = next[ocKey]!.filter((q) => q.requestId !== opts.requestId);
+        }
+        if (next[opts.chatId]) {
+          next[opts.chatId] = next[opts.chatId]!.filter((q) => q.requestId !== opts.requestId);
+        }
+        return { pendingQuestionsByChat: next };
+      });
+      return;
+    }
+
+    const key = chatKey(opts.chatId, state.selectedAgent);
+    const pending = (state.pendingQuestionsByChat[key] ?? []).find(
+      (q) => q.requestId === opts.requestId,
+    );
+    if (worktreeId) {
+      get().pushAgentEvent(
+        worktreeId,
+        {
+          id: `qr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          ts: Date.now(),
+          type: 'question_resolved',
+          requestId: opts.requestId,
+          kind: 'question',
+          status: opts.cancelled ? 'cancelled' : 'answered',
+          ...(pending?.question ? { question: pending.question } : {}),
+          answerSummary: opts.cancelled ? 'Отменено' : opts.answerSummary,
+        },
+        opts.chatId,
+        state.selectedAgent,
+      );
+    } else {
+      set((s) => {
+        const next = { ...s.pendingQuestionsByChat };
+        if (next[key]) {
+          next[key] = next[key]!.filter((q) => q.requestId !== opts.requestId);
+        }
+        return { pendingQuestionsByChat: next };
+      });
+    }
+
+    const replyPrompt = (opts.replyText ?? opts.answerSummary ?? '').trim();
+    if (!opts.cancelled && replyPrompt) {
+      await get().sendPrompt(replyPrompt);
+    }
   },
 
   loadPendingOpenCodeQuestions: async (chatId, cwd) => {

@@ -3,7 +3,15 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import type { AgentEvent, AgentTodoItem, AgentType, DetectedAgent } from '@partyvibe/shared';
+import type {
+  AgentBackgroundTask,
+  AgentEvent,
+  AgentQuestionField,
+  AgentQuestionOption,
+  AgentTodoItem,
+  AgentType,
+  DetectedAgent,
+} from '@partyvibe/shared';
 
 const execFileAsync = promisify(execFile);
 
@@ -749,7 +757,291 @@ export function summarizeToolInput(input: unknown): string {
   return '';
 }
 
-const TODO_TOOL_RE = /^(?:todowrite|todo_write|write_todos|todo|update_plan|update_steps|task_write)$/i;
+const TODO_TOOL_RE =
+  /^(?:todowrite|todo_write|write_todos|todo|todo_list|todolist|update_plan|update_steps|update_todos|set_todos|manage_todos|task_write)$/i;
+
+const QUESTION_TOOL_RE =
+  /^(?:ask_question|askuserquestion|ask_user_question|ask_questions|question|user_question|request_user_input)$/i;
+
+const SUBAGENT_TOOL_RE =
+  /^(?:invoke_subagent|browser_subagent|run_workflow|subagent|task|agent|spawn_agent)$/i;
+
+const SHELL_TOOL_RE = /^(?:run_command|bash|shell|exec_command|execute_command)$/i;
+
+function parseJsonObjectInput(input: unknown): Record<string, unknown> | null {
+  let parsed: unknown = input;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+function normalizeQuestionOptions(raw: unknown): AgentQuestionOption[] {
+  if (!Array.isArray(raw)) return [];
+  const options: AgentQuestionOption[] = [];
+  for (const entry of raw) {
+    if (typeof entry === 'string') {
+      const label = entry.trim();
+      if (label) options.push({ label, value: label });
+      continue;
+    }
+    if (entry && typeof entry === 'object') {
+      const rec = entry as Record<string, unknown>;
+      const labelRaw = rec.label ?? rec.title ?? rec.value ?? rec.text;
+      const label = typeof labelRaw === 'string' ? labelRaw.trim() : '';
+      if (!label) continue;
+      const value = typeof rec.value === 'string' && rec.value.trim() ? rec.value.trim() : label;
+      const description =
+        typeof rec.description === 'string' && rec.description.trim()
+          ? rec.description.trim()
+          : undefined;
+      options.push({
+        label,
+        value,
+        ...(description ? { description } : {}),
+      });
+    }
+  }
+  return options;
+}
+
+export function extractQuestionFromToolInput(
+  toolName: string,
+  input: unknown,
+  callId: string,
+  base: { id: string; ts: number },
+): Extract<AgentEvent, { type: 'question' }> | null {
+  if (!QUESTION_TOOL_RE.test(toolName.trim())) return null;
+  const rec = parseJsonObjectInput(input);
+  if (!rec) return null;
+
+  const rawQuestions = Array.isArray(rec.questions) ? rec.questions : null;
+  const fields: AgentQuestionField[] = [];
+
+  if (rawQuestions && rawQuestions.length > 0) {
+    rawQuestions.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return;
+      const q = entry as Record<string, unknown>;
+      const questionTextRaw = q.question ?? q.title ?? q.prompt ?? q.text;
+      const questionText = typeof questionTextRaw === 'string' ? questionTextRaw.trim() : '';
+      if (!questionText) return;
+      const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim() : undefined;
+      const options = normalizeQuestionOptions(q.options ?? q.choices);
+      const isMulti = Boolean(
+        q.is_multi_select ?? q.multiSelect ?? q.multi_select ?? q.multiple,
+      );
+      const allowCustomRaw =
+        q.allowCustom ?? q.allow_custom ?? q.allowOther ?? q.allow_other ?? q.custom;
+      const allowCustom = allowCustomRaw === undefined ? true : Boolean(allowCustomRaw);
+      const key = typeof q.key === 'string' && q.key.trim() ? q.key.trim() : `q${idx + 1}`;
+      fields.push({
+        key,
+        title: header ? `${header}: ${questionText}` : questionText,
+        type: isMulti ? 'multiselect' : options.length > 0 ? 'select' : 'string',
+        required: q.required !== false,
+        ...(options.length > 0 ? { options } : {}),
+        allowCustom,
+      });
+    });
+  } else {
+    const singleTextRaw = rec.question ?? rec.prompt ?? rec.message ?? rec.title;
+    const singleText = typeof singleTextRaw === 'string' ? singleTextRaw.trim() : '';
+    if (!singleText) return null;
+    const options = normalizeQuestionOptions(rec.options ?? rec.choices);
+    const isMulti = Boolean(
+      rec.is_multi_select ?? rec.multiSelect ?? rec.multi_select ?? rec.multiple,
+    );
+    const allowCustomRaw =
+      rec.allowCustom ?? rec.allow_custom ?? rec.allowOther ?? rec.allow_other ?? rec.custom;
+    const allowCustom = allowCustomRaw === undefined ? true : Boolean(allowCustomRaw);
+    fields.push({
+      key: 'answer',
+      title: singleText,
+      type: isMulti ? 'multiselect' : options.length > 0 ? 'select' : 'string',
+      required: true,
+      ...(options.length > 0 ? { options } : {}),
+      allowCustom,
+    });
+  }
+
+  if (fields.length === 0) return null;
+  const singleField = fields.length === 1 ? fields[0] : undefined;
+  const headerRaw = typeof rec.header === 'string' && rec.header.trim()
+    ? rec.header.trim()
+    : typeof rec.title === 'string' && rec.title.trim()
+      ? rec.title.trim()
+      : undefined;
+  return {
+    ...base,
+    type: 'question',
+    requestId: callId,
+    kind: 'question',
+    header: headerRaw ?? (fields.length > 1 ? `Вопросы агента (${fields.length})` : 'Вопрос агента'),
+    question: singleField?.title ?? `Ответьте на вопросы агента (${fields.length})`,
+    ...(singleField?.options ? { options: singleField.options } : {}),
+    fields,
+    ...(singleField?.type === 'multiselect' ? { multiple: true } : {}),
+    allowCustom: singleField ? Boolean(singleField.allowCustom) : true,
+  };
+}
+
+export function extractBackgroundTaskFromToolCall(
+  toolName: string,
+  input: unknown,
+  callId: string,
+  status: 'running' | 'done' | 'error',
+  ts: number,
+): AgentBackgroundTask | null {
+  const cleanName = toolName.trim();
+  const rec = parseJsonObjectInput(input);
+  const mappedStatus: AgentBackgroundTask['status'] =
+    status === 'error' ? 'error' : status === 'done' ? 'completed' : 'running';
+
+  if (SUBAGENT_TOOL_RE.test(cleanName)) {
+    const titleRaw =
+      rec?.Role ??
+      rec?.role ??
+      rec?.description ??
+      rec?.Description ??
+      rec?.title ??
+      rec?.TypeName ??
+      rec?.subagent_type ??
+      rec?.agent;
+    const title =
+      typeof titleRaw === 'string' && titleRaw.trim()
+        ? titleRaw.trim().slice(0, 100)
+        : cleanName === 'browser_subagent'
+          ? 'Браузерный сабагент'
+          : cleanName === 'run_workflow'
+            ? 'Рабочий процесс'
+            : 'Сабагент';
+    const descRaw = rec?.Prompt ?? rec?.prompt ?? rec?.Description ?? rec?.description;
+    const description =
+      typeof descRaw === 'string' && descRaw.trim() ? descRaw.trim().slice(0, 220) : undefined;
+    return {
+      id: callId,
+      kind: 'subagent',
+      title,
+      ...(description && description !== title ? { description } : {}),
+      status: mappedStatus,
+      startedAt: ts,
+      ...(mappedStatus !== 'running' ? { completedAt: ts } : {}),
+    };
+  }
+
+  if (SHELL_TOOL_RE.test(cleanName) && rec) {
+    const isBackground =
+      rec.run_in_background === true ||
+      rec.IsDaemon === true ||
+      rec.background === true ||
+      rec.async === true ||
+      (typeof rec.WaitMsBeforeAsync === 'number' && rec.WaitMsBeforeAsync <= 1000);
+    if (!isBackground) return null;
+    const cmdRaw = rec.CommandLine ?? rec.command ?? rec.cmd;
+    const command = typeof cmdRaw === 'string' && cmdRaw.trim() ? cmdRaw.trim() : undefined;
+    const titleRaw = rec.toolSummary ?? rec.description ?? rec.title ?? command;
+    const title =
+      typeof titleRaw === 'string' && titleRaw.trim()
+        ? titleRaw.trim().slice(0, 100)
+        : 'Фоновая команда';
+    return {
+      id: callId,
+      kind: 'shell',
+      title,
+      ...(command ? { command: command.slice(0, 300) } : {}),
+      status: mappedStatus,
+      startedAt: ts,
+      ...(mappedStatus !== 'running' ? { completedAt: ts } : {}),
+    };
+  }
+
+  return null;
+}
+
+export function extractBackgroundTaskUpdateFromLine(
+  line: string,
+  ts = Date.now(),
+): AgentBackgroundTask | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  // Antigravity CLI step_update
+  if (obj.event === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+    const su = obj.step_update as Record<string, unknown>;
+    const stepType = String(su.step_type ?? '');
+    if (!stepType || stepType === 'user_input' || stepType === 'agent_response' ||
+        stepType === 'thinking' || stepType === 'thought' || stepType === 'reasoning') {
+      return null;
+    }
+    const toolInfo =
+      su.tool_info && typeof su.tool_info === 'object'
+        ? (su.tool_info as Record<string, unknown>)
+        : null;
+    const toolName = String(su.tool_name ?? toolInfo?.name ?? su.name ?? stepType);
+    const rawInput =
+      toolInfo?.parameters ??
+      toolInfo?.input ??
+      toolInfo?.args ??
+      toolInfo?.arguments ??
+      su.input ??
+      su.args ??
+      su.arguments;
+    const state = String(su.state ?? '');
+    const status = state === 'ERROR' || state === 'FAILED' ? 'error' : state === 'DONE' ? 'done' : 'running';
+    const callId = `agy-step-${su.step_index ?? 0}`;
+    return extractBackgroundTaskFromToolCall(toolName, rawInput, callId, status, ts);
+  }
+
+  // OpenCode CLI part.tool
+  if (obj.part && typeof obj.part === 'object') {
+    const part = obj.part as Record<string, unknown>;
+    if (String(part.type ?? '') === 'tool') {
+      const callId = String(part.callID ?? part.id ?? '');
+      if (!callId) return null;
+      const name = String(part.tool ?? 'tool');
+      const st = (part.state && typeof part.state === 'object'
+        ? (part.state as Record<string, unknown>)
+        : {}) as Record<string, unknown>;
+      const rawStatus = String(st.status ?? 'running');
+      const status = rawStatus === 'error' ? 'error' : rawStatus === 'completed' ? 'done' : 'running';
+      return extractBackgroundTaskFromToolCall(name, st.input, callId, status, ts);
+    }
+  }
+
+  // Claude Code assistant tool_use
+  if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
+    const msg = obj.message as { content?: Array<Record<string, unknown>> };
+    for (const block of msg.content ?? []) {
+      if (block.type === 'tool_use') {
+        const callId = String(block.id ?? '');
+        if (!callId) continue;
+        const task = extractBackgroundTaskFromToolCall(
+          String(block.name ?? 'tool'),
+          block.input,
+          callId,
+          'running',
+          ts,
+        );
+        if (task) return task;
+      }
+    }
+  }
+
+  return null;
+}
 
 function normalizeTodoStatus(raw: unknown): AgentTodoItem['status'] {
   const s = String(raw ?? '').toLowerCase().trim();
@@ -879,8 +1171,22 @@ export function parseAgentOutputLine(
         }
         // Any other agy step_type (tool execution: view_file, run_command, replace_file_content, etc.)
         if (stepType) {
-          const toolName = String(su.tool_name ?? su.name ?? stepType);
-          const rawInput = su.input ?? su.args ?? su.arguments ?? su.summary ?? su.command ?? su.path;
+          const toolInfo =
+            su.tool_info && typeof su.tool_info === 'object'
+              ? (su.tool_info as Record<string, unknown>)
+              : null;
+          const toolName = String(su.tool_name ?? toolInfo?.name ?? su.name ?? stepType);
+          const rawInput =
+            toolInfo?.parameters ??
+            toolInfo?.input ??
+            toolInfo?.args ??
+            toolInfo?.arguments ??
+            su.input ??
+            su.args ??
+            su.arguments ??
+            su.summary ??
+            su.command ??
+            su.path;
           const summary = summarizeToolInput(rawInput);
           const status = state === 'ERROR' || state === 'FAILED' ? 'error' : state === 'DONE' ? 'done' : 'running';
           events.push({
@@ -896,7 +1202,20 @@ export function parseAgentOutputLine(
           if (todos) {
             events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
           }
-          const rawOut = su.output ?? su.result ?? su.error;
+          const questionEv = extractQuestionFromToolInput(toolName, rawInput, callId, {
+            id: makeId(),
+            ts,
+          });
+          if (questionEv) {
+            events.push(questionEv);
+          }
+          const rawOut =
+            toolInfo?.output ??
+            toolInfo?.result ??
+            toolInfo?.error ??
+            su.output ??
+            su.result ??
+            su.error;
           if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
             const outStr =
               typeof rawOut === 'string'
@@ -975,6 +1294,13 @@ export function parseAgentOutputLine(
           if (todos) {
             events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
           }
+          const questionEv = extractQuestionFromToolInput(name, st.input, callId, {
+            id: makeId(),
+            ts,
+          });
+          if (questionEv) {
+            events.push(questionEv);
+          }
           const out = st.output ?? st.error;
           if ((status === 'done' || status === 'error') && typeof out === 'string' && out.trim()) {
             events.push({
@@ -1034,11 +1360,12 @@ export function parseAgentOutputLine(
             });
           } else if (block.type === 'tool_use') {
             const toolName = String(block.name ?? 'tool');
+            const callId = String(block.id ?? makeId());
             events.push({
               id: makeId(),
               ts,
               type: 'tool_call',
-              callId: String(block.id ?? makeId()),
+              callId,
               name: toolName,
               inputSummary: summarizeToolInput(block.input),
               status: 'running',
@@ -1046,6 +1373,13 @@ export function parseAgentOutputLine(
             const todos = extractTodoItemsFromToolInput(toolName, block.input);
             if (todos) {
               events.push({ id: makeId(), ts, type: 'todo_list', items: todos });
+            }
+            const questionEv = extractQuestionFromToolInput(toolName, block.input, callId, {
+              id: makeId(),
+              ts,
+            });
+            if (questionEv) {
+              events.push(questionEv);
             }
           }
         });

@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import {
   buildPromptWithConversationContext,
   extractAgentSessionId,
+  extractBackgroundTaskUpdateFromLine,
   getAgentDescriptor,
   isStaleSessionError,
   parseAgentOutputLine,
@@ -9,7 +10,7 @@ import {
   type AgentEffort,
   type ConversationTurn,
 } from '@partyvibe/agent-adapters';
-import type { AgentEvent, AgentType, PromptDelivery } from '@partyvibe/shared';
+import type { AgentBackgroundTask, AgentEvent, AgentType, PromptDelivery } from '@partyvibe/shared';
 import type { SavedAttachment } from './attachments';
 
 function makeId(): string {
@@ -170,6 +171,17 @@ export class AgentSessionManager {
       let hasToolActivity = false;
       const bufferedStderr: string[] = [];
       const diagnosticLines: string[] = [];
+      const bgTasks = new Map<string, AgentBackgroundTask>();
+
+      const emitBackgroundTasks = () => {
+        if (bgTasks.size === 0) return;
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'background_tasks',
+          tasks: Array.from(bgTasks.values()),
+        });
+      };
 
       const flushBufferedStderr = () => {
         while (bufferedStderr.length > 0) {
@@ -197,12 +209,32 @@ export class AgentSessionManager {
             this.sessionStore.setAgentSession(descriptor.type, chatId, extracted, cwd);
           }
         }
+        const bgTask = extractBackgroundTaskUpdateFromLine(line);
+        if (bgTask) {
+          const prev = bgTasks.get(bgTask.id);
+          bgTasks.set(bgTask.id, {
+            ...bgTask,
+            startedAt: prev?.startedAt ?? bgTask.startedAt,
+          });
+          emitBackgroundTasks();
+        }
         const events = parseAgentOutputLine(line, messageId);
         if (events.length === 0) {
           recordDiagnostic(line);
         }
         for (const ev of events) {
           if (ev.type === 'tool_call') hasToolActivity = true;
+          if (ev.type === 'tool_result') {
+            const prevTask = bgTasks.get(ev.callId);
+            if (prevTask && prevTask.status === 'running') {
+              bgTasks.set(ev.callId, {
+                ...prevTask,
+                status: ev.exitCode && ev.exitCode !== 0 ? 'error' : 'completed',
+                completedAt: Date.now(),
+              });
+              emitBackgroundTasks();
+            }
+          }
           if (
             ev.type === 'thinking' ||
             ev.type === 'tool_call' ||
@@ -213,6 +245,9 @@ export class AgentSessionManager {
             flushBufferedStderr();
           }
           emit(worktreeId, ev);
+          if (ev.type === 'question') {
+            emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'waiting_input' });
+          }
         }
       };
 
@@ -296,6 +331,19 @@ export class AgentSessionManager {
         }
 
         flushBufferedStderr();
+        let bgUpdated = false;
+        const closedAt = Date.now();
+        for (const [id, task] of bgTasks.entries()) {
+          if (task.status === 'running') {
+            bgTasks.set(id, {
+              ...task,
+              status: code === 0 ? 'completed' : 'error',
+              completedAt: closedAt,
+            });
+            bgUpdated = true;
+          }
+        }
+        if (bgUpdated) emitBackgroundTasks();
         emit(worktreeId, {
           id: makeId(),
           ts: Date.now(),
