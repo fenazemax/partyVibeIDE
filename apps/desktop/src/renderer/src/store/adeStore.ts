@@ -365,6 +365,11 @@ interface AdeState {
     winningOutcome: PredictionOutcomeKey,
   ) => Promise<void>;
   partyCancelPrediction: (predictionId: string) => Promise<void>;
+  bingoOpen: boolean;
+  setBingoOpen: (open: boolean) => void;
+  partyBingoNew: () => Promise<void>;
+  partyBingoToggle: (cardId: string, cellIndex: number) => Promise<void>;
+  partyBingoEdit: (cardId: string, cellIndex: number, text: string) => Promise<void>;
   partySendSideComment: (
     anchorType: 'message' | 'diff_line',
     anchorId: string,
@@ -1286,6 +1291,21 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
+    if (msg.type === 'bingo.state') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.spaceId ? { ...sp, bingoCard: msg.card } : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
     if (msg.type === 'voice.peers') {
       const current = get();
       const previous = voiceRosterBaseline.get(msg.spaceId);
@@ -2054,6 +2074,42 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (!spaceId || !get().party?.connected) return;
     try {
       await window.partyvibe.partyPredictionCancel(spaceId, predictionId);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  bingoOpen: false,
+  setBingoOpen: (bingoOpen) => set({ bingoOpen }),
+
+  partyBingoNew: async () => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyBingoNew(spaceId);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyBingoToggle: async (cardId, cellIndex) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyBingoToggle(spaceId, cardId, cellIndex);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyBingoEdit: async (cardId, cellIndex, text) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyBingoEdit(spaceId, cardId, cellIndex, text);
     } catch (err) {
       get().setToast(String(err));
     }

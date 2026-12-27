@@ -19,6 +19,7 @@ import { cachedThreads, PartyServerStore, verifyToken } from './store.js';
 import { parseClientMessage } from './messages.js';
 import { listenForUpdates, RestartWindow } from './restart.js';
 import { PredictionManager } from './predictions.js';
+import { BingoManager } from './bingo.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -111,6 +112,25 @@ const predictions = new PredictionManager({
   },
 });
 
+const bingo = new BingoManager({
+  onStateChange: (spaceId, card) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'bingo.state', spaceId, card });
+    }
+  },
+  onSummaryChat: (spaceId, actorUserId, text) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    const chatMsg = store.addPartyChatMessage(spaceId, actorUserId, text);
+    if (!chatMsg) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+    }
+  },
+});
+
 const restart = new RestartWindow<WebSocket>(
   () => Array.from(socketsByUser.values()).flatMap((set) => [...set]),
   (notice) => {
@@ -119,7 +139,7 @@ const restart = new RestartWindow<WebSocket>(
   },
   () => shuttingDown || routes.size > 0 || voiceBySpace.size > 0 || streamByWorktree.size > 0 ||
     pendingWrites > 0 || activeExec.size > 0 || store.hasActiveAgent() || hasSharedCanvas() ||
-    predictions.hasActivePrediction() ||
+    predictions.hasActivePrediction() || bingo.hasActiveCard() ||
     Array.from(draftingUntil.values()).some((until) => until > Date.now()) ||
     Array.from(terminalByWorktree).some(([id, terminal]) => terminal.active && watchersByWorktree.has(id)) ||
     Array.from(socketsByUser.values()).some((set) => [...set].some((ws) => ws.readyState !== 1 || ws.bufferedAmount > 0)),
@@ -217,6 +237,7 @@ function broadcastStateToUsers(userIds: Iterable<string>): void {
           sp.id,
           sp.members.map((m) => m.id),
         );
+        sp.bingoCard = bingo.getCard(sp.id);
       }
       sendToUser(uid, { type: 'state.sync', snapshot });
     }
@@ -525,7 +546,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         msg.type === 'rpc.request' || msg.type === 'tunnel.http.req' || msg.type === 'voice.join' ||
         msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add' ||
         msg.type === 'prediction.create' || msg.type === 'prediction.bet' ||
-        msg.type === 'prediction.lock' || msg.type === 'prediction.resolve' || msg.type === 'prediction.cancel') {
+        msg.type === 'prediction.lock' || msg.type === 'prediction.resolve' || msg.type === 'prediction.cancel' ||
+        msg.type === 'bingo.new' || msg.type === 'bingo.toggle' || msg.type === 'bingo.edit') {
       restart.cancel();
     }
 
@@ -629,6 +651,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         sync = event.type === 'status' || before.length !== after.length ||
           before.some((t, i) => t.id !== after[i]?.id || t.agentType !== after[i]?.agentType);
         predictions.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
+        bingo.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
       }
       for (const memberId of space.memberIds) {
         if (memberId !== userId) sendToUser(memberId, outgoing);
@@ -653,6 +676,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         });
       }
       predictions.observeDiffUpdate(wt.spaceId, wt.id, msg.diffSummary);
+      bingo.observeDiffUpdate(wt.spaceId, msg.diffSummary);
       return;
     }
 
@@ -853,6 +877,52 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         predictionId: msg.predictionId,
         actorUserId: userId,
         spaceOwnerId: space.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'bingo.new') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const res = bingo.createNew(space.id, `${author.username}#${author.tag}`);
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'bingo.toggle') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const res = bingo.toggleCell({
+        spaceId: space.id,
+        cardId: msg.cardId,
+        cellIndex: msg.cellIndex,
+        actor: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'bingo.edit') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = bingo.editCell({
+        spaceId: space.id,
+        cardId: msg.cardId,
+        cellIndex: msg.cellIndex,
+        text: msg.text,
       });
       if (!res.ok) {
         socket.send(JSON.stringify({ type: 'error', message: res.error }));

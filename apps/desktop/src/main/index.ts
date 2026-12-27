@@ -1571,6 +1571,24 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
+  ipcMain.handle('party:bingoNew', (_e, opts: { spaceId: string }) => {
+    partyClient.newBingoCard(opts.spaceId);
+    return { ok: true };
+  });
+  ipcMain.handle(
+    'party:bingoToggle',
+    (_e, opts: { spaceId: string; cardId: string; cellIndex: number }) => {
+      partyClient.toggleBingoCell(opts.spaceId, opts.cardId, opts.cellIndex);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:bingoEdit',
+    (_e, opts: { spaceId: string; cardId: string; cellIndex: number; text: string }) => {
+      partyClient.editBingoCell(opts.spaceId, opts.cardId, opts.cellIndex, opts.text);
+      return { ok: true };
+    },
+  );
   ipcMain.handle(
     'party:sendSideComment',
     (
