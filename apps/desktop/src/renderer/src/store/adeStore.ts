@@ -397,8 +397,22 @@ function stoppedAgentState(state: AdeState, worktreeId: string, chatId: string |
   };
 }
 
-function canDiscardFile(state: AdeState): boolean {
-  return !state.openFileDirty || window.confirm(`Отменить изменения в ${state.openFilePath}?`);
+async function confirmAction(
+  message: string,
+  detail?: string,
+  confirmLabel?: string,
+): Promise<boolean> {
+  if (typeof window !== 'undefined' && typeof window.partyvibe?.confirmDialog === 'function') {
+    return window.partyvibe.confirmDialog({ message, detail, confirmLabel });
+  }
+  return typeof window !== 'undefined' && typeof window.confirm === 'function'
+    ? window.confirm(detail ? `${message}\n${detail}` : message)
+    : false;
+}
+
+async function canDiscardFile(state: AdeState): Promise<boolean> {
+  if (!state.openFileDirty) return true;
+  return confirmAction(`Отменить изменения в ${state.openFilePath}?`, undefined, 'Отменить изменения');
 }
 
 function extractConversationTurns(events: AgentEvent[]): Array<{ role: 'user' | 'assistant'; text: string }> {
@@ -1060,10 +1074,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   removeProject: async (projectId) => {
-    if (get().activeWorktree?.projectId === projectId && !canDiscardFile(get())) return;
+    if (get().activeWorktree?.projectId === projectId && !(await canDiscardFile(get()))) return;
     const { tuiActivity, worktreesByProject } = get();
-    if (worktreesByProject[projectId]?.some(w => tuiActivity.dirtyWorktrees.includes(w.id)) &&
-        !window.confirm('Неотправленный текст в TUI проекта будет потерян. Удалить проект?')) return;
+    if (
+      worktreesByProject[projectId]?.some((w) => tuiActivity.dirtyWorktrees.includes(w.id)) &&
+      !(await confirmAction(
+        'Неотправленный текст в TUI проекта будет потерян. Удалить проект?',
+        undefined,
+        'Удалить проект',
+      ))
+    ) {
+      return;
+    }
     const projects = await window.partyvibe.removeProject(projectId);
     const active = get().activeWorktree;
     set({ projects });
@@ -1123,16 +1145,37 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       get().setToast('Сначала сохрани изменения в редакторе');
       return;
     }
-    const tree = get().worktreesByProject[projectId]?.find(w => w.path === worktreePath);
+    const tree = get().worktreesByProject[projectId]?.find((w) => w.path === worktreePath);
     const warning = tree && get().tuiActivity.dirtyWorktrees.includes(tree.id)
-      ? ' Неотправленный текст в TUI будет потерян.' : '';
-    if (!window.confirm(`Удалить worktree ${worktreePath}? Ветка останется в Git.${warning}`)) return;
+      ? '\nНеотправленный текст в TUI будет потерян.' : '';
+    const confirmed = await confirmAction(
+      `Удалить worktree?`,
+      `${worktreePath}\nВетка останется в Git.${warning}`,
+      'Удалить',
+    );
+    if (!confirmed) return;
     let wts: WorktreeInfo[];
     try {
       wts = await window.partyvibe.removeWorktree(projectId, worktreePath, false);
     } catch (err) {
-      get().setToast(`Удаление отменено: ${String(err)}`);
-      return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/modified or untracked|not empty|use --force/i.test(msg)) {
+        const forceConfirmed = await confirmAction(
+          'В worktree есть незакоммиченные или неотслеживаемые файлы. Удалить принудительно?',
+          worktreePath,
+          'Удалить принудительно',
+        );
+        if (!forceConfirmed) return;
+        try {
+          wts = await window.partyvibe.removeWorktree(projectId, worktreePath, true);
+        } catch (forceErr) {
+          get().setToast(`Не удалось удалить worktree: ${String(forceErr)}`);
+          return;
+        }
+      } else {
+        get().setToast(`Удаление отменено: ${msg}`);
+        return;
+      }
     }
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
@@ -1165,7 +1208,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const state = get();
     const sameWorktree = wt && state.activeWorktree?.id === wt.id;
     if (sameWorktree && !chat) return;
-    if (!sameWorktree && !canDiscardFile(state)) return;
+    if (!sameWorktree && !(await canDiscardFile(state))) return;
 
     let sessionsByWorktree = state.sessionsByWorktree;
     let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
@@ -1299,7 +1342,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       set({ remoteThreadId: threadId ?? null, centerMode: 'chat' });
       return;
     }
-    if (!canDiscardFile(get())) return;
+    if (!(await canDiscardFile(get()))) return;
     fileRequest++;
     diffRequest++;
     refreshRequest++;
@@ -1825,7 +1868,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   openFile: async (relPath) => {
     if (get().openFilePath === relPath && get().openFileDirty) return;
-    if (!canDiscardFile(get())) return;
+    if (!(await canDiscardFile(get()))) return;
     const request = ++fileRequest;
     const remote = get().activeRemoteWorktree;
     if (remote) {

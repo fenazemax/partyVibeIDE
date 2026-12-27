@@ -107,6 +107,13 @@ export interface PartyVibeAPI {
   ) => Promise<{ ok: boolean }>;
   openInEditor: (path: string, editor?: 'code' | 'cursor') => Promise<{ ok: boolean }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;
+  openExternal: (url: string) => Promise<{ ok: boolean }>;
+  confirmDialog: (opts: {
+    message: string;
+    detail?: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+  }) => Promise<boolean>;
 
   // Agents
   detectAgents: () => Promise<DetectedAgent[]>;
@@ -367,6 +374,8 @@ const api: PartyVibeAPI = {
   openInEditor: (path, editor) =>
     ipcRenderer.invoke('shell:openInEditor', { path, editor }),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  confirmDialog: (opts) => ipcRenderer.invoke('dialog:confirm', opts),
 
   detectAgents: () => ipcRenderer.invoke('agents:detect'),
   getAgentsUsage: (forceRefresh) => ipcRenderer.invoke('agents:usage', forceRefresh),

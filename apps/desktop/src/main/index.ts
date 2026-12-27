@@ -81,6 +81,7 @@ const worktreeWatcher = new WorktreeWatcher();
 const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
+const ptyCwds = new Map<string, string>();
 const tuiEnabled = process.env.PARTYVIBE_TUI === '1' || (!app.isPackaged && process.env.PARTYVIBE_TUI !== '0');
 const tui = new TuiHost(
   () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
@@ -322,6 +323,7 @@ function createWindow(): void {
       session.kill();
     }
     ptySessions.clear();
+    ptyCwds.clear();
     for (const box of sharedPtyOutbox.values()) {
       if (box.timer) clearTimeout(box.timer);
     }
@@ -493,6 +495,31 @@ function registerIpcHandlers(): void {
     async (_e, opts: { projectId: string; worktreePath: string; force?: boolean }) => {
       const project = stateStore.getState().projects.find((p) => p.id === opts.projectId);
       if (!project) throw new Error('Project not found');
+      const targetLower = opts.worktreePath.toLowerCase();
+      const wtId = `${opts.projectId}:${targetLower}`;
+      // Release file locks (watchers, agents, PTYs) before removing the worktree on Windows.
+      if (activeWatchedWorktreeId === wtId) {
+        worktreeWatcher.stop();
+        activeWatchedWorktreeId = null;
+      }
+      agentManager.stop(wtId);
+      const native = nativeRuns.get(wtId);
+      if (native) {
+        openCode.stop(native.chatId);
+        await native.done.catch(() => {});
+      }
+      for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
+        const cwdLower = cwd.toLowerCase();
+        if (cwdLower === targetLower || cwdLower.startsWith(`${targetLower}\\`) || cwdLower.startsWith(`${targetLower}/`)) {
+          const term = ptySessions.get(ptyId);
+          if (term) {
+            term.kill();
+            ptySessions.delete(ptyId);
+            unsharePty(ptyId, null);
+          }
+          ptyCwds.delete(ptyId);
+        }
+      }
       await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
       return listWorktrees(project.rootPath, project.id, (wtPath) =>
         stateStore.getWorktreeVisibility(wtPath),
@@ -588,6 +615,44 @@ function registerIpcHandlers(): void {
     await shell.openPath(targetPath);
     return { ok: true };
   });
+
+  ipcMain.handle('shell:openExternal', async (_e, url: string) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { ok: false };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') {
+      return { ok: false };
+    }
+    await shell.openExternal(parsed.toString());
+    return { ok: true };
+  });
+
+  ipcMain.handle(
+    'dialog:confirm',
+    async (
+      _e,
+      opts: { message: string; detail?: string; confirmLabel?: string; cancelLabel?: string },
+    ) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'question',
+        title: 'PartyVibeIDE',
+        message: opts.message,
+        ...(opts.detail ? { detail: opts.detail } : {}),
+        buttons: [opts.cancelLabel ?? 'Отмена', opts.confirmLabel ?? 'Подтвердить'],
+        defaultId: 1,
+        cancelId: 0,
+      });
+      if (!mainWindow.isDestroyed()) {
+        mainWindow.focus();
+        mainWindow.webContents.focus();
+      }
+      return response === 1;
+    },
+  );
 
   // --- Agents ---
   ipcMain.handle('agents:detect', async () => detectInstalledAgents());
@@ -893,6 +958,7 @@ function registerIpcHandlers(): void {
       if (existing) {
         existing.kill();
         ptySessions.delete(opts.id);
+        ptyCwds.delete(opts.id);
         unsharePty(opts.id, null);
       }
 
@@ -942,6 +1008,7 @@ function registerIpcHandlers(): void {
       });
 
       ptySessions.set(opts.id, term);
+      ptyCwds.set(opts.id, opts.cwd || process.cwd());
 
       if (opts.shareWithParty && opts.localWorktreeId) {
         const mirror = new SharedTerminalMirror(spawnCols, spawnRows);
@@ -983,6 +1050,7 @@ function registerIpcHandlers(): void {
       term.onExit(({ exitCode }) => {
         if (ptySessions.get(opts.id) !== term) return;
         ptySessions.delete(opts.id);
+        ptyCwds.delete(opts.id);
         unsharePty(opts.id, exitCode);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:exit', { id: opts.id, exitCode });
@@ -1034,6 +1102,7 @@ function registerIpcHandlers(): void {
     if (term) {
       term.kill();
       ptySessions.delete(id);
+      ptyCwds.delete(id);
       unsharePty(id, null);
     }
   });

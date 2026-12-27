@@ -125,6 +125,7 @@ export async function listWorktrees(
     let wtPath = '';
     let head = '';
     let branch = 'detached';
+    let prunable = false;
 
     for (const line of lines) {
       if (line.startsWith('worktree ')) {
@@ -133,11 +134,14 @@ export async function listWorktrees(
         head = line.slice('HEAD '.length).trim().slice(0, 8);
       } else if (line.startsWith('branch ')) {
         branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
+      } else if (line === 'prunable' || line.startsWith('prunable ')) {
+        prunable = true;
       }
     }
 
     if (!wtPath) continue;
     const isMain = wtPath.toLowerCase() === normalizedRepo;
+    if (prunable && !isMain && !existsSync(wtPath)) continue;
     worktrees.push({
       id: `${projectId}:${wtPath.toLowerCase()}`,
       projectId,
@@ -180,15 +184,52 @@ export async function createWorktree(
   return { path: resolve(targetPath), branch };
 }
 
+export function isManagedWorktreePath(targetPath: string, managedRoot?: string): boolean {
+  const root = resolve(managedRoot ?? join(homedir(), '.partyvibe', 'worktrees'));
+  const resolvedTarget = resolve(targetPath);
+  const rel = relative(root, resolvedTarget);
+  return Boolean(rel) && !rel.startsWith('..') && !/^[a-zA-Z]:/.test(rel) && rel !== resolvedTarget;
+}
+
 export async function removeWorktree(
   repoPath: string,
   worktreePath: string,
   force = false,
+  managedRoot?: string,
 ): Promise<void> {
+  const resolvedTarget = resolve(worktreePath);
   const args = ['worktree', 'remove'];
   if (force) args.push('--force');
-  args.push(worktreePath);
-  await runGit(repoPath, args);
+  args.push(resolvedTarget);
+
+  const res = await runGit(repoPath, args, true);
+  if (res.code === 0) return;
+
+  const errText = (res.stderr || res.stdout || '').trim();
+  const notWorkingTree =
+    /not a working tree/i.test(errText) ||
+    /does not exist/i.test(errText) ||
+    /no such file or directory/i.test(errText);
+
+  if (notWorkingTree) {
+    await runGit(repoPath, ['worktree', 'prune'], true);
+    if (existsSync(resolvedTarget) && isManagedWorktreePath(resolvedTarget, managedRoot)) {
+      rmSync(resolvedTarget, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    }
+    return;
+  }
+
+  // On Windows, `git worktree remove --force` can fail with permission denied if a
+  // file handle was just released; prune and remove managed dir if force was requested.
+  if (force && isManagedWorktreePath(resolvedTarget, managedRoot)) {
+    if (existsSync(resolvedTarget)) {
+      rmSync(resolvedTarget, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    }
+    await runGit(repoPath, ['worktree', 'prune'], true);
+    if (!existsSync(resolvedTarget)) return;
+  }
+
+  throw new Error(errText || `git ${args.join(' ')} failed`);
 }
 
 export async function getDiffSummary(worktreePath: string): Promise<DiffFileSummary[]> {

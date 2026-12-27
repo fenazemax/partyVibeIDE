@@ -32,18 +32,46 @@ import type { LocalStateStore } from './store';
 
 const REQUEST_TIMEOUT = 20_000;
 const STREAM_IDLE_TIMEOUT = 60_000;
+const MODEL_POLL_DELAYS_MS = [600, 900, 1200, 1500] as const;
 
 async function localClient(): Promise<OpenCodeClient> {
   const executable = await resolveAgentLaunch('opencode');
-  const endpoint = await Service.ensure({
-    // Windows npm installs can expose only a .cmd shim. Pass no user input to it.
-    command: executable.useShell
-      ? [process.env.ComSpec || 'cmd.exe', '/d', '/c', executable.file, 'serve', '--service']
-      : [executable.file, 'serve', '--service'],
-    env: Object.fromEntries(Object.entries(executable.env)
-      .filter((entry): entry is [string, string] => entry[1] !== undefined)),
-  });
-  return OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
+  try {
+    const endpoint = await Service.ensure({
+      // Windows npm installs can expose only a .cmd shim. Pass no user input to it.
+      command: executable.useShell
+        ? [process.env.ComSpec || 'cmd.exe', '/d', '/c', executable.file, 'serve', '--service']
+        : [executable.file, 'serve', '--service'],
+      env: Object.fromEntries(Object.entries(executable.env)
+        .filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    });
+    return OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Не удалось запустить сервис OpenCode (${executable.file}): ${detail}. ` +
+      'Убедись, что установлен OpenCode v2, или укажи путь в ~/.partyvibe/agents.local.json.',
+    );
+  }
+}
+
+async function fetchEnabledChatModels(
+  client: OpenCodeClient,
+  directory: string,
+  signal: AbortSignal,
+) {
+  const query = async () => {
+    const { data } = await client.model.list({ location: { directory }, types: ['chat'] }, { signal });
+    return data.filter((m) => m.enabled && (!m.type || m.type === 'chat'));
+  };
+  let models = await query();
+  for (const waitMs of MODEL_POLL_DELAYS_MS) {
+    if (models.length > 0) break;
+    // A freshly started local service lazily loads remote/Go provider catalogs after the first request.
+    await delay(waitMs, undefined, { signal });
+    models = await query();
+  }
+  return models;
 }
 
 // Service discovery and the native permission dialog don't take an AbortSignal.
@@ -478,17 +506,8 @@ export class OpenCodeSessions {
 
   async models(directory: string) {
     const client = await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT));
-    const signal = AbortSignal.timeout(12_000);
-    const list = async () => {
-      const { data } = await client.model.list({ location: { directory }, types: ['chat'] }, { signal });
-      return data.filter((m) => m.enabled && (!m.type || m.type === 'chat'));
-    };
-    let models = await list();
-    if (!models.length) {
-      // A freshly started local service can reply before its providers are ready.
-      await delay(750, undefined, { signal });
-      models = await list();
-    }
+    const signal = AbortSignal.timeout(15_000);
+    const models = await fetchEnabledChatModels(client, directory, signal);
     if (!models.length) throw new Error('Подключи провайдера в OpenCode и обнови список моделей.');
     const options = [{ id: '', label: 'OpenCode · по умолчанию' }];
     for (const m of models) {
@@ -656,7 +675,13 @@ export class OpenCodeSessions {
       if (selected) {
         model = modelRef(selected);
       } else {
-        const { data } = await client.model.default({ location }, request());
+        let { data } = await client.model.default({ location }, request());
+        if (!data || !data.enabled) {
+          // On a freshly started service, model.default can return null until providers finish loading.
+          await fetchEnabledChatModels(client, cwd, request().signal).catch(() => []);
+          const refreshed = await client.model.default({ location }, request()).catch(() => ({ data: null }));
+          data = refreshed.data;
+        }
         if (!data || !data.enabled) throw new Error('Выбери доступную модель OpenCode');
         model = { providerID: data.providerID, id: data.id };
       }

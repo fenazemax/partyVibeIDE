@@ -49,6 +49,7 @@ import { BranchHealth } from './BranchHealth';
 import { AgentHud } from './AgentHud';
 import { AgentQuestionDialog } from './AgentQuestionDialog';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
+import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { StreamPickerModal } from './StreamPickerModal';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
@@ -137,6 +138,8 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     setSelectedEffort,
     centerMode,
     setCenterMode,
+    setRightTab,
+    openFile,
     chatEventsByWorktree,
     draftsByWorktree,
     remoteThreadId,
@@ -199,6 +202,33 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const draftKey = activeRemoteWorktree
     ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : `${selectedAgent}:${chatId}`;
   const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (centerMode === 'chat' && !isSpectator && selectedAgent !== 'pty') {
+      const raf = requestAnimationFrame(() => inputRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [centerMode, isSpectator, selectedAgent, activeWorktree?.id]);
+
+  const handleOpenMarkdownLink = (href: string) => {
+    const fileTarget = parseFileUri(href);
+    if (fileTarget) {
+      if (activeWorktree) {
+        const rel = toWorktreeRelativePath(fileTarget.filePath, activeWorktree.path);
+        if (rel) {
+          setRightTab('files');
+          void openFile(rel);
+          return;
+        }
+      }
+      void window.partyvibe.openPath(fileTarget.filePath);
+      return;
+    }
+    if (/^(https?:|mailto:)/i.test(href)) {
+      void window.partyvibe.openExternal(href);
+    }
+  };
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [drafts, setDrafts] = useState<Record<string, { text: string; audience: string }>>({});
   const [draftAttachments, setDraftAttachments] = useState<
@@ -1278,6 +1308,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                     onSendSideComment={(anchorId, text, emoji) =>
                       partySendSideComment('message', anchorId, text, emoji)
                     }
+                    onOpenLink={handleOpenMarkdownLink}
                   />
                 ))
               )}

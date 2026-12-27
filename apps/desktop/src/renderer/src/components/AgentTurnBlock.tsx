@@ -16,6 +16,13 @@ import {
   X,
 } from 'lucide-react';
 import { isSafeImageDataUrl, type AgentEvent, type SideComment } from '@partyvibe/shared';
+import {
+  parseInlineMarkdown,
+  parseMarkdownBlocks,
+  type InlineNode,
+  type MarkdownBlock,
+} from '../utils/markdown';
+import { getLanguageLabel, highlightLines } from '../utils/syntaxHighlight';
 
 const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
 
@@ -169,67 +176,228 @@ function pluralizeActions(n: number): string {
   return `${n} действий`;
 }
 
-function renderInlineMarkdown(text: string): React.ReactNode[] {
-  const parts: React.ReactNode[] = [];
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
-
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
+function renderInlineNodes(
+  nodes: InlineNode[],
+  onOpenLink?: (href: string) => void,
+  keyPrefix = 'in',
+): React.ReactNode[] {
+  return nodes.map((node, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    switch (node.type) {
+      case 'text':
+        return node.text;
+      case 'code':
+        return (
+          <code
+            key={key}
+            className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono-code text-[12.5px] text-[var(--text-primary)]"
+          >
+            {node.code}
+          </code>
+        );
+      case 'strong':
+        return (
+          <strong key={key} className="font-semibold text-[var(--text-primary)]">
+            {renderInlineNodes(node.children, onOpenLink, key)}
+          </strong>
+        );
+      case 'em':
+        return (
+          <em key={key} className="italic">
+            {renderInlineNodes(node.children, onOpenLink, key)}
+          </em>
+        );
+      case 'del':
+        return (
+          <del key={key} className="line-through opacity-75">
+            {renderInlineNodes(node.children, onOpenLink, key)}
+          </del>
+        );
+      case 'link':
+        return (
+          <a
+            key={key}
+            href={node.href}
+            title={node.href}
+            onClick={(e) => {
+              e.preventDefault();
+              onOpenLink?.(node.href);
+            }}
+            className="cursor-pointer text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 transition-colors hover:decoration-[var(--accent)]"
+          >
+            {renderInlineNodes(node.children, onOpenLink, key)}
+          </a>
+        );
     }
-    const token = match[0]!;
-    if (token.startsWith('**') && token.endsWith('**')) {
-      parts.push(
-        <strong key={key++} className="font-semibold text-[var(--text-primary)]">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (token.startsWith('`') && token.endsWith('`')) {
-      parts.push(
-        <code
-          key={key++}
-          className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono-code text-[12.5px] text-[var(--text-primary)]"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    }
-    lastIndex = match.index + token.length;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-  return parts;
+  });
 }
 
-function SimpleMarkdown({ text }: { text: string }) {
-  const segments = text.split(/(```[\s\S]*?```)/g);
+function CodeBlockPreview({ language, code }: { language: string | null; code: string }) {
+  const [copied, setCopied] = useState(false);
+  const lines = code.split('\n');
+  const highlighted = highlightLines(lines, language);
+  const label = getLanguageLabel(language) ?? language;
+
+  const handleCopy = () => {
+    void navigator.clipboard.writeText(code);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
   return (
-    <div className="space-y-2.5 text-[14px] leading-[1.65] text-[var(--text-primary)]">
-      {segments.map((seg, idx) => {
-        if (seg.startsWith('```') && seg.endsWith('```')) {
-          const inner = seg.slice(3, -3).replace(/^[a-zA-Z0-9_-]*\r?\n/, '');
-          return (
-            <pre
-              key={idx}
-              className="overflow-x-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-3 font-mono-code text-[12.5px] leading-relaxed text-[var(--text-primary)]"
-            >
-              {inner}
-            </pre>
-          );
-        }
-        const trimmed = seg.trim();
-        if (!trimmed) return null;
+    <div className="overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/40 px-3 py-1 text-[11px] text-[var(--text-muted)]">
+        <span className="font-mono-code">{label || 'code'}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          title="Копировать код"
+        >
+          {copied ? <Check className="h-3 w-3 text-[var(--sem-add)]" /> : <Copy className="h-3 w-3" />}
+          <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+        </button>
+      </div>
+      <pre className="overflow-x-auto p-3 font-mono-code text-[12.5px] leading-relaxed text-[var(--text-primary)]">
+        <code>
+          {highlighted.map((tokens, lineIdx) => (
+            <div key={lineIdx} className="min-h-[1.25em]">
+              {tokens.length === 0
+                ? ' '
+                : tokens.map((tok, tokIdx) =>
+                    tok.className ? (
+                      <span key={tokIdx} className={tok.className}>
+                        {tok.text}
+                      </span>
+                    ) : (
+                      <span key={tokIdx}>{tok.text}</span>
+                    ),
+                  )}
+            </div>
+          ))}
+        </code>
+      </pre>
+    </div>
+  );
+}
+
+const HEADING_CLASSES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
+  1: 'mt-3 text-[18px] font-semibold leading-snug text-[var(--text-primary)]',
+  2: 'mt-2.5 text-[16px] font-semibold leading-snug text-[var(--text-primary)]',
+  3: 'mt-2 text-[15px] font-semibold leading-snug text-[var(--text-primary)]',
+  4: 'mt-1.5 text-[14px] font-semibold leading-snug text-[var(--text-primary)]',
+  5: 'mt-1 text-[13.5px] font-semibold leading-snug text-[var(--text-secondary)]',
+  6: 'mt-1 text-[13px] font-semibold leading-snug text-[var(--text-muted)]',
+};
+
+function renderMarkdownBlocks(
+  blocks: MarkdownBlock[],
+  onOpenLink?: (href: string) => void,
+  keyPrefix = 'blk',
+): React.ReactNode[] {
+  return blocks.map((block, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    switch (block.type) {
+      case 'heading': {
+        const children = renderInlineNodes(parseInlineMarkdown(block.text), onOpenLink, key);
+        const cls = HEADING_CLASSES[block.level];
+        if (block.level === 1) return <h1 key={key} className={cls}>{children}</h1>;
+        if (block.level === 2) return <h2 key={key} className={cls}>{children}</h2>;
+        if (block.level === 3) return <h3 key={key} className={cls}>{children}</h3>;
+        if (block.level === 4) return <h4 key={key} className={cls}>{children}</h4>;
+        if (block.level === 5) return <h5 key={key} className={cls}>{children}</h5>;
+        return <h6 key={key} className={cls}>{children}</h6>;
+      }
+      case 'code':
+        return <CodeBlockPreview key={key} language={block.language} code={block.code} />;
+      case 'hr':
+        return <hr key={key} className="my-2 border-[var(--border-hairline)]" />;
+      case 'blockquote':
         return (
-          <div key={idx} className="whitespace-pre-wrap">
-            {renderInlineMarkdown(trimmed)}
+          <blockquote
+            key={key}
+            className="space-y-1.5 border-l-2 border-[var(--accent)]/60 bg-[var(--bg-elevated)]/30 py-1 pl-3 pr-2 text-[var(--text-secondary)]"
+          >
+            {renderMarkdownBlocks(block.blocks, onOpenLink, key)}
+          </blockquote>
+        );
+      case 'list': {
+        const Tag = block.ordered ? 'ol' : 'ul';
+        return (
+          <Tag
+            key={key}
+            start={block.ordered ? block.start : undefined}
+            className={`space-y-1 pl-5 ${block.ordered ? 'list-decimal' : 'list-disc'} marker:text-[var(--text-muted)]`}
+          >
+            {block.items.map((item, itemIdx) => (
+              <li key={`${key}-li-${itemIdx}`} className="whitespace-pre-wrap pl-0.5">
+                {renderInlineNodes(parseInlineMarkdown(item), onOpenLink, `${key}-li-${itemIdx}`)}
+              </li>
+            ))}
+          </Tag>
+        );
+      }
+      case 'table':
+        return (
+          <div
+            key={key}
+            className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]"
+          >
+            <table className="w-full border-collapse text-left text-[13px]">
+              <thead className="bg-[var(--bg-elevated)]/60">
+                <tr>
+                  {block.headers.map((header, hIdx) => (
+                    <th
+                      key={`${key}-th-${hIdx}`}
+                      className="border-b border-[var(--border-hairline)] px-3 py-1.5 font-semibold text-[var(--text-primary)]"
+                    >
+                      {renderInlineNodes(parseInlineMarkdown(header), onOpenLink, `${key}-th-${hIdx}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.map((row, rIdx) => (
+                  <tr
+                    key={`${key}-tr-${rIdx}`}
+                    className="border-b border-[var(--border-hairline)]/60 last:border-b-0"
+                  >
+                    {block.headers.map((_, cIdx) => (
+                      <td key={`${key}-td-${rIdx}-${cIdx}`} className="px-3 py-1.5 align-top">
+                        {renderInlineNodes(
+                          parseInlineMarkdown(row[cIdx] ?? ''),
+                          onOpenLink,
+                          `${key}-td-${rIdx}-${cIdx}`,
+                        )}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         );
-      })}
+      case 'paragraph':
+        return (
+          <p key={key} className="whitespace-pre-wrap">
+            {renderInlineNodes(parseInlineMarkdown(block.text), onOpenLink, key)}
+          </p>
+        );
+    }
+  });
+}
+
+function MarkdownPreview({
+  text,
+  onOpenLink,
+}: {
+  text: string;
+  onOpenLink?: (href: string) => void;
+}) {
+  const blocks = parseMarkdownBlocks(text);
+  return (
+    <div className="space-y-2 text-[14px] leading-[1.65] text-[var(--text-primary)]">
+      {renderMarkdownBlocks(blocks, onOpenLink)}
     </div>
   );
 }
@@ -244,6 +412,7 @@ interface AgentTurnBlockProps {
   commentText: string;
   setCommentText: (text: string) => void;
   onSendSideComment: (anchorId: string, text: string, emoji?: string) => Promise<boolean>;
+  onOpenLink?: (href: string) => void;
 }
 
 export function AgentTurnBlock({
@@ -256,6 +425,7 @@ export function AgentTurnBlock({
   commentText,
   setCommentText,
   onSendSideComment,
+  onOpenLink,
 }: AgentTurnBlockProps) {
   const [expanded, setExpanded] = useState(isLiveTurn);
   const [nowTs, setNowTs] = useState(() => Date.now());
@@ -490,7 +660,7 @@ export function AgentTurnBlock({
       {/* 3. Final Assistant Answer — ALWAYS rendered AFTER all tool steps */}
       {finalText && (
         <div className="group space-y-2">
-          <SimpleMarkdown text={finalText} />
+          <MarkdownPreview text={finalText} onOpenLink={onOpenLink} />
 
           <div className="flex items-center gap-2 pt-0.5">
             <button

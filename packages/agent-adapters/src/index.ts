@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentEvent, AgentTodoItem, AgentType, DetectedAgent } from '@partyvibe/shared';
 
@@ -76,6 +76,51 @@ function resolveCommandOverride(raw: string): { file: string; useShell: boolean 
   return { file: raw, useShell: false };
 }
 
+function compareVersionDesc(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
+/**
+ * Finds the newest Orca-managed OpenCode v2 binary if installed on this machine.
+ */
+export function findOrcaOpenCodeExecutable(): string | null {
+  const binary = process.platform === 'win32' ? 'opencode.exe' : 'opencode';
+  const baseDirs: string[] = [];
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
+    baseDirs.push(join(appData, 'orca', 'agent-runtimes', 'opencode2'));
+  } else if (process.platform === 'darwin') {
+    baseDirs.push(join(homedir(), 'Library', 'Application Support', 'orca', 'agent-runtimes', 'opencode2'));
+  } else {
+    const xdgConfig = process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
+    baseDirs.push(join(xdgConfig, 'orca', 'agent-runtimes', 'opencode2'));
+  }
+
+  for (const base of baseDirs) {
+    if (!existsSync(base)) continue;
+    try {
+      const versions = readdirSync(base, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort(compareVersionDesc);
+      for (const ver of versions) {
+        const candidate = join(base, ver, binary);
+        if (existsSync(candidate)) return candidate;
+      }
+    } catch {
+      // ignore unreadable runtime dir
+    }
+  }
+  return null;
+}
+
 export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
   if (command === 'opencode' && process.platform !== 'win32') {
     // Finder-launched apps may have a minimal PATH.
@@ -83,13 +128,16 @@ export function resolveAgentExecutable(command: string): { file: string; useShel
       ...(process.env.PATH ?? '').split(':').filter(Boolean).map((dir) => join(dir, command)),
       join(homedir(), '.opencode', 'bin', command),
       join(homedir(), '.local', 'bin', command),
+      join(homedir(), '.bun', 'bin', command),
       '/opt/homebrew/bin/opencode',
       '/usr/local/bin/opencode',
-    ].find((path) => existsSync(path));
+      findOrcaOpenCodeExecutable(),
+    ].find((path): path is string => path !== null && existsSync(path));
     if (direct) return { file: direct, useShell: false };
   }
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+    const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
     if (command === 'agy') {
       const candidates = [
         join(localAppData, 'agy', 'bin', 'agy.exe'),
@@ -99,12 +147,28 @@ export function resolveAgentExecutable(command: string): { file: string; useShel
       if (direct) return { file: direct, useShell: false };
     }
     if (command === 'opencode') {
-      const candidates = [
+      const pathEntries = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+      const exeCandidates = [
+        ...pathEntries.map((dir) => join(dir, 'opencode.exe')),
         join(homedir(), '.opencode', 'bin', 'opencode.exe'),
         join(localAppData, 'opencode', 'opencode.exe'),
+        join(localAppData, 'Programs', 'opencode', 'opencode.exe'),
+        join(homedir(), '.local', 'bin', 'opencode.exe'),
+        join(homedir(), 'scoop', 'shims', 'opencode.exe'),
+        join(homedir(), '.bun', 'bin', 'opencode.exe'),
+        findOrcaOpenCodeExecutable(),
       ];
-      const direct = candidates.find((p) => existsSync(p));
-      if (direct) return { file: direct, useShell: false };
+      const directExe = exeCandidates.find((p): p is string => p !== null && existsSync(p));
+      if (directExe) return { file: directExe, useShell: false };
+
+      const cmdCandidates = [
+        ...pathEntries.map((dir) => join(dir, 'opencode.cmd')),
+        join(appData, 'npm', 'opencode.cmd'),
+        join(localAppData, 'pnpm', 'bin', 'opencode.cmd'),
+        join(homedir(), 'scoop', 'shims', 'opencode.cmd'),
+      ];
+      const directCmd = cmdCandidates.find((p) => existsSync(p));
+      if (directCmd) return { file: directCmd, useShell: true };
     }
     return { file: command, useShell: true };
   }
