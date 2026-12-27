@@ -328,6 +328,29 @@ function canDiscardFile(state: AdeState): boolean {
   return !state.openFileDirty || window.confirm(`Отменить изменения в ${state.openFilePath}?`);
 }
 
+function extractConversationTurns(events: AgentEvent[]): Array<{ role: 'user' | 'assistant'; text: string }> {
+  const turns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  let currentAssistantMsgId: string | null = null;
+  for (const ev of events) {
+    if (ev.type === 'user_message' && ev.text.trim()) {
+      currentAssistantMsgId = null;
+      turns.push({ role: 'user', text: ev.text.trim() });
+    } else if (ev.type === 'assistant_text' && ev.delta) {
+      const last = turns[turns.length - 1];
+      if (last && last.role === 'assistant' && currentAssistantMsgId === ev.messageId) {
+        last.text += ev.delta;
+      } else {
+        currentAssistantMsgId = ev.messageId;
+        turns.push({ role: 'assistant', text: ev.delta });
+      }
+    }
+  }
+  return turns
+    .map((t) => ({ role: t.role, text: t.text.trim() }))
+    .filter((t) => t.text.length > 0)
+    .slice(-12);
+}
+
 let fileRequest = 0;
 let diffRequest = 0;
 let refreshRequest = 0;
@@ -1151,6 +1174,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (!sessions?.some((session) => session.id === sessionId) || sessions.length < 2) return;
     const active = get().activeWorktree?.id === worktreeId && get().activeSessionIdByWorktree[worktreeId] === sessionId;
     void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(String(err)));
+    void window.partyvibe.clearAgentSession?.(sessionId)?.catch?.(() => {});
     set((s) => {
       const remaining = (s.sessionsByWorktree[worktreeId] ?? []).filter((x) => x.id !== sessionId);
       const nextBySession = { ...s.chatEventsBySession };
@@ -1872,11 +1896,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   sendPrompt: async (prompt, privateTurn = false, attachments) => {
-    const { activeWorktree, activeSessionIdByWorktree, selectedAgent, selectedModel, selectedEffort } = get();
+    const { activeWorktree, activeSessionIdByWorktree, chatEventsBySession, selectedAgent, selectedModel, selectedEffort } = get();
     const hasImages = Boolean(attachments && attachments.length > 0);
     if (!activeWorktree || (!prompt.trim() && !hasImages)) return;
     const chatId = activeSessionIdByWorktree[activeWorktree.id];
     if (!chatId) throw new Error('Выбери сессию');
+    const contextTurns = selectedAgent === 'kimi'
+      ? extractConversationTurns(chatEventsBySession[chatId] ?? [])
+      : undefined;
     const result = await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
       chatId,
@@ -1887,6 +1914,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       ...(hasImages ? { attachments } : {}),
       model: selectedModel.trim() || undefined,
       effort: selectedEffort,
+      ...(contextTurns && contextTurns.length > 0 ? { contextTurns } : {}),
     });
     if (!result.ok) throw new Error('Отправка отменена');
   },

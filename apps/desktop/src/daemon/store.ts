@@ -4,7 +4,16 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { ProjectRecord, WorktreeVisibility } from '@partyvibe/shared';
+import type { AgentType, ProjectRecord, WorktreeVisibility } from '@partyvibe/shared';
+
+export type CliAgentType = Exclude<AgentType, 'pty'>;
+
+export interface PersistedAgentSession {
+  agentType: CliAgentType;
+  sessionId: string;
+  cwd: string;
+  updatedAt: number;
+}
 
 export interface PartyPersistedConfig {
   serverUrl: string;
@@ -14,6 +23,7 @@ export interface PartyPersistedConfig {
 
 export interface PersistedState {
   openCodeSessions: Record<string, string>;
+  agentSessions: Record<string, PersistedAgentSession>;
   projects: ProjectRecord[];
   worktreeVisibility: Record<string, WorktreeVisibility>;
   preferredEditor: 'code' | 'cursor';
@@ -22,6 +32,7 @@ export interface PersistedState {
 
 const DEFAULT_STATE: PersistedState = {
   openCodeSessions: {},
+  agentSessions: {},
   projects: [],
   worktreeVisibility: {},
   preferredEditor: 'code',
@@ -36,8 +47,24 @@ function isRecord(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi']);
+
+function validAgentSession(value: unknown): value is PersistedAgentSession {
+  if (!isRecord(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.agentType === 'string' &&
+    VALID_CLI_AGENTS.has(v.agentType) &&
+    typeof v.sessionId === 'string' &&
+    v.sessionId.length > 0 &&
+    typeof v.cwd === 'string' &&
+    typeof v.updatedAt === 'number' &&
+    Number.isFinite(v.updatedAt)
+  );
+}
+
 function validState(state: PersistedState): boolean {
-  const { projects, openCodeSessions, worktreeVisibility, preferredEditor, party } = state;
+  const { projects, openCodeSessions, agentSessions, worktreeVisibility, preferredEditor, party } = state;
   return (
     Array.isArray(projects) &&
     projects.every(
@@ -45,6 +72,8 @@ function validState(state: PersistedState): boolean {
     ) &&
     isRecord(openCodeSessions) &&
     Object.values(openCodeSessions).every((id) => typeof id === 'string') &&
+    isRecord(agentSessions) &&
+    Object.values(agentSessions).every((entry) => validAgentSession(entry)) &&
     isRecord(worktreeVisibility) &&
     Object.values(worktreeVisibility).every(
       (v) => v === 'party' || v === 'diff_only' || v === 'private',
@@ -54,6 +83,10 @@ function validState(state: PersistedState): boolean {
     (party.token === null || typeof party.token === 'string') &&
     (party.activeSpaceId === null || typeof party.activeSpaceId === 'string')
   );
+}
+
+function agentSessionKey(agentType: CliAgentType, chatId: string): string {
+  return `${agentType}:${chatId}`;
 }
 
 export class LocalStateStore {
@@ -161,6 +194,61 @@ export class LocalStateStore {
     if (sessionID) this.state.openCodeSessions[worktreeId] = sessionID;
     else delete this.state.openCodeSessions[worktreeId];
     this.save();
+  }
+
+  getAgentSession(
+    agentType: CliAgentType,
+    chatId: string,
+    cwd?: string,
+  ): PersistedAgentSession | null {
+    const entry = this.state.agentSessions[agentSessionKey(agentType, chatId)];
+    if (!entry) return null;
+    if (cwd && entry.cwd.toLowerCase() !== cwd.toLowerCase()) return null;
+    return entry;
+  }
+
+  setAgentSession(
+    agentType: CliAgentType,
+    chatId: string,
+    sessionId: string,
+    cwd: string,
+  ): void {
+    const key = agentSessionKey(agentType, chatId);
+    const existing = this.state.agentSessions[key];
+    if (
+      existing &&
+      existing.sessionId === sessionId &&
+      existing.cwd.toLowerCase() === cwd.toLowerCase()
+    ) {
+      return;
+    }
+    this.state.agentSessions[key] = {
+      agentType,
+      sessionId,
+      cwd,
+      updatedAt: Date.now(),
+    };
+    this.save();
+  }
+
+  clearAgentSession(chatId: string, agentType?: CliAgentType): void {
+    let changed = false;
+    if (agentType) {
+      const key = agentSessionKey(agentType, chatId);
+      if (key in this.state.agentSessions) {
+        delete this.state.agentSessions[key];
+        changed = true;
+      }
+    } else {
+      const suffix = `:${chatId}`;
+      for (const key of Object.keys(this.state.agentSessions)) {
+        if (key.endsWith(suffix)) {
+          delete this.state.agentSessions[key];
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.save();
   }
 
   setPartyConfig(patch: Partial<PartyPersistedConfig>): PartyPersistedConfig {

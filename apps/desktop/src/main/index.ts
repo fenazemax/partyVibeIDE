@@ -624,6 +624,10 @@ function registerIpcHandlers(): void {
     return openCode.manage(tree.path, input);
   });
   ipcMain.handle('opencode:new', (_e, id: string) => openCode.reset(id));
+  ipcMain.handle('agents:clearSession', (_e, chatId: string) => {
+    stateStore.clearAgentSession(chatId);
+    return { ok: true };
+  });
 
   ipcMain.handle(
     'agents:runPrompt',
@@ -639,6 +643,7 @@ function registerIpcHandlers(): void {
         attachments?: PromptImageAttachment[];
         model?: string;
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
+        contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
       },
     ) => {
       desktopUpdates.assertCanStartWork();
@@ -688,6 +693,7 @@ function registerIpcHandlers(): void {
         opts.model,
         opts.effort,
         savedAttachments,
+        { chatId: opts.chatId, contextTurns: opts.contextTurns },
       );
       return { ok };
     },
@@ -1219,6 +1225,7 @@ function registerIpcHandlers(): void {
 
 app.whenReady().then(() => {
   stateStore = new LocalStateStore(app.getPath('userData'));
+  agentManager.setSessionStore(stateStore);
   openCode = new OpenCodeSessions(stateStore, async (cwd, action, resources) => {
     if (!mainWindow) return false;
     const { response } = await dialog.showMessageBox(mainWindow, {

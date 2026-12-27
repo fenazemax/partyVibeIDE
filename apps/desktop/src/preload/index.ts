@@ -120,6 +120,7 @@ export interface PartyVibeAPI {
     Promise<Array<{ id: string; title: string; updated: number; busy: boolean }>>;
   manageOpenCodeSession: (cwd: string, input: OpenCodeSessionAction) => Promise<void>;
   newOpenCodeSession: (id: string) => Promise<void>;
+  clearAgentSession: (chatId: string) => Promise<{ ok: boolean }>;
   runAgentPrompt: (opts: {
     worktreeId: string;
     chatId: string;
@@ -130,6 +131,7 @@ export interface PartyVibeAPI {
     attachments?: PromptImageAttachment[];
     model?: string;
     effort?: 'low' | 'medium' | 'high' | 'xhigh';
+    contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
   }) => Promise<{ ok: boolean }>;
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
@@ -336,6 +338,7 @@ const api: PartyVibeAPI = {
   openCodeSessions: (cwd, archived, search) => ipcRenderer.invoke('opencode:sessions', cwd, archived, search),
   manageOpenCodeSession: (cwd, input) => ipcRenderer.invoke('opencode:manage', cwd, input),
   newOpenCodeSession: (id) => ipcRenderer.invoke('opencode:new', id),
+  clearAgentSession: (chatId) => ipcRenderer.invoke('agents:clearSession', chatId),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
   stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
   onAgentEvent: (cb) => {

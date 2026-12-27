@@ -1,9 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
+  buildPromptWithConversationContext,
+  extractAgentSessionId,
   getAgentDescriptor,
+  isStaleSessionError,
   parseAgentOutputLine,
   resolveAgentLaunch,
   type AgentEffort,
+  type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import type { AgentEvent, AgentType } from '@partyvibe/shared';
 import type { SavedAttachment } from './attachments';
@@ -12,9 +16,38 @@ function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+export interface AgentSessionStore {
+  getAgentSession(
+    agentType: Exclude<AgentType, 'pty'>,
+    chatId: string,
+    cwd?: string,
+  ): { sessionId: string; cwd: string } | null;
+  setAgentSession(
+    agentType: Exclude<AgentType, 'pty'>,
+    chatId: string,
+    sessionId: string,
+    cwd: string,
+  ): void;
+  clearAgentSession(chatId: string, agentType?: Exclude<AgentType, 'pty'>): void;
+}
+
+export interface RunPromptOptions {
+  chatId?: string;
+  contextTurns?: ConversationTurn[];
+}
+
 export class AgentSessionManager {
   private activeProcs = new Map<string, ChildProcess>();
   private preparing = new Map<string, symbol>();
+  private sessionStore?: AgentSessionStore;
+
+  constructor(sessionStore?: AgentSessionStore) {
+    this.sessionStore = sessionStore;
+  }
+
+  setSessionStore(store: AgentSessionStore): void {
+    this.sessionStore = store;
+  }
 
   hasActiveRun(): boolean {
     return this.activeProcs.size > 0 || this.preparing.size > 0;
@@ -29,6 +62,7 @@ export class AgentSessionManager {
     model?: string,
     effort?: AgentEffort,
     attachments?: SavedAttachment[],
+    options?: RunPromptOptions,
   ): Promise<boolean> {
     this.stop(worktreeId);
 
@@ -55,27 +89,23 @@ export class AgentSessionManager {
 
     const imagePaths = attachments?.map((a) => a.filePath);
     const previewAttachments = attachments?.map((a) => a.previewDataUrl) ?? [];
-    const rawArgs = descriptor.buildPromptArgs(prompt, model, effort, imagePaths);
+    const chatId = options?.chatId;
+    const savedSession =
+      chatId && this.sessionStore
+        ? this.sessionStore.getAgentSession(descriptor.type, chatId, cwd)
+        : null;
+    const effectivePrompt =
+      descriptor.type === 'kimi' && options?.contextTurns?.length
+        ? buildPromptWithConversationContext(prompt, options.contextTurns)
+        : prompt;
+
     // A local prepare hook may still be running when the user stops or replaces this turn.
     const launch = Symbol();
     this.preparing.set(worktreeId, launch);
-    let child: ChildProcess;
+    let resolved: Awaited<ReturnType<typeof resolveAgentLaunch>>;
     try {
-      const resolved = await resolveAgentLaunch(descriptor.command);
+      resolved = await resolveAgentLaunch(descriptor.command);
       if (this.preparing.get(worktreeId) !== launch) return false;
-      const args =
-        resolved.useShell && process.platform === 'win32'
-          ? rawArgs.map((a) =>
-              /[\s"&|<>^()]/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a,
-            )
-          : rawArgs;
-      child = spawn(resolved.file, args, {
-        cwd,
-        shell: resolved.useShell,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: resolved.env,
-      });
     } catch (error) {
       if (this.preparing.get(worktreeId) !== launch) return false;
       emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
@@ -84,84 +114,202 @@ export class AgentSessionManager {
       if (this.preparing.get(worktreeId) === launch) this.preparing.delete(worktreeId);
     }
 
-    this.activeProcs.set(worktreeId, child);
-    emit(worktreeId, {
-      id: makeId(),
-      ts: Date.now(),
-      type: 'user_message',
-      text: prompt,
-      ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
-    });
+    const spawnAttempt = (sessionId: string | undefined, isRetry: boolean): boolean => {
+      const rawArgs = descriptor.buildPromptArgs(
+        effectivePrompt,
+        model,
+        effort,
+        imagePaths,
+        sessionId,
+      );
+      const args =
+        resolved.useShell && process.platform === 'win32'
+          ? rawArgs.map((a) => {
+              // cmd.exe terminates a command line at literal CR/LF characters.
+              const singleLine = a.replace(/\r?\n/g, ' ');
+              return /[\s"&|<>^()]/.test(singleLine)
+                ? '"' + singleLine.replace(/"/g, '\\"') + '"'
+                : singleLine;
+            })
+          : rawArgs;
 
-    let stdoutBuf = '';
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (this.activeProcs.get(worktreeId) !== child) return;
-      stdoutBuf += chunk.toString('utf8');
-      const lines = stdoutBuf.split(/\r?\n/);
-      stdoutBuf = lines.pop() ?? '';
-      for (const line of lines) {
-        for (const ev of parseAgentOutputLine(line, messageId)) {
+      let child: ChildProcess;
+      try {
+        child = spawn(resolved.file, args, {
+          cwd,
+          shell: resolved.useShell,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: resolved.env,
+        });
+      } catch (error) {
+        emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
+        throw error;
+      }
+
+      this.activeProcs.set(worktreeId, child);
+      if (!isRetry) {
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'user_message',
+          text: prompt,
+          ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
+        });
+      }
+
+      const canRetryStale = Boolean(sessionId && !isRetry && chatId && this.sessionStore);
+      let stdoutBuf = '';
+      let hasSubstantiveOutput = false;
+      let hasToolActivity = false;
+      const bufferedStderr: string[] = [];
+      const diagnosticLines: string[] = [];
+
+      const flushBufferedStderr = () => {
+        while (bufferedStderr.length > 0) {
+          const text = bufferedStderr.shift()!;
+          emit(worktreeId, {
+            id: makeId(),
+            ts: Date.now(),
+            type: 'assistant_text',
+            messageId,
+            delta: `${text}\n`,
+          });
+        }
+      };
+
+      const recordDiagnostic = (text: string) => {
+        if (diagnosticLines.length < 24 && text.trim()) {
+          diagnosticLines.push(text.trim().slice(0, 500));
+        }
+      };
+
+      const processLine = (line: string) => {
+        if (chatId && this.sessionStore) {
+          const extracted = extractAgentSessionId(line, descriptor.type);
+          if (extracted) {
+            this.sessionStore.setAgentSession(descriptor.type, chatId, extracted, cwd);
+          }
+        }
+        const events = parseAgentOutputLine(line, messageId);
+        if (events.length === 0) {
+          recordDiagnostic(line);
+        }
+        for (const ev of events) {
+          if (ev.type === 'tool_call') hasToolActivity = true;
+          if (
+            ev.type === 'thinking' ||
+            ev.type === 'tool_call' ||
+            (ev.type === 'assistant_text' && ev.delta.trim().length > 0)
+          ) {
+            if (ev.type === 'assistant_text') recordDiagnostic(ev.delta);
+            hasSubstantiveOutput = true;
+            flushBufferedStderr();
+          }
           emit(worktreeId, ev);
         }
-      }
-    });
+      };
 
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (this.activeProcs.get(worktreeId) !== child) return;
-      const text = chunk.toString('utf8').trim();
-      if (!text) return;
-      emit(worktreeId, {
-        id: makeId(),
-        ts: Date.now(),
-        type: 'assistant_text',
-        messageId,
-        delta: `${text}\n`,
-      });
-    });
-
-    child.on('error', (err) => {
-      if (this.activeProcs.get(worktreeId) !== child) return;
-      this.activeProcs.delete(worktreeId);
-      emit(worktreeId, {
-        id: makeId(),
-        ts: Date.now(),
-        type: 'assistant_text',
-        messageId,
-        delta: `Не удалось запустить "${descriptor.command}": ${err.message}\nПроверьте, что CLI установлен и доступен в PATH.\n`,
-        done: true,
-      });
-      emit(worktreeId, {
-        id: makeId(),
-        ts: Date.now(),
-        type: 'status',
-        state: 'error',
-      });
-    });
-
-    child.on('close', (code) => {
-      if (this.activeProcs.get(worktreeId) !== child) return;
-      if (stdoutBuf.trim()) {
-        for (const ev of parseAgentOutputLine(stdoutBuf, messageId)) {
-          emit(worktreeId, ev);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (this.activeProcs.get(worktreeId) !== child) return;
+        stdoutBuf += chunk.toString('utf8');
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          processLine(line);
         }
-      }
-      this.activeProcs.delete(worktreeId);
-      emit(worktreeId, {
-        id: makeId(),
-        ts: Date.now(),
-        type: 'assistant_text',
-        messageId,
-        delta: '',
-        done: true,
       });
-      emit(worktreeId, {
-        id: makeId(),
-        ts: Date.now(),
-        type: 'status',
-        state: code === 0 ? 'idle' : 'error',
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (this.activeProcs.get(worktreeId) !== child) return;
+        const text = chunk.toString('utf8').trim();
+        if (!text) return;
+        recordDiagnostic(text);
+        if (canRetryStale && !hasSubstantiveOutput) {
+          bufferedStderr.push(text);
+          return;
+        }
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'assistant_text',
+          messageId,
+          delta: `${text}\n`,
+        });
       });
-    });
-    return true;
+
+      child.on('error', (err) => {
+        if (this.activeProcs.get(worktreeId) !== child) return;
+        this.activeProcs.delete(worktreeId);
+        flushBufferedStderr();
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'assistant_text',
+          messageId,
+          delta: `Не удалось запустить "${descriptor.command}": ${err.message}\nПроверьте, что CLI установлен и доступен в PATH.\n`,
+          done: true,
+        });
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'status',
+          state: 'error',
+        });
+      });
+
+      child.on('close', (code) => {
+        if (this.activeProcs.get(worktreeId) !== child) return;
+        if (stdoutBuf.trim()) {
+          processLine(stdoutBuf);
+        }
+        this.activeProcs.delete(worktreeId);
+
+        const combinedDiagnostic = diagnosticLines.join('\n');
+        if (
+          code !== 0 &&
+          canRetryStale &&
+          !hasToolActivity &&
+          chatId &&
+          isStaleSessionError(combinedDiagnostic)
+        ) {
+          this.sessionStore?.clearAgentSession(chatId, descriptor.type);
+          emit(worktreeId, {
+            id: makeId(),
+            ts: Date.now(),
+            type: 'assistant_text',
+            messageId,
+            delta: 'Предыдущая сессия агента недоступна — начинаю новую сессию.\n\n',
+          });
+          try {
+            spawnAttempt(undefined, true);
+            return;
+          } catch {
+            return;
+          }
+        }
+
+        flushBufferedStderr();
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'assistant_text',
+          messageId,
+          delta: '',
+          done: true,
+        });
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'status',
+          state: code === 0 ? 'idle' : 'error',
+        });
+      });
+
+      return true;
+    };
+
+    return spawnAttempt(savedSession?.sessionId, false);
   }
 
   stop(worktreeId: string): boolean {
