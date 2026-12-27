@@ -1,0 +1,134 @@
+import { app, BrowserWindow, ipcMain } from 'electron';
+import { autoUpdater, NsisUpdater, Provider, type ProgressInfo, type UpdateInfo } from 'electron-updater';
+import type { ProviderRuntimeOptions } from 'electron-updater/out/providers/Provider';
+import { readFileSync } from 'node:fs';
+import { statfs } from 'node:fs/promises';
+import { join } from 'node:path';
+import { DesktopUpdates, type UpdateDriver } from './desktop-update';
+import { readManifest, updateOrigin, updateTarget, verifyArtifact, verifyManifest } from './update-manifest';
+
+function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): UpdateDriver | null {
+  const target = updateTarget(process.platform, process.arch, app.isPackaged, !!process.env.PORTABLE_EXECUTABLE_FILE);
+  if (!target) return null;
+  // Only the protected build embeds these public settings inside the packaged app.
+  const config = JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).partyvibeUpdate;
+  if (!config || typeof config.publicKey !== 'string' || !config.publicKey.startsWith('-----BEGIN PUBLIC KEY-----') ||
+      typeof config.publisher !== 'string' || !config.publisher.trim()) return null;
+  const origin = updateOrigin(config.origin);
+  const updater = autoUpdater;
+  updater.autoDownload = false;
+  updater.autoInstallOnAppQuit = false;
+  updater.autoRunAppAfterInstall = true;
+  updater.allowDowngrade = false;
+  updater.disableDifferentialDownload = true;
+  updater.disableWebInstaller = true;
+  updater.on('error', failed);
+
+  // This session belongs to electron-updater. Reject redirects to any other path or host.
+  let allowedDownload: string | undefined;
+  updater.netSession.webRequest.onBeforeRequest((details, callback) => {
+    callback({ cancel: details.method !== 'GET' || details.url !== allowedDownload });
+  });
+  return {
+    blocker,
+    async latest() {
+      const response = await fetch(`${origin}/stable.json`, {
+        redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12_000),
+      });
+      return verifyManifest(await readManifest(response), config.publicKey, target, Date.now());
+    },
+    async download({ version, artifact }, progress) {
+      const { bavail, bsize } = await statfs(app.getPath('userData'));
+      if (bavail * bsize < artifact.size * 2) throw new Error('Insufficient free space');
+      const url = `${origin}/v${version}/${artifact.name}`;
+      const file = { url, sha512: artifact.sha512, size: artifact.size };
+      // Supply one verified file directly. Never fetch a second, unsigned YAML feed.
+      class SignedProvider extends Provider<UpdateInfo> {
+        constructor(_options: unknown, _updater: unknown, runtime: ProviderRuntimeOptions) {
+          super(runtime);
+        }
+        async getLatestVersion() {
+          return { version, files: [file], path: url, sha512: file.sha512, releaseDate: new Date().toISOString() };
+        }
+        resolveFiles() {
+          return [{ url: new URL(url), info: file }];
+        }
+      }
+      updater.setFeedURL({ provider: 'custom', updateProvider: SignedProvider });
+      const result = await updater.checkForUpdates();
+      if (!result?.isUpdateAvailable || result.updateInfo.version !== version) throw new Error('No matching update');
+      const report = (info: ProgressInfo) => progress(info.percent);
+      allowedDownload = url;
+      updater.on('download-progress', report);
+      try {
+        const [path] = await updater.downloadUpdate();
+        if (!path) throw new Error('Missing downloaded file');
+        return path;
+      } finally {
+        allowedDownload = undefined;
+        updater.removeListener('download-progress', report);
+      }
+    },
+    async verify(file, { artifact }) {
+      await verifyArtifact(file, artifact);
+      // Recheck cached installers as well as freshly downloaded ones. Squirrel.Mac
+      // performs its native code signature check when the user confirms installation.
+      if (target === 'win-x64' && (!(updater instanceof NsisUpdater) ||
+          await updater.verifyUpdateCodeSignature([config.publisher], file) !== null)) {
+        throw new Error('Unexpected Windows publisher');
+      }
+    },
+    install: () => updater.quitAndInstall(),
+  };
+}
+
+export function registerDesktopUpdates(window: () => BrowserWindow | null, blocked: UpdateDriver['blocker']) {
+  let driver: UpdateDriver | null = null;
+  let installingFrame: Electron.WebFrameMain | null = null;
+  try {
+    driver = createDriver(() => {
+      const win = window();
+      if (!win || win.isDestroyed() || win.webContents.mainFrame !== installingFrame ||
+          win.webContents.isCrashed() || BrowserWindow.getAllWindows().length > 1) {
+        return 'Закройте дополнительные окна и повторите попытку.';
+      }
+      return blocked();
+    }, () => {
+      if (updates.state.phase === 'installing') updates.installFailed();
+    });
+  } catch {
+    console.warn('Desktop updates disabled: invalid packaged update configuration');
+  }
+  const updates = new DesktopUpdates(app.getVersion(), driver, (state) => {
+    const win = window();
+    if (win && !win.isDestroyed()) win.webContents.send('desktop-update:state', state);
+  });
+  for (const action of ['get', 'check', 'download', 'install'] as const) {
+    ipcMain.handle(`desktop-update:${action}`, (event) => {
+      const win = window();
+      if (!win || win.isDestroyed() || event.sender !== win.webContents ||
+          event.senderFrame !== win.webContents.mainFrame) throw new Error('Untrusted update request');
+      if (action === 'get') return updates.state;
+      if (action === 'install' && updates.state.phase === 'ready') installingFrame = event.senderFrame;
+      return updates[action]();
+    });
+  }
+  let checkedAt = 0;
+  const refresh = () => {
+    if (driver && window() && Date.now() - checkedAt >= 60_000) {
+      checkedAt = Date.now();
+      void updates.check(true);
+    }
+  };
+  if (driver) {
+    const timer = setInterval(refresh, 5 * 60_000 + Math.random() * 30_000);
+    timer.unref();
+    app.once('before-quit', () => clearInterval(timer));
+  }
+  return {
+    refresh,
+    assertCanStartWork() {
+      if (updates.state.phase === 'installing') throw new Error('Идёт установка обновления.');
+    },
+  };
+}
