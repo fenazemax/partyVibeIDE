@@ -11,29 +11,44 @@ the signed release appears on the public channel.
    `apps/desktop/src/main/update-manifest.ts` under `/opt/partyvibe-deploy/desktop/`,
    preserving their relative paths. Update these copies when the build input
    rules or signed format change. Keep deployment credentials away from freshly pulled code.
-2. Use Node 22.18 or later in the 22.x line, Git and a dedicated **non-root** service account with read access
-   to the validated checkout. Pre-create a persistent private directory (0700)
-   outside it, set `PARTYVIBE_DESKTOP_STATE_DIR` to its absolute path, and back up
-   `desktop-dispatch.json`. Use one ledger across all polls and releases, never
-   the active relay revision or an ephemeral release directory.
-3. The updater must fetch and validate a fast-forward-only pull from
-   `fenazemax/partyVibeIDE` first. Run from the checkout under the existing deploy
-   lock **every poll**, before skipping unchanged/relay-unrelated changes or asking
-   for a relay restart. The helper checks the official GitHub HTTPS or Git SSH
-   origin and requires local `master` HEAD to equal `refs/remotes/origin/master`.
-   The helper returns after dispatch and leaves the relay running.
-4. The optional [service](partyvibe-desktop.service) runs as `partyvibe-desktop`
-   in `/opt/partyvibe-deploy/source`. Give it read-only access to the checkout
-   and allow that specific root-owned Git directory in its trusted Git configuration.
-   Set `GH_TOKEN`, `UPDATE_ORIGIN` and `UPDATE_PUBLIC_KEY` (multiline quoted PEM)
-   in root-only `/etc/partyvibe-desktop.env`. The public settings must match CI.
-   After testing the dry run, install the service under `/etc/systemd/system/`
-   and apply [the hook](partyvibe-desktop.patch) to the external updater. The
-   hook runs on automatic polls only. A dispatch failure is logged independently.
+2. Use Node 22.18+ in the 22.x line and Git. Create a `partyvibe-desktop`
+   system user and group with no login shell. Keep `/opt/partyvibe-deploy/source`
+   private to the relay updater. Create `/opt/partyvibe-deploy/desktop` and its
+   `source` directory as `root:partyvibe-desktop` mode `2750` so new directories
+   inherit the group. Give that group read access to the reviewed files. In
+   `desktop/.gitconfig`, owned by root, set `safe.directory` to exactly
+   `/opt/partyvibe-deploy/desktop/source`.
+3. Install [partyvibe-desktop-sync](partyvibe-desktop-sync) as a root-owned
+   executable in `/opt/partyvibe-deploy/bin/`. After the fast-forward pull, under
+   `update.lock`, pass it the validated SHA. It checks the deployment source's SSH
+   origin and both master refs, then updates a separate local Git mirror without
+   checking out files. The service reads commit objects from the mirror. It never
+   needs the relay's Git credential or write access to either repository.
+4. Install [the unit](partyvibe-desktop.service) in `/etc/systemd/system/`
+   and run `systemctl daemon-reload`. It maintains a private ledger in
+   `/var/lib/partyvibe-desktop` (0700). Back up `desktop-dispatch.json` across
+   releases. Test `systemctl start partyvibe-desktop.service` on the synchronized
+   mirror before configuring credentials. A successful oneshot returns to
+   `inactive`; check `journalctl -u partyvibe-desktop.service` for the result.
+5. Back up `bin/partyvibe-voted-update` and apply [the hook](partyvibe-desktop.patch)
+   to a copy. Check the diff and `bash -n`, then replace it atomically under the
+   existing deploy lock. The five-minute relay timer invokes the hook **every
+   automatic poll**, even on unchanged pulls and before any restart vote. Keep
+   the outer `partyvibe-update` wrapper and restart approval checks intact. Sync
+   and dispatch failures are logged independently of relay activation.
+6. After [signing and hosting](desktop-updates.md) are ready, set `GH_TOKEN`,
+   `UPDATE_ORIGIN` and `UPDATE_PUBLIC_KEY` (multiline quoted PEM) in root-only
+   `/etc/partyvibe-desktop.env`. The two public settings must match CI. The
+   `--service` entry point prints `configuration required` with the missing names
+   and a local plan until all three are present. It makes no network requests or
+   reservations in that state. The next configured poll can request a signed build.
+
+To inspect a synchronized mirror after the first service start:
 
 ```sh
-export PARTYVIBE_DESKTOP_STATE_DIR=/var/lib/partyvibe-desktop
-node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --dry-run
+sudo -H -u partyvibe-desktop env -C /opt/partyvibe-deploy/desktop/source \
+  PARTYVIBE_DESKTOP_STATE_DIR=/var/lib/partyvibe-desktop \
+  /usr/bin/node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --dry-run
 ```
 
 Dry run only reads Git and the ledger; it prints the local plan, SHA, fingerprint,
@@ -47,21 +62,15 @@ reserved. Use a single host for version allocation.
 To enable dispatch, inject `GH_TOKEN` only into this helper's environment (official
 repository only, Actions write and Contents read). Keep it out of the checkout,
 relay, build environment, logs and command line. Use a separate read-only Git
-credential. Call the following as the unprivileged account; alert on failure but
-continue the independent relay decision:
-
-```sh
-if ! node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --dispatch; then
-  echo 'Desktop dispatch needs attention' >&2
-fi
-```
+credential. The following recovery commands assume the service account, mirror
+working directory and ledger environment. Serialize them with the deployment lock.
 
 ## Contract and recovery
 
 - `desktopFingerprint(checkoutPath, revision)` is a synchronous named export for
   CI, including detached checkouts. Pass a full lowercase 40-hex commit SHA. It
   returns lowercase SHA-256 over the selected raw NUL-terminated `git ls-tree`
-  records (mode, type, object ID and path). Desktop, shared, agent adapters,
+  records (mode, type, object ID and path). Desktop, Rust TUI, shared, agent adapters,
   workspace dependency/configuration files, patches, release helpers and workflows
   count. Test and documentation paths, generated outputs and `*.tsbuildinfo` do
   not. Tracked desktop build resources count. The entire lockfile counts
@@ -79,8 +88,8 @@ fi
   supersede it; reverting to the published fingerprint clears outstanding work
   without freeing a version. This does **not** cancel a running workflow. Enforce
   stale-build rejection and monotonic promotion separately at the publisher.
-- Without both public settings, omit both variables and acknowledge releases
-  manually. Independently verify the signed public `/stable.json` and both
+- Only an operator invoking `--dispatch` directly can omit both public settings
+  and acknowledge releases manually. Independently verify `/stable.json` and both
   platforms' artifacts under `/v<version>/` before acknowledging the exact
   pending version and revision shown by `--dry-run`.
 

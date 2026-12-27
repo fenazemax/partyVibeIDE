@@ -74,6 +74,8 @@ flowchart LR
 ### 1. 下载桌面客户端
 前往 [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases) 下载 **Windows**（`.exe` 安装包或便携版）或 **macOS**（`.dmg`，原生支持 Apple Silicon M1–M4）安装包。
 
+**更新：** `v0.9.0`、常规标签构建和 Windows 便携版需要手动更新。首个[已签名的稳定版](ops/desktop-updates.md)发布后，请先运行一次 Windows x64 安装程序，或将 Apple Silicon 版应用拖到“应用程序”文件夹。后续稳定版发布时，顶部会出现 **Update** 按钮。你可以在个人资料中查看已安装版本并检查更新。批准中继服务器重启只会让 IDE 重新连接。
+
 > **首次启动说明（未签名构建）：**
 > - **Windows：** 若 SmartScreen 弹出提示，点击 **“更多信息” → “仍要运行”**（仅首次）。
 > - **macOS（M1–M4）：** 将 `PartyVibeIDE.app` 拖入 **Applications** 后，在终端执行一次以下命令解除隔离：

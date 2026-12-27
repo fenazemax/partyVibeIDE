@@ -1,6 +1,6 @@
 # Desktop updates from `master`
 
-**Status: implemented for staging.** Production signing, hosting and the first installed upgrade still need validation. The deployment host coordinates both builds after a desktop change. Supported clients discover the signed release and show **Update** in the top bar. Each person decides when their own IDE can restart. [Relay restart voting](online-relay-updates.md) is a separate decision.
+**Rollout:** The deployment hook can run in dry-run mode before production signing and hosting are configured. A successful preflight or host poll alone does not publish an installer. Supported clients discover a signed release and show **Update** in the top bar. Each person decides when their own IDE can restart. [Relay restart voting](online-relay-updates.md) is a separate decision.
 
 ## Configure a pilot
 
@@ -13,7 +13,7 @@
 
 ## What the user sees
 
-1. A small **Update · 0.9.2** button appears beside the profile in `App.tsx`, including when the user is signed out. Its details show the installed and available versions, download size and release notes. The version here is illustrative.
+1. The profile shows the installed version and either a manual-install notice or update status. **Проверить обновления** checks the feed without starting a download. When a release is available, a small **Update · 0.9.2** button appears in the header, including when signed out. Its details show the installed and available versions, download size and release notes. The version here is illustrative.
 2. Clicking **Update** downloads the correct package over HTTPS while the IDE remains usable. Show progress, then **Verifying…**. An interrupted download offers **Retry**. Never execute an unverified file.
 3. When ready, show **Restart & install** and **Later**. Keep the verified package cached. Closing the IDE normally must never silently install a deferred update.
 4. Before restarting, check all windows and worktrees again. Block on unsaved files, unsent prompts or messages, active agents, pending approvals, calls, screen sharing, remote commands, tunnels and an ongoing relay vote. Show the specific blockers and how to resolve them. Let people finish, save or explicitly discard work. Never submit a draft to clear a blocker. List open terminals and require the user to close them; the current window-close handler kills local PTYs.
@@ -32,13 +32,13 @@ The [optional hook](partyvibe-desktop.patch) extends the existing five-minute, f
 | Relay implementation only | None | Existing relay update path |
 | Documentation, generated output or tests alone | None | None for docs; retain applicable checks |
 
-Fingerprint the tracked files and executable modes under `apps/desktop`, `packages/agent-adapters`, `packages/shared`, plus root build configuration, production dependency inputs, patches and release tooling. Exclude tests, docs, build outputs and `*.tsbuildinfo`. Start conservatively on ambiguous lockfile changes. Detect renames and deletions. Compare with the **last successful publication** so missed polls and failed builds cannot skip changes.
+Fingerprint the tracked files and executable modes under `apps/desktop`, `apps/tui`, `packages/agent-adapters`, `packages/shared`, plus root build configuration, production dependency inputs, patches and release tooling. Exclude tests, docs, build outputs and `*.tsbuildinfo`. Start conservatively on ambiguous lockfile changes. Detect renames and deletions. Compare with the **last successful publication** so missed polls and failed builds cannot skip changes.
 
 The host releases the deploy lock before builds finish. It bounds retries after a rejected dispatch. Monitor Actions for failed or skipped runs and follow the [reconciliation instructions](desktop-dispatch.md) before retrying. The publisher checks current upstream inputs and the previous signed version before promotion.
 
 ### 2. Build the same exact revision on Mac and Windows
 
-Use the deployment host as the coordinator and the existing GitHub Actions Mac and Windows runners as builders. The host dispatches a protected workflow with a full commit SHA, fingerprint, release ID and one shared version. A repository-scoped GitHub App credential for dispatch and status checks stays in the deployment service. Keep the read-only Git checkout key separate. Keep signing keys out of the relay and client.
+The deployment host dispatches one protected workflow with a full commit SHA, fingerprint and one shared version for the Mac and Windows runners. The service records the run ID when returned; operators monitor Actions for failures. Use a repository-scoped dispatch credential and keep the read-only Git checkout key separate. Keep signing keys out of the relay and client.
 
 - [desktop-update.yml](../.github/workflows/desktop-update.yml) checks out the dispatched `master` SHA, verifies the fingerprint, runs checks and signs builds on native runners. The existing [tag workflow](../.github/workflows/release.yml) remains independent. Stable publication currently creates no GitHub tag or Release.
 - The host reserves a strictly increasing three-part version under a lock. It considers the desktop package, local ledger, configured signed channel and published GitHub releases. The workflow writes the version only in disposable checkouts. Reuse the original artifacts when resuming a failed upload; reserve a new version for a rebuild.
@@ -69,10 +69,10 @@ The adapter gives `electron-updater` a single file from the verified manifest. I
 
 ## Rollout and recovery
 
-- **Bootstrap:** current builds are documented as unsigned and contain no update client. Publish a signed, updater-enabled baseline and provide a one-time manual install link for existing users. Preserve user data and test migration on both platforms. The next signed build is the first full in-app upgrade.
+- **Bootstrap:** `v0.9.0` predates the updater. Ordinary tag builds lack the stable channel configuration. Publish a signed, updater-enabled baseline and provide a one-time manual install link for existing users. Preserve user data and test migration on both platforms. The next signed build is the first full in-app upgrade. Pilot clients pin their origin and key; switching to a separate production feed requires a production installer.
 - **Pilot:** use an isolated preview feed and two successive signed versions. Test Mac and Windows independently on installed copies, then exercise a mixed-version party during a relay restart. Measure time from pull to availability, download completion, successful new-version launch and failures by platform. Exclude prompts, paths and project details from reporting.
 - **Recovery:** retain the previous signed installers and compatible data backups. Withdraw a bad release from discovery and block pending installations. Publish the last good code with a **higher** version to recover clients already upgraded. Keep a manual recovery download for a client that cannot launch. Avoid irreversible local-state migrations during rollout.
-- **Production prerequisites:** repository permission for workflow dispatch and releases; Apple and Windows signing identities; notarization access; HTTPS storage and domain; protected release signing key with a rotation plan. Until they are available, test the full flow in staging and keep production installation disabled.
+- **Production prerequisites:** Actions write and Contents read on the repository; Apple and Windows signing identities; notarization access; HTTPS storage and domain; protected release signing key with a rotation plan. Stable promotion writes to the configured origin and needs no GitHub Releases write permission.
 
 ## Implementation tasks and acceptance checks
 

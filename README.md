@@ -74,6 +74,8 @@ flowchart LR
 ### 1. Download Desktop App
 Grab the latest installer for **Windows** (`.exe` installer or portable) or **macOS** (`.dmg`, Apple Silicon native) from [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
 
+**Updates:** `v0.9.0`, regular tag builds and Windows portable copies require manual updates. When the first [signed stable build](ops/desktop-updates.md) is available, install the Windows x64 setup or drag the Apple Silicon app into Applications once. Subsequent stable releases appear under **Update**. Open your profile to see the installed version and check for updates. Approving a relay restart only reconnects the IDE.
+
 > **First-launch note (unsigned builds):**
 > - **Windows:** If SmartScreen shows a warning, click **More info → Run anyway** (once).
 > - **macOS (M1–M4):** Drag `PartyVibeIDE.app` into **Applications**, then run once in Terminal to clear the quarantine flag:
