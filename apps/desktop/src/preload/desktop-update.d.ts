@@ -8,4 +8,6 @@ export interface DesktopUpdateState {
   size?: number;
   notes?: string;
   message?: string;
+  logPath?: string;
+  canForceInstall?: boolean;
 }

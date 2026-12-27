@@ -79,14 +79,23 @@ export function extractImagesFromClipboard(
   if (!clipboardData) return [];
   const collected: File[] = [];
   const seen = new Set<string>();
+  const seenSizeMime = new Set<string>();
 
-  const pushUnique = (file: File | null | undefined) => {
+  const pushUnique = (file: File | null | undefined, fromFilesFallback: boolean) => {
     if (!file) return;
     const mime = inferImageMimeType(file);
     if (!mime.startsWith('image/')) return;
-    const key = `${file.name}:${file.size}:${file.lastModified}:${mime}`;
+    const nameKey = (file.name || '').trim().toLowerCase();
+    // Omit lastModified: Chromium/Electron assigns a fresh timestamp on each
+    // item.getAsFile() vs clipboardData.files access, which caused duplicate pastes.
+    const key = `${nameKey}:${file.size}:${mime}`;
+    const sizeMimeKey = `${file.size}:${mime}`;
     if (seen.has(key)) return;
+    // Also skip duplicate screenshot entries in clipboardData.files when items already
+    // yielded an identical size+mime image (e.g. empty name vs 'image.png').
+    if (fromFilesFallback && seenSizeMime.has(sizeMimeKey)) return;
     seen.add(key);
+    seenSizeMime.add(sizeMimeKey);
     collected.push(file);
   };
 
@@ -95,13 +104,13 @@ export function extractImagesFromClipboard(
       const item = clipboardData.items[i];
       if (!item || item.kind !== 'file') continue;
       if (item.type && !item.type.startsWith('image/')) continue;
-      pushUnique(item.getAsFile());
+      pushUnique(item.getAsFile(), false);
     }
   }
 
   if (clipboardData.files) {
     for (let i = 0; i < clipboardData.files.length; i++) {
-      pushUnique(clipboardData.files[i]);
+      pushUnique(clipboardData.files[i], true);
     }
   }
 

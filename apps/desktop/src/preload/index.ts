@@ -48,8 +48,9 @@ export interface PartyVibeAPI {
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
   openDesktopRelease: () => Promise<void>;
   downloadDesktopUpdate: () => Promise<DesktopUpdateState>;
-  installDesktopUpdate: () => Promise<DesktopUpdateState>;
-  updateDesktopNow: () => Promise<DesktopUpdateState>;
+  installDesktopUpdate: (force?: boolean) => Promise<DesktopUpdateState>;
+  updateDesktopNow: (force?: boolean) => Promise<DesktopUpdateState>;
+  openDesktopUpdateLog: () => Promise<boolean>;
   onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
@@ -325,8 +326,9 @@ const api: PartyVibeAPI = {
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
   openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),
   downloadDesktopUpdate: () => ipcRenderer.invoke('desktop-update:download'),
-  installDesktopUpdate: () => ipcRenderer.invoke('desktop-update:install'),
-  updateDesktopNow: () => ipcRenderer.invoke('desktop-update:updateNow'),
+  installDesktopUpdate: (force?: boolean) => ipcRenderer.invoke('desktop-update:install', force === true),
+  updateDesktopNow: (force?: boolean) => ipcRenderer.invoke('desktop-update:updateNow', force === true),
+  openDesktopUpdateLog: () => ipcRenderer.invoke('desktop-update:openLog'),
   onDesktopUpdate: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state);
     ipcRenderer.on('desktop-update:state', listener);

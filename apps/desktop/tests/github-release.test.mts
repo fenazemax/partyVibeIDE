@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { DesktopUpdates } from '../src/main/desktop-update.ts';
 import {
@@ -8,6 +11,17 @@ import {
   parseGitHubRelease,
   parseSha256Sums,
 } from '../src/main/github-release.ts';
+import {
+  buildMacUpdateScript,
+  buildWindowsNsisSilentArgs,
+  buildWindowsUpdateScript,
+  cleanupOldUpdateArtifacts,
+  consumeUpdateStatusOnStartup,
+  detectWindowsInstallScope,
+  updateLogPath,
+  updateStatusPath,
+  writePendingUpdateStatus,
+} from '../src/main/update-installer.ts';
 
 const assetName = 'PartyVibeIDE-0.9.2-mac-arm64.dmg';
 const payload = {
@@ -99,4 +113,135 @@ test('1-click unsigned self-update downloads, verifies, and installs via updateN
   const finalState = await controller.updateNow();
   assert.equal(finalState.phase, 'installing');
   assert.deepEqual(events, ['downloaded', 'installed:/tmp/installer.dmg']);
+});
+
+test('1-click unsigned self-update respects blockers unless forced and reports startup failures', async () => {
+  const winPayload = {
+    ...payload,
+    assets: [{ name: 'PartyVibeIDE-0.9.2-win-x64-setup.exe', state: 'uploaded', size: 42, browser_download_url: 'https://example.invalid' }],
+  };
+  const release = parseGitHubRelease(winPayload, 'win-x64-setup.exe', '0.9.1')!;
+  let blockedReason: string | undefined = 'Закройте терминалы (открыто: 2).';
+  const installed: string[] = [];
+
+  const controller = new DesktopUpdates('0.9.1', {
+    blocker: () => blockedReason,
+    latestGitHub: async () => release,
+    openExternal: async () => {},
+    downloadGitHub: async () => 'C:\\updates\\PartyVibeIDE-0.9.2-win-x64-setup.exe',
+    installGitHub: async (file) => { installed.push(file); },
+  }, () => {});
+
+  const failed = controller.reportStartupFailure('0.9.2', 'Silent installer exited with code 2', 'C:\\updates\\update.log');
+  assert.equal(failed.phase, 'error');
+  assert.equal(failed.version, '0.9.2');
+  assert.equal(failed.logPath, 'C:\\updates\\update.log');
+
+  assert.equal((await controller.check()).phase, 'available');
+  const blocked = await controller.updateNow(false);
+  assert.equal(blocked.phase, 'ready');
+  assert.equal(blocked.message, blockedReason);
+  assert.equal(blocked.canForceInstall, true);
+  assert.deepEqual(installed, []);
+
+  const forced = await controller.install(true);
+  assert.equal(forced.phase, 'installing');
+  assert.deepEqual(installed, ['C:\\updates\\PartyVibeIDE-0.9.2-win-x64-setup.exe']);
+  blockedReason = undefined;
+});
+
+test('Windows install scope and NSIS silent arguments handle per-user and per-machine paths', () => {
+  const env = {
+    ProgramFiles: 'C:\\Program Files',
+    'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+  };
+  assert.equal(detectWindowsInstallScope('C:\\Users\\alice\\AppData\\Local\\Programs\\PartyVibeIDE', env), 'currentuser');
+  assert.equal(detectWindowsInstallScope('D:\\Apps\\PartyVibeIDE', env), 'currentuser');
+  assert.equal(detectWindowsInstallScope('C:\\Program Files\\PartyVibeIDE', env), 'allusers');
+  assert.equal(detectWindowsInstallScope('C:\\Program Files (x86)\\PartyVibeIDE', env), 'allusers');
+
+  assert.equal(
+    buildWindowsNsisSilentArgs('C:\\Users\\alice\\AppData\\Local\\Programs\\PartyVibeIDE\\', 'currentuser'),
+    '/S /currentuser /D=C:\\Users\\alice\\AppData\\Local\\Programs\\PartyVibeIDE',
+  );
+  assert.equal(
+    buildWindowsNsisSilentArgs('C:\\Program Files\\PartyVibeIDE', 'allusers'),
+    '/S /allusers /D=C:\\Program Files\\PartyVibeIDE',
+  );
+});
+
+test('generated Windows and macOS update scripts include verification, atomic swap, fallback, and cleanup', () => {
+  const nsisScript = buildWindowsUpdateScript({ pid: 4242, portable: false, scope: 'currentuser' });
+  assert.match(nsisScript, /\/S \/currentuser \/D=\$cleanDir/);
+  assert.match(nsisScript, /UseShellExecute = \$true/);
+  assert.match(nsisScript, /Get-ExeVersion/);
+  assert.match(nsisScript, /Write-UpdateStatus 'fallback_gui'/);
+  assert.match(nsisScript, /Start-Process -FilePath \$updateFile/);
+  assert.match(nsisScript, /finally \{\s*Remove-Item -LiteralPath \$MyInvocation\.MyCommand\.Path/s);
+
+  const portableScript = buildWindowsUpdateScript({ pid: 4242, portable: true, scope: 'currentuser' });
+  assert.match(portableScript, /Copy-Item -LiteralPath \$updateFile -Destination \$targetExe -Force/);
+  assert.match(portableScript, /Write-UpdateStatus 'succeeded'/);
+  assert.match(portableScript, /finally \{\s*Remove-Item -LiteralPath \$MyInvocation\.MyCommand\.Path/s);
+
+  const macScript = buildMacUpdateScript({ pid: 4242 });
+  assert.match(macScript, /NEW_APP="\$\{PV_APP_PATH\}\.new"/);
+  assert.match(macScript, /OLD_APP="\$\{PV_APP_PATH\}\.old"/);
+  assert.match(macScript, /mv "\$OLD_APP" "\$PV_APP_PATH"/);
+  assert.match(macScript, /write_status "fallback_gui"/);
+  assert.match(macScript, /open "\$PV_UPDATE_FILE"/);
+});
+
+test('startup status consumption and artifact cleanup report failures once and remove stale files', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'partyvibe-update-test-'));
+  const updatesDir = join(root, 'updates');
+  const tempDir = join(root, 'temp');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(updatesDir, { recursive: true });
+  mkdirSync(tempDir, { recursive: true });
+
+  await writePendingUpdateStatus(updatesDir, {
+    previousVersion: '0.9.3',
+    targetVersion: '0.9.4',
+    platform: 'win32',
+    installerPath: join(updatesDir, 'PartyVibeIDE-0.9.4-win-x64-setup.exe'),
+    startedAt: new Date().toISOString(),
+  });
+  const failed = await consumeUpdateStatusOnStartup(updatesDir, '0.9.3');
+  assert.equal(failed?.targetVersion, '0.9.4');
+  assert.equal(failed?.logPath, updateLogPath(updatesDir));
+  assert.equal(existsSync(updateStatusPath(updatesDir)), false);
+
+  await writePendingUpdateStatus(updatesDir, {
+    previousVersion: '0.9.3',
+    targetVersion: '0.9.4',
+    platform: 'win32',
+    installerPath: join(updatesDir, 'PartyVibeIDE-0.9.4-win-x64-setup.exe'),
+    startedAt: new Date().toISOString(),
+  });
+  assert.equal(await consumeUpdateStatusOnStartup(updatesDir, '0.9.4'), null);
+  assert.equal(existsSync(updateStatusPath(updatesDir)), false);
+
+  const oldInstaller = join(updatesDir, 'PartyVibeIDE-0.9.4-win-x64-setup.exe');
+  const newerInstaller = join(updatesDir, 'PartyVibeIDE-0.9.5-win-x64-setup.exe');
+  const partFile = join(updatesDir, 'PartyVibeIDE-0.9.5-win-x64-setup.exe.123.part');
+  const logFile = updateLogPath(updatesDir);
+  const staleScript = join(tempDir, 'partyvibe-update-1000.ps1');
+  const freshScript = join(tempDir, 'partyvibe-update-2000.ps1');
+  for (const p of [oldInstaller, newerInstaller, partFile, logFile, staleScript, freshScript]) {
+    writeFileSync(p, 'x', 'utf8');
+  }
+  const nowMs = Date.now();
+  utimesSync(staleScript, new Date(nowMs - 10 * 60_000), new Date(nowMs - 10 * 60_000));
+  utimesSync(freshScript, new Date(nowMs - 30_000), new Date(nowMs - 30_000));
+
+  await cleanupOldUpdateArtifacts(updatesDir, '0.9.4', tempDir, nowMs);
+  assert.equal(existsSync(oldInstaller), false);
+  assert.equal(existsSync(partFile), false);
+  assert.equal(existsSync(newerInstaller), true);
+  assert.equal(existsSync(logFile), true);
+  assert.equal(existsSync(staleScript), false);
+  assert.equal(existsSync(freshScript), true);
 });

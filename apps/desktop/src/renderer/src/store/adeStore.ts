@@ -2419,13 +2419,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (isOpenCode || opts.kind === 'permission') {
       await window.partyvibe.replyAgentQuestion(opts);
       set((s) => {
+        const activeKey = chatKey(opts.chatId, s.selectedAgent);
         const ocKey = chatKey(opts.chatId, 'opencode');
         const next = { ...s.pendingQuestionsByChat };
-        if (next[ocKey]) {
-          next[ocKey] = next[ocKey]!.filter((q) => q.requestId !== opts.requestId);
-        }
-        if (next[opts.chatId]) {
-          next[opts.chatId] = next[opts.chatId]!.filter((q) => q.requestId !== opts.requestId);
+        for (const k of new Set([activeKey, ocKey, opts.chatId])) {
+          if (next[k]) {
+            next[k] = next[k]!.filter((q) => q.requestId !== opts.requestId);
+          }
         }
         return { pendingQuestionsByChat: next };
       });

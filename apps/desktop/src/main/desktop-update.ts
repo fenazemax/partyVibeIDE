@@ -17,6 +17,7 @@ export interface GitHubUpdateDriver {
   openExternal(page: string): Promise<void>;
   downloadGitHub?(release: GitHubRelease, progress: (percent: number) => void): Promise<string>;
   installGitHub?(file: string, release: GitHubRelease): Promise<void>;
+  blocker?(): string | undefined;
 }
 
 export class DesktopUpdates {
@@ -26,6 +27,8 @@ export class DesktopUpdates {
   private githubRelease?: GitHubRelease;
   private release?: DesktopRelease;
   private file?: string;
+  private logPath?: string;
+  private failedVersion?: string;
 
   constructor(
     private readonly currentVersion: string,
@@ -45,17 +48,35 @@ export class DesktopUpdates {
     return Boolean(this.github?.downloadGitHub && this.github?.installGitHub);
   }
 
-  private set(phase: DesktopUpdateState['phase'], message?: string, percent?: number) {
+  private set(
+    phase: DesktopUpdateState['phase'],
+    message?: string,
+    percent?: number,
+    canForceInstall?: boolean,
+  ) {
     const release = this.release;
+    const version = release?.version
+      ?? (this.githubRelease && phase !== 'idle' && phase !== 'disabled' ? this.githubRelease.version : undefined)
+      ?? (phase === 'error' ? this.failedVersion : undefined);
     this.state = {
       currentVersion: this.currentVersion, phase, message, percent,
       ...(release && { version: release.version, notes: release.notes, size: release.artifact.size }),
       ...(this.githubRelease && phase !== 'idle' && phase !== 'disabled' && {
         version: this.githubRelease.version, manualAsset: this.githubRelease.assetName,
       }),
+      ...(version && !release && !this.githubRelease && { version }),
+      ...(this.logPath && phase === 'error' && { logPath: this.logPath }),
+      ...(canForceInstall && { canForceInstall: true }),
     };
     this.changed(this.state);
     return this.state;
+  }
+
+  reportStartupFailure(targetVersion: string, message: string, logPath?: string) {
+    if (this.state.phase === 'disabled') return this.state;
+    this.failedVersion = targetVersion;
+    this.logPath = logPath;
+    return this.set('error', message);
   }
 
   async check(background = false) {
@@ -128,8 +149,12 @@ export class DesktopUpdates {
     }
   }
 
-  async install() {
+  async install(force = false) {
     if (this.github && this.githubRelease && this.canSelfUpdateGitHub && this.file && this.state.phase === 'ready') {
+      if (!force && this.github.blocker) {
+        const reason = this.github.blocker();
+        if (reason) return this.set('ready', reason, undefined, true);
+      }
       this.set('installing');
       try {
         await this.github.installGitHub!(this.file, this.githubRelease);
@@ -154,13 +179,13 @@ export class DesktopUpdates {
     }
   }
 
-  async updateNow() {
+  async updateNow(force = false) {
     if (this.state.phase === 'available') {
       const afterDownload = await this.download();
       if (afterDownload.phase !== 'ready') return afterDownload;
     }
     if (this.state.phase === 'ready') {
-      return this.install();
+      return this.install(force);
     }
     return this.state;
   }

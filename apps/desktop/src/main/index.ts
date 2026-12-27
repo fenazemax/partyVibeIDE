@@ -59,6 +59,7 @@ import {
 } from '../daemon/spannercg-service';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
+import { AgyAcpSessionManager } from '../daemon/agy-acp-sessions';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
@@ -73,6 +74,7 @@ let mainWindow: BrowserWindow | null = null;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let openCode: OpenCodeSessions;
+let agyAcp: AgyAcpSessionManager;
 const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
@@ -297,7 +299,7 @@ function createWindow(): void {
           titleBarOverlay: {
             color: '#111210',
             symbolColor: '#f3f1ea',
-            height: 48,
+            height: 47,
           },
         }
       : {}),
@@ -349,29 +351,34 @@ function createWindow(): void {
   }
 
   mainWindow.on('closed', () => {
-    worktreeWatcher.stop();
-    tui.close();
-    agentManager.stopAll();
-    openCode.stopAll();
-    tunnelProxy.closeAll();
-    partyClient?.disconnectWs();
-    browserManager?.destroy();
-    browserManager = null;
-    for (const session of ptySessions.values()) {
-      session.kill();
-    }
-    ptySessions.clear();
-    ptyCwds.clear();
-    for (const box of sharedPtyOutbox.values()) {
-      if (box.timer) clearTimeout(box.timer);
-    }
-    sharedPtyOutbox.clear();
-    sharedPtySessions.clear();
-    sharedPtyByWorktree.clear();
+    cleanupRuntimeResources();
     mainWindow = null;
   });
   partyClient.initAutoConnect();
   desktopUpdates.refresh();
+}
+
+function cleanupRuntimeResources() {
+  worktreeWatcher.stop();
+  tui.close();
+  agentManager.stopAll();
+  agyAcp?.stopAll();
+  openCode.stopAll();
+  tunnelProxy.closeAll();
+  partyClient?.disconnectWs();
+  browserManager?.destroy();
+  browserManager = null;
+  for (const session of ptySessions.values()) {
+    session.kill();
+  }
+  ptySessions.clear();
+  ptyCwds.clear();
+  for (const box of sharedPtyOutbox.values()) {
+    if (box.timer) clearTimeout(box.timer);
+  }
+  sharedPtyOutbox.clear();
+  sharedPtySessions.clear();
+  sharedPtyByWorktree.clear();
 }
 
 function submitOpenCode(
@@ -778,6 +785,10 @@ function registerIpcHandlers(): void {
       },
     ) => {
       if (opts.kind === 'permission') {
+        if (agyAcp?.hasPendingPermission(opts.chatId, opts.requestId)) {
+          agyAcp.replyPermission(opts.chatId, opts.requestId, opts.decision ?? 'reject');
+          return { ok: true };
+        }
         await openCode.replyPermission(
           opts.chatId,
           opts.requestId,
@@ -864,6 +875,7 @@ function registerIpcHandlers(): void {
       };
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId);
+        agyAcp.stop(opts.worktreeId);
         return submitOpenCode(
           opts.worktreeId,
           opts.chatId,
@@ -875,6 +887,22 @@ function registerIpcHandlers(): void {
           share,
         );
       }
+      if (opts.agentType === 'agy') {
+        agentManager.stop(opts.worktreeId);
+        const ok = agyAcp.runPrompt({
+          worktreeId: opts.worktreeId,
+          chatId: opts.chatId,
+          cwd: opts.cwd,
+          prompt: opts.prompt,
+          emit,
+          model: opts.model,
+          effort: opts.effort,
+          attachments: savedAttachments,
+          delivery: opts.delivery,
+        });
+        return { ok };
+      }
+      agyAcp.stop(opts.worktreeId);
       const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
@@ -895,6 +923,8 @@ function registerIpcHandlers(): void {
     if (run) {
       openCode.stop(run.chatId);
       await run.done;
+    } else if (agyAcp.stop(worktreeId)) {
+      partyClient.endAgentRun(worktreeId);
     } else if (agentManager.stop(worktreeId)) {
       partyClient.endAgentRun(worktreeId);
     }
@@ -1447,6 +1477,7 @@ function registerIpcHandlers(): void {
 app.whenReady().then(() => {
   stateStore = new LocalStateStore(app.getPath('userData'));
   agentManager.setSessionStore(stateStore);
+  agyAcp = new AgyAcpSessionManager(stateStore);
   openCode = new OpenCodeSessions(
     stateStore,
     async (cwd, action, resources) => {
@@ -1492,12 +1523,13 @@ app.whenReady().then(() => {
     announceSharedPtys,
   );
   desktopUpdates = registerDesktopUpdates(() => mainWindow, () => {
-    if (nativeRuns.size || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
+    if (nativeRuns.size || agyAcp.hasActiveRun() || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
     if (tui.dirtyWorktrees.length) return 'Отправьте или очистите черновики TUI во всех проектах.';
     if (ptySessions.size) return `Закройте терминалы во всех рабочих деревьях (открыто: ${ptySessions.size}).`;
     if (tunnelProxy.hasTunnels()) return 'Выйдите из PartyVibe, чтобы закрыть открытые туннели.';
     return partyClient.desktopUpdateBlocker();
-  });
+  }, cleanupRuntimeResources);
+  app.once('before-quit', cleanupRuntimeResources);
   registerIpcHandlers();
   createWindow();
 

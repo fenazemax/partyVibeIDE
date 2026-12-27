@@ -194,8 +194,16 @@ export function App() {
     <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header
         className={`app-drag flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] ${
-          platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4 pr-36'
+          platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4'
         }`}
+        style={
+          platform !== 'darwin'
+            ? {
+                paddingRight:
+                  'max(156px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 16px))',
+              }
+            : undefined
+        }
       >
         <div className="flex min-w-0 items-center gap-3 pr-3">
           <button type="button" aria-label="Панель проектов и пати" aria-expanded={sidebar}
