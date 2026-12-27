@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -19,7 +19,9 @@ import {
   X,
 } from 'lucide-react';
 import type { BrowserState, FileTreeEntry } from '@partyvibe/shared';
+import { streamManager } from '../services/streamManager';
 import { useAdeStore, type RightTab } from '../store/adeStore';
+import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { WorktreeTerminals } from './TerminalView';
 
 function FileTreeNode({
@@ -113,7 +115,11 @@ export function RightPanel({ visible }: { visible: boolean }) {
     watchingStreamWorktreeId,
     watchingStreamTitle,
     streamPiPMode,
+    streamVolume,
+    streamMuted,
     setStreamPiPMode,
+    setStreamVolume,
+    toggleStreamMute,
     stopWatchingStream,
     watchRemoteStream,
     updateWatcherActivity,
@@ -166,7 +172,11 @@ export function RightPanel({ visible }: { visible: boolean }) {
     window.addEventListener('blur', onUp);
   };
 
-  const [streamMuted, setStreamMuted] = useState(false);
+  const [streamMenu, setStreamMenu] = useState<{
+    title: string;
+    pos: AudioContextMenuPosition;
+  } | null>(null);
+  const closeStreamMenu = useCallback(() => setStreamMenu(null), []);
   const streamVideoRef = useRef<HTMLVideoElement | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>({
     url: 'http://localhost:5173',
@@ -194,11 +204,18 @@ export function RightPanel({ visible }: { visible: boolean }) {
   useEffect(() => {
     if (rightTab === 'stream' && !streamPiPMode && streamVideoRef.current) {
       streamVideoRef.current.srcObject = remoteVideoStream;
+      streamManager.applyAudioSettings(streamVideoRef.current);
       if (remoteVideoStream) {
         void streamVideoRef.current.play().catch(() => {});
       }
     }
   }, [rightTab, streamPiPMode, remoteVideoStream]);
+
+  useEffect(() => {
+    if (rightTab === 'stream' && !streamPiPMode) {
+      streamManager.applyAudioSettings(streamVideoRef.current);
+    }
+  }, [rightTab, streamPiPMode, streamVolume, streamMuted]);
 
   useEffect(() => {
     void window.partyvibe.getBrowserState().then((st) => {
@@ -292,6 +309,17 @@ export function RightPanel({ visible }: { visible: boolean }) {
                     updateWatcherActivity('chat');
                   }
                 }}
+                onContextMenu={
+                  t.id === 'stream' && hasLiveStream
+                    ? (e) => {
+                        e.preventDefault();
+                        setStreamMenu({
+                          title: watchingStreamTitle ?? 'Трансляция',
+                          pos: { x: e.clientX, y: e.clientY },
+                        });
+                      }
+                    : undefined
+                }
                 className={`relative py-2 text-[13px] font-medium transition-colors duration-150 ${
                   active
                     ? 'text-[var(--text-primary)]'
@@ -636,7 +664,16 @@ export function RightPanel({ visible }: { visible: boolean }) {
         <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
           {remoteVideoStream && !streamPiPMode ? (
             <>
-              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px]">
+              <div
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setStreamMenu({
+                    title: watchingStreamTitle ?? 'Трансляция',
+                    pos: { x: e.clientX, y: e.clientY },
+                  });
+                }}
+                className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 text-[13px]"
+              >
                 <span className="flex items-center gap-2 truncate font-medium text-[var(--text-primary)]">
                   <Radio className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
                   <span className="truncate">{watchingStreamTitle ?? 'Трансляция'}</span>
@@ -644,14 +681,35 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => setStreamMuted((m) => !m)}
-                    className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                    title={streamMuted ? 'Включить звук' : 'Выключить звук'}
+                    onClick={toggleStreamMute}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setStreamMenu({
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        pos: { x: e.clientX, y: e.clientY },
+                      });
+                    }}
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-1.5 transition-colors duration-150 hover:bg-[var(--bg-hover)] ${
+                      streamMuted || streamVolume === 0
+                        ? 'text-[var(--sem-del)]'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                    title={
+                      streamMuted || streamVolume === 0
+                        ? 'Включить звук (ПКМ для громкости)'
+                        : `Выключить звук · ${streamVolume}% (ПКМ для громкости)`
+                    }
                   >
-                    {streamMuted ? (
+                    {streamMuted || streamVolume === 0 ? (
                       <VolumeX className="h-3.5 w-3.5" />
                     ) : (
                       <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                    {!streamMuted && streamVolume > 0 && streamVolume !== 100 && (
+                      <span className="tabular font-mono-code text-[11px] text-[var(--text-muted)]">
+                        {streamVolume}%
+                      </span>
                     )}
                   </button>
                   <button
@@ -680,13 +738,23 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   </button>
                 </div>
               </div>
-              <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
+              <div
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setStreamMenu({
+                    title: watchingStreamTitle ?? 'Трансляция',
+                    pos: { x: e.clientX, y: e.clientY },
+                  });
+                }}
+                className="flex min-h-0 flex-1 items-center justify-center bg-black"
+              >
                 <video
                   ref={streamVideoRef}
                   autoPlay
                   playsInline
                   muted={streamMuted}
                   onLoadedMetadata={(e) => {
+                    streamManager.applyAudioSettings(e.currentTarget);
                     void e.currentTarget.play().catch(() => {});
                   }}
                   className="h-full w-full object-contain"
@@ -726,16 +794,23 @@ export function RightPanel({ visible }: { visible: boolean }) {
               <div className="text-[13px] font-medium text-[var(--text-secondary)]">
                 Активные трансляции в комнате ({activeSpaceLiveStreams.length})
               </div>
-              {activeSpaceLiveStreams.map((wt) => (
+              {activeSpaceLiveStreams.map((wt) => {
+                const streamLabel = `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`;
+                return (
                 <div
                   key={wt.id}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setStreamMenu({
+                      title: streamLabel,
+                      pos: { x: e.clientX, y: e.clientY },
+                    });
+                  }}
                   className="flex flex-col gap-3 rounded-lg border border-[var(--accent)]/35 bg-[var(--bg-elevated)]/60 p-4"
                 >
                   <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
                     <Radio className="h-4 w-4 shrink-0 animate-pulse text-[var(--accent)]" />
-                    <span className="truncate">
-                      {wt.ownerHandle.split('#')[0]} · {wt.streamInfo!.title}
-                    </span>
+                    <span className="truncate">{streamLabel}</span>
                   </div>
                   <div className="text-[12px] text-[var(--text-muted)]">
                     Проект: {wt.projectName} ({wt.branch}) · {wt.streamInfo!.quality}
@@ -743,33 +818,22 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() =>
-                        watchRemoteStream(
-                          wt.id,
-                          `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`,
-                          false,
-                        )
-                      }
+                      onClick={() => watchRemoteStream(wt.id, streamLabel, false)}
                       className="rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
                     >
                       Смотреть здесь
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        watchRemoteStream(
-                          wt.id,
-                          `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`,
-                          true,
-                        )
-                      }
+                      onClick={() => watchRemoteStream(wt.id, streamLabel, true)}
                       className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                     >
                       Открыть в PiP
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
@@ -847,6 +911,16 @@ export function RightPanel({ visible }: { visible: boolean }) {
           )}
         </div>
       )}
+      <AudioContextMenu
+        open={streamMenu !== null}
+        position={streamMenu?.pos ?? null}
+        title={streamMenu?.title ?? 'Трансляция'}
+        volume={streamVolume}
+        muted={streamMuted}
+        onVolumeChange={setStreamVolume}
+        onToggleMute={toggleStreamMute}
+        onClose={closeStreamMenu}
+      />
     </section>
   );
 }

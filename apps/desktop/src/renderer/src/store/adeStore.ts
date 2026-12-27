@@ -29,7 +29,7 @@ import {
   type WorktreeVisibility,
 } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
-import { voiceManager } from '../services/voiceManager';
+import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
 
 export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
 export type CenterMode = 'chat' | 'pty';
@@ -143,6 +143,7 @@ interface AdeState {
   voiceDeafened: boolean;
   voicePeersBySpace: Record<string, VoiceParticipant[]>;
   voiceSpeakingUserIds: string[];
+  voicePeerAudio: Record<string, PeerAudioSettings>;
 
   // v0.5 Window Stream state
   broadcastingWorktreeId: string | null;
@@ -151,6 +152,8 @@ interface AdeState {
   watchingStreamTitle: string | null;
   remoteVideoStream: MediaStream | null;
   streamPiPMode: boolean;
+  streamVolume: number;
+  streamMuted: boolean;
 
   diffSummary: DiffFileSummary[];
   selectedDiffFile: DiffFileSummary | null;
@@ -231,6 +234,9 @@ interface AdeState {
   leaveVoice: () => void;
   toggleVoiceMute: () => void;
   toggleVoiceDeafen: () => void;
+  setVoicePeerVolume: (userId: string, volume: number) => void;
+  setVoicePeerLocalMuted: (userId: string, muted: boolean) => void;
+  toggleVoicePeerLocalMute: (userId: string) => void;
   startWindowStream: (opts: {
     sourceId: string;
     title: string;
@@ -241,6 +247,9 @@ interface AdeState {
   watchRemoteStream: (worktreeId: string, title: string, asPiP?: boolean) => void;
   stopWatchingStream: () => void;
   setStreamPiPMode: (pip: boolean) => void;
+  setStreamVolume: (volume: number) => void;
+  setStreamMuted: (muted: boolean) => void;
+  toggleStreamMute: () => void;
   updateWatcherActivity: (activity: WatcherActivity) => void;
 
   refreshDiffAndFiles: () => Promise<void>;
@@ -299,6 +308,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   voiceDeafened: false,
   voicePeersBySpace: {},
   voiceSpeakingUserIds: [],
+  voicePeerAudio: voiceManager.getAllPeerAudio(),
 
   broadcastingWorktreeId: null,
   broadcastingInfo: null,
@@ -306,6 +316,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   watchingStreamTitle: null,
   remoteVideoStream: null,
   streamPiPMode: false,
+  streamVolume: streamManager.getAudioSettings().volume,
+  streamMuted: streamManager.getAudioSettings().muted,
 
   diffSummary: [],
   selectedDiffFile: null,
@@ -1258,6 +1270,22 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set({ voiceDeafened: next });
   },
 
+  setVoicePeerVolume: (userId, volume) => {
+    voiceManager.setPeerVolume(userId, volume);
+    set({ voicePeerAudio: voiceManager.getAllPeerAudio() });
+  },
+
+  setVoicePeerLocalMuted: (userId, muted) => {
+    voiceManager.setPeerLocalMuted(userId, muted);
+    set({ voicePeerAudio: voiceManager.getAllPeerAudio() });
+  },
+
+  toggleVoicePeerLocalMute: (userId) => {
+    const current = voiceManager.getPeerAudio(userId);
+    voiceManager.setPeerLocalMuted(userId, !current.muted);
+    set({ voicePeerAudio: voiceManager.getAllPeerAudio() });
+  },
+
   startWindowStream: async (opts) => {
     const wt = get().activeWorktree;
     if (wt?.visibility !== 'party' || !get().party?.connected) return;
@@ -1317,6 +1345,28 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   setStreamPiPMode: (pip) => {
     set({ streamPiPMode: pip, ...(!pip ? { rightTab: 'stream' } : {}) });
+  },
+
+  setStreamVolume: (volume) => {
+    const next = streamManager.setVolume(volume);
+    set({ streamVolume: next.volume, streamMuted: next.muted });
+  },
+
+  setStreamMuted: (muted) => {
+    const next = streamManager.setMuted(muted);
+    set({ streamVolume: next.volume, streamMuted: next.muted });
+  },
+
+  toggleStreamMute: () => {
+    const { streamMuted, streamVolume } = get();
+    if (streamMuted || streamVolume === 0) {
+      if (streamVolume === 0) streamManager.setVolume(50);
+      const next = streamManager.setMuted(false);
+      set({ streamVolume: next.volume, streamMuted: next.muted });
+    } else {
+      const next = streamManager.setMuted(true);
+      set({ streamVolume: next.volume, streamMuted: next.muted });
+    }
   },
 
   updateWatcherActivity: (activity) => {
