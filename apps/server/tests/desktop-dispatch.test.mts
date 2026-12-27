@@ -160,6 +160,32 @@ test('deployment sync mirrors only validated refs without checking out or execut
     assert.equal(f.calls.length, 0);
   });
 
+test('unsigned production watcher checks all platform assets and source without credentials or reservations', async t => {
+  const f = fixture(t);
+  const assets = ['mac-arm64.dmg', 'win-x64-setup.exe', 'win-x64-portable.exe']
+    .map(suffix => ({ name: `PartyVibeIDE-0.9.9-${suffix}`, state: 'uploaded', size: 123 }));
+  const release = { tag_name: 'v0.9.9', draft: false, prerelease: false, target_commitish: f.initial,
+    assets: [...assets, { name: 'SHA256SUMS.txt', state: 'uploaded', size: 512 }] };
+  async function watch(body = release) {
+    f.responses.push(Response.json(body));
+    return runDesktopDispatch({ ...f, stateDir: undefined, argv: ['--watch-unsigned'] });
+  }
+  assert.equal((await watch()).status, 'published');
+  assert.equal((await watch({ ...release, target_commitish: 'master' })).reason, 'no release commit SHA');
+  assert.equal((await watch({ ...release, assets: assets.slice(1) })).reason, 'incomplete production assets');
+  f.commit({ 'README.md': 'documentation only' });
+  assert.equal((await watch()).status, 'published');
+  f.commit({ [source]: 'changed' });
+  assert.equal((await watch()).reason, 'desktop inputs changed');
+  for (const { url, init } of f.calls) {
+    assert.equal(url, `${api}/releases/latest`);
+    assert.equal(init.method, 'GET');
+    assert.equal(init.redirect, 'error');
+    assert.equal(new Headers(init.headers).has('authorization'), false);
+  }
+  assert.deepEqual(readdirSync(f.stateDir), []);
+});
+
 test('unconfigured service reports a local plan from a no-checkout mirror without reserving or contacting either origin', async t => {
   const f = fixture(t);
   // The read-only mirror has Git objects and refs, not a checked-out package or index.

@@ -1,17 +1,13 @@
 [Unit]
-Description=Reconcile signed PartyVibeIDE releases and dispatch pending desktop builds
+Description=Check the latest unsigned PartyVibeIDE release against mirrored master
 
 [Service]
 Type=oneshot
 User=partyvibe-desktop
 WorkingDirectory=/opt/partyvibe-deploy/desktop/source
 Environment=HOME=/opt/partyvibe-deploy/desktop
-EnvironmentFile=-/etc/partyvibe-desktop.env
-Environment=PARTYVIBE_DESKTOP_STATE_DIR=/var/lib/partyvibe-desktop
-StateDirectory=partyvibe-desktop
-StateDirectoryMode=0700
 UMask=0077
-ExecStart=/usr/bin/node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --service
+ExecStart=/usr/bin/node /opt/partyvibe-deploy/desktop/ops/desktop-dispatch.mjs --watch-unsigned
 TimeoutStartSec=60
 ProtectSystem=strict
 ProtectHome=true

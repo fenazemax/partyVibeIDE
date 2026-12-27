@@ -13,7 +13,7 @@ const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const rootInputs = new Set([
   'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', '.pnpmfile.cjs',
   'pnpmfile.cjs', '.node-version', '.nvmrc', 'turbo.json', '.gitattributes',
-  'ops/desktop-dispatch.mjs', 'ops/desktop-release.mjs',
+  'ops/desktop-dispatch.mjs', 'ops/desktop-release.mjs', 'ops/desktop-unsigned.mjs',
 ]);
 
 function git(cwd, ...args) {
@@ -119,6 +119,64 @@ function plan({ published, pending }, fingerprint) {
   if (pending?.fingerprint !== fingerprint) return 'dispatch';
   if (pending.status === 'dispatched') return 'pending';
   return pending.status === 'rejected' && pending.attempts < 3 ? 'retry' : 'needs-review';
+}
+
+// Observation only: neither the authenticated client nor the signed ledger is
+// involved. In particular a matching GitHub release cannot acknowledge a build.
+async function watchUnsigned(repo, fetchImpl) {
+  const revision = master(repo);
+  const fingerprint = desktopFingerprint(repo, revision);
+  const result = { action: 'watch-unsigned', status: 'waiting for unsigned release', revision, fingerprint };
+  let response;
+  try {
+    response = await fetchImpl(`${api}/releases/latest`, {
+      method: 'GET', redirect: 'error', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(20_000),
+      headers: {
+        Accept: 'application/vnd.github+json', 'User-Agent': 'PartyVibeIDE', 'X-GitHub-Api-Version': '2026-03-10',
+      },
+    });
+  } catch {
+    throw new Error('GitHub release lookup failed');
+  }
+  if (response.status !== 200 && response.status !== 404)
+    throw new Error(`GitHub release lookup failed: HTTP ${response.status}`);
+  let release;
+  if (response.status === 200) {
+    try { release = await response.json(); } catch { throw new Error('Invalid GitHub release response'); }
+  }
+  if (master(repo) !== revision) throw new Error('master moved during release lookup');
+  if (response.status === 404) return result;
+
+  const tag = release?.tag_name;
+  if (release?.draft !== false || release.prerelease !== false || typeof tag !== 'string'
+    || !tag.startsWith('v') || !validVersion(tag.slice(1)))
+    return { ...result, reason: 'invalid production release' };
+  const version = tag.slice(1);
+  const { assets, target_commitish: releaseRevision } = release;
+  const expected = ['mac-arm64.dmg', 'win-x64-setup.exe', 'win-x64-portable.exe'];
+  // Releases also include SHA256SUMS.txt. Only installer assets are mandatory.
+  if (!Array.isArray(assets)
+    || !expected.every(suffix => assets.some(asset => asset?.name === `PartyVibeIDE-${version}-${suffix}`
+      && asset.state === 'uploaded' && Number.isSafeInteger(asset.size) && asset.size > 0)))
+    return { ...result, version, reason: 'incomplete production assets' };
+
+  // Older releases may name a branch. Never resolve a moving ref as the build
+  // revision, or fetch a missing object when GitHub is ahead of the mirror.
+  if (typeof releaseRevision !== 'string' || !sha.test(releaseRevision))
+    return { ...result, version, reason: 'no release commit SHA' };
+  const latest = { ...result, version, releaseRevision };
+  if (releaseRevision !== revision) {
+    try {
+      if (git(repo, 'cat-file', '-t', releaseRevision).toString().trim() !== 'commit')
+        return { ...latest, reason: 'release SHA is not a commit' };
+      git(repo, 'merge-base', '--is-ancestor', releaseRevision, revision);
+    } catch {
+      return { ...latest, reason: 'release commit not on mirrored master' };
+    }
+    if (desktopFingerprint(repo, releaseRevision) !== fingerprint)
+      return { ...latest, reason: 'desktop inputs changed' };
+  }
+  return { ...latest, status: 'published' };
 }
 
 function github(token, fetchImpl) {
@@ -273,15 +331,18 @@ async function run(repo, dir, [mode, version, revision], token, fetchImpl, chann
 }
 
 /**
- * @param {{checkoutPath:string, stateDir:string, argv:string[], token?:string,
+ * @param {{checkoutPath:string, stateDir?:string, argv:string[], token?:string,
  *   fetchImpl:(url:string, init:RequestInit)=>Promise<Response>, channel?:{origin:string, publicKey:string}}} options
  */
-export async function runDesktopDispatch({ checkoutPath, stateDir, argv, token, fetchImpl, channel }) {
+export async function runDesktopDispatch(options) {
+  let { checkoutPath, argv, fetchImpl } = options;
   const [mode, version, revision] = argv;
+  if (argv.length === 1 && mode === '--watch-unsigned') return watchUnsigned(checkoutPath, fetchImpl);
   if (!(argv.length === 1 && ['--dry-run', '--dispatch', '--service'].includes(mode))
     && !(argv.length === 3 && ['--retry', '--ack-published'].includes(mode)
       && validVersion(version) && sha.test(revision)))
-    throw new Error('Use --dry-run | --dispatch | --service | --retry VERSION SHA | --ack-published VERSION SHA');
+    throw new Error('Use --watch-unsigned | --dry-run | --dispatch | --service | --retry VERSION SHA | --ack-published VERSION SHA');
+  const { stateDir, token, channel } = options;
   if (!stateDir || !isAbsolute(stateDir)) throw new Error('Set an absolute PARTYVIBE_DESKTOP_STATE_DIR');
   const repo = realpathSync(git(checkoutPath, 'rev-parse', '--show-toplevel').toString().replace(/\r?\n$/, ''));
   const dir = realpathSync(stateDir);
@@ -315,11 +376,14 @@ export async function runDesktopDispatch({ checkoutPath, stateDir, argv, token, 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     if (process.getuid?.() === 0) throw new Error('Run desktop dispatch as an unprivileged account');
-    console.log(JSON.stringify(await runDesktopDispatch({
-      checkoutPath: process.cwd(), stateDir: process.env.PARTYVIBE_DESKTOP_STATE_DIR,
-      argv: process.argv.slice(2), token: process.env.GH_TOKEN, fetchImpl: fetch,
+    const argv = process.argv.slice(2);
+    const signed = argv[0] === '--watch-unsigned' ? {} : {
+      stateDir: process.env.PARTYVIBE_DESKTOP_STATE_DIR, token: process.env.GH_TOKEN,
       channel: process.env.UPDATE_ORIGIN || process.env.UPDATE_PUBLIC_KEY
         ? { origin: process.env.UPDATE_ORIGIN, publicKey: process.env.UPDATE_PUBLIC_KEY } : undefined,
+    };
+    console.log(JSON.stringify(await runDesktopDispatch({
+      checkoutPath: process.cwd(), argv, fetchImpl: fetch, ...signed,
     })));
   } catch (error) {
     console.error(error.message);
