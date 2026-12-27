@@ -1,7 +1,28 @@
-import { OpenCode, type ModelRef, type OpenCodeClient, type SessionInfo, type SessionMessageInfo } from '@opencode/client';
+import {
+  OpenCode,
+  type FormInfo1,
+  type JobInfo,
+  type ModelRef,
+  type OpenCodeClient,
+  type SessionInfo,
+  type SessionMessageInfo,
+} from '@opencode/client';
 import { Service } from '@opencode/client/service';
-import { DEFAULT_IMAGE_ONLY_PROMPT, resolveAgentLaunch } from '@partyvibe/agent-adapters';
-import { isSafeImageDataUrl, type AgentEvent, type AgentStatus } from '@partyvibe/shared';
+import {
+  DEFAULT_IMAGE_ONLY_PROMPT,
+  extractTodoItemsFromToolInput,
+  resolveAgentLaunch,
+  summarizeToolInput,
+} from '@partyvibe/agent-adapters';
+import {
+  isSafeImageDataUrl,
+  type AgentBackgroundTask,
+  type AgentEvent,
+  type AgentQuestionField,
+  type AgentQuestionOption,
+  type AgentStatus,
+  type PromptDelivery,
+} from '@partyvibe/shared';
 import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OpenCodeSessionAction } from '../preload/collaboration';
@@ -101,11 +122,152 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
   return events;
 }
 
+export type OpenCodeInboxUpdate =
+  | { type: 'enqueued'; inboxId: string; delivery: PromptDelivery; text: string }
+  | { type: 'delivered'; inboxId: string }
+  | { type: 'cancelled'; inboxId: string }
+  | { type: 'delivery_changed'; inboxId: string; delivery: PromptDelivery };
+
+export interface OpenCodeSessionOptions {
+  interactiveQuestions?: boolean;
+  onInboxEvent?: (chatId: string, update: OpenCodeInboxUpdate) => void;
+}
+
+export function mapFormToQuestionEvent(
+  form: FormInfo1,
+  base: { id: string; ts: number },
+): Extract<AgentEvent, { type: 'question' }> {
+  const fields: AgentQuestionField[] = [];
+  for (const rawField of form.fields ?? []) {
+    if ('hidden' in rawField && rawField.hidden) continue;
+    if (rawField.type === 'external') continue;
+    const rawOptions =
+      'options' in rawField && Array.isArray(rawField.options)
+        ? (rawField.options as Array<string | { label?: string; value?: string; description?: string }>)
+        : undefined;
+    const options: AgentQuestionOption[] | undefined = rawOptions?.map((opt) =>
+      typeof opt === 'string'
+        ? { label: opt, value: opt }
+        : {
+            label: opt.label ?? opt.value ?? '',
+            ...(opt.value !== undefined ? { value: opt.value } : {}),
+            ...(opt.description ? { description: opt.description } : {}),
+          },
+    );
+    const fieldType: AgentQuestionField['type'] =
+      rawField.type === 'multiselect'
+        ? 'multiselect'
+        : rawField.type === 'boolean'
+          ? 'boolean'
+          : rawField.type === 'number' || rawField.type === 'integer'
+            ? 'number'
+            : options && options.length > 0
+              ? 'select'
+              : 'string';
+    fields.push({
+      key: rawField.key,
+      ...(rawField.title ? { title: rawField.title } : {}),
+      ...(rawField.description ? { description: rawField.description } : {}),
+      type: fieldType,
+      ...(rawField.required ? { required: true } : {}),
+      ...(options && options.length > 0 ? { options } : {}),
+      ...(fieldType === 'string' || ('allowOther' in rawField && Boolean((rawField as { allowOther?: unknown }).allowOther))
+        ? { allowCustom: true }
+        : {}),
+    });
+  }
+
+  const singleField = fields.length === 1 ? fields[0] : undefined;
+  const questionText =
+    singleField?.description || singleField?.title || form.title || 'Агент задал вопрос';
+  return {
+    ...base,
+    type: 'question',
+    requestId: form.id,
+    kind: 'question',
+    header: form.title || 'Вопрос агента',
+    question: questionText,
+    ...(singleField?.options ? { options: singleField.options } : {}),
+    ...(fields.length > 0 ? { fields } : {}),
+    ...(singleField?.type === 'multiselect' ? { multiple: true } : {}),
+    allowCustom: singleField ? singleField.type === 'string' || Boolean(singleField.allowCustom) : true,
+  };
+}
+
+export function mapJobToBackgroundTask(job: JobInfo): AgentBackgroundTask {
+  const status: AgentBackgroundTask['status'] =
+    job.status === 'completed' || job.status === 'error' || job.status === 'cancelled'
+      ? job.status
+      : 'running';
+  const progress =
+    job.progress && typeof job.progress === 'object'
+      ? ('message' in job.progress && typeof job.progress.message === 'string'
+          ? job.progress.message
+          : 'percent' in job.progress && typeof job.progress.percent === 'number'
+            ? `${Math.round(job.progress.percent)}%`
+            : undefined)
+      : undefined;
+  const startedAt =
+    job.time && typeof job.time === 'object' && 'created' in job.time && typeof job.time.created === 'number'
+      ? job.time.created
+      : Date.now();
+  const completedAt =
+    job.time && typeof job.time === 'object' && 'completed' in job.time && typeof job.time.completed === 'number'
+      ? job.time.completed
+      : undefined;
+
+  if (job.kind === 'shell') {
+    return {
+      id: job.id,
+      kind: 'shell',
+      title: job.title || job.command.slice(0, 80) || 'Фоновая команда',
+      command: job.command,
+      status,
+      startedAt,
+      ...(completedAt !== undefined ? { completedAt } : {}),
+      ...(progress ? { progress } : {}),
+    };
+  }
+  if (job.kind === 'subagent') {
+    return {
+      id: job.id,
+      kind: 'subagent',
+      title: job.title || job.agent || 'Сабагент',
+      description: job.description,
+      status,
+      startedAt,
+      ...(completedAt !== undefined ? { completedAt } : {}),
+      ...(progress ? { progress } : {}),
+    };
+  }
+  return {
+    id: job.id,
+    kind: job.kind,
+    title: job.title || `Задача (${job.kind})`,
+    ...('path' in job && typeof job.path === 'string' ? { description: job.path } : {}),
+    status,
+    startedAt,
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(progress ? { progress } : {}),
+  };
+}
+
+type PendingInboxEntry = {
+  text: string;
+  delivery: PromptDelivery;
+  previewAttachments: string[];
+};
+
 type Run = {
   controller: AbortController;
   client?: OpenCodeClient;
   sessionID?: string;
   interrupting?: Promise<unknown>;
+  emit?: (event: AgentEvent) => void;
+  pendingInbox: Map<string, PendingInboxEntry>;
+  pendingPermissions: Map<string, { action: string; resources: string[] }>;
+  pendingForms: Map<string, { title: string }>;
+  jobs: Map<string, AgentBackgroundTask>;
 };
 
 export class OpenCodeSessions {
@@ -117,7 +279,194 @@ export class OpenCodeSessions {
     private readonly store: LocalStateStore,
     private readonly approve: (cwd: string, action: string, resources: string[]) => Promise<boolean>,
     private readonly connect = localClient,
+    private readonly options: OpenCodeSessionOptions = {},
   ) {}
+
+  isRunning(chatId: string): boolean {
+    return this.runs.has(chatId);
+  }
+
+  async submitToRunning(
+    chatId: string,
+    text: string,
+    delivery: PromptDelivery,
+    attachments?: SavedAttachment[],
+  ): Promise<{ inboxId: string; delivery: PromptDelivery }> {
+    const run = this.runs.get(chatId);
+    if (!run || !run.client || !run.sessionID) {
+      throw new Error('Сессия OpenCode сейчас не активна');
+    }
+    const files = attachments?.length
+      ? attachments.map((att) => ({
+          uri: att.dataUrl,
+          source: { type: 'inline' as const },
+          name: att.name,
+        }))
+      : undefined;
+    const promptText = text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : text);
+    const res = await run.client.session.prompt(
+      { sessionID: run.sessionID, text: promptText, ...(files ? { files } : {}), delivery },
+      { signal: AbortSignal.any([run.controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) },
+    );
+    const inboxId = res.id;
+    run.pendingInbox.set(inboxId, {
+      text,
+      delivery,
+      previewAttachments: attachments?.map((a) => a.previewDataUrl) ?? [],
+    });
+    return { inboxId, delivery };
+  }
+
+  async updateInboxDelivery(
+    chatId: string,
+    inboxId: string,
+    delivery: PromptDelivery,
+  ): Promise<void> {
+    const run = this.runs.get(chatId);
+    if (!run || !run.client || !run.sessionID) return;
+    await run.client.session.inbox.update(
+      { sessionID: run.sessionID, inboxID: inboxId, delivery },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT) },
+    );
+    const entry = run.pendingInbox.get(inboxId);
+    if (entry) entry.delivery = delivery;
+  }
+
+  async cancelInboxItem(chatId: string, inboxId: string): Promise<void> {
+    const run = this.runs.get(chatId);
+    if (!run || !run.client || !run.sessionID) return;
+    await run.client.session.inbox.cancel(
+      { sessionID: run.sessionID, inboxID: inboxId },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT) },
+    );
+    run.pendingInbox.delete(inboxId);
+  }
+
+  async replyPermission(
+    chatId: string,
+    requestId: string,
+    decision: 'once' | 'always' | 'reject',
+    message?: string,
+  ): Promise<void> {
+    const run = this.runs.get(chatId);
+    const client = run?.client ?? (await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT)));
+    const sessionID = run?.sessionID ?? this.store.getState().openCodeSessions[chatId];
+    if (!sessionID) throw new Error('Сессия OpenCode не найдена');
+    await client.permission.reply(
+      { sessionID, requestID: requestId, decision, ...(message ? { message } : {}) },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT) },
+    );
+    const meta = run?.pendingPermissions.get(requestId);
+    run?.pendingPermissions.delete(requestId);
+    run?.emit?.({
+      id: crypto.randomUUID(),
+      ts: Date.now(),
+      type: 'question_resolved',
+      requestId,
+      kind: 'permission',
+      status: decision === 'always' ? 'approved_always' : decision === 'once' ? 'approved' : 'rejected',
+      ...(meta ? { question: meta.action } : {}),
+      answerSummary:
+        decision === 'always'
+          ? 'Разрешено всегда'
+          : decision === 'once'
+            ? 'Разрешено один раз'
+            : 'Отклонено',
+    });
+    if (run && run.pendingPermissions.size === 0 && run.pendingForms.size === 0) {
+      run.emit?.({ id: crypto.randomUUID(), ts: Date.now(), type: 'status', state: 'thinking' });
+    }
+  }
+
+  async replyForm(
+    chatId: string,
+    formId: string,
+    answer: Record<string, string | number | boolean | string[]>,
+    answerSummary?: string,
+  ): Promise<void> {
+    const run = this.runs.get(chatId);
+    const client = run?.client ?? (await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT)));
+    const sessionID = run?.sessionID ?? this.store.getState().openCodeSessions[chatId];
+    if (!sessionID) throw new Error('Сессия OpenCode не найдена');
+    await client.session.form.reply(
+      { sessionID, formID: formId, answer },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT) },
+    );
+    const meta = run?.pendingForms.get(formId);
+    run?.pendingForms.delete(formId);
+    run?.emit?.({
+      id: crypto.randomUUID(),
+      ts: Date.now(),
+      type: 'question_resolved',
+      requestId: formId,
+      kind: 'question',
+      status: 'answered',
+      ...(meta ? { question: meta.title } : {}),
+      ...(answerSummary ? { answerSummary } : {}),
+    });
+    if (run && run.pendingPermissions.size === 0 && run.pendingForms.size === 0) {
+      run.emit?.({ id: crypto.randomUUID(), ts: Date.now(), type: 'status', state: 'thinking' });
+    }
+  }
+
+  async cancelForm(chatId: string, formId: string, message?: string): Promise<void> {
+    const run = this.runs.get(chatId);
+    const client = run?.client ?? (await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT)));
+    const sessionID = run?.sessionID ?? this.store.getState().openCodeSessions[chatId];
+    if (!sessionID) throw new Error('Сессия OpenCode не найдена');
+    await client.session.form.cancel(
+      { sessionID, formID: formId, ...(message ? { message } : {}) },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT) },
+    );
+    const meta = run?.pendingForms.get(formId);
+    run?.pendingForms.delete(formId);
+    run?.emit?.({
+      id: crypto.randomUUID(),
+      ts: Date.now(),
+      type: 'question_resolved',
+      requestId: formId,
+      kind: 'question',
+      status: 'cancelled',
+      ...(meta ? { question: meta.title } : {}),
+      answerSummary: 'Отменено',
+    });
+    if (run && run.pendingPermissions.size === 0 && run.pendingForms.size === 0) {
+      run.emit?.({ id: crypto.randomUUID(), ts: Date.now(), type: 'status', state: 'thinking' });
+    }
+  }
+
+  async listPending(chatId: string, cwd: string): Promise<Array<Extract<AgentEvent, { type: 'question' }>>> {
+    const sessionID = this.store.getState().openCodeSessions[chatId];
+    if (!sessionID) return [];
+    const client = await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT));
+    const signal = AbortSignal.timeout(10_000);
+    await this.checked(client, sessionID, cwd, signal);
+    const [forms, perms] = await Promise.all([
+      client.session.form.list({ sessionID }, { signal }).catch(() => []),
+      client.permission.list({ sessionID }, { signal }).catch(() => []),
+    ]);
+    const out: Array<Extract<AgentEvent, { type: 'question' }>> = [];
+    for (const form of forms) {
+      out.push(mapFormToQuestionEvent(form as unknown as FormInfo1, { id: `pending-form-${form.id}`, ts: Date.now() }));
+    }
+    for (const perm of perms) {
+      if ('id' in perm && 'action' in perm) {
+        const p = perm as { id: string; action: string; resources?: string[]; message?: string; save?: string[] };
+        out.push({
+          id: `pending-perm-${p.id}`,
+          ts: Date.now(),
+          type: 'question',
+          requestId: p.id,
+          kind: 'permission',
+          header: 'Запрос разрешения',
+          question: p.message || `Разрешить действие: ${p.action}`,
+          resources: p.resources ?? [],
+          allowAlways: Boolean(p.save && p.save.length > 0),
+        });
+      }
+    }
+    return out;
+  }
 
   async models(directory: string) {
     const client = await waitFor(this.connect(), AbortSignal.timeout(REQUEST_TIMEOUT));
@@ -267,7 +616,14 @@ export class OpenCodeSessions {
     if (this.runs.has(chatId) || this.attaching.has(chatId) || (saved && this.inUse(saved))) {
       throw new Error('OpenCode уже работает в этом worktree');
     }
-    const run: Run = { controller: new AbortController() };
+    const run: Run = {
+      controller: new AbortController(),
+      emit,
+      pendingInbox: new Map(),
+      pendingPermissions: new Map(),
+      pendingForms: new Map(),
+      jobs: new Map(),
+    };
     this.runs.set(chatId, run);
     const signal = run.controller.signal;
     const status = (state: AgentStatus) =>
@@ -328,8 +684,13 @@ export class OpenCodeSessions {
         signal,
         onActivity: () => { if (run.sessionID) watch(STREAM_IDLE_TIMEOUT); },
         types: [
-          'session.text.delta', 'session.text.ended', 'session.tool.input.started',
-          'session.tool.called', 'session.tool.success', 'session.tool.failed', 'permission.asked',
+          'session.text.delta', 'session.text.ended', 'session.reasoning.delta',
+          'session.tool.input.started',
+          'session.tool.called', 'session.tool.success', 'session.tool.failed',
+          'permission.asked', 'permission.replied',
+          'form.created', 'form.replied', 'form.cancelled',
+          'session.inbox.enqueued', 'session.inbox.delivered', 'session.inbox.cancelled', 'session.inbox.delivery.changed',
+          'experimental.job.updated',
           'session.execution.failed', 'session.execution.succeeded', 'session.execution.interrupted',
         ],
       });
@@ -368,6 +729,26 @@ export class OpenCodeSessions {
           });
           continue;
         }
+        if (event.type === 'experimental.job.updated') {
+          if (event.data.info.sessionID !== sessionID || !run.sessionID) continue;
+          const mapped = mapJobToBackgroundTask(event.data.info);
+          run.jobs.set(mapped.id, mapped);
+          emit({
+            id: event.id,
+            ts: event.created,
+            type: 'background_tasks',
+            tasks: Array.from(run.jobs.values()),
+          });
+          continue;
+        }
+        if (event.type === 'form.created') {
+          if (event.data.form.sessionID !== sessionID || !run.sessionID) continue;
+          const qEvent = mapFormToQuestionEvent(event.data.form, { id: event.id, ts: event.created });
+          run.pendingForms.set(event.data.form.id, { title: event.data.form.title || qEvent.question });
+          status('waiting_input');
+          emit(qEvent);
+          continue;
+        }
         if (event.data.sessionID !== sessionID || !run.sessionID) continue;
         const base = { id: event.id, ts: event.created };
         switch (event.type) {
@@ -381,14 +762,29 @@ export class OpenCodeSessions {
             emit({ ...base, type: 'assistant_text', messageId, delta, done: 'text' in part });
             break;
           }
+          case 'session.reasoning.delta': {
+            const part = event.data;
+            const messageId = `${part.assistantMessageID}:r:${part.ordinal}`;
+            if (part.delta) {
+              emit({ ...base, type: 'thinking', messageId, delta: part.delta, collapsed: true });
+            }
+            break;
+          }
           case 'session.tool.input.started':
             tools.set(event.data.id, event.data.name);
             break;
-          case 'session.tool.called':
+          case 'session.tool.called': {
             status('tool_running');
+            const toolName = tools.get(event.data.id) ?? 'tool';
+            const inputSummary = summarizeToolInput(event.data.input);
             emit({ ...base, type: 'tool_call', callId: event.data.id,
-              name: tools.get(event.data.id) ?? 'tool', inputSummary: '', status: 'running' });
+              name: toolName, inputSummary, status: 'running' });
+            const todos = extractTodoItemsFromToolInput(toolName, event.data.input);
+            if (todos) {
+              emit({ id: crypto.randomUUID(), ts: event.created, type: 'todo_list', items: todos });
+            }
             break;
+          }
           case 'session.tool.success':
           case 'session.tool.failed': {
             const failed = event.type === 'session.tool.failed';
@@ -399,11 +795,126 @@ export class OpenCodeSessions {
           }
           case 'permission.asked': {
             status('waiting_approval');
-            const approved = await waitFor(this.approve(cwd, event.data.action, event.data.resources), signal);
-            await client.permission.reply({ sessionID, requestID: event.data.id,
-              decision: approved ? 'once' : 'reject' }, request());
-            signal.throwIfAborted();
-            status('thinking');
+            if (this.options.interactiveQuestions) {
+              run.pendingPermissions.set(event.data.id, {
+                action: event.data.action,
+                resources: event.data.resources,
+              });
+              emit({
+                ...base,
+                type: 'question',
+                requestId: event.data.id,
+                kind: 'permission',
+                header: 'Запрос разрешения',
+                question: event.data.message || `Разрешить действие: ${event.data.action}`,
+                resources: event.data.resources,
+                allowAlways: Boolean(event.data.save && event.data.save.length > 0),
+              });
+            } else {
+              const approved = await waitFor(this.approve(cwd, event.data.action, event.data.resources), signal);
+              await client.permission.reply({ sessionID, requestID: event.data.id,
+                decision: approved ? 'once' : 'reject' }, request());
+              signal.throwIfAborted();
+              status('thinking');
+            }
+            break;
+          }
+          case 'permission.replied': {
+            if (run.pendingPermissions.delete(event.data.requestID)) {
+              emit({
+                ...base,
+                type: 'question_resolved',
+                requestId: event.data.requestID,
+                kind: 'permission',
+                status:
+                  event.data.reply === 'always'
+                    ? 'approved_always'
+                    : event.data.reply === 'once'
+                      ? 'approved'
+                      : 'rejected',
+              });
+            }
+            if (run.pendingPermissions.size === 0 && run.pendingForms.size === 0) {
+              status('thinking');
+            }
+            break;
+          }
+          case 'form.replied': {
+            if (run.pendingForms.delete(event.data.id)) {
+              emit({
+                ...base,
+                type: 'question_resolved',
+                requestId: event.data.id,
+                kind: 'question',
+                status: 'answered',
+              });
+            }
+            if (run.pendingPermissions.size === 0 && run.pendingForms.size === 0) {
+              status('thinking');
+            }
+            break;
+          }
+          case 'form.cancelled': {
+            if (run.pendingForms.delete(event.data.id)) {
+              emit({
+                ...base,
+                type: 'question_resolved',
+                requestId: event.data.id,
+                kind: 'question',
+                status: 'cancelled',
+              });
+            }
+            if (run.pendingPermissions.size === 0 && run.pendingForms.size === 0) {
+              status('thinking');
+            }
+            break;
+          }
+          case 'session.inbox.enqueued': {
+            const payload = event.data.item.payload;
+            const textVal = 'text' in payload && typeof payload.text === 'string' ? payload.text : '';
+            this.options.onInboxEvent?.(chatId, {
+              type: 'enqueued',
+              inboxId: event.data.inboxID,
+              delivery: event.data.item.delivery,
+              text: textVal,
+            });
+            break;
+          }
+          case 'session.inbox.delivered': {
+            const entry = run.pendingInbox.get(event.data.inboxID);
+            if (entry) {
+              run.pendingInbox.delete(event.data.inboxID);
+              emit({
+                id: event.data.inboxID,
+                ts: event.created,
+                type: 'user_message',
+                text: entry.text,
+                delivery: entry.delivery,
+                ...(entry.previewAttachments.length > 0 ? { attachments: entry.previewAttachments } : {}),
+              });
+            }
+            this.options.onInboxEvent?.(chatId, {
+              type: 'delivered',
+              inboxId: event.data.inboxID,
+            });
+            break;
+          }
+          case 'session.inbox.cancelled': {
+            run.pendingInbox.delete(event.data.inboxID);
+            this.options.onInboxEvent?.(chatId, {
+              type: 'cancelled',
+              inboxId: event.data.inboxID,
+            });
+            break;
+          }
+          case 'session.inbox.delivery.changed': {
+            const entry = run.pendingInbox.get(event.data.inboxID);
+            if (entry) entry.delivery = event.data.delivery;
+            this.options.onInboxEvent?.(chatId, {
+              type: 'delivery_changed',
+              inboxId: event.data.inboxID,
+              delivery: event.data.delivery,
+            });
             break;
           }
           case 'session.execution.failed':

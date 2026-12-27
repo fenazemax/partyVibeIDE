@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Code2,
+  CornerUpLeft,
   Download,
   Eraser,
   Eye,
@@ -11,7 +12,10 @@ import {
   GitBranch,
   Globe,
   ImagePlus,
+  ListOrdered,
+  Maximize2,
   MessageSquarePlus,
+  Minimize2,
   Pencil,
   Play,
   Plus,
@@ -20,9 +24,16 @@ import {
   Send,
   Sparkles,
   Square,
+  Trash2,
   X,
+  Zap,
 } from 'lucide-react';
-import { AGENT_DRAFT_TEXT_LIMIT, MAX_IMAGE_ATTACHMENTS, type AgentType } from '@partyvibe/shared';
+import {
+  AGENT_DRAFT_TEXT_LIMIT,
+  MAX_IMAGE_ATTACHMENTS,
+  type AgentType,
+  type PromptDelivery,
+} from '@partyvibe/shared';
 import { chatKey, currentThreadTarget, useAdeStore } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { legacyThread, remoteProjectKey, sensitivePrompt, threadEvents, threadList } from '../store/threads';
@@ -35,6 +46,8 @@ import {
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
 import { OpenCodeControls } from './OpenCodeControls';
 import { BranchHealth } from './BranchHealth';
+import { AgentHud } from './AgentHud';
+import { AgentQuestionDialog } from './AgentQuestionDialog';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { StreamPickerModal } from './StreamPickerModal';
@@ -132,6 +145,12 @@ export function AgentWorkspace() {
     chatEventsBySession,
     activeSessionIdByWorktree,
     runningChatByWorktree,
+    busySendMode,
+    promptQueueByChat,
+    queuePausedByChat,
+    pendingQuestionsByChat,
+    todosByChat,
+    backgroundTasksByChat,
     createChatSession,
     agentStatusByWorktree,
     sideCommentsByWorktree,
@@ -144,6 +163,12 @@ export function AgentWorkspace() {
     broadcastingInfo,
     sendPrompt,
     stopAgent,
+    removeQueuedPrompt,
+    promoteQueuedPromptToSteer,
+    resumePromptQueue,
+    clearPromptQueue,
+    replyAgentQuestion,
+    loadPendingOpenCodeQuestions,
     addProject,
     createNewProject,
     partySendChat,
@@ -220,6 +245,76 @@ export function AgentWorkspace() {
   const [modelError, setModelError] = useState('');
   const [customModelMode, setCustomModelMode] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const workspaceRef = useRef<HTMLElement | null>(null);
+  const composerBoxRef = useRef<HTMLDivElement | null>(null);
+  const [composerHeight, setComposerHeight] = useState<number | null>(() => {
+    try {
+      const raw = localStorage.getItem('partyvibe:composerHeight');
+      if (!raw) return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 100 && n <= 900 ? n : null;
+    } catch {
+      return null;
+    }
+  });
+  const [composerExpanded, setComposerExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('partyvibe:composerExpanded') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [draggingComposer, setDraggingComposer] = useState(false);
+
+  const toggleComposerExpanded = () => {
+    const next = !composerExpanded;
+    setComposerExpanded(next);
+    try {
+      localStorage.setItem('partyvibe:composerExpanded', next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  };
+
+  const startComposerResize = (startY: number) => {
+    const workspaceHeight = workspaceRef.current?.getBoundingClientRect().height ?? window.innerHeight;
+    const maxHeight = Math.max(220, Math.floor(workspaceHeight * 0.8));
+    const currentH =
+      composerBoxRef.current?.getBoundingClientRect().height ?? composerHeight ?? 136;
+    const startH = Math.min(maxHeight, Math.max(100, currentH));
+    setDraggingComposer(true);
+    if (composerExpanded) {
+      setComposerExpanded(false);
+      try {
+        localStorage.setItem('partyvibe:composerExpanded', '0');
+      } catch {
+        // ignore
+      }
+    }
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const dy = startY - ev.clientY;
+      const next = Math.min(maxHeight, Math.max(100, Math.round(startH + dy)));
+      setComposerHeight(next);
+      try {
+        localStorage.setItem('partyvibe:composerHeight', String(next));
+      } catch {
+        // ignore
+      }
+    };
+    const onUp = () => {
+      setDraggingComposer(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
 
   const loadModels = (agent: AgentType, forceRefresh = false) => {
     if (agent === 'pty') return;
@@ -268,6 +363,11 @@ export function AgentWorkspace() {
     });
     return () => { active = false; };
   }, [localKey, activeWorktree?.path]);
+
+  useEffect(() => {
+    if (selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree) return;
+    void loadPendingOpenCodeQuestions(chatId, activeWorktree.path);
+  }, [selectedAgent, chatId, localKey, activeWorktree?.path, loadPendingOpenCodeQuestions]);
 
   const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
   const modelFamilies: ModelFamily[] = selectedAgent === 'opencode'
@@ -322,11 +422,23 @@ export function AgentWorkspace() {
       ? activeRemoteWorktree.agentStatus
       : agentStatusByWorktree[currentWorktreeId] ?? 'idle'
     : 'idle';
-  const isRunning = status === 'thinking' || status === 'tool_running' || status === 'waiting_approval';
+  const isRunning =
+    status === 'thinking' ||
+    status === 'tool_running' ||
+    status === 'waiting_approval' ||
+    status === 'waiting_input';
   const runningElsewhere = isRunning && (activeWorktree ? runningChatByWorktree[activeWorktree.id] !== chatId
     : Boolean(activeRemoteWorktree && threadList(activeRemoteWorktree, remoteEvents)[0]?.id !== threadId));
   const canShare = party?.connected && myPublishedWorktree?.isOnline && activeWorktree?.visibility === 'party';
-  const canSubmit = activeRemoteWorktree ? party?.connected : agents.length && !isRunning && selectedAgent !== 'pty';
+  const canSubmit = activeRemoteWorktree
+    ? party?.connected
+    : Boolean(agents.length && !runningElsewhere && selectedAgent !== 'pty');
+  const hudKey = activeRemoteWorktree ? activeRemoteWorktree.id : localKey ?? '';
+  const activeTodos = hudKey ? todosByChat[hudKey] ?? [] : [];
+  const activeBgTasks = hudKey ? backgroundTasksByChat[hudKey] ?? [] : [];
+  const activeQuestions = hudKey ? pendingQuestionsByChat[hudKey] ?? [] : [];
+  const activeQueue = !isSpectator && chatId ? promptQueueByChat[chatId] ?? [] : [];
+  const activeQueuePause = !isSpectator && chatId ? queuePausedByChat[chatId] : undefined;
 
   const attachImageFiles = async (files: File[]) => {
     if (files.length === 0) return;
@@ -512,7 +624,7 @@ export function AgentWorkspace() {
     ? Boolean(prompt.trim())
     : Boolean(prompt.trim() || attachments.length > 0);
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (deliveryOverride?: PromptDelivery) => {
     if (!hasContent || !canSubmit) return;
     const current = useAdeStore.getState();
     if (current.activeWorktree?.id !== activeWorktree?.id ||
@@ -536,6 +648,7 @@ export function AgentWorkspace() {
             dataUrl,
             previewDataUrl,
           })),
+          deliveryOverride,
         );
       }
       setDrafts((prev) => (prev[targetKey] === draft ? { ...prev, [targetKey]: { text: '', audience: '' } } : prev));
@@ -555,6 +668,7 @@ export function AgentWorkspace() {
 
   return (
     <section
+      ref={workspaceRef}
       onPaste={handleChatPaste}
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]"
     >
@@ -1079,7 +1193,12 @@ export function AgentWorkspace() {
           </div>
 
           {/* Full-width scrollable ChatUI with full-width Canvas & Figma Pins overlay */}
-          <div className="relative min-h-0 flex-1 overflow-y-auto px-6 py-6">
+          <div className="relative min-h-[120px] flex-1 overflow-y-auto px-6 py-6">
+            <AgentHud
+              todos={activeTodos}
+              backgroundTasks={activeBgTasks}
+              isSpectator={isSpectator}
+            />
             <ChatCanvasOverlay
               globalWorktreeId={globalCanvasWorktreeId}
               tool={drawTool}
@@ -1153,6 +1272,7 @@ export function AgentWorkspace() {
                   <span>
                     {runningElsewhere ? 'Агент работает в другой сессии этого worktree'
                       : status === 'waiting_approval' ? 'Ожидание разрешения…'
+                      : status === 'waiting_input' ? 'Агент ждёт вашего ответа…'
                       : status === 'tool_running' ? 'Агент выполняет инструмент…' : 'Агент думает…'}
                   </span>
                 </div>
@@ -1162,10 +1282,153 @@ export function AgentWorkspace() {
             </div>
           </div>
 
+          {/* Pending question / permission dialog docked above composer (#23) */}
+          {activeQuestions.length > 0 && (
+            <AgentQuestionDialog
+              questions={activeQuestions}
+              isSpectator={isSpectator}
+              onReply={async (reply) => {
+                if (!chatId) return;
+                await replyAgentQuestion({ chatId, ...reply });
+              }}
+            />
+          )}
+
+          {/* Prompt Queue bar above composer (#22) */}
+          {!isSpectator && chatId && (activeQueue.length > 0 || activeQueuePause) && (
+            <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-4 py-2">
+              <div className="mx-auto max-w-[70ch] space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                  <span className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                    <ListOrdered className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>
+                      Очередь: {activeQueue.length}
+                      {activeQueuePause === 'error'
+                        ? ' · на паузе (ошибка хода)'
+                        : activeQueuePause === 'stopped'
+                          ? ' · на паузе'
+                          : ''}
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {activeQueuePause && activeQueue.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void resumePromptQueue(chatId)}
+                        className="rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                      >
+                        Продолжить
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void clearPromptQueue(chatId)}
+                      className="text-[11px] text-[var(--text-muted)] hover:text-[var(--sem-del)]"
+                    >
+                      Очистить
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-28 space-y-1 overflow-y-auto">
+                  {activeQueue.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[12px]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            item.delivery === 'steer'
+                              ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
+                              : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                          }`}
+                        >
+                          {item.status === 'sending'
+                            ? 'Отправка'
+                            : item.delivery === 'steer'
+                              ? 'Steer'
+                              : 'В очереди'}
+                        </span>
+                        <span className="truncate text-[var(--text-primary)]" title={item.prompt}>
+                          {item.prompt || '(изображение)'}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {item.delivery !== 'steer' && (
+                          <button
+                            type="button"
+                            onClick={() => void promoteQueuedPromptToSteer(chatId, item.id)}
+                            title={
+                              item.agentType === 'opencode'
+                                ? 'Отправить сейчас (Steer)'
+                                : 'Отправить сейчас (остановит текущий ход CLI-агента)'
+                            }
+                            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                          >
+                            <Zap className="h-3 w-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const removed = await removeQueuedPrompt(chatId, item.id);
+                            if (removed) {
+                              setPrompt(prompt ? `${removed.prompt}\n${prompt}` : removed.prompt);
+                              inputRef.current?.focus();
+                            }
+                          }}
+                          title="Вернуть в поле ввода"
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <CornerUpLeft className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void removeQueuedPrompt(chatId, item.id)}
+                          title="Удалить из очереди"
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Resizable horizontal splitter for Composer height (#18) */}
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Изменить высоту поля ввода"
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              startComposerResize(e.clientY);
+            }}
+            className={`h-1.5 shrink-0 cursor-row-resize border-t border-[var(--border-hairline)] transition-colors duration-150 ${
+              draggingComposer
+                ? 'bg-[var(--accent)]'
+                : 'bg-transparent hover:bg-[var(--accent)]/60'
+            }`}
+          />
+
           {/* Composer with Model selector */}
-          <div className="max-h-[45%] shrink-0 overflow-y-auto border-t border-[var(--border-hairline)] px-4 py-3">
+          <div
+            ref={composerBoxRef}
+            style={
+              composerExpanded
+                ? { height: '72%' }
+                : composerHeight !== null
+                  ? { height: `${composerHeight}px`, maxHeight: '80%' }
+                  : { maxHeight: '80%' }
+            }
+            className="flex shrink-0 flex-col px-4 py-2.5"
+          >
             {modelError && !isSpectator && (
-              <div role="alert" className="mb-2 text-xs break-words text-[var(--sem-warn)]">
+              <div role="alert" className="mb-2 shrink-0 text-xs break-words text-[var(--sem-warn)]">
                 Не удалось загрузить модели. {modelError}
               </div>
             )}
@@ -1189,7 +1452,7 @@ export function AgentWorkspace() {
                 e.preventDefault();
                 void attachImageFiles(images);
               }}
-              className={`mx-auto max-w-[70ch] rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
+              className={`mx-auto flex min-h-0 w-full max-w-[70ch] flex-1 flex-col rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
                 composerDragOver
                   ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/40'
                   : 'border-[var(--border-strong)]'
@@ -1258,7 +1521,7 @@ export function AgentWorkspace() {
               )}
               <textarea
                 ref={inputRef}
-                rows={2}
+                rows={composerExpanded || composerHeight !== null ? undefined : 2}
                 value={prompt}
                 maxLength={isSpectator ? 2000 : undefined}
                 disabled={!isSpectator && (!agents.length || selectedAgent === 'pty')}
@@ -1274,9 +1537,15 @@ export function AgentWorkspace() {
                     ? 'Написать в общий пати-чат комнаты (агент друга это не видит)...'
                     : !agents.length ? 'Поиск агентов…'
                     : selectedAgent === 'pty' ? 'Для чата выбери агента или открой терминал'
-                    : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
+                    : isRunning && !runningElsewhere
+                      ? busySendMode === 'steer'
+                        ? selectedAgent === 'opencode'
+                          ? 'Steer: уточнить задачу на лету (Enter)...'
+                          : 'Steer: прервёт текущий ход и отправит новый промпт (Enter)...'
+                        : 'Поставить следующее сообщение в очередь (Enter)...'
+                      : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
                 }
-                className="max-h-40 min-h-[42px] w-full resize-none bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="min-h-[42px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
                 {!isSpectator && selectedAgent !== 'pty' ? (
@@ -1398,26 +1667,94 @@ export function AgentWorkspace() {
                   </span>
                 )}
 
-                {!isSpectator && isRunning && !runningElsewhere ? (
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void stopAgent()}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--sem-del)] text-white transition-opacity duration-150 hover:opacity-90"
-                    title="Остановить"
+                    onClick={toggleComposerExpanded}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    title={composerExpanded ? 'Свернуть поле ввода' : 'Развернуть поле ввода'}
+                    aria-label={composerExpanded ? 'Свернуть поле ввода' : 'Развернуть поле ввода'}
+                    aria-pressed={composerExpanded}
                   >
-                    <Square className="h-3.5 w-3.5 fill-current" />
+                    {composerExpanded ? (
+                      <Minimize2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <Maximize2 className="h-3.5 w-3.5" />
+                    )}
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleSubmit()}
-                    disabled={!hasContent || !canSubmit}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
-                    title="Отправить (Enter)"
-                  >
-                    <Send className="h-4 w-4" />
-                  </button>
-                )}
+
+                  {!isSpectator && isRunning && !runningElsewhere ? (
+                    <>
+                      {busySendMode === 'ask' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleSubmit('queue')}
+                            disabled={!hasContent || !canSubmit}
+                            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
+                            title="Поставить в очередь (дождётся окончания хода)"
+                          >
+                            <ListOrdered className="h-3.5 w-3.5" />
+                            <span>В очередь</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSubmit('steer')}
+                            disabled={!hasContent || !canSubmit}
+                            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                            title={
+                              selectedAgent === 'opencode'
+                                ? 'Steer: вмешаться в текущий ход OpenCode'
+                                : 'Steer: остановит текущий ход CLI-агента и сразу запустит новый'
+                            }
+                          >
+                            <Zap className="h-3.5 w-3.5" />
+                            <span>Steer</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleSubmit(busySendMode)}
+                          disabled={!hasContent || !canSubmit}
+                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-[12px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                          title={
+                            busySendMode === 'steer'
+                              ? selectedAgent === 'opencode'
+                                ? 'Steer (Enter): вмешаться в текущий ход'
+                                : 'Steer (Enter): остановит текущий ход CLI-агента и отправит новый промпт'
+                              : 'В очередь (Enter): отправится после окончания хода'
+                          }
+                        >
+                          {busySendMode === 'steer' ? (
+                            <Zap className="h-3.5 w-3.5" />
+                          ) : (
+                            <ListOrdered className="h-3.5 w-3.5" />
+                          )}
+                          <span>{busySendMode === 'steer' ? 'Steer' : 'В очередь'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void stopAgent()}
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--sem-del)] text-white transition-opacity duration-150 hover:opacity-90"
+                        title="Остановить текущий ход (очередь встанет на паузу)"
+                      >
+                        <Square className="h-3.5 w-3.5 fill-current" />
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleSubmit()}
+                      disabled={!hasContent || !canSubmit}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                      title="Отправить (Enter)"
+                    >
+                      <Send className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>

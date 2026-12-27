@@ -9,7 +9,7 @@ import {
   type AgentEffort,
   type ConversationTurn,
 } from '@partyvibe/agent-adapters';
-import type { AgentEvent, AgentType } from '@partyvibe/shared';
+import type { AgentEvent, AgentType, PromptDelivery } from '@partyvibe/shared';
 import type { SavedAttachment } from './attachments';
 
 function makeId(): string {
@@ -34,6 +34,7 @@ export interface AgentSessionStore {
 export interface RunPromptOptions {
   chatId?: string;
   contextTurns?: ConversationTurn[];
+  delivery?: PromptDelivery;
 }
 
 export class AgentSessionManager {
@@ -51,6 +52,10 @@ export class AgentSessionManager {
 
   hasActiveRun(): boolean {
     return this.activeProcs.size > 0 || this.preparing.size > 0;
+  }
+
+  isRunning(worktreeId: string): boolean {
+    return this.activeProcs.has(worktreeId) || this.preparing.has(worktreeId);
   }
 
   async runPrompt(
@@ -154,6 +159,7 @@ export class AgentSessionManager {
           ts: Date.now(),
           type: 'user_message',
           text: prompt,
+          ...(options?.delivery ? { delivery: options.delivery } : {}),
           ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
         });
       }

@@ -17,6 +17,7 @@ import type {
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
+  PromptDelivery,
   PromptImageAttachment,
   RelayRestart,
   SharedPort,
@@ -120,6 +121,36 @@ export interface PartyVibeAPI {
     Promise<Array<{ id: string; title: string; updated: number; busy: boolean }>>;
   manageOpenCodeSession: (cwd: string, input: OpenCodeSessionAction) => Promise<void>;
   newOpenCodeSession: (id: string) => Promise<void>;
+  openCodeInboxUpdate: (opts: {
+    chatId: string;
+    inboxId: string;
+    delivery: PromptDelivery;
+  }) => Promise<{ ok: boolean }>;
+  openCodeInboxCancel: (opts: { chatId: string; inboxId: string }) => Promise<{ ok: boolean }>;
+  openCodePending: (opts: {
+    chatId: string;
+    cwd: string;
+  }) => Promise<Array<Extract<AgentEvent, { type: 'question' }>>>;
+  onOpenCodeInbox: (
+    cb: (payload: {
+      chatId: string;
+      update:
+        | { type: 'enqueued'; inboxId: string; delivery: PromptDelivery; text: string }
+        | { type: 'delivered'; inboxId: string }
+        | { type: 'cancelled'; inboxId: string }
+        | { type: 'delivery_changed'; inboxId: string; delivery: PromptDelivery };
+    }) => void,
+  ) => () => void;
+  replyAgentQuestion: (opts: {
+    chatId: string;
+    requestId: string;
+    kind: 'question' | 'permission';
+    decision?: 'once' | 'always' | 'reject';
+    answer?: Record<string, string | number | boolean | string[]>;
+    answerSummary?: string;
+    cancelled?: boolean;
+    message?: string;
+  }) => Promise<{ ok: boolean }>;
   clearAgentSession: (chatId: string) => Promise<{ ok: boolean }>;
   runAgentPrompt: (opts: {
     worktreeId: string;
@@ -132,7 +163,8 @@ export interface PartyVibeAPI {
     model?: string;
     effort?: 'low' | 'medium' | 'high' | 'xhigh';
     contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
-  }) => Promise<{ ok: boolean }>;
+    delivery?: PromptDelivery;
+  }) => Promise<{ ok: boolean; inboxId?: string; delivery?: PromptDelivery }>;
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
     cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
@@ -338,6 +370,25 @@ const api: PartyVibeAPI = {
   openCodeSessions: (cwd, archived, search) => ipcRenderer.invoke('opencode:sessions', cwd, archived, search),
   manageOpenCodeSession: (cwd, input) => ipcRenderer.invoke('opencode:manage', cwd, input),
   newOpenCodeSession: (id) => ipcRenderer.invoke('opencode:new', id),
+  openCodeInboxUpdate: (opts) => ipcRenderer.invoke('opencode:inboxUpdate', opts),
+  openCodeInboxCancel: (opts) => ipcRenderer.invoke('opencode:inboxCancel', opts),
+  openCodePending: (opts) => ipcRenderer.invoke('opencode:pending', opts),
+  onOpenCodeInbox: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: {
+        chatId: string;
+        update:
+          | { type: 'enqueued'; inboxId: string; delivery: PromptDelivery; text: string }
+          | { type: 'delivered'; inboxId: string }
+          | { type: 'cancelled'; inboxId: string }
+          | { type: 'delivery_changed'; inboxId: string; delivery: PromptDelivery };
+      },
+    ) => cb(payload);
+    ipcRenderer.on('opencode:inbox', listener);
+    return () => ipcRenderer.removeListener('opencode:inbox', listener);
+  },
+  replyAgentQuestion: (opts) => ipcRenderer.invoke('agents:replyQuestion', opts),
   clearAgentSession: (chatId) => ipcRenderer.invoke('agents:clearSession', chatId),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
   stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),

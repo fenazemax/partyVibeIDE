@@ -68,7 +68,9 @@ const published = z.object({
 
 const event = payload(512 * KiB).pipe(AgentEventSchema).refine((e) =>
   Number.isFinite(e.ts) &&
-  (e.type !== 'tool_result' || e.exitCode === undefined || Number.isSafeInteger(e.exitCode)));
+  (e.type !== 'tool_result' || e.exitCode === undefined || Number.isSafeInteger(e.exitCode)) &&
+  (e.type !== 'background_tasks' || e.tasks.every((t) =>
+    Number.isFinite(t.startedAt) && (t.completedAt === undefined || Number.isFinite(t.completedAt)))));
 const point = { x: z.number().min(0).max(1), y: z.number().finite().nonnegative() };
 const stroke = z.object({
   id, worktreeId,

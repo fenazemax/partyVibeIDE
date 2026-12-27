@@ -27,6 +27,7 @@ export function App() {
   const {
     loadInitial,
     pushAgentEvent,
+    handleOpenCodeInbox,
     refreshDiffAndFiles,
     setSpannerStatus,
     setPartySnapshot,
@@ -131,6 +132,9 @@ export function App() {
     const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, chatId, event, source }) => {
       pushAgentEvent(worktreeId, event, chatId, source);
     });
+    const offInbox = window.partyvibe.onOpenCodeInbox?.(({ chatId, update }) => {
+      handleOpenCodeInbox(chatId, update);
+    });
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();
     });
@@ -149,6 +153,7 @@ export function App() {
 
     return () => {
       offAgent();
+      offInbox?.();
       offWatch();
       offSpanner();
       offPartySnap();
@@ -158,6 +163,7 @@ export function App() {
   }, [
     loadInitial,
     pushAgentEvent,
+    handleOpenCodeInbox,
     refreshDiffAndFiles,
     setSpannerStatus,
     setPartySnapshot,

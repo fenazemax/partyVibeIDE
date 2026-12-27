@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
+  type AgentBackgroundTask,
   type AgentEvent,
   type AgentStatus,
+  type AgentTodoItem,
   type AgentType,
   type AgentUsageSummary,
   type CanvasCursor,
@@ -15,6 +17,7 @@ import {
   type PartySessionSnapshot,
   type PartyWsServerMsg,
   type ProjectRecord,
+  type PromptDelivery,
   type PromptImageAttachment,
   type RelayRestart,
   type RemoteExecRequest,
@@ -30,6 +33,18 @@ import {
   type WorktreeInfo,
   type WorktreeVisibility,
 } from '@partyvibe/shared';
+import {
+  enqueuePromptItem,
+  loadBusySendMode,
+  MAX_PROMPT_QUEUE,
+  removeQueuedPromptItem,
+  saveBusySendMode,
+  shiftNextLocalQueuedItem,
+  updateQueuedItemDelivery,
+  type BusySendMode,
+  type QueuedPromptItem,
+  type QueuePauseReason,
+} from './chatQueue';
 import { streamManager } from '../services/streamManager';
 import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
 import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
@@ -165,6 +180,12 @@ interface AdeState {
   chatEventsBySession: Record<string, AgentEvent[]>;
   agentStatusByWorktree: Record<string, AgentStatus>;
   runningChatByWorktree: Record<string, string | undefined>;
+  busySendMode: BusySendMode;
+  promptQueueByChat: Record<string, QueuedPromptItem[]>;
+  queuePausedByChat: Record<string, QueuePauseReason | undefined>;
+  pendingQuestionsByChat: Record<string, Array<Extract<AgentEvent, { type: 'question' }>>>;
+  todosByChat: Record<string, AgentTodoItem[]>;
+  backgroundTasksByChat: Record<string, AgentBackgroundTask[]>;
   sideCommentsByWorktree: Record<string, SideComment[]>;
   canvasStrokesByWorktree: Record<string, CanvasStroke[]>;
   canvasCursorsByWorktree: Record<string, CanvasCursor[]>;
@@ -214,6 +235,7 @@ interface AdeState {
   setSelectedAgent: (agent: AgentType) => void;
   setSelectedModel: (model: string) => void;
   setSelectedEffort: (effort: 'low' | 'medium' | 'high' | 'xhigh') => void;
+  setBusySendMode: (mode: BusySendMode) => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
   setSpannerStatus: (projectRoot: string, status: SpannerCgStatus) => void;
   setPartySnapshot: (snapshot: PartySessionSnapshot) => void;
@@ -305,8 +327,33 @@ interface AdeState {
     prompt: string,
     privateTurn?: boolean,
     attachments?: PromptImageAttachment[],
+    deliveryOverride?: PromptDelivery,
   ) => Promise<void>;
   stopAgent: () => Promise<void>;
+  removeQueuedPrompt: (chatId: string, itemId: string) => Promise<QueuedPromptItem | null>;
+  promoteQueuedPromptToSteer: (chatId: string, itemId: string) => Promise<void>;
+  resumePromptQueue: (chatId: string) => Promise<void>;
+  clearPromptQueue: (chatId: string) => Promise<void>;
+  drainPromptQueue: (chatId: string) => Promise<void>;
+  handleOpenCodeInbox: (
+    chatId: string,
+    update:
+      | { type: 'enqueued'; inboxId: string; delivery: PromptDelivery; text: string }
+      | { type: 'delivered'; inboxId: string }
+      | { type: 'cancelled'; inboxId: string }
+      | { type: 'delivery_changed'; inboxId: string; delivery: PromptDelivery },
+  ) => void;
+  replyAgentQuestion: (opts: {
+    chatId: string;
+    requestId: string;
+    kind: 'question' | 'permission';
+    decision?: 'once' | 'always' | 'reject';
+    answer?: Record<string, string | number | boolean | string[]>;
+    answerSummary?: string;
+    cancelled?: boolean;
+    message?: string;
+  }) => Promise<void>;
+  loadPendingOpenCodeQuestions: (chatId: string, cwd: string) => Promise<void>;
 }
 
 export function currentThreadTarget(state: AdeState): ThreadTarget | undefined {
@@ -399,6 +446,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   chatEventsBySession: initialPersistedSessions.chatEventsBySession,
   agentStatusByWorktree: {},
   runningChatByWorktree: {},
+  busySendMode: loadBusySendMode(),
+  promptQueueByChat: {},
+  queuePausedByChat: {},
+  pendingQuestionsByChat: {},
+  todosByChat: {},
+  backgroundTasksByChat: {},
   sideCommentsByWorktree: {},
   canvasStrokesByWorktree: {},
   canvasCursorsByWorktree: {},
@@ -463,6 +516,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set({ selectedModel });
   },
   setSelectedEffort: (selectedEffort) => set({ selectedEffort }),
+  setBusySendMode: (mode) => {
+    saveBusySendMode(mode);
+    set({ busySendMode: mode });
+  },
   setVoiceSpeakingUserIds: (voiceSpeakingUserIds) => set({ voiceSpeakingUserIds }),
   setSpannerStatus: (projectRoot, status) =>
     set((s) => ({
@@ -1792,16 +1849,34 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   pushAgentEvent: (worktreeId, event, chatId, source) => {
+    let shouldDrainChatId: string | null = null;
     set((state) => {
       // Local replies stay with the chat that sent the prompt, even if the user
       // switched cards mid-turn. Spectator events stay outside local persisted sessions.
       if (chatId && !state.sessionsByWorktree[worktreeId]?.some((s) => s.id === chatId)) return state;
+      const key = chatId ? chatKey(chatId, source) : worktreeId;
+
       if (event.type === 'status') {
+        const isFinished = event.state === 'idle' || event.state === 'error';
+        let queuePausedByChat = state.queuePausedByChat;
+        if (chatId) {
+          const queued = state.promptQueueByChat[chatId] ?? [];
+          if (event.state === 'error' && queued.length > 0) {
+            queuePausedByChat = { ...queuePausedByChat, [chatId]: 'error' };
+          } else if (
+            event.state === 'idle' &&
+            !queuePausedByChat[chatId] &&
+            queued.some((item) => !item.inboxId && item.status === 'queued')
+          ) {
+            shouldDrainChatId = chatId;
+          }
+        }
         return {
           ...(chatId ? { runningChatByWorktree: {
             ...state.runningChatByWorktree,
-            [worktreeId]: event.state === 'idle' || event.state === 'error' ? undefined : chatId,
+            [worktreeId]: isFinished ? undefined : chatId,
           } } : {}),
+          queuePausedByChat,
           agentStatusByWorktree: {
             ...state.agentStatusByWorktree,
             [worktreeId]: event.state,
@@ -1809,7 +1884,41 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         };
       }
 
-      const key = chatId ? chatKey(chatId, source) : worktreeId;
+      if (event.type === 'todo_list') {
+        return {
+          todosByChat: { ...state.todosByChat, [key]: event.items },
+        };
+      }
+
+      if (event.type === 'background_tasks') {
+        return {
+          backgroundTasksByChat: { ...state.backgroundTasksByChat, [key]: event.tasks },
+        };
+      }
+
+      if (event.type === 'question') {
+        const existing = (state.pendingQuestionsByChat[key] ?? []).filter(
+          (q) => q.requestId !== event.requestId,
+        );
+        return {
+          pendingQuestionsByChat: {
+            ...state.pendingQuestionsByChat,
+            [key]: [...existing, event],
+          },
+        };
+      }
+
+      let pendingQuestionsByChat = state.pendingQuestionsByChat;
+      if (event.type === 'question_resolved') {
+        const existing = state.pendingQuestionsByChat[key];
+        if (existing?.some((q) => q.requestId === event.requestId)) {
+          pendingQuestionsByChat = {
+            ...state.pendingQuestionsByChat,
+            [key]: existing.filter((q) => q.requestId !== event.requestId),
+          };
+        }
+      }
+
       const prev = (chatId ? state.chatEventsBySession : state.chatEventsByWorktree)[key] ?? [];
       let next: AgentEvent[] | null = null;
 
@@ -1828,13 +1937,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           };
         }
       } else if (event.type === 'thinking') {
-        const idx = prev.findIndex(
-          (e) => e.type === 'thinking' && e.messageId === event.messageId && sameRun(e, event),
-        );
-        if (idx >= 0) {
-          const existing = prev[idx] as Extract<AgentEvent, { type: 'thinking' }>;
+        // Merge only into the immediately preceding thinking block so reasoning steps
+        // stay in chronological order between tool calls (#6).
+        const lastIdx = prev.length - 1;
+        const last = lastIdx >= 0 ? prev[lastIdx] : null;
+        if (
+          last &&
+          last.type === 'thinking' &&
+          last.messageId === event.messageId &&
+          sameRun(last, event)
+        ) {
           next = [...prev];
-          next[idx] = { ...existing, ts: event.ts, delta: existing.delta + event.delta };
+          next[lastIdx] = { ...last, ts: event.ts, delta: last.delta + event.delta };
         }
       } else if (event.type === 'tool_call') {
         const idx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId && sameRun(e, event));
@@ -1863,7 +1977,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
       const finalList = next ?? [...prev, event];
       if (!chatId) {
-        return { chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: finalList.slice(-500) } };
+        return {
+          pendingQuestionsByChat,
+          chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: finalList.slice(-500) },
+        };
       }
 
       const chatEventsBySession = { ...state.chatEventsBySession, [key]: finalList };
@@ -1887,20 +2004,142 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         };
       }
       if (event.type === 'user_message' || event.type === 'tool_result' ||
+          event.type === 'question_resolved' ||
           (event.type === 'assistant_text' && event.done)) {
         savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree: state.activeSessionIdByWorktree,
           chatEventsBySession });
       }
-      return { sessionsByWorktree, chatEventsBySession };
+      return { sessionsByWorktree, chatEventsBySession, pendingQuestionsByChat };
     });
+
+    if (shouldDrainChatId) {
+      const targetChatId = shouldDrainChatId;
+      queueMicrotask(() => {
+        void get().drainPromptQueue(targetChatId);
+      });
+    }
   },
 
-  sendPrompt: async (prompt, privateTurn = false, attachments) => {
-    const { activeWorktree, activeSessionIdByWorktree, chatEventsBySession, selectedAgent, selectedModel, selectedEffort } = get();
+  sendPrompt: async (prompt, privateTurn = false, attachments, deliveryOverride) => {
+    const state = get();
+    const {
+      activeWorktree,
+      activeSessionIdByWorktree,
+      chatEventsBySession,
+      runningChatByWorktree,
+      selectedAgent,
+      selectedModel,
+      selectedEffort,
+      busySendMode,
+    } = state;
     const hasImages = Boolean(attachments && attachments.length > 0);
     if (!activeWorktree || (!prompt.trim() && !hasImages)) return;
     const chatId = activeSessionIdByWorktree[activeWorktree.id];
     if (!chatId) throw new Error('Выбери сессию');
+
+    const runningChatId = runningChatByWorktree[activeWorktree.id];
+    const isThisChatRunning = runningChatId === chatId;
+
+    if (isThisChatRunning) {
+      const delivery: PromptDelivery =
+        deliveryOverride ?? (busySendMode === 'steer' ? 'steer' : 'queue');
+
+      if (selectedAgent === 'opencode') {
+        const itemId = crypto.randomUUID();
+        const item: QueuedPromptItem = {
+          id: itemId,
+          chatId,
+          worktreeId: activeWorktree.id,
+          cwd: activeWorktree.path,
+          prompt: prompt.trim(),
+          ...(hasImages ? { attachments } : {}),
+          privateTurn,
+          agentType: selectedAgent,
+          model: selectedModel.trim(),
+          effort: selectedEffort,
+          delivery,
+          status: 'sending',
+          createdAt: Date.now(),
+        };
+        const currentQueue = get().promptQueueByChat[chatId] ?? [];
+        const enq = enqueuePromptItem(currentQueue, item, MAX_PROMPT_QUEUE);
+        if (!enq.ok) {
+          get().setToast(`Очередь переполнена (максимум ${MAX_PROMPT_QUEUE} сообщений)`);
+          throw new Error('Очередь сообщений переполнена');
+        }
+        set((s) => ({
+          promptQueueByChat: { ...s.promptQueueByChat, [chatId]: enq.queue },
+        }));
+        try {
+          const res = await window.partyvibe.runAgentPrompt({
+            worktreeId: activeWorktree.id,
+            chatId,
+            share: privateTurn || sensitivePrompt(prompt) ? undefined : currentThreadTarget(get()),
+            cwd: activeWorktree.path,
+            agentType: selectedAgent,
+            prompt: prompt.trim(),
+            ...(hasImages ? { attachments } : {}),
+            model: selectedModel.trim() || undefined,
+            effort: selectedEffort,
+            delivery,
+          });
+          if (!res.ok) throw new Error('Отправка отменена');
+          set((s) => ({
+            promptQueueByChat: {
+              ...s.promptQueueByChat,
+              [chatId]: (s.promptQueueByChat[chatId] ?? []).map((q) =>
+                q.id === itemId
+                  ? { ...q, status: 'queued', ...(res.inboxId ? { inboxId: res.inboxId } : {}) }
+                  : q,
+              ),
+            },
+          }));
+          return;
+        } catch (err) {
+          set((s) => ({
+            promptQueueByChat: {
+              ...s.promptQueueByChat,
+              [chatId]: (s.promptQueueByChat[chatId] ?? []).filter((q) => q.id !== itemId),
+            },
+          }));
+          throw err;
+        }
+      }
+
+      // CLI agents: steer = stop current run & immediately run new prompt in same session;
+      // queue = app-level FIFO queue with snapshot of agent/model/effort.
+      if (delivery === 'queue') {
+        const item: QueuedPromptItem = {
+          id: crypto.randomUUID(),
+          chatId,
+          worktreeId: activeWorktree.id,
+          cwd: activeWorktree.path,
+          prompt: prompt.trim(),
+          ...(hasImages ? { attachments } : {}),
+          privateTurn,
+          agentType: selectedAgent,
+          model: selectedModel.trim(),
+          effort: selectedEffort,
+          delivery: 'queue',
+          status: 'queued',
+          createdAt: Date.now(),
+        };
+        const currentQueue = get().promptQueueByChat[chatId] ?? [];
+        const enq = enqueuePromptItem(currentQueue, item, MAX_PROMPT_QUEUE);
+        if (!enq.ok) {
+          get().setToast(`Очередь переполнена (максимум ${MAX_PROMPT_QUEUE} сообщений)`);
+          throw new Error('Очередь сообщений переполнена');
+        }
+        set((s) => ({
+          promptQueueByChat: { ...s.promptQueueByChat, [chatId]: enq.queue },
+        }));
+        return;
+      }
+
+      // CLI steer fallback: interrupt current process and immediately start the new prompt
+      await window.partyvibe.stopAgent(activeWorktree.id);
+    }
+
     const contextTurns = selectedAgent === 'kimi'
       ? extractConversationTurns(chatEventsBySession[chatId] ?? [])
       : undefined;
@@ -1915,17 +2154,197 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       model: selectedModel.trim() || undefined,
       effort: selectedEffort,
       ...(contextTurns && contextTurns.length > 0 ? { contextTurns } : {}),
+      ...(isThisChatRunning ? { delivery: 'steer' as const } : {}),
     });
     if (!result.ok) throw new Error('Отправка отменена');
   },
 
+  removeQueuedPrompt: async (chatId, itemId) => {
+    const queue = get().promptQueueByChat[chatId] ?? [];
+    const { removed, queue: nextQueue } = removeQueuedPromptItem(queue, itemId);
+    if (!removed) return null;
+    if (removed.inboxId) {
+      await window.partyvibe.openCodeInboxCancel({ chatId, inboxId: removed.inboxId }).catch(() => {});
+    }
+    set((s) => ({
+      promptQueueByChat: { ...s.promptQueueByChat, [chatId]: nextQueue },
+      ...(nextQueue.length === 0 ? { queuePausedByChat: withoutKey(s.queuePausedByChat, chatId) } : {}),
+    }));
+    return removed;
+  },
+
+  promoteQueuedPromptToSteer: async (chatId, itemId) => {
+    const queue = get().promptQueueByChat[chatId] ?? [];
+    const target = queue.find((item) => item.id === itemId);
+    if (!target) return;
+
+    if (target.inboxId) {
+      await window.partyvibe.openCodeInboxUpdate({
+        chatId,
+        inboxId: target.inboxId,
+        delivery: 'steer',
+      });
+      set((s) => ({
+        promptQueueByChat: {
+          ...s.promptQueueByChat,
+          [chatId]: updateQueuedItemDelivery(s.promptQueueByChat[chatId] ?? [], itemId, 'steer'),
+        },
+      }));
+      return;
+    }
+
+    // CLI agent: remove from queue, stop current turn, and send immediately
+    const { queue: remaining } = removeQueuedPromptItem(queue, itemId);
+    set((s) => ({
+      promptQueueByChat: { ...s.promptQueueByChat, [chatId]: remaining },
+      queuePausedByChat: withoutKey(s.queuePausedByChat, chatId),
+    }));
+    await window.partyvibe.stopAgent(target.worktreeId);
+    const contextTurns = target.agentType === 'kimi'
+      ? extractConversationTurns(get().chatEventsBySession[chatId] ?? [])
+      : undefined;
+    await window.partyvibe.runAgentPrompt({
+      worktreeId: target.worktreeId,
+      chatId: target.chatId,
+      share: target.privateTurn || sensitivePrompt(target.prompt) ? undefined : currentThreadTarget(get()),
+      cwd: target.cwd,
+      agentType: target.agentType,
+      prompt: target.prompt,
+      ...(target.attachments?.length ? { attachments: target.attachments } : {}),
+      model: target.model || undefined,
+      effort: target.effort,
+      ...(contextTurns && contextTurns.length > 0 ? { contextTurns } : {}),
+      delivery: 'steer',
+    });
+  },
+
+  resumePromptQueue: async (chatId) => {
+    set((s) => ({
+      queuePausedByChat: withoutKey(s.queuePausedByChat, chatId),
+    }));
+    await get().drainPromptQueue(chatId);
+  },
+
+  clearPromptQueue: async (chatId) => {
+    const queue = get().promptQueueByChat[chatId] ?? [];
+    for (const item of queue) {
+      if (item.inboxId) {
+        void window.partyvibe.openCodeInboxCancel({ chatId, inboxId: item.inboxId }).catch(() => {});
+      }
+    }
+    set((s) => ({
+      promptQueueByChat: withoutKey(s.promptQueueByChat, chatId),
+      queuePausedByChat: withoutKey(s.queuePausedByChat, chatId),
+    }));
+  },
+
+  drainPromptQueue: async (chatId) => {
+    const state = get();
+    if (state.queuePausedByChat[chatId]) return;
+    const queue = state.promptQueueByChat[chatId] ?? [];
+    const { next, rest } = shiftNextLocalQueuedItem(queue);
+    if (!next) return;
+    if (state.runningChatByWorktree[next.worktreeId]) return;
+    set((s) => ({
+      promptQueueByChat: { ...s.promptQueueByChat, [chatId]: rest },
+    }));
+    const contextTurns = next.agentType === 'kimi'
+      ? extractConversationTurns(get().chatEventsBySession[chatId] ?? [])
+      : undefined;
+    try {
+      const res = await window.partyvibe.runAgentPrompt({
+        worktreeId: next.worktreeId,
+        chatId: next.chatId,
+        share: next.privateTurn || sensitivePrompt(next.prompt) ? undefined : currentThreadTarget(get()),
+        cwd: next.cwd,
+        agentType: next.agentType,
+        prompt: next.prompt,
+        ...(next.attachments?.length ? { attachments: next.attachments } : {}),
+        model: next.model || undefined,
+        effort: next.effort,
+        ...(contextTurns && contextTurns.length > 0 ? { contextTurns } : {}),
+        delivery: next.delivery,
+      });
+      if (!res.ok) throw new Error('Отправка отменена');
+    } catch (err) {
+      set((s) => ({
+        promptQueueByChat: {
+          ...s.promptQueueByChat,
+          [chatId]: [next, ...(s.promptQueueByChat[chatId] ?? [])],
+        },
+        queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'error' },
+      }));
+      get().setToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  handleOpenCodeInbox: (chatId, update) => {
+    set((s) => {
+      const list = s.promptQueueByChat[chatId] ?? [];
+      if (update.type === 'delivered' || update.type === 'cancelled') {
+        const nextList = list.filter((item) => item.inboxId !== update.inboxId);
+        return {
+          promptQueueByChat: { ...s.promptQueueByChat, [chatId]: nextList },
+        };
+      }
+      if (update.type === 'delivery_changed') {
+        return {
+          promptQueueByChat: {
+            ...s.promptQueueByChat,
+            [chatId]: list.map((item) =>
+              item.inboxId === update.inboxId ? { ...item, delivery: update.delivery } : item,
+            ),
+          },
+        };
+      }
+      return s;
+    });
+  },
+
+  replyAgentQuestion: async (opts) => {
+    await window.partyvibe.replyAgentQuestion(opts);
+    set((s) => {
+      const ocKey = chatKey(opts.chatId, 'opencode');
+      const next = { ...s.pendingQuestionsByChat };
+      if (next[ocKey]) {
+        next[ocKey] = next[ocKey]!.filter((q) => q.requestId !== opts.requestId);
+      }
+      if (next[opts.chatId]) {
+        next[opts.chatId] = next[opts.chatId]!.filter((q) => q.requestId !== opts.requestId);
+      }
+      return { pendingQuestionsByChat: next };
+    });
+  },
+
+  loadPendingOpenCodeQuestions: async (chatId, cwd) => {
+    try {
+      const pending = await window.partyvibe.openCodePending({ chatId, cwd });
+      if (!pending.length) return;
+      const key = chatKey(chatId, 'opencode');
+      set((s) => {
+        const existing = s.pendingQuestionsByChat[key] ?? [];
+        const existingIds = new Set(existing.map((q) => q.requestId));
+        const merged = [...existing, ...pending.filter((q) => !existingIds.has(q.requestId))];
+        return {
+          pendingQuestionsByChat: { ...s.pendingQuestionsByChat, [key]: merged },
+        };
+      });
+    } catch {
+      // ignore if session not yet created or service offline
+    }
+  },
+
   stopAgent: async () => {
-    const { activeWorktree } = get();
+    const { activeWorktree, runningChatByWorktree, promptQueueByChat } = get();
     if (!activeWorktree) return;
+    const chatId = runningChatByWorktree[activeWorktree.id];
     await window.partyvibe.stopAgent(activeWorktree.id);
     set((s) => ({
       runningChatByWorktree: { ...s.runningChatByWorktree, [activeWorktree.id]: undefined },
       agentStatusByWorktree: { ...s.agentStatusByWorktree, [activeWorktree.id]: 'idle' },
+      ...(chatId && (promptQueueByChat[chatId]?.length ?? 0) > 0
+        ? { queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'stopped' } }
+        : {}),
     }));
   },
 }));

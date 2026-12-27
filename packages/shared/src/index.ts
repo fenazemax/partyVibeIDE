@@ -17,9 +17,51 @@ export const AgentStatusSchema = z.enum([
   'thinking',
   'tool_running',
   'waiting_approval',
+  'waiting_input',
   'error',
 ]);
 export type AgentStatus = z.infer<typeof AgentStatusSchema>;
+
+export const PromptDeliverySchema = z.enum(['queue', 'steer']);
+export type PromptDelivery = z.infer<typeof PromptDeliverySchema>;
+
+export const AgentQuestionOptionSchema = z.object({
+  label: z.string(),
+  value: z.string().optional(),
+  description: z.string().optional(),
+});
+export type AgentQuestionOption = z.infer<typeof AgentQuestionOptionSchema>;
+
+export const AgentQuestionFieldSchema = z.object({
+  key: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  type: z.enum(['string', 'number', 'boolean', 'select', 'multiselect']),
+  required: z.boolean().optional(),
+  options: z.array(AgentQuestionOptionSchema).optional(),
+  allowCustom: z.boolean().optional(),
+});
+export type AgentQuestionField = z.infer<typeof AgentQuestionFieldSchema>;
+
+export const AgentTodoItemSchema = z.object({
+  id: z.string(),
+  content: z.string(),
+  status: z.enum(['pending', 'in_progress', 'completed', 'cancelled']),
+});
+export type AgentTodoItem = z.infer<typeof AgentTodoItemSchema>;
+
+export const AgentBackgroundTaskSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['shell', 'subagent', 'image', 'video', 'codemode', 'other']),
+  title: z.string(),
+  description: z.string().optional(),
+  command: z.string().optional(),
+  status: z.enum(['running', 'completed', 'error', 'cancelled']),
+  startedAt: z.number(),
+  completedAt: z.number().optional(),
+  progress: z.string().optional(),
+});
+export type AgentBackgroundTask = z.infer<typeof AgentBackgroundTaskSchema>;
 
 export const WorktreeVisibilitySchema = z.enum([
   'party',
@@ -86,6 +128,7 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     type: z.literal('user_message'),
     text: z.string(),
     attachments: z.array(z.string()).optional(),
+    delivery: PromptDeliverySchema.optional(),
   }),
   z.object({
     ...agentEventFields,
@@ -121,6 +164,39 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     ...agentEventFields,
     type: z.literal('pty_chunk'),
     data: z.string(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('question'),
+    requestId: z.string(),
+    kind: z.enum(['question', 'permission']),
+    header: z.string().optional(),
+    question: z.string(),
+    options: z.array(AgentQuestionOptionSchema).optional(),
+    fields: z.array(AgentQuestionFieldSchema).optional(),
+    multiple: z.boolean().optional(),
+    allowCustom: z.boolean().optional(),
+    allowAlways: z.boolean().optional(),
+    resources: z.array(z.string()).optional(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('question_resolved'),
+    requestId: z.string(),
+    kind: z.enum(['question', 'permission']),
+    status: z.enum(['answered', 'approved', 'approved_always', 'rejected', 'cancelled']),
+    question: z.string().optional(),
+    answerSummary: z.string().optional(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('todo_list'),
+    items: z.array(AgentTodoItemSchema),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('background_tasks'),
+    tasks: z.array(AgentBackgroundTaskSchema),
   }),
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
@@ -803,6 +879,73 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
       return { ...event, outputSnippet: redactAssignments(redactSecrets(event.outputSnippet)) };
     case 'pty_chunk':
       return { ...event, data: redactSecrets(event.data) };
+    case 'question': {
+      const redactText = (s: string) => redactAssignments(redactSecrets(s));
+      return {
+        ...event,
+        ...(event.header !== undefined ? { header: redactText(event.header) } : {}),
+        question: redactText(event.question),
+        ...(event.options
+          ? {
+              options: event.options.map((opt) => ({
+                ...opt,
+                label: redactText(opt.label),
+                ...(opt.value !== undefined ? { value: redactText(opt.value) } : {}),
+                ...(opt.description !== undefined ? { description: redactText(opt.description) } : {}),
+              })),
+            }
+          : {}),
+        ...(event.fields
+          ? {
+              fields: event.fields.map((field) => ({
+                ...field,
+                ...(field.title !== undefined ? { title: redactText(field.title) } : {}),
+                ...(field.description !== undefined ? { description: redactText(field.description) } : {}),
+                ...(field.options
+                  ? {
+                      options: field.options.map((opt) => ({
+                        ...opt,
+                        label: redactText(opt.label),
+                        ...(opt.value !== undefined ? { value: redactText(opt.value) } : {}),
+                        ...(opt.description !== undefined ? { description: redactText(opt.description) } : {}),
+                      })),
+                    }
+                  : {}),
+              })),
+            }
+          : {}),
+        ...(event.resources ? { resources: event.resources.map((r) => redactText(r)) } : {}),
+      };
+    }
+    case 'question_resolved': {
+      const redactText = (s: string) => redactAssignments(redactSecrets(s));
+      return {
+        ...event,
+        ...(event.question !== undefined ? { question: redactText(event.question) } : {}),
+        ...(event.answerSummary !== undefined ? { answerSummary: redactText(event.answerSummary) } : {}),
+      };
+    }
+    case 'todo_list':
+      return {
+        ...event,
+        items: event.items.map((item) => ({
+          ...item,
+          content: redactAssignments(redactSecrets(item.content)),
+        })),
+      };
+    case 'background_tasks': {
+      const redactText = (s: string) => redactAssignments(redactSecrets(s));
+      return {
+        ...event,
+        tasks: event.tasks.map((task) => ({
+          ...task,
+          title: redactText(task.title),
+          ...(task.description !== undefined ? { description: redactText(task.description) } : {}),
+          ...(task.command !== undefined ? { command: redactText(task.command) } : {}),
+          ...(task.progress !== undefined ? { progress: redactText(task.progress) } : {}),
+        })),
+      };
+    }
     default:
       return event;
   }
