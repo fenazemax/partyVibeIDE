@@ -175,7 +175,8 @@ async function smoke(screenshots) {
   await wait('spectator', () => grid.querySelector('h2')?.textContent === 'remote' && hidden());
   tools.querySelector('[role="tab"]').click();
   await wait('diff-only mode', () => selected('Unified') && tab('Split')?.disabled
-    && tools.textContent.includes('remote change'));
+    && tools.innerText.includes('remote change') && !tools.querySelector('.diff-pane-left'));
+  tab('Unified').click(); // The forced layout must not overwrite the local Split preference.
   await window.partyvibe.partySetActiveSpace(null);
   await wait('empty workspace with mounted terminals', () => grid.querySelector('h1') && hidden());
   tab('Мои').click();
@@ -552,7 +553,7 @@ app.once('browser-window-created', (_, win) => {
   const remote = { id: 'wt:guest:remote', ownerId: 'guest', ownerHandle: 'guest#0002',
     name: 'remote', projectName: 'example', branch: 'remote', visibility: 'diff_only',
     isOnline: true, agentStatus: 'idle', watchers: [], sharedPorts: [], whitelistedScripts: [],
-    diffSummary: [{ path: 'remote.txt', status: 'M', additions: 1, deletions: 0 }] };
+    diffSummary: [{ path: 'remote.txt', status: 'M', additions: 1, deletions: 0, isSecret: false }] };
   const first = { id: 'chat_A', agentType: 'opencode' };
   const second = { id: 'chat_B', agentType: 'claude' };
   const peer = { ...remote, id: 'wt:guest:feature', name: 'feature', branch: 'feature', projectKey: 'clone',
@@ -684,7 +685,19 @@ app.once('browser-window-created', (_, win) => {
     return { ok: true };
   });
   stub('party:remoteFileTree', () => []);
-  stub('party:remoteFileDiff', () => ({ path: 'remote.txt', unifiedDiff: '+remote change' }));
+  stub('party:remoteFileDiff', (_, { targetWorktreeId, relPath, status }) => {
+    const target = [remote, peer].find(wt => wt.id === targetWorktreeId);
+    if (!target?.diffSummary.some(file => file.path === relPath && file.status === status)) {
+      throw new Error('Unexpected remote diff request');
+    }
+    const added = `${target.name} change`;
+    return {
+      path: relPath, status, isBinary: false,
+      unifiedDiff: `--- a/${relPath}\n+++ b/${relPath}\n@@ -1 +1,2 @@\n existing line\n+${added}\n`,
+      oldContent: target.visibility === 'party' ? 'existing line\n' : '',
+      newContent: target.visibility === 'party' ? `existing line\n${added}\n` : '',
+    };
+  });
   stub('party:setActiveSpace', (_, activeSpaceId) => {
     snapshot.activeSpaceId = activeSpaceId;
     win.webContents.send('party:snapshot', snapshot);

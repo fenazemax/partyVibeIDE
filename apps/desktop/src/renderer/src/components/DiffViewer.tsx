@@ -326,9 +326,11 @@ export function DiffViewer({
   fallbackPath,
   remoteError,
   diffOnly = false,
-  mode,
+  mode: preferredMode,
   onModeChange,
 }: DiffViewerProps) {
+  // Spectating a diff-only worktree must not change the user's saved layout.
+  const mode = diffOnly ? 'unified' : preferredMode;
   const [expansions, setExpansions] = useState<Record<string, GapExpansion>>({});
   const [activeChangeIdx, setActiveChangeIdx] = useState<number>(-1);
 
@@ -748,7 +750,7 @@ export function DiffViewer({
               type="button"
               role="tab"
               aria-selected={mode === 'unified'}
-              onClick={() => onModeChange('unified')}
+              onClick={diffOnly ? undefined : () => onModeChange('unified')}
               className={`rounded px-2 py-0.5 transition-colors ${
                 mode === 'unified'
                   ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -761,11 +763,12 @@ export function DiffViewer({
               type="button"
               role="tab"
               aria-selected={mode === 'split'}
+              disabled={diffOnly}
               onClick={() => onModeChange('split')}
-              className={`rounded px-2 py-0.5 transition-colors ${
+              className={`rounded px-2 py-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                 mode === 'split'
                   ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] enabled:hover:text-[var(--text-primary)]'
               }`}
             >
               Split
