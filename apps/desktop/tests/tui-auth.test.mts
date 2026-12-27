@@ -18,6 +18,14 @@ const publicKey = { ...await exportJWK(key.publicKey), alg: 'RS256', kid: 'fixtu
 const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/;
 type Fields = Record<string, string>;
 
+function pause() {
+  let resume!: () => void;
+  let notify!: () => void;
+  const started = new Promise<void>(resolve => { notify = resolve; });
+  const blocked = new Promise<void>(resolve => { resume = resolve; });
+  return { started, resume, wait: () => { notify(); return blocked; } };
+}
+
 // Only the ephemeral IPv4 callback uses a real socket. The provider, browser
 // and opaque system-keychain handles are local to the test.
 function fixture(t: TestContext) {
@@ -37,6 +45,7 @@ function fixture(t: TestContext) {
     callback: undefined as Fields | undefined,
     reply: undefined as undefined | ((form: Fields) => Response | undefined | Promise<Response | undefined>),
     lastIdToken: '',
+    jwksOffline: false,
     locked: false,
     writeFailure: false,
     decrypts: 0,
@@ -63,10 +72,13 @@ function fixture(t: TestContext) {
   }
   const request: typeof fetch = async (url, init) => {
     calls.push(String(url));
-    if (String(url) === `${issuer}/.well-known/jwks.json`) return Response.json({ keys: [publicKey] });
+    if (String(url) === `${issuer}/.well-known/jwks.json`) {
+      if (mock.jwksOffline) throw new Error('key service unavailable');
+      return Response.json({ keys: [publicKey] });
+    }
     if (![endpoint, revoke].includes(String(url))) throw new Error('unexpected URL');
     const form = Object.fromEntries(init!.body as URLSearchParams);
-    posts.push({ url: String(url), form, init: init! });
+    const number = posts.push({ url: String(url), form, init: init! });
     const custom = await mock.reply?.(form);
     if (custom) return custom;
     if (String(url) === revoke) return new Response(null, { status: 200 });
@@ -79,7 +91,7 @@ function fixture(t: TestContext) {
       }).setProtectedHeader({ alg: 'RS256', kid: 'fixture' }).setIssuedAt().sign(mock.signer);
     }
     return Response.json({
-      access_token: `access-${posts.length}`, refresh_token: `refresh-${posts.length}`,
+      access_token: `access-${number}`, refresh_token: `refresh-${number}`,
       ...(initial && { id_token: mock.lastIdToken }), token_type: 'Bearer', expires_in: 3600, scope,
       ...mock.response,
     });
@@ -107,6 +119,7 @@ function fixture(t: TestContext) {
 test('first login is lazy; browser, PKCE and the exchange use the official public-client contract', async t => {
   const { accounts, mock, opened, posts, directory, calls, keychain, restart } = fixture(t);
   assert.deepEqual(accounts.list(), []);
+  assert.equal(await accounts.recoverSignOuts(), true);
   assert.equal(existsSync(directory), false);
   assert.equal(mock.decrypts + keychain.size + calls.length, 0);
   let persisted = '';
@@ -284,7 +297,7 @@ test('a refresh can remove consent; the new refresh token is still used for revo
   assert.equal(posts[2].form.token, 'refresh-2');
 });
 
-test('a refreshed ID token must match the registration; missing grants never imply plan consent', async t => {
+test('a refreshed ID token must match; only the replacement survives for revocation', async t => {
   const { accounts, mock, posts, restart } = fixture(t);
   mock.response.expires_in = 10;
   const id = await accounts.login();
@@ -293,10 +306,83 @@ test('a refreshed ID token must match the registration; missing grants never imp
       .setProtectedHeader({ alg: 'RS256', kid: 'fixture' }).setIssuedAt().setExpirationTime('1h').sign(key.privateKey),
   };
   await assert.rejects(accounts.access(id), /identity changed/);
+  assert.equal(restart().list()[0].status, 'signedout');
+  await assert.rejects(restart().access(id), /sign in again/);
+  assert.equal(posts.length, 2);
+  assert.equal(await restart().logout(id), true);
+  assert.equal(posts[2].url, revoke);
+  assert.equal(posts[2].form.token, 'refresh-2');
+});
+
+test('JWKS outage after rotation cannot replay the retired refresh token or use an unverified grant', async t => {
+  const { accounts, mock, posts, restart, keychain, opened } = fixture(t);
+  mock.response.expires_in = 10;
+  const id = await accounts.login();
+  mock.response = { id_token: mock.lastIdToken };
+  mock.jwksOffline = true;
+  await assert.rejects(accounts.access(id), /verify.*sign in again/);
+  const persisted = [...keychain.values()].at(-1)!;
+  assert.match(persisted, /refresh-2/);
+  assert.doesNotMatch(persisted, /refresh-1|access-[12]|idToken/);
+  await assert.rejects(restart().access(id), /sign in again/);
+  assert.equal(posts.length, 2);
+  assert.equal(await restart().recoverSignOuts(), true);
+  assert.equal(posts[2].form.token, 'refresh-2');
+  mock.jwksOffline = false;
+  mock.response = {};
+  assert.equal(await accounts.login(id), id);
+  assert.equal(opened[1].searchParams.has('id_token_hint'), false);
+  assert.equal(await accounts.access(id), 'access-4');
+});
+
+test('a pending refresh never blocks another registration or restores a concurrent logout',
+  { timeout: 3_000 }, async t => {
+    const { accounts, mock, posts, restart } = fixture(t);
+    mock.response.expires_in = 10;
+    const first = await accounts.login();
+    mock.client = 'oaiapp_other';
+    const second = await accounts.login();
+    mock.response = {};
+    const exchange = pause();
+    mock.reply = async form => {
+      if (form.refresh_token === 'refresh-1') await exchange.wait();
+      return undefined;
+    };
+    const waiting = assert.rejects(accounts.access(first), /sign in again/);
+    await exchange.started;
+    try {
+      const peer = restart();
+      assert.equal(await peer.recoverSignOuts(), true);
+      assert.equal(await peer.access(second), 'access-4');
+      assert.equal(await peer.logout(first), false); // The outcome of the in-flight rotation is unknown.
+      assert.equal(peer.list()[0].status, 'signedout');
+    } finally {
+      exchange.resume();
+    }
+    await waiting;
+    assert.equal(posts.at(-1)!.url, revoke);
+    assert.equal(posts.at(-1)!.form.token, 'refresh-3');
+    assert.equal(await accounts.access(second), 'access-4');
+    await assert.rejects(accounts.access(first), /sign in again/);
+  });
+
+test('missing scopes on a successful refresh never imply plan consent', async t => {
+  const { accounts, mock } = fixture(t);
+  mock.response.expires_in = 10;
+  const id = await accounts.login();
   mock.response = { scope: undefined };
-  await assert.rejects(restart().access(id), /disabled/);
-  assert.equal(posts[2].form.refresh_token, 'refresh-1');
+  await assert.rejects(accounts.access(id), /disabled/);
   assert.equal(accounts.list()[0].status, 'disabled');
+});
+
+test('a truncated successful exchange cannot lead to replay of a possibly rotated token', async t => {
+  const { accounts, mock, posts, restart } = fixture(t);
+  mock.response.expires_in = 10;
+  const id = await accounts.login();
+  mock.reply = () => new Response('{', { status: 200 });
+  await assert.rejects(accounts.access(id), /sign in again/);
+  await assert.rejects(restart().access(id), /sign in again/);
+  assert.equal(posts.length, 2);
 });
 
 test('only terminal refresh errors clear credentials, preserving the registered client', async t => {
@@ -332,6 +418,57 @@ test('network and server revocation failures retry, then finish locally without 
   assert.equal(posts.length, 4);
   assert.ok(posts.slice(1).every(p => p.url === revoke && p.form.token === 'refresh-1'));
   assert.equal(restart().list()[0].status, 'signedout');
+  assert.equal(await restart().recoverSignOuts(), true);
+  assert.equal(posts.length, 4);
+});
+
+test('sign-out is durable before the POST; recovery after interruption warns when revocation is unconfirmed',
+  { timeout: 3_000 }, async t => {
+    const { accounts, mock, posts, restart, keychain } = fixture(t);
+    const first = await accounts.login();
+    mock.client = 'oaiapp_other';
+    const second = await accounts.login();
+    const network = pause();
+    mock.reply = async () => {
+      if (posts.length === 3) await network.wait();
+      return new Response(null, { status: 400 });
+    };
+    const interrupted = accounts.logout(first);
+    await network.started;
+    try {
+      const peer = restart();
+      assert.equal(peer.list()[0].status, 'signedout');
+      const pending = JSON.parse([...keychain.values()].at(-1)!).accounts[0];
+      assert.equal(pending.session, undefined);
+      assert.deepEqual(pending.pending, { token: 'refresh-1' });
+      await assert.rejects(peer.access(first), /sign in again/);
+      assert.equal(await peer.access(second), 'access-2');
+      assert.equal(await peer.recoverSignOuts(), false);
+      assert.equal(posts[3].url, revoke);
+      assert.equal(posts[3].form.token, 'refresh-1');
+      assert.equal(await restart().recoverSignOuts(), true);
+      assert.doesNotMatch([...keychain.values()].at(-1)!, /refresh-1|access-1/);
+    } finally {
+      network.resume();
+    }
+    assert.equal(await interrupted, false);
+    assert.equal(posts.length, 4);
+  });
+
+test('after a failed final write, recovery can confirm revocation and remove the pending token', async t => {
+  const { accounts, mock, posts, restart } = fixture(t);
+  const id = await accounts.login();
+  mock.reply = () => { mock.writeFailure = true; return undefined; };
+  await assert.rejects(accounts.logout(id), /keychain/);
+  mock.writeFailure = false;
+  mock.reply = undefined;
+  const peer = restart();
+  assert.equal(peer.list()[0].status, 'signedout');
+  await assert.rejects(peer.access(id), /sign in again/);
+  assert.equal(await peer.recoverSignOuts(), true);
+  assert.equal(await restart().recoverSignOuts(), true);
+  assert.equal(posts.length, 3);
+  assert.deepEqual(posts[1].form, posts[2].form);
 });
 
 test('aborting, timeout and browser errors close the listener without surfacing credentials', async t => {

@@ -40,12 +40,17 @@ interface Session {
   scopes: string[];
 }
 
+// During rotation only the caller that claimed the session may use it. A
+// crashed/expired claim is revocation-only, never permission to replay a token.
+interface Pending { token: string; refreshingUntil?: number }
+
 interface Account {
   id: string;
   client: string;
   subject: string;
   label: string;
   session?: Session;
+  pending?: Pending;
 }
 
 interface Store { host: string; accounts: Account[] }
@@ -68,6 +73,7 @@ function token(value: unknown): value is string {
 }
 
 function status(account: Account): Summary['status'] {
+  if ((account.pending?.refreshingUntil ?? 0) > Date.now()) return 'ready';
   if (!account.session) return 'signedout';
   return account.session.scopes.includes(DIRECT) ? 'ready' : 'disabled';
 }
@@ -84,17 +90,18 @@ function validStore(store: Store): boolean {
   return store.host.startsWith('urn:uuid:') && UUID.test(store.host.slice(9)) &&
     Array.isArray(store.accounts) && new Set(store.accounts.map(a => a.id)).size === store.accounts.length &&
     new Set(store.accounts.map(a => a.client)).size === store.accounts.length &&
-    store.accounts.every(({ id, label, client, subject, session }) =>
+    store.accounts.every(({ id, label, client, subject, session, pending }) =>
       typeof id === 'string' && UUID.test(id) && typeof label === 'string' &&
       /^[\x20-\x7e]+$/.test(label) && issued(client) && token(subject) &&
+      (pending === undefined || (session === undefined && token(pending.token) &&
+        (pending.refreshingUntil === undefined || Number.isSafeInteger(pending.refreshingUntil)))) &&
       (session === undefined || (token(session.idToken) && token(session.nonce) && token(session.access) &&
         (session.refresh === undefined || token(session.refresh)) && Number.isSafeInteger(session.expires) &&
         Array.isArray(session.scopes) && session.scopes.every(token))));
 }
 
-// One encrypted record, separate from transcripts. BEGIN IMMEDIATE serializes
-// read / refresh / replace even across desktop processes, without a stale lock
-// file after a crash. Never hold the transaction while waiting for the browser.
+// One encrypted record, separate from transcripts. Only short, synchronous
+// read-modify-write operations belong inside the cross-process transaction.
 class Vault {
   private readonly file: string;
   private readonly options: Options;
@@ -126,12 +133,12 @@ class Vault {
     return parsed;
   }
 
-  list(): Summary[] {
+  accounts(): Account[] {
     let db: DatabaseSync | undefined;
     try {
       db = this.connect(false);
       if (!db) return [];
-      return this.read(db)?.accounts.map(a => ({ id: a.id, label: a.label, status: status(a) })) ?? [];
+      return this.read(db)?.accounts ?? [];
     } catch (error) {
       throw safe(error, 'Could not read ChatGPT accounts. Check your system keychain and storage.');
     } finally {
@@ -139,7 +146,7 @@ class Vault {
     }
   }
 
-  async update<T>(operation: (store: Store) => T | Promise<T>): Promise<T> {
+  async update<T>(operation: (store: Store) => T): Promise<T> {
     let db: DatabaseSync | undefined;
     try {
       db = this.connect(true)!;
@@ -159,7 +166,7 @@ class Vault {
       const saved = this.read(db);
       const before = JSON.stringify(saved);
       const store = saved ?? { host: `urn:uuid:${randomUUID()}`, accounts: [] };
-      const result = await operation(store);
+      const result = operation(store);
       const after = JSON.stringify(store);
       if (before !== after) {
         if (!validStore(store)) throw new AuthError('Invalid ChatGPT credentials. Please sign in again.');
@@ -261,7 +268,7 @@ export class ChatGptAccounts {
   private readonly vault: Vault;
   private readonly options: Options;
   private readonly request: typeof fetch;
-  private readonly pending = new Map<string, Promise<string>>();
+  private readonly inFlight = new Map<string, Promise<string>>();
 
   constructor(options: Options) {
     this.options = options;
@@ -269,7 +276,9 @@ export class ChatGptAccounts {
     this.request = options.fetch ?? fetch;
   }
 
-  list(): Summary[] { return this.vault.list(); }
+  list(): Summary[] {
+    return this.vault.accounts().map(a => ({ id: a.id, label: a.label, status: status(a) }));
+  }
 
   private post(url: string, fields: Record<string, string>, signal?: AbortSignal): Promise<Response> {
     const timeout = AbortSignal.timeout(url === REVOKE ? 5_000 : 15_000);
@@ -284,8 +293,13 @@ export class ChatGptAccounts {
     try {
       const response = await this.post(TOKEN, { resource: RESOURCE, ...fields }, signal);
       if (response.status >= 500 || response.status === 429) throw new AuthError('ChatGPT is busy. Try again later.');
-      const body = await response.json() as TokenResponse;
-      if (!body || typeof body !== 'object') throw new AuthError('Invalid ChatGPT response. Please try again.');
+      const body = await response.json().catch(() => null) as TokenResponse | null;
+      if (!body || typeof body !== 'object') {
+        // A success status can mean rotation already occurred, even when the
+        // response body was truncated. Do not restore a possibly retired token.
+        if (response.status === 200 && fields.grant_type === 'refresh_token') return { error: 'invalid_response' };
+        throw new AuthError('Invalid ChatGPT response. Please try again.');
+      }
       if (response.status === 200 && !body.error) return { body };
       const error = oauthError(body);
       if (error === 'invalid_client') throw new AuthError('OpenAI rejected this registration. Check the client configuration.');
@@ -336,6 +350,12 @@ export class ChatGptAccounts {
       const { host, account } = await this.vault.update(store => ({
         host: store.host, account: id === undefined ? undefined : selected(store, id),
       }));
+      if (account?.pending) {
+        if (status(account) === 'ready') throw new AuthError('ChatGPT is refreshing this account. Try again shortly.');
+        if (!await this.finishSignOut(account.id, account.client, account.pending)) {
+          throw new AuthError('Remote sign-out unconfirmed. Disconnect in ChatGPT Settings, then sign in again.');
+        }
+      }
       let retry: string | undefined;
       for (;;) {
         const grant = await authorize(this.options, active, host, account, retry);
@@ -355,7 +375,8 @@ export class ChatGptAccounts {
         return await this.vault.update(store => {
           active.throwIfAborted();
           const current = store.accounts.find(a => a.client === client);
-          if (host !== store.host || current?.id !== account?.id || current?.session?.idToken !== account?.session?.idToken) {
+          if (host !== store.host || current?.id !== account?.id || current?.pending ||
+              current?.session?.idToken !== account?.session?.idToken) {
             throw new AuthError('ChatGPT registration changed. Choose the saved account and sign in again.');
           }
           if (current) {
@@ -376,64 +397,136 @@ export class ChatGptAccounts {
     }
   }
 
-  async logout(id: string): Promise<boolean> {
-    return this.vault.update(async store => {
+  // Compare the claim on every completion: another desktop may have signed
+  // out (or signed in again) while a request was in flight.
+  private replace(id: string, expected: Pending, next: { session?: Session; pending?: Pending } = {}) {
+    return this.vault.update(store => {
       const account = selected(store, id);
-      const refresh = account.session?.refresh;
-      let confirmed = false;
-      if (refresh) {
-        for (const backoff of [0, 250, 500]) {
-          if (backoff) await delay(backoff);
-          try {
-            const response = await this.post(REVOKE, {
-              token: refresh, token_type_hint: 'refresh_token', client_id: account.client,
-            });
-            if (response.status >= 500) continue;
-            confirmed = response.status === 200 && !(await response.text()).trim();
-            break;
-          } catch { /* Bounded retries while the renewable session is still available. */ }
-        }
-      }
-      delete account.session;
-      return confirmed;
+      if (account.pending?.token !== expected.token || account.pending.refreshingUntil !== expected.refreshingUntil) return false;
+      if (expected.refreshingUntil !== undefined && expected.refreshingUntil <= Date.now() &&
+          (next.session || next.pending)) return false;
+      account.pending = next.pending;
+      account.session = next.session;
+      return true;
     });
   }
 
+  private async revoke(client: string, refresh: string): Promise<boolean> {
+    for (const backoff of [0, 250, 500]) {
+      if (backoff) await delay(backoff);
+      try {
+        const response = await this.post(REVOKE, {
+          token: refresh, token_type_hint: 'refresh_token', client_id: client,
+        });
+        if (response.status >= 500) continue;
+        return response.status === 200 && !(await response.text()).trim();
+      } catch { /* Bounded retries while the renewable session is still available. */ }
+    }
+    return false;
+  }
+
+  private async finishSignOut(id: string, client: string, pending: Pending): Promise<boolean> {
+    const confirmed = await this.revoke(client, pending.token);
+    await this.replace(id, pending);
+    // A crash during the exchange itself can leave the rotation outcome unknown.
+    return confirmed && pending.refreshingUntil === undefined;
+  }
+
+  async recoverSignOuts(): Promise<boolean> {
+    const results = await Promise.all(this.vault.accounts().map(account =>
+      account.pending && status(account) === 'signedout'
+        ? this.finishSignOut(account.id, account.client, account.pending) : true));
+    return results.every(Boolean);
+  }
+
+  async logout(id: string): Promise<boolean> {
+    const { client, pending } = await this.vault.update(store => {
+      const account = selected(store, id);
+      // Commit the local sign-out before the first POST. A restart can only
+      // retry revocation; neither access nor ID-token hints survive.
+      if (account.session?.refresh) account.pending = { token: account.session.refresh };
+      // Expire a concurrent claim but retain its uncertain outcome on restart.
+      if (account.pending?.refreshingUntil !== undefined) account.pending.refreshingUntil = 0;
+      delete account.session;
+      return { client: account.client, pending: account.pending };
+    });
+    this.inFlight.delete(id);
+    return pending ? this.finishSignOut(id, client, pending) : false;
+  }
+
   async access(id: string): Promise<string> {
-    let request = this.pending.get(id);
+    let request = this.inFlight.get(id);
     if (!request) {
-      request = this.renew(id).finally(() => this.pending.delete(id));
-      this.pending.set(id, request);
+      request = this.renew(id).finally(() => {
+        if (this.inFlight.get(id) === request) this.inFlight.delete(id);
+      });
+      this.inFlight.set(id, request);
     }
     return request;
   }
 
   private async renew(id: string): Promise<string> {
-    const session = await this.vault.update(async store => {
-      const account = selected(store, id);
-      const previous = account.session;
-      if (!previous || status(account) === 'disabled' ||
-          previous.expires > Date.now() + (previous.refresh ? 60_000 : 0)) return previous;
-      if (previous.refresh) {
-        const { body } = await this.exchange({
-          grant_type: 'refresh_token', client_id: account.client, refresh_token: previous.refresh,
-        });
-        if (body) {
-          const updated = await this.credentials(body, account.client, previous.nonce, previous);
-          if (updated.subject !== undefined && updated.subject !== account.subject) {
-            throw new AuthError('ChatGPT identity changed. Please sign in again.');
-          }
-          account.session = updated.session;
-          return updated.session;
-        }
+    for (;;) {
+      const result = await this.vault.update(store => {
+        const account = selected(store, id);
+        if (account.pending && status(account) === 'ready') return 'wait' as const;
+        const session = account.session;
+        if (!session || status(account) === 'disabled' ||
+            session.expires > Date.now() + (session.refresh ? 60_000 : 0)) return { session };
+        delete account.session;
+        if (!session.refresh) return { session: undefined };
+        // Only this registration is reserved, for longer than the exchange
+        // and key fetch timeouts. The old token cannot be replayed on restart.
+        account.pending = { token: session.refresh, refreshingUntil: Date.now() + 30_000 };
+        return { session, pending: account.pending, client: account.client, subject: account.subject };
+      });
+      if (result === 'wait') {
+        await delay(100);
+        continue;
       }
-      // Commit removal of terminal credentials *before* reporting the error.
-      delete account.session;
-    });
-    if (!session) throw new AuthError('ChatGPT session ended. Please sign in again.');
-    if (!session.scopes.includes(DIRECT)) {
-      throw new AuthError('ChatGPT plan usage is disabled. Sign in again to enable it.');
+      const session = result.pending
+        ? await this.rotate(id, result.client, result.subject, result.session, result.pending)
+        : result.session;
+      if (!session) throw new AuthError('ChatGPT session ended. Please sign in again.');
+      if (!session.scopes.includes(DIRECT)) {
+        throw new AuthError('ChatGPT plan usage is disabled. Sign in again to enable it.');
+      }
+      return session.access;
     }
-    return session.access;
+  }
+
+  private async rotate(id: string, client: string, subject: string, previous: Session, claim: Pending) {
+    let body: TokenResponse | undefined;
+    try {
+      ({ body } = await this.exchange({ grant_type: 'refresh_token', client_id: client, refresh_token: claim.token }));
+    } catch (error) {
+      // No successful exchange. Preserve the session on transient failures.
+      await this.replace(id, claim, { session: previous });
+      throw error;
+    }
+    if (!body || !token(body.refresh_token) || body.refresh_token === claim.token) {
+      await this.replace(id, claim);
+      return;
+    }
+
+    // The provider retired the old token. Protect its replacement for
+    // revocation before doing any further network work (including JWKS).
+    const staged = { token: body.refresh_token, refreshingUntil: claim.refreshingUntil };
+    if (!await this.replace(id, claim, { pending: staged })) {
+      await this.revoke(client, staged.token);
+      return;
+    }
+    let session: Session;
+    try {
+      const updated = await this.credentials(body, client, previous.nonce, previous);
+      if (updated.subject !== undefined && updated.subject !== subject) {
+        throw new AuthError('ChatGPT identity changed. Please sign in again.');
+      }
+      session = updated.session;
+    } catch (error) {
+      await this.replace(id, staged, { pending: { token: staged.token } });
+      throw error;
+    }
+    if (await this.replace(id, staged, { session })) return session;
   }
 }
