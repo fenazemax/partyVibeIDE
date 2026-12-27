@@ -102,12 +102,16 @@ pnpm dev:server
 pnpm dev:desktop
 ```
 
-**TUI preview (Milestone 1):** The **TUI** tab is on by default for local worktrees in development. Set `PARTYVIBE_TUI=0` before `pnpm dev:desktop` to disable it at runtime only; the build still needs Rust. In the packaged app, set `PARTYVIBE_TUI=1` before launch to enable it.
+**TUI preview (Milestone 2):** The **TUI** tab is on by default for local worktrees in development. Set `PARTYVIBE_TUI=0` before `pnpm dev:desktop` to hide it (the build still needs Rust). In the packaged app, set `PARTYVIBE_TUI=1` before launch to enable it.
 
-- Replies are simulated: no model calls or project file edits. Press `Ctrl+P` for commands: `/new`, `/sessions`, `/help`, `/stop`.
-- Session history stays private in a local SQLite database at Electron’s `userData/tui/sessions.sqlite`. Closing the pane discards unsent drafts.
+- **Local demo.** Each worktree starts with simulated replies. `/demo` starts a new local demo. `Ctrl+P` lists commands, `/help` shows shortcuts, and `/stop` stops a reply. `/themes` offers Lucent Orange (default), Black and White.
+- **Connect ChatGPT.** With an eligible ChatGPT plan, enter `/connect` or `/accounts`, choose **Continue with ChatGPT** and complete OAuth in your browser. Use `/models` to pick a model available to that account. Requests count against your plan or credits. `/usage` opens ChatGPT settings to manage usage.
+- **Sessions.** `/new` starts an empty session with the same account and model or in the same demo mode. `/sessions` reopens saved sessions. Switching accounts or connecting from a demo with messages starts a separate session.
+- **Privacy.** ChatGPT requests send your prompt and recent complete turns from this session to OpenAI. TUI chats aren’t shared through the relay. Your OS’s secure storage protects credentials, but local SQLite history (`userData/tui/sessions.sqlite`) is **unencrypted**. Drafts stay in memory only until the pane closes.
+- **File access.** Ordinary questions have no filesystem tools. `/inspect <question>` lets ChatGPT request up to six directory listings or text file reads in this worktree for one turn. A native dialog asks for approval for each path. **Allow once** sends the resulting names or text to ChatGPT. No writes or shell commands.
+- **Sign out.** In `/accounts`, highlight the account, press `S` and confirm with `Y`. Local history remains. If revocation is unconfirmed, disconnect in ChatGPT settings.
 
-Run `pnpm test` for the isolated regression suites and `pnpm test:tui` for the native TUI tests. On a POSIX desktop with a graphical session, `pnpm test:desktop` checks the built app with two real shells and the private TUI.
+Run `pnpm test` for the isolated regression suites and `pnpm test:tui` for the native TUI tests. On a POSIX desktop with a graphical session, `pnpm test:desktop` checks the built app with two real shells and the private TUI. The ChatGPT tests simulate sign-in and inference offline and use no plan credits.
 
 Desktop remote debugging (CDP) is off unless you set `PARTYVIBE_CDP_PORT` to a valid port (1–65535) before launch.
 

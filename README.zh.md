@@ -102,12 +102,16 @@ pnpm dev:server
 pnpm dev:desktop
 ```
 
-**TUI 预览（里程碑 1）：** 开发模式下，本地 worktree 默认显示 **TUI** 标签页。在运行 `pnpm dev:desktop` 前设置 `PARTYVIBE_TUI=0` 可禁用该标签页。此设置仅在运行时生效，构建仍需 Rust。打包后的桌面端只有在启动前设置 `PARTYVIBE_TUI=1` 才会启用该标签页。
+**TUI 预览（里程碑 2）：** 开发模式下，本地 worktree 默认显示 **TUI** 标签页。在运行 `pnpm dev:desktop` 前设置 `PARTYVIBE_TUI=0` 可隐藏该标签页（构建仍需 Rust）。打包后的桌面端只有在启动前设置 `PARTYVIBE_TUI=1` 才会启用该标签页。
 
-- TUI 仅模拟回复，不调用模型，也不修改项目文件。按 `Ctrl+P` 打开命令列表：`/new`、`/sessions`、`/help`、`/stop`。
-- 会话历史仅保存在 Electron 的本地 SQLite 数据库 `userData/tui/sessions.sqlite` 中，不与他人共享。关闭面板后，未发送的草稿会丢失。
+- **本地演示。** 每个 worktree 的首个会话默认为本地演示，只模拟回复，不调用模型。输入 `/demo` 可新建演示会话。按 `Ctrl+P` 打开命令列表，用 `/help` 查看快捷键，用 `/stop` 停止回复。`/themes` 提供 Lucent Orange（默认）、Black 和 White 三种主题。
+- **连接 ChatGPT。** 输入 `/connect` 或 `/accounts`，选择 **Continue with ChatGPT**，在浏览器中完成 OAuth 授权。用 `/models` 选择该账号可用的模型。账号须有符合条件的 ChatGPT 套餐。请求会消耗套餐额度或积分。输入 `/usage` 可打开 ChatGPT 设置，管理用量。
+- **会话。** `/new` 新建空白会话，沿用当前账号和模型，或保持演示模式。用 `/sessions` 切换会话。切换账号或从已有消息的演示会话连接 ChatGPT 时，TUI 会另开会话。
+- **隐私。** 使用 ChatGPT 时，TUI 会将你的提示词和当前会话最近几轮完整的问答发送给 OpenAI。TUI 对话不通过中继服务器共享。凭据由操作系统的安全存储机制保护，但本地 SQLite 会话历史（`userData/tui/sessions.sqlite`）**未加密**。草稿仅保存在内存中，关闭面板即丢失。
+- **文件访问。** 普通提问无法使用文件系统工具。输入 `/inspect <问题>` 后，ChatGPT 仅可在该轮对话中请求列出当前 worktree 内的目录条目或读取文本文件，合计最多六次。每个路径都需在系统对话框中单独确认。选择 **Allow once** 会将列出的名称或读取的文本发送给 ChatGPT。不支持写入文件或执行 Shell 命令。
+- **退出登录。** 在 `/accounts` 中选中账号，按 `S`，再按 `Y` 确认。退出后会保留本地历史。如果无法确认授权已撤销，请在 ChatGPT 设置中断开连接。
 
-运行 `pnpm test` 可执行隔离的回归测试，运行 `pnpm test:tui` 可测试原生 TUI。在有图形界面的 POSIX 系统上，`pnpm test:desktop` 会启动两个真实的 Shell 和私有 TUI 来测试构建后的桌面应用。
+运行 `pnpm test` 可执行隔离的回归测试，运行 `pnpm test:tui` 可测试原生 TUI。在有图形界面的 POSIX 系统上，`pnpm test:desktop` 会启动两个真实的 Shell 和私有 TUI 来测试构建后的桌面应用。ChatGPT 测试会离线模拟登录和模型回复，不会消耗套餐额度或积分。
 
 桌面端默认关闭远程调试（CDP），仅在启动前将 `PARTYVIBE_CDP_PORT` 设为有效端口（1–65535）时启用。
 
