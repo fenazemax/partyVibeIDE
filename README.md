@@ -6,7 +6,7 @@
 
 [English](./README.md) · [Русский](./README.ru.md) · [中文](./README.zh.md)
 
-[Download Latest Release](https://github.com/fenazemax/partyVibeIDE/releases) · [Self-Host Server](#self-hosting-the-relay-server)
+[Download Latest Release](https://github.com/fenazemax/partyVibeIDE/releases/latest) · [Self-Host Server](#self-hosting-the-relay-server)
 
 </div>
 
@@ -72,16 +72,20 @@ flowchart LR
 **Using OpenCode together:** Each person needs OpenCode v2 and their own configured provider on their machine. Open a local worktree, select **OpenCode → Chat**, then choose a model or keep the default. **New chat** starts a separate conversation and leaves the previous one in OpenCode. To run your own agent while a friend is working, select your local worktree. Watching their worktree gives you a read-only view of their agent.
 
 ### 1. Download Desktop App
-Grab the latest installer for **Windows** (`.exe` installer or portable) or **macOS** (`.dmg`, Apple Silicon native) from [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases).
 
-**Updates:** `v0.9.0`, regular tag builds and Windows portable copies require manual updates. When the first [signed stable build](ops/desktop-updates.md) is available, install the Windows x64 setup or drag the Apple Silicon app into Applications once. Subsequent stable releases appear under **Update**. Open your profile to see the installed version and check for updates. Approving a relay restart only reconnects the IDE.
+Download the [latest GitHub release](https://github.com/fenazemax/partyVibeIDE/releases/latest). **`v0.9.0` has no update client.** If you’re using it, manually install `v0.9.1` or later to start receiving update notifications.
 
-> **First-launch note (unsigned builds):**
-> - **Windows:** If SmartScreen shows a warning, click **More info → Run anyway** (once).
-> - **macOS (M1–M4):** Drag `PartyVibeIDE.app` into **Applications**, then run once in Terminal to clear the quarantine flag:
->   ```bash
->   xattr -cr /Applications/PartyVibeIDE.app
->   ```
+**Update notifications:** Starting with `v0.9.1`, the packaged builds below check GitHub Releases for newer versions. When one is available, **Update** appears in the header. You can also check from your profile. Clicking **Update** opens the official GitHub release page in your browser. The IDE does not download or run update binaries.
+
+> **Unsigned builds:** Current releases keep the same app ID (`dev.partyvibe.ide`). The separate signed update channel is inactive. Before installing, verify that the release comes from `fenazemax/partyVibeIDE` on GitHub and back up your work and local app data. Keep OS protections enabled.
+
+**Install or update manually:** Download the matching file, quit PartyVibeIDE, then:
+
+- **macOS arm64 (Apple Silicon):** Open the `.dmg` and drag `PartyVibeIDE.app` into **Applications**, replacing the old copy if present.
+- **Windows x64 (setup):** Run the `-setup.exe` installer.
+- **Windows x64 (portable):** Save the `-portable.exe` file in your preferred folder, replacing the old executable if present.
+
+The **TUI** preview (Milestone 2) remains off by default in packaged builds. Set `PARTYVIBE_TUI=1` before launch to enable it.
 
 ### 2. Run from Source (Development)
 

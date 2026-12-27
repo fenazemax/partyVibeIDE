@@ -6,7 +6,7 @@
 
 [English](./README.md) · [Русский](./README.ru.md) · [中文](./README.zh.md)
 
-[下载最新版本](https://github.com/fenazemax/partyVibeIDE/releases) · [自托管中继服务器](#自托管中继服务器)
+[下载最新版本](https://github.com/fenazemax/partyVibeIDE/releases/latest) · [自托管中继服务器](#自托管中继服务器)
 
 </div>
 
@@ -72,16 +72,20 @@ flowchart LR
 **与好友一起使用 OpenCode：** 每位成员都需要在自己的电脑上安装 OpenCode v2 并配置自己的模型服务商。打开本地 worktree，选择 **OpenCode → 聊天**，然后选择模型或保留默认选项。点击**新建聊天**即可另开会话，原会话仍保留在 OpenCode 中。要与好友同时运行各自的智能体，请选择自己的本地 worktree。旁观好友的 worktree 时，只能查看对方的智能体对话。
 
 ### 1. 下载桌面客户端
-前往 [GitHub Releases](https://github.com/fenazemax/partyVibeIDE/releases) 下载 **Windows**（`.exe` 安装包或便携版）或 **macOS**（`.dmg`，原生支持 Apple Silicon M1–M4）安装包。
 
-**更新：** `v0.9.0`、常规标签构建和 Windows 便携版需要手动更新。首个[已签名的稳定版](ops/desktop-updates.md)发布后，请先运行一次 Windows x64 安装程序，或将 Apple Silicon 版应用拖到“应用程序”文件夹。后续稳定版发布时，顶部会出现 **Update** 按钮。你可以在个人资料中查看已安装版本并检查更新。批准中继服务器重启只会让 IDE 重新连接。
+从 [GitHub Releases 下载最新版本](https://github.com/fenazemax/partyVibeIDE/releases/latest)。**`v0.9.0` 没有内置更新客户端。** 如果你正在使用此版本，请先手动安装 `v0.9.1` 或更高版本，才能收到更新通知。
 
-> **首次启动说明（未签名构建）：**
-> - **Windows：** 若 SmartScreen 弹出提示，点击 **“更多信息” → “仍要运行”**（仅首次）。
-> - **macOS（M1–M4）：** 将 `PartyVibeIDE.app` 拖入 **Applications** 后，在终端执行一次以下命令解除隔离：
->   ```bash
->   xattr -cr /Applications/PartyVibeIDE.app
->   ```
+**更新通知：** 从 `v0.9.1` 起，以下打包版本会自动检查 GitHub Releases 上是否有新版本。发现新版本时，顶部栏会显示 **Update** 按钮。你也可以在个人资料中手动检查更新。点击 **Update** 会在浏览器中打开该版本的 GitHub 官方发布页。IDE 不会下载或运行更新程序。
+
+> **未签名构建：** 当前发布的版本沿用原有的应用标识符（`dev.partyvibe.ide`）。独立的签名更新渠道尚未启用。安装前，请确认该版本来自 GitHub 上的 `fenazemax/partyVibeIDE` 仓库，并备份项目和应用的本地数据。请勿关闭操作系统的安全防护。
+
+**手动安装或更新：** 下载对应的文件，退出 PartyVibeIDE，然后按以下步骤操作：
+
+- **macOS arm64（Apple Silicon）：** 打开 `.dmg`，将 `PartyVibeIDE.app` 拖入“应用程序”文件夹。如有旧版，请替换。
+- **Windows x64（安装版）：** 运行文件名以 `-setup.exe` 结尾的安装程序。
+- **Windows x64（便携版）：** 将文件名以 `-portable.exe` 结尾的文件保存到所需文件夹。如有旧版，请替换原来的可执行文件。
+
+打包版本中的 **TUI** 预览（里程碑 2）仍默认关闭。如需启用，请在启动前设置 `PARTYVIBE_TUI=1`。
 
 ### 2. 从源码运行（开发模式）
 

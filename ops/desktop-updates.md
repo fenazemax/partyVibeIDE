@@ -1,6 +1,18 @@
 # Desktop updates from `master`
 
-**Rollout:** The deployment hook can run in dry-run mode before production signing and hosting are configured. A successful preflight or host poll alone does not publish an installer. Supported clients discover a signed release and show **Update** in the top bar. Each person decides when their own IDE can restart. [Relay restart voting](online-relay-updates.md) is a separate decision.
+## Production: unsigned GitHub Releases
+
+The [release workflow](../.github/workflows/release.yml) builds **unsigned** installers on GitHub Actions. It runs on upstream `master` pushes, explicit `vX.Y.Z` tags and manual runs on `master`. Neither the relay nor the deployment host needs a GitHub write token. Only the final publish job can write a Release. Keep workflow changes under review and protect `master`.
+
+1. [Plan](desktop-unsigned.mjs) compares the tracked desktop inputs with the highest numeric version tag. Unchanged inputs skip packaging. A higher `apps/desktop/package.json` version sets the minimum; otherwise a changed desktop increments the patch number. Concurrent runs are serialized. Each build stamps the chosen version only in its disposable checkout.
+2. The test job and native macOS ARM64 and Windows x64 builders run in parallel. Publication requires all three jobs, a commit on `master`, and unchanged desktop inputs on the current upstream head. The publish job creates a single release for the exact source SHA with the DMG, setup EXE, portable EXE and `SHA256SUMS.txt`. Checksums help detect corrupted downloads; these binaries have no publisher signature.
+3. Check the [workflow run](https://github.com/fenazemax/partyVibeIDE/actions/workflows/release.yml) and [public release](https://github.com/fenazemax/partyVibeIDE/releases/latest). The [host service](desktop-dispatch.md) reports whether the published desktop matches the current inputs. The relay stays available independently. A relay restart still requires [unanimous consent](online-relay-updates.md).
+4. `v0.9.0` and older clients need a manual install of `v0.9.1` or later. Supported packaged clients check GitHub Releases and show **Update** for a newer version. The profile also provides a manual check. The app opens the official GitHub release page on request. Users save work, close the app and install the matching download themselves. Portable users replace their portable EXE.
+5. For a failed build, inspect the failed job and rerun it before publishing a new version. Check for an existing draft, tag or completed release before retrying publication. Preserve published tags and assets. To roll back, revert the offending desktop change and release a higher patch version.
+
+## Optional signed channel (inactive)
+
+The remaining sections describe a separate, dispatch-only workflow with protected credentials and a dedicated origin. Ordinary pushes never initiate signing. Keep it disabled until the prerequisites below are met. A signed-feed client must retain its verification policy even when that feed is unavailable.
 
 ## Configure a pilot
 
@@ -8,7 +20,7 @@
 2. Configure `desktop-sign-mac-arm64` and `desktop-sign-win-x64` with their respective `CSC_LINK` and `CSC_KEY_PASSWORD`. The Mac environment also requires `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID`. Configure `desktop-stable` with `UPDATE_PRIVATE_KEY` (Ed25519 private key PEM) and `UPDATE_UPLOAD_TOKEN`. Keep these secrets out of the relay and build checkout.
 3. Provide anonymous HTTPS GET and bearer-authenticated PUT on the same origin. Serve `/stable.json` without caching, with a strong ETag and atomic `If-Match` / `If-None-Match: *` semantics. Return 404 before bootstrap. Require create-only writes under `/v<version>/`, returning 412 on collisions. Allow large streamed requests and immediate public reads. Redirects are rejected.
 4. Install the [deployment hook](desktop-dispatch.md) in staging. Review the dry run and approve [the signed build](../.github/workflows/desktop-update.yml) for its reserved version and exact SHA. After promotion, verify the public manifest and check the next poll records the published version.
-5. **First install:** distribute the verified DMG at `UPDATE_ORIGIN/v<V>/PartyVibeIDE-<V>-mac-arm64.dmg` or the NSIS installer at `UPDATE_ORIGIN/v<V>/PartyVibeIDE-<V>-win-x64-setup.exe`, substituting the configured origin and numeric version. Move the Mac app to Applications. The existing tag workflow, local development builds and portable EXE have in-app updates disabled. Run the next signed build to test **Update**.
+5. **First install:** distribute the verified DMG at `UPDATE_ORIGIN/v<V>/PartyVibeIDE-<V>-mac-arm64.dmg` or the NSIS installer at `UPDATE_ORIGIN/v<V>/PartyVibeIDE-<V>-win-x64-setup.exe`, substituting the configured origin and numeric version. Move the Mac app to Applications. Only signed-feed installations support the native installer handoff. Run the next signed build to test **Update**.
 6. **Renewal:** the stable signature expires after 30 days. Before expiry, manually run **Signed desktop update** on `master` with `renew` enabled and the exact published `revision`, `version` and `fingerprint`. This verifies the existing signed release and re-reads all four files, then signs a new expiry under the current ETag. It cannot publish a different build. Monitor expiry independently; there is no scheduled renewal.
 
 ## What the user sees

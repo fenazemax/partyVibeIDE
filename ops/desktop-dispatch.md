@@ -1,8 +1,11 @@
 # Desktop build dispatch on the deployment host
 
-This **opt-in host step** requests a Windows and macOS build via
-`.github/workflows/desktop-update.yml`. It records publication separately once
-the signed release appears on the public channel.
+Production builds are [unsigned GitHub Releases](desktop-updates.md). A push to
+`master` triggers the build in Actions. The deployment host independently checks
+`/releases/latest` on the official repository after each validated pull. The
+installed `--watch-unsigned` service needs no credentials or feed settings. It
+never reserves a signed version or dispatches a signing job. If it reports a
+pending release, inspect the [Actions run](https://github.com/fenazemax/partyVibeIDE/actions/workflows/release.yml).
 
 ## Install and integrate
 
@@ -25,10 +28,9 @@ the signed release appears on the public channel.
    checking out files. The service reads commit objects from the mirror. It never
    needs the relay's Git credential or write access to either repository.
 4. Install [the unit](partyvibe-desktop.service) in `/etc/systemd/system/`
-   and run `systemctl daemon-reload`. It maintains a private ledger in
-   `/var/lib/partyvibe-desktop` (0700). Back up `desktop-dispatch.json` across
-   releases. Test `systemctl start partyvibe-desktop.service` on the synchronized
-   mirror before configuring credentials. A successful oneshot returns to
+   and run `systemctl daemon-reload`. Unsigned checks require no ledger.
+   Test `systemctl start partyvibe-desktop.service` on
+   the synchronized mirror. A successful oneshot returns to
    `inactive`; check `journalctl -u partyvibe-desktop.service` for the result.
 5. Back up `bin/partyvibe-voted-update` and apply [the hook](partyvibe-desktop.patch)
    to a copy. Check the diff and `bash -n`, then replace it atomically under the
@@ -36,12 +38,21 @@ the signed release appears on the public channel.
    automatic poll**, even on unchanged pulls and before any restart vote. Keep
    the outer `partyvibe-update` wrapper and restart approval checks intact. Sync
    and dispatch failures are logged independently of relay activation.
-6. After [signing and hosting](desktop-updates.md) are ready, set `GH_TOKEN`,
-   `UPDATE_ORIGIN` and `UPDATE_PUBLIC_KEY` (multiline quoted PEM) in root-only
-   `/etc/partyvibe-desktop.env`. The two public settings must match CI. The
-   `--service` entry point prints `configuration required` with the missing names
-   and a local plan until all three are present. It makes no network requests or
-   reservations in that state. The next configured poll can request a signed build.
+
+## Optional signed dispatch (inactive)
+
+To switch channels, coordinate the version sequence and disable automatic
+unsigned publication first. After [signing and hosting](desktop-updates.md) are
+ready, change the service argument to `--service` and add
+`EnvironmentFile=/etc/partyvibe-desktop.env`, `StateDirectory=partyvibe-desktop`,
+`StateDirectoryMode=0700` and `Environment=PARTYVIBE_DESKTOP_STATE_DIR=/var/lib/partyvibe-desktop`
+in a reviewed unit override.
+Set `GH_TOKEN`, `UPDATE_ORIGIN` and `UPDATE_PUBLIC_KEY` (multiline quoted PEM)
+in that root-only file. The two public settings must match CI. Back up the
+`desktop-dispatch.json` ledger across releases. `--service` reports the missing
+names and a local plan until all three settings are present. The next configured
+poll can request a signed build. `node ops/desktop-release.mjs preflight` checks
+the public CI settings locally without allocating a version or contacting storage.
 
 To inspect a synchronized mirror after the first service start:
 
