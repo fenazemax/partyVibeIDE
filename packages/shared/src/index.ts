@@ -13,6 +13,18 @@ export const AgentTypeSchema = z.enum([
 ]);
 export type AgentType = z.infer<typeof AgentTypeSchema>;
 
+export interface ComposerCommandOption {
+  name: string;
+  description?: string;
+  kind: 'command' | 'skill';
+  provider: Exclude<AgentType, 'pty'>;
+}
+
+export interface WorktreeMention {
+  path: string;
+  kind: 'file' | 'dir';
+}
+
 export const AgentStatusSchema = z.enum([
   'idle',
   'thinking',

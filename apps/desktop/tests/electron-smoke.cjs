@@ -633,6 +633,13 @@ app.once('browser-window-created', (_, win) => {
   stub('opencode:history', (_, id) => resumed && resumed === id
     ? [{ type: 'user_message', id: 'old', ts: 1, text: 'imported history' }] : []);
   stub('opencode:commands', () => [{ name: 'review', description: 'Review staged changes' }]);
+  stub('composer:commands', (_, opts) => opts?.agentType === 'opencode'
+    ? [{ name: 'review', description: 'Review staged changes', kind: 'command', provider: 'opencode' }]
+    : [{ name: 'grill-me', description: 'A relentless interview', kind: 'skill', provider: opts?.agentType }]);
+  stub('composer:files', () => [
+    { path: 'src', kind: 'dir' },
+    { path: 'src/app.ts', kind: 'file' },
+  ]);
   stub('opencode:sessions', (_, cwd, archived) => [
     { id: archived ? 'archived' : 'original', title: 'Example', updated: 1234, busy: false },
   ]);

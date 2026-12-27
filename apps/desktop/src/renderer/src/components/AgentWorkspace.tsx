@@ -44,6 +44,7 @@ import {
   type ComposerImageAttachment,
 } from '../utils/imageAttachments';
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
+import { ComposerSuggestions, useComposerSuggestions } from './ComposerSuggestions';
 import { OpenCodeControls } from './OpenCodeControls';
 import { BranchHealth } from './BranchHealth';
 import { AgentHud } from './AgentHud';
@@ -479,6 +480,18 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const activeTodos = hudKey ? todosByChat[hudKey] ?? [] : [];
   const activeBgTasks = hudKey ? backgroundTasksByChat[hudKey] ?? [] : [];
   const activeQuestions = hudKey ? pendingQuestionsByChat[hudKey] ?? [] : [];
+  const selectedCliAgent = selectedAgent === 'pty' ? null : selectedAgent;
+  const suggestionsEnabled = Boolean(
+    !isSpectator && selectedCliAgent && activeWorktree && centerMode === 'chat' && activeQuestions.length === 0,
+  );
+  const suggestions = useComposerSuggestions({
+    textareaRef: inputRef,
+    worktreePath: suggestionsEnabled ? activeWorktree?.path ?? null : null,
+    agentType: suggestionsEnabled ? selectedCliAgent : null,
+    value: prompt,
+    setValue: setPrompt,
+    enabled: suggestionsEnabled,
+  });
   const activeQueue = !isSpectator && chatId ? promptQueueByChat[chatId] ?? [] : [];
   const activeQueuePause = !isSpectator && chatId ? queuePausedByChat[chatId] : undefined;
 
@@ -1545,7 +1558,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               )}
               {activeWorktree && selectedAgent === 'opencode' && (
                 <OpenCodeControls key={localKey} worktree={activeWorktree} prompt={prompt}
-                  setPrompt={setPrompt} busy={isRunning} inputRef={inputRef} />
+                  busy={isRunning} onShowCommands={() => suggestions.openCommandsAtCursor()} />
               )}
               {!isSpectator && attachments.length > 0 && (
                 <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -1579,6 +1592,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                   ))}
                 </div>
               )}
+              <ComposerSuggestions state={suggestions} agentType={selectedCliAgent} />
               <textarea
                 ref={inputRef}
                 rows={composerExpanded || composerHeight !== null ? undefined : 2}
@@ -1587,6 +1601,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 disabled={!isSpectator && (!agents.length || selectedAgent === 'pty')}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
+                  if (suggestions.handleKeyDown(e)) return;
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSubmit();

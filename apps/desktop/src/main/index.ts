@@ -33,6 +33,10 @@ import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaborati
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
+  discoverComposerCommands,
+  listWorktreeMentions,
+} from '../daemon/composer-context-service';
+import {
   disconnectOpenCode,
   fetchOpenCodeGoUsage,
   openOpenCodeLoginWindow,
@@ -818,6 +822,25 @@ function registerIpcHandlers(): void {
   ipcMain.handle('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
   ipcMain.handle('opencode:commands', async (_e, cwd: string) =>
     openCode.commands((await localWorktree(cwd)).path));
+  ipcMain.handle(
+    'composer:commands',
+    async (_e, opts: { agentType: AgentType; cwd: string }) => {
+      if (!opts || !['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor'].includes(opts.agentType)) {
+        return [];
+      }
+      const agentType = opts.agentType as Exclude<AgentType, 'pty'>;
+      const tree = await localWorktree(opts.cwd);
+      return discoverComposerCommands(agentType, tree.path, {
+        openCodeCommands: agentType === 'opencode'
+          ? () => openCode.commands(tree.path)
+          : undefined,
+      });
+    },
+  );
+  ipcMain.handle('composer:files', async (_e, cwd: string) => {
+    const tree = await localWorktree(cwd);
+    return listWorktreeMentions(tree.path);
+  });
   ipcMain.handle('opencode:sessions', async (_e, cwd: string, archived: boolean, search: string) =>
     openCode.sessions((await localWorktree(cwd)).path, archived, search));
   ipcMain.handle('opencode:manage', async (_e, cwd: string, input: OpenCodeSessionAction) => {
