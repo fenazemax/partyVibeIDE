@@ -109,7 +109,7 @@ function resolveModelForFamily(fam: ModelFamily, effort: EffortLevel): string {
   );
 }
 
-export function AgentWorkspace() {
+export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const state = useAdeStore();
   const {
     activeWorktree,
@@ -165,6 +165,7 @@ export function AgentWorkspace() {
   } = state;
 
   const isSpectator = Boolean(activeRemoteWorktree);
+  const isTui = !isSpectator && centerMode === 'tui';
   const chatId = activeWorktree && activeSessionIdByWorktree[activeWorktree.id];
   const session = activeWorktree && sessionsByWorktree[activeWorktree.id]?.find((item) => item.id === chatId);
   const target = currentThreadTarget(state);
@@ -243,16 +244,16 @@ export function AgentWorkspace() {
     ++modelsRequest.current;
     setModelError('');
     setLoadingModels(false);
-    if (!agents.length || selectedAgent === 'pty' || !activeWorktree) return;
+    if (isTui || !agents.length || selectedAgent === 'pty' || !activeWorktree) return;
     setCustomModelMode(false);
     if (selectedAgent === 'opencode') setModelsByAgent((prev) => ({ ...prev, opencode: undefined }));
     if (selectedAgent === 'opencode' || !modelsByAgent[selectedAgent]) {
       loadModels(selectedAgent, false);
     }
-  }, [selectedAgent, activeWorktree?.id, agents.length]);
+  }, [selectedAgent, activeWorktree?.id, agents.length, isTui]);
 
   useEffect(() => {
-    if (selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree ||
+    if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree ||
         useAdeStore.getState().chatEventsBySession[localKey]) return;
     let active = true;
     void window.partyvibe.openCodeHistory(chatId, activeWorktree.path).then((events) => {
@@ -267,7 +268,7 @@ export function AgentWorkspace() {
       if (active) useAdeStore.getState().setToast('Не удалось открыть сессию OpenCode. Доступен новый чат.');
     });
     return () => { active = false; };
-  }, [localKey, activeWorktree?.path]);
+  }, [localKey, activeWorktree?.path, isTui]);
 
   const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
   const modelFamilies: ModelFamily[] = selectedAgent === 'opencode'
@@ -381,7 +382,7 @@ export function AgentWorkspace() {
 
   const handleChatPaste = (e: React.ClipboardEvent) => {
     const target = e.target as HTMLElement | null;
-    if (centerMode === 'pty' || target?.closest('.xterm')) return;
+    if (centerMode !== 'chat' || target?.closest('.xterm')) return;
     const images = extractImagesFromClipboard(e.clipboardData);
     if (images.length === 0) return;
     const isInputTarget =
@@ -780,7 +781,7 @@ export function AgentWorkspace() {
 
         {!isSpectator && activeWorktree && (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <select
+            {!isTui && <select
               value={selectedAgent}
               disabled={isRunning || !agents.length}
               onChange={(e) => setSelectedAgent(e.target.value as AgentType)}
@@ -793,7 +794,7 @@ export function AgentWorkspace() {
                   {a.label} {a.available ? '' : '(не найден)'}
                 </option>
               ))}
-            </select>
+            </select>}
 
             <div
               role="tablist"
@@ -812,6 +813,20 @@ export function AgentWorkspace() {
               >
                 Чат
               </button>
+              {tuiEnabled && <button
+                type="button"
+                role="tab"
+                aria-selected={isTui}
+                onClick={() => setCenterMode('tui')}
+                title="Локальное демо PartyVibe TUI · ответы без подключения модели"
+                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
+                  isTui
+                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                TUI
+              </button>}
               <button
                 type="button"
                 role="tab"
@@ -951,7 +966,7 @@ export function AgentWorkspace() {
       {showRemoteTerminal && activeRemoteWorktree && (
         <RemoteTerminalView worktree={activeRemoteWorktree} />
       )}
-      {!showRemoteTerminal && (isSpectator || centerMode !== 'pty') && (
+      {!showRemoteTerminal && (isSpectator || centerMode === 'chat') && (
         <>
           {/* Clean Canvas toolbar (13px discipline) */}
           <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] whitespace-nowrap text-[var(--text-secondary)]">

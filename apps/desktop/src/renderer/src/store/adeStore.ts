@@ -33,10 +33,11 @@ import {
 import { streamManager } from '../services/streamManager';
 import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
 import type { ThreadTarget } from '../../../preload/collaboration';
+import type { TuiActivity } from '../../../preload/tui';
 import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
 
 export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
-export type CenterMode = 'chat' | 'pty';
+export type CenterMode = 'chat' | 'pty' | 'tui';
 export type RestartPrompt = RelayRestart & { localVote?: boolean; sending?: boolean };
 
 export interface AgentChatSession {
@@ -164,6 +165,7 @@ interface AdeState {
   chatEventsBySession: Record<string, AgentEvent[]>;
   agentStatusByWorktree: Record<string, AgentStatus>;
   runningChatByWorktree: Record<string, string | undefined>;
+  tuiActivity: TuiActivity;
   sideCommentsByWorktree: Record<string, SideComment[]>;
   canvasStrokesByWorktree: Record<string, CanvasStroke[]>;
   canvasCursorsByWorktree: Record<string, CanvasCursor[]>;
@@ -375,6 +377,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   chatEventsBySession: initialPersistedSessions.chatEventsBySession,
   agentStatusByWorktree: {},
   runningChatByWorktree: {},
+  tuiActivity: { busy: false, dirtyWorktrees: [] },
   sideCommentsByWorktree: {},
   canvasStrokesByWorktree: {},
   canvasCursorsByWorktree: {},
@@ -432,7 +435,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     localStorage.setItem('partyvibe:agent', selectedAgent);
     set({ selectedAgent, selectedModel: selectedAgent === 'opencode'
       ? localStorage.getItem('partyvibe:openCodeModel') ?? '' : '',
-      ...(selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) });
+      ...(selectedAgent === 'pty' && get().centerMode !== 'tui' ? { centerMode: 'pty' as const } : {}) });
   },
   setSelectedModel: (selectedModel) => {
     if (get().selectedAgent === 'opencode') localStorage.setItem('partyvibe:openCodeModel', selectedModel);
@@ -917,6 +920,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   removeProject: async (projectId) => {
     if (get().activeWorktree?.projectId === projectId && !canDiscardFile(get())) return;
+    const { tuiActivity, worktreesByProject } = get();
+    if (worktreesByProject[projectId]?.some(w => tuiActivity.dirtyWorktrees.includes(w.id)) &&
+        !window.confirm('Неотправленный текст в TUI проекта будет потерян. Удалить проект?')) return;
     const projects = await window.partyvibe.removeProject(projectId);
     const active = get().activeWorktree;
     set({ projects });
@@ -976,7 +982,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       get().setToast('Сначала сохрани изменения в редакторе');
       return;
     }
-    if (!window.confirm(`Удалить worktree ${worktreePath}? Ветка останется в Git.`)) return;
+    const tree = get().worktreesByProject[projectId]?.find(w => w.path === worktreePath);
+    const warning = tree && get().tuiActivity.dirtyWorktrees.includes(tree.id)
+      ? ' Неотправленный текст в TUI будет потерян.' : '';
+    if (!window.confirm(`Удалить worktree ${worktreePath}? Ветка останется в Git.${warning}`)) return;
     let wts: WorktreeInfo[];
     try {
       wts = await window.partyvibe.removeWorktree(projectId, worktreePath, false);
@@ -1035,7 +1044,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           createdAt: now, updatedAt: now,
         };
         sessionsByWorktree = { ...sessionsByWorktree, [wt.id]: [session, ...list] };
-      } else if (chat || state.centerMode === 'chat') {
+      } else if (chat || state.centerMode !== 'pty') {
         const agent = sessionAgent(session, state.agents);
         if (agent && agent !== state.selectedAgent) state.setSelectedAgent(agent);
       }
@@ -1045,7 +1054,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
     }
     const selection = { sessionsByWorktree, activeSessionIdByWorktree,
-      ...(chat ? { centerMode: 'chat' as const } : wt && get().selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) };
+      ...(chat ? { centerMode: 'chat' as const }
+        : wt && state.centerMode !== 'tui' && get().selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) };
     if (sameWorktree) {
       // Changing chats must not close the editor, restart file watches or discard edits.
       set(selection);
@@ -1136,7 +1146,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         chatEventsBySession: nextBySession,
       };
     });
-    if (active && get().centerMode === 'chat') {
+    if (active && get().centerMode !== 'pty') {
       const agent = sessionAgent(get().sessionsByWorktree[worktreeId]?.[0], get().agents);
       if (agent && agent !== get().selectedAgent) get().setSelectedAgent(agent);
     }

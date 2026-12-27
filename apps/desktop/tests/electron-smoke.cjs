@@ -152,6 +152,7 @@ async function smoke() {
   };
   const threadPicker = () => workspace.querySelector('select[aria-label="Сессия друга"]');
   await wait('live unsent draft', () => threadPicker() && workspace.innerText.includes('unsent fixture'));
+  if (tab('TUI')) throw new Error('Private TUI exposed in spectator mode');
   choose(workspace.querySelector('[aria-label="Связать с локальным проектом"]'), 'fixture');
   choose(threadPicker(), 'chat_B');
   await wait('second agent thread', () => workspace.innerText.includes('second answer') &&
@@ -305,6 +306,8 @@ async function smoke() {
   choose(agent, 'claude');
   await wait('Claude draft stays private', () => composer()?.value === 'never-send' &&
     workspace.innerText.includes('Приватный черновик'));
+  enterText('');
+  await wait('clear Claude draft before checking other blockers', () => !composer().value);
   choose(agent, 'opencode');
   await wait('OpenCode draft restored', () => composer()?.placeholder.includes('opencode') && !composer().value);
   enterText('draft visible');
@@ -363,6 +366,83 @@ async function smoke() {
   workspaceButton('Продолжить').click();
   await wait('resume in private chat', () => !workspace.querySelector('dialog[open]') &&
     workspace.innerText.includes('Приватный чат') && workspace.innerText.includes('imported history'));
+
+  // Real Rust client, PTY, socket, utility process and disposable SQLite profile.
+  const tui = () => workspace.querySelector('[aria-label="PartyVibe TUI"]');
+  const terminalText = () => tui()?.querySelector('.xterm-rows')?.textContent.replace(/\s+/g, '') ?? '';
+  const input = () => tui().querySelector('textarea');
+  const paste = text => {
+    input().focus();
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', text);
+    input().dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true }));
+  };
+  const press = (key, keyCode, extra = {}) => input().dispatchEvent(
+    new KeyboardEvent('keydown', { key, keyCode, ...extra, bubbles: true, cancelable: true }));
+  const enter = (shiftKey = false) => press('Enter', 13, { shiftKey });
+  const activity = [];
+  const unsubscribe = window.partyvibe.onTuiActivity(state => activity.push(state));
+  tab('TUI').click();
+  await wait('private TUI attached', () => selected('TUI') && /Newsession|fixture|main/i.test(terminalText()));
+  const original = tui();
+  press('p', 80, { ctrlKey: true });
+  await wait('TUI commands', () => terminalText().includes('/stop'));
+  press('Escape', 27);
+  await wait('TUI commands closed', () => !terminalText().includes('/stop'));
+  const screenWidth = original.querySelector('.xterm-screen').offsetWidth;
+  drag(leftGrip, -28);
+  await wait('TUI resize', () => original.querySelector('.xterm-screen').offsetWidth > screenWidth &&
+    terminalText().includes('Newsession'));
+  paste('Проба\r\n貼');
+  enter(true);
+  paste('旅');
+  await wait('Unicode multiline TUI draft', () => terminalText().includes('Проба') &&
+    terminalText().includes('貼') && terminalText().includes('旅') &&
+    activity.at(-1)?.dirtyWorktrees.length && !activity.some(s => s.busy));
+  tab('Чат').click();
+  await wait('TUI retained behind chat', () => selected('Чат') && !original.offsetWidth);
+  update().click();
+  await wait('hidden TUI draft blocks install', () => restart()?.disabled && details().textContent.includes('TUI'));
+  button(details(), 'Позже').click();
+  await wait('TUI can resume', () => !grid.inert);
+  tab('TUI').click();
+  await wait('TUI draft restored', () => original.offsetWidth && original === tui() && terminalText().includes('旅'));
+  enter();
+  await wait('local reply streaming', () => activity.at(-1)?.busy && !activity.at(-1).dirtyWorktrees.length &&
+    terminalText().includes('Simulatedreply.'));
+  tui().querySelector('[aria-label="Закрыть TUI"]').click();
+  await wait('TUI detached', () => selected('Чат') && !tui());
+  update().click();
+  await wait('detached TUI run blocks install', () => restart()?.disabled && details().textContent.includes('работы агентов'));
+  await wait('background reply complete', () => !activity.at(-1).busy);
+  await wait('detached TUI releases install', () => restart() && !restart().disabled);
+  button(details(), 'Позже').click();
+  await wait('reopen TUI', () => !grid.inert);
+  tab('TUI').click();
+  await wait('TUI reattached with completed history', () => tui() !== original &&
+    terminalText().includes('9-character') && terminalText().includes('returntothisone.'));
+  update().click();
+  await wait('idle TUI does not block restart', () => restart() && !restart().disabled);
+  button(details(), 'Позже').click();
+  await wait('TUI unlocked', () => !grid.inert);
+  paste('/new');
+  enter();
+  paste('cancel me');
+  await wait('immediate paste targets the new session', () => terminalText().includes('Newsession') &&
+    terminalText().includes('cancelme') && !terminalText().includes('Проба'));
+  enter();
+  await wait('new TUI run starts', () => activity.at(-1)?.busy && terminalText().includes('streaming'));
+  press('Escape', 27);
+  await wait('TUI run cancelled', () => !activity.at(-1).busy && terminalText().includes('cancelled'));
+  paste('/sessions');
+  enter();
+  await wait('TUI session picker', () => terminalText().includes('Sessions') && terminalText().includes('Проба'));
+  press('ArrowDown', 40);
+  enter();
+  await wait('previous session restored', () => terminalText().includes('returntothisone.') && !terminalText().includes('cancelled'));
+  tui().querySelector('[aria-label="Закрыть TUI"]').click();
+  await wait('legacy chat after TUI', () => workspace.innerText.includes('imported history') && !tui());
+  unsubscribe();
   if (document.title !== 'private run') throw new Error('Unexpected agent or draft IPC');
   return { pids: ids, viewport: [innerWidth, innerHeight], controls: controls.length, columns: columns.map(c => c.width),
     screens: screens.map(s => [s.width, s.height]) };
@@ -502,7 +582,7 @@ app.once('browser-window-created', (_, win) => {
       error = new Error(`Unexpected update IPC counts: ${JSON.stringify({ checks, downloads, installs })}`);
     }
     if (error) console.error(error);
-    else console.log('PASS: independent shells survived panel switches and spectator removal', result);
+    else console.log('PASS: independent shells, collaboration and private TUI streaming, drafts, recovery and cancellation', result);
     win.destroy();
     app.exit(error ? 1 : 0);
   }

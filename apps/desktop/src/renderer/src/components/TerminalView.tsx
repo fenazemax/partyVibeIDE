@@ -55,7 +55,8 @@ interface TerminalViewProps {
   ptyId: string;
   cwd: string;
   agentType?: AgentType;
-  localWorktreeId?: string;
+  localWorktreeId: string;
+  tui?: boolean;
   shareWithParty?: boolean;
   visible?: boolean;
   onBackToChat?: () => void;
@@ -67,16 +68,17 @@ interface TerminalViewProps {
 export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
   const { activeWorktree, selectedAgent, centerMode, rightTab, projects,
     worktreesByProject, setCenterMode, setRightTab } = useAdeStore();
-  const [sessions, setSessions] = useState<Array<{ id: string; worktree: string; agent?: AgentType }>>([]);
-  const agent = panel === 'agent' ? selectedAgent : undefined;
-  const visible = panel === 'agent' ? centerMode === 'pty' : rightTab === 'terminal';
+  const [sessions, setSessions] = useState<Array<{ id: string; worktree: string; agent?: AgentType; tui: boolean }>>([]);
+  const tui = panel === 'agent' && centerMode === 'tui';
+  const agent = panel === 'agent' && !tui ? selectedAgent : undefined;
+  const visible = panel === 'agent' ? tui || centerMode === 'pty' : rightTab === 'terminal';
   const worktree = visible ? activeWorktree?.id : undefined;
-  const current = worktree ? `${panel}:${agent ?? 'shell'}:${worktree}` : null;
+  const current = worktree ? `${panel}:${tui ? 'tui' : agent ?? 'shell'}:${worktree}` : null;
   useEffect(() => {
     if (!current || !worktree) return;
     setSessions((prev) => prev.some((s) => s.id === current) ? prev
-      : [...prev, { id: current, worktree, agent }]);
-  }, [current, worktree, agent]);
+      : [...prev, { id: current, worktree, agent, tui }]);
+  }, [current, worktree, agent, tui]);
 
   const worktrees = projects.flatMap((p) => worktreesByProject[p.id] ?? []);
   useEffect(() => {
@@ -96,7 +98,8 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
           visible={show}
           agentType={session.agent}
           localWorktreeId={session.worktree}
-          shareWithParty={panel === 'agent'}
+          tui={session.tui}
+          shareWithParty={panel === 'agent' && !session.tui}
           onBackToChat={panel === 'agent' ? () => setCenterMode('chat') : undefined}
           onClose={() => {
             if (panel === 'agent') setCenterMode('chat');
@@ -114,6 +117,7 @@ function TerminalView({
   cwd,
   agentType,
   localWorktreeId,
+  tui = false,
   shareWithParty = false,
   visible = true,
   onBackToChat,
@@ -132,7 +136,8 @@ function TerminalView({
       return '';
     }
   });
-  const [shellsLoaded, setShellsLoaded] = useState(false);
+  const [shellsLoaded, setShellsLoaded] = useState(tui);
+  const [exited, setExited] = useState(false);
   const [restartTick, setRestartTick] = useState(0);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
@@ -153,6 +158,7 @@ function TerminalView({
   }, [contextMenu]);
 
   useEffect(() => {
+    if (tui) return;
     let active = true;
     void window.partyvibe
       .listShells()
@@ -171,7 +177,7 @@ function TerminalView({
     return () => {
       active = false;
     };
-  }, []);
+  }, [tui]);
 
   const handleShellChange = (shellId: string) => {
     setSelectedShell(shellId);
@@ -187,6 +193,7 @@ function TerminalView({
     const container = containerRef.current;
     if (!container) return;
 
+    const sessionId = `${tui ? 'tui' : ptyId}:${crypto.randomUUID()}`;
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
@@ -195,6 +202,12 @@ function TerminalView({
       theme: TERMINAL_THEME,
     });
     term.attachCustomKeyEventHandler((ev) => {
+      if (tui && ev.type === 'keydown' && !ev.isComposing && ev.keyCode !== 229 &&
+          ev.key === 'Enter' && ev.shiftKey) {
+        ev.preventDefault();
+        window.partyvibe.pasteTui(sessionId, '\n');
+        return false;
+      }
       const decision = classifyTerminalKeyEvent(ev, {
         isMac: IS_MAC,
         hasSelection: term.hasSelection(),
@@ -210,6 +223,10 @@ function TerminalView({
       }
       if (decision.action === 'paste') {
         ev.preventDefault();
+        if (tui) {
+          window.partyvibe.pasteTui(sessionId);
+          return false;
+        }
         void readClipboardTextSafe().then((text) => {
           if (text && termRef.current === term) {
             term.paste(text);
@@ -231,14 +248,16 @@ function TerminalView({
     termRef.current = term;
     fitRef.current = fit;
 
-    const sessionId = `${ptyId}:${crypto.randomUUID()}`;
     sessionIdRef.current = sessionId;
     let active = true;
     const offData = window.partyvibe.onPtyData(({ id, data }) => {
       if (id === sessionId) term.write(data);
     });
-    const offExit = window.partyvibe.onPtyExit(({ id, exitCode }) => {
-      if (id === sessionId) setStatus(`Завершён (${exitCode})`);
+    const offExit = window.partyvibe.onPtyExit(({ id, exitCode, message }) => {
+      if (id === sessionId) {
+        setExited(true);
+        setStatus(message ?? `Завершён (${exitCode})`);
+      }
     });
     const onInput = term.onData((data) => {
       window.partyvibe.writePty(sessionId, data);
@@ -246,8 +265,12 @@ function TerminalView({
     const onResize = term.onResize(({ cols, rows }) => window.partyvibe.resizePty(sessionId, cols, rows));
 
     setStatus('Запуск...');
-    void window.partyvibe
-      .spawnPty({
+    setExited(false);
+    const launch = tui
+      ? window.partyvibe.spawnTui({
+        id: sessionId, cwd, cols: term.cols, rows: term.rows, worktreeId: localWorktreeId,
+      })
+      : window.partyvibe.spawnPty({
         id: sessionId,
         cwd,
         cols: term.cols,
@@ -256,11 +279,17 @@ function TerminalView({
         shellId: selectedShell || undefined,
         localWorktreeId,
         shareWithParty,
-      })
-      .then((res) => {
-        if (active) setStatus(`${res.shell} · PID ${res.pid}`);
-      })
-      .catch((err: unknown) => { if (active) setStatus(`Ошибка: ${String(err)}`); });
+      });
+    void launch.then((res) => {
+      if (!active) return;
+      setStatus(`${res.shell} · PID ${res.pid}`);
+      window.partyvibe.resizePty(sessionId, term.cols, term.rows);
+    }).catch((err: unknown) => {
+      if (active) {
+        setExited(true);
+        setStatus(`Ошибка: ${String(err)}`);
+      }
+    });
 
     const ro = new ResizeObserver(() => {
       if (container.clientWidth && container.clientHeight) fit.fit();
@@ -280,7 +309,7 @@ function TerminalView({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [ptyId, cwd, agentType, localWorktreeId, shareWithParty, selectedShell, shellsLoaded, restartTick]);
+  }, [ptyId, cwd, agentType, localWorktreeId, tui, shareWithParty, selectedShell, shellsLoaded, restartTick]);
 
   useEffect(() => {
     if (!visible || !shellsLoaded) return;
@@ -296,8 +325,24 @@ function TerminalView({
   }, [visible, shareWithParty, shellsLoaded, restartTick, selectedShell]);
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[13px] text-[var(--text-secondary)]">
+    <div aria-label={tui ? 'PartyVibe TUI' : undefined}
+      className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {tui ? (
+        <div className="flex items-center gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
+          <TerminalIcon className="size-3.5 shrink-0 text-[var(--accent)]" />
+          <span role="status" title={status} className="min-w-0 flex-1 truncate">
+            {exited ? status : 'Локальное демо · без модели · чат не публикуется в пати'}
+          </span>
+          {exited && <button type="button" onClick={() => setRestartTick(t => t + 1)}
+            className="shrink-0 text-[var(--accent)]">Перезапустить TUI</button>}
+          <button type="button" onClick={() => {
+            if (!useAdeStore.getState().tuiActivity.dirtyWorktrees.includes(localWorktreeId) ||
+                window.confirm('Неотправленный текст в этом TUI будет потерян. Закрыть?')) onClose();
+          }} title="Закрыть TUI" aria-label="Закрыть TUI" className="rounded p-1 hover:bg-[var(--bg-hover)]">
+            <X className="size-3.5" />
+          </button>
+        </div>
+      ) : <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[13px] text-[var(--text-secondary)]">
         <div className="flex min-w-0 items-center gap-2">
           {onBackToChat && (
             <button
@@ -349,9 +394,15 @@ function TerminalView({
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
-      </div>
+      </div>}
       <div
         ref={containerRef}
+        onPasteCapture={tui ? event => {
+          event.preventDefault();
+          event.stopPropagation();
+          const id = sessionIdRef.current;
+          if (id) window.partyvibe.pasteTui(id, event.clipboardData.getData('text/plain'));
+        } : undefined}
         onContextMenu={(e) => {
           e.preventDefault();
           setContextMenu({
@@ -392,6 +443,11 @@ function TerminalView({
             onClick={() => {
               setContextMenu(null);
               const t = termRef.current;
+              if (tui && sessionIdRef.current) {
+                window.partyvibe.pasteTui(sessionIdRef.current);
+                t?.focus();
+                return;
+              }
               void readClipboardTextSafe().then((text) => {
                 if (text && t && termRef.current === t) {
                   t.paste(text);
@@ -417,7 +473,7 @@ function TerminalView({
           >
             <span>Выделить всё</span>
           </button>
-          <button
+          {!tui && <button
             type="button"
             role="menuitem"
             onClick={() => {
@@ -429,7 +485,7 @@ function TerminalView({
           >
             <Trash2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             <span>Очистить</span>
-          </button>
+          </button>}
         </div>
       )}
     </div>

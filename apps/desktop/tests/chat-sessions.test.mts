@@ -83,6 +83,23 @@ test('switching chats keeps the editor and routes late native, CLI and spectator
   assert.equal(state().activeSessionIdByWorktree[wt.id], second);
   assert.equal(state().selectedAgent, 'agy');
   assert.equal(state().chatEventsBySession[chatKey(first, 'opencode')], undefined);
+
+  useAdeStore.setState({ openFileDirty: false });
+  const other = { ...wt, id: 'other', path: '/work/other' };
+  await state().selectWorktree(other);
+  state().setSelectedAgent('opencode');
+  push(other.id, { type: 'user_message', id: 'm3', ts: 9, text: 'three' }, other.id, 'opencode');
+  state().setCenterMode('tui');
+  await state().selectWorktree(wt);
+  assert.equal(state().centerMode, 'tui');
+  assert.equal(state().selectedAgent, 'agy');
+  state().setSelectedAgent('pty');
+  assert.equal(state().centerMode, 'tui', 'late shell discovery cannot replace a private pane');
+  await state().selectWorktree(other);
+  assert.equal(state().centerMode, 'tui');
+  state().setCenterMode('chat');
+  assert.equal(state().selectedAgent, 'opencode', 'returning to chat restores the worktree’s own agent');
+  assert.equal(state().activeSessionIdByWorktree.other, other.id);
 });
 
 test('a stopped CLI prompt cannot launch after its local prepare hook finishes', {

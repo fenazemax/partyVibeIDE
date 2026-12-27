@@ -12,11 +12,12 @@ function restartBlockers(store = useAdeStore.getState(), drafts = useUpdateDraft
   if (drafts.party) reasons.push('Отправь или очисти черновики во всех комнатах на вкладке «Пати».');
   if (drafts.comment) reasons.push('Отправь или очисти комментарий к ответу агента.');
   if (drafts.canvas) reasons.push('Заверши рисунок или комментарий на холсте.');
+  if (store.tuiActivity.dirtyWorktrees.length) reasons.push('Отправь или очисти черновики TUI во всех проектах.');
 
   // The status map also contains observed agents on other people's machines.
   const statuses = Object.values(store.worktreesByProject).flat().map(w => store.agentStatusByWorktree[w.id]);
   if (statuses.includes('waiting_approval')) reasons.push('Ответь на запрос разрешения от агента.');
-  if (statuses.some(s => s === 'thinking' || s === 'tool_running') ||
+  if (store.tuiActivity.busy || statuses.some(s => s === 'thinking' || s === 'tool_running') ||
       Object.values(store.runningChatByWorktree).some(Boolean)) {
     reasons.push('Дождись завершения работы агентов или останови их во всех проектах.');
   }

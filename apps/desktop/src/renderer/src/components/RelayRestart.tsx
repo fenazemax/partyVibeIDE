@@ -6,7 +6,7 @@ export function RelayRestart({ restart }: { restart: RestartPrompt }) {
   const { requestId, revision, expiresAt, phase, agreed, total, localVote, sending } = restart;
   const [seconds, setSeconds] = useState(() => Math.ceil((expiresAt - Date.now()) / 1000));
   const vote = useAdeStore((s) => s.partyVoteRestart);
-  const busy = useAdeStore((s) => Object.values(s.runningChatByWorktree).some(Boolean));
+  const busy = useAdeStore((s) => s.tuiActivity.busy || Object.values(s.runningChatByWorktree).some(Boolean));
   const approved = phase === 'approved';
 
   useEffect(() => {

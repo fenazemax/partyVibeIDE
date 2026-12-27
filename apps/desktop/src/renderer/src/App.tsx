@@ -59,6 +59,7 @@ export function App() {
   const [rightPanelWidth, setRightPanelWidth] = useState(() => savedPaneWidth('partyvibe:rightPanelWidth', 320, 820));
   const [draggingPane, setDraggingPane] = useState<'left' | 'right' | null>(null);
   const [platform, setPlatform] = useState<string>('win32');
+  const [tuiEnabled, setTuiEnabled] = useState(false);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -115,7 +116,11 @@ export function App() {
 
   useEffect(() => {
     const onClose = (event: BeforeUnloadEvent) => {
-      if (useAdeStore.getState().openFileDirty && !window.confirm('Закрыть без сохранения изменений?')) {
+      const { openFileDirty, tuiActivity } = useAdeStore.getState();
+      const warning = tuiActivity.dirtyWorktrees.length
+        ? 'Текст черновиков TUI и несохранённые изменения будут потеряны. Закрыть?'
+        : 'Закрыть без сохранения изменений?';
+      if ((openFileDirty || tuiActivity.dirtyWorktrees.length) && !window.confirm(warning)) {
         event.preventDefault();
         event.returnValue = false;
       }
@@ -126,11 +131,16 @@ export function App() {
 
   useEffect(() => {
     void loadInitial();
-    void window.partyvibe.getSystemInfo().then((info) => setPlatform(info.platform));
+    void window.partyvibe.getSystemInfo().then(info => {
+      setPlatform(info.platform);
+      setTuiEnabled(info.tuiEnabled);
+    });
 
     const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, chatId, event, source }) => {
       pushAgentEvent(worktreeId, event, chatId, source);
     });
+    const offTui = window.partyvibe.onTuiActivity(tuiActivity => useAdeStore.setState({ tuiActivity }));
+    const offTuiNotice = window.partyvibe.onTuiNotice(message => useAdeStore.getState().setToast(message));
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();
     });
@@ -149,6 +159,8 @@ export function App() {
 
     return () => {
       offAgent();
+      offTui();
+      offTuiNotice();
       offWatch();
       offSpanner();
       offPartySnap();
@@ -297,7 +309,7 @@ export function App() {
               : 'bg-transparent hover:bg-[var(--accent)]/60'
           }`}
         />
-        <AgentWorkspace />
+        <AgentWorkspace tuiEnabled={tuiEnabled} />
         <div
           role="separator"
           inert={!panel}
