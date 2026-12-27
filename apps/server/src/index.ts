@@ -20,6 +20,7 @@ import { parseClientMessage } from './messages.js';
 import { listenForUpdates, RestartWindow } from './restart.js';
 import { PredictionManager } from './predictions.js';
 import { BingoManager } from './bingo.js';
+import { BackseatManager } from './backseat.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -111,6 +112,8 @@ const predictions = new PredictionManager({
     }
   },
 });
+
+const backseat = new BackseatManager();
 
 const bingo = new BingoManager({
   onStateChange: (spaceId, card) => {
@@ -547,7 +550,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add' ||
         msg.type === 'prediction.create' || msg.type === 'prediction.bet' ||
         msg.type === 'prediction.lock' || msg.type === 'prediction.resolve' || msg.type === 'prediction.cancel' ||
-        msg.type === 'bingo.new' || msg.type === 'bingo.toggle' || msg.type === 'bingo.edit') {
+        msg.type === 'bingo.new' || msg.type === 'bingo.toggle' || msg.type === 'bingo.edit' ||
+        msg.type === 'prompt.suggest' || msg.type === 'prompt.suggest.dismiss' || msg.type === 'question.vote') {
       restart.cancel();
     }
 
@@ -652,6 +656,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           before.some((t, i) => t.id !== after[i]?.id || t.agentType !== after[i]?.agentType);
         predictions.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
         bingo.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
+        if (event.type === 'question_resolved') {
+          backseat.clearQuestionVotes(wt.id, event.requestId);
+        }
       }
       for (const memberId of space.memberIds) {
         if (memberId !== userId) sendToUser(memberId, outgoing);
@@ -926,6 +933,96 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       });
       if (!res.ok) {
         socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prompt.suggest') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      const author = store.getUserById(userId);
+      if (!wt || !author) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      if (wt.ownerId === userId) return;
+      const res = backseat.suggest({
+        worktreeId: wt.id,
+        visibility: wt.visibility,
+        author: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+        text: msg.text,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+        return;
+      }
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, {
+          type: 'prompt.suggestions',
+          worktreeId: wt.id,
+          suggestions: res.data,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'prompt.suggest.dismiss') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.dismiss({
+        worktreeId: wt.id,
+        suggestionId: msg.suggestionId,
+        actorUserId: userId,
+        worktreeOwnerId: wt.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+        return;
+      }
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, {
+          type: 'prompt.suggestions',
+          worktreeId: wt.id,
+          suggestions: res.data,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'question.vote') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      const author = store.getUserById(userId);
+      if (!wt || !author) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.vote({
+        worktreeId: wt.id,
+        visibility: wt.visibility,
+        requestId: msg.requestId,
+        fieldKey: msg.fieldKey,
+        optionValue: msg.optionValue,
+        multiple: msg.multiple,
+        actor: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+        return;
+      }
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, {
+          type: 'question.votes',
+          worktreeId: wt.id,
+          requestId: msg.requestId,
+          votes: res.data,
+        });
       }
       return;
     }

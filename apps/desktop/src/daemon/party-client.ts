@@ -1139,6 +1139,33 @@ export class PartyNetworkClient {
     }
   }
 
+  suggestPrompt(worktreeId: string, text: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prompt.suggest', worktreeId, text })) {
+      throw new Error('Предложение не отправлено: нет связи с пати');
+    }
+  }
+
+  dismissPromptSuggestion(worktreeId: string, suggestionId: string): void {
+    if (this.submissionsPaused()) return;
+    if (!this.snapshot.connected) return;
+    this.sendWs({ type: 'prompt.suggest.dismiss', worktreeId, suggestionId });
+  }
+
+  voteQuestionOption(opts: {
+    worktreeId: string;
+    requestId: string;
+    fieldKey: string;
+    optionValue: string;
+    multiple?: boolean;
+  }): void {
+    if (this.submissionsPaused()) return;
+    if (!this.snapshot.connected) return;
+    this.sendWs({ type: 'question.vote', ...opts });
+  }
+
   sendSideComment(
     worktreeId: string,
     anchorType: 'message' | 'diff_line',

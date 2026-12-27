@@ -1590,6 +1590,36 @@ function registerIpcHandlers(): void {
     },
   );
   ipcMain.handle(
+    'party:suggestPrompt',
+    (_e, opts: { worktreeId: string; text: string }) => {
+      partyClient.suggestPrompt(opts.worktreeId, opts.text);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:dismissPromptSuggestion',
+    (_e, opts: { worktreeId: string; suggestionId: string }) => {
+      partyClient.dismissPromptSuggestion(opts.worktreeId, opts.suggestionId);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:voteQuestionOption',
+    (
+      _e,
+      opts: {
+        worktreeId: string;
+        requestId: string;
+        fieldKey: string;
+        optionValue: string;
+        multiple?: boolean;
+      },
+    ) => {
+      partyClient.voteQuestionOption(opts);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
     'party:sendSideComment',
     (
       _e,

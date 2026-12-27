@@ -70,6 +70,15 @@ export function App() {
     applyThemeToDocument(themeId);
   }, [themeId]);
 
+  // Background Usage polling every 300s (runs even when Usage popover is closed).
+  const refreshAgentUsage = useAdeStore((s) => s.refreshAgentUsage);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void refreshAgentUsage();
+    }, 300_000);
+    return () => window.clearInterval(id);
+  }, [refreshAgentUsage]);
+
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
