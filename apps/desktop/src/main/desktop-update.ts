@@ -1,4 +1,5 @@
 import type { DesktopUpdateState } from '../preload/desktop-update';
+import type { GitHubRelease } from './github-release';
 import { newerVersion, type DesktopRelease } from './update-manifest';
 
 export { verifyManifest, verifyArtifact, updateTarget, type DesktopRelease } from './update-manifest';
@@ -11,16 +12,30 @@ export interface UpdateDriver {
   install(): void;
 }
 
+export interface GitHubUpdateDriver {
+  latestGitHub(currentVersion: string): Promise<GitHubRelease | undefined>;
+  openExternal(page: string): Promise<void>;
+}
+
 export class DesktopUpdates {
   state: DesktopUpdateState;
+  private readonly driver: UpdateDriver | null;
+  private readonly github?: GitHubUpdateDriver;
+  private githubRelease?: GitHubRelease;
   private release?: DesktopRelease;
   private file?: string;
 
   constructor(
     private readonly currentVersion: string,
-    private readonly driver: UpdateDriver | null,
+    driver: UpdateDriver | GitHubUpdateDriver | null,
     private readonly changed: (state: DesktopUpdateState) => void,
   ) {
+    if (driver && 'latestGitHub' in driver) {
+      this.github = driver;
+      this.driver = null;
+    } else {
+      this.driver = driver;
+    }
     this.state = { currentVersion, phase: driver ? 'idle' : 'disabled' };
   }
 
@@ -29,22 +44,35 @@ export class DesktopUpdates {
     this.state = {
       currentVersion: this.currentVersion, phase, message, percent,
       ...(release && { version: release.version, notes: release.notes, size: release.artifact.size }),
+      ...(phase === 'manual' && this.githubRelease && {
+        version: this.githubRelease.version, manualAsset: this.githubRelease.assetName,
+      }),
     };
     this.changed(this.state);
     return this.state;
   }
 
   async check(background = false) {
-    if (!this.driver || !['idle', 'error', 'available'].includes(this.state.phase)) return this.state;
+    if (!['idle', 'error', 'available', 'manual'].includes(this.state.phase)) return this.state;
     const previous = this.state;
     this.set('checking');
     try {
-      const release = await this.driver.latest();
+      if (this.github) {
+        this.githubRelease = await this.github.latestGitHub(this.currentVersion);
+        return this.set(this.githubRelease ? 'manual' : 'idle');
+      }
+      const release = await this.driver!.latest();
       this.release = newerVersion(release.version, this.currentVersion) ? release : undefined;
       return this.set(this.release ? 'available' : 'idle');
     } catch {
       if (background) return this.set(previous.phase, previous.message);
       return this.set('error', 'Не удалось проверить обновления. Повторите попытку.');
+    }
+  }
+
+  async openRelease() {
+    if (this.github && this.githubRelease && this.state.phase === 'manual') {
+      await this.github.openExternal(this.githubRelease.page);
     }
   }
 

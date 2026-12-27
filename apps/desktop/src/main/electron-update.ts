@@ -1,12 +1,13 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import { autoUpdater, NsisUpdater, Provider, type ProgressInfo, type UpdateInfo } from 'electron-updater';
 import type { ProviderRuntimeOptions } from 'electron-updater/out/providers/Provider';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { DesktopUpdates, type UpdateDriver } from './desktop-update';
-import { readManifest, updateOrigin, updateTarget, verifyArtifact, verifyManifest } from './update-manifest';
+import { DesktopUpdates, type GitHubUpdateDriver, type UpdateDriver } from './desktop-update';
+import { desktopUpdateSource, latestGitHubRelease } from './github-release';
+import { readManifest, updateOrigin, verifyArtifact, verifyManifest } from './update-manifest';
 
 // Require an affirmative Authenticode verdict even on machines where PowerShell
 // has been disabled. The filename and certificate subject are data, never code.
@@ -29,11 +30,20 @@ function checkWindowsPublisher(file: string, publisher: string): Promise<string 
   });
 }
 
-function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): UpdateDriver | null {
-  const target = updateTarget(process.platform, process.arch, app.isPackaged, !!process.env.PORTABLE_EXECUTABLE_FILE);
-  if (!target) return null;
+function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): UpdateDriver | GitHubUpdateDriver | null {
   // Only the protected build embeds these public settings inside the packaged app.
-  const config = JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).partyvibeUpdate;
+  const config = app.isPackaged
+    ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).partyvibeUpdate : undefined;
+  const source = desktopUpdateSource(process.platform, process.arch, app.isPackaged,
+    !!process.env.PORTABLE_EXECUTABLE_FILE, config);
+  if (!source) return null;
+  if (source.kind === 'github') {
+    return {
+      latestGitHub: currentVersion => latestGitHubRelease(source.asset, currentVersion),
+      openExternal: page => shell.openExternal(page),
+    };
+  }
+  const { target } = source;
   if (!config || typeof config.publicKey !== 'string' || !config.publicKey.startsWith('-----BEGIN PUBLIC KEY-----') ||
       typeof config.publisher !== 'string' || !config.publisher.trim()) return null;
   const origin = updateOrigin(config.origin);
@@ -108,7 +118,7 @@ function createDriver(blocker: UpdateDriver['blocker'], failed: () => void): Upd
 }
 
 export function registerDesktopUpdates(window: () => BrowserWindow | null, blocked: UpdateDriver['blocker']) {
-  let driver: UpdateDriver | null = null;
+  let driver: UpdateDriver | GitHubUpdateDriver | null = null;
   let installingFrame: Electron.WebFrameMain | null = null;
   try {
     driver = createDriver(() => {
@@ -128,7 +138,7 @@ export function registerDesktopUpdates(window: () => BrowserWindow | null, block
     const win = window();
     if (win && !win.isDestroyed()) win.webContents.send('desktop-update:state', state);
   });
-  for (const action of ['get', 'check', 'download', 'install'] as const) {
+  for (const action of ['get', 'check', 'download', 'install', 'openRelease'] as const) {
     ipcMain.handle(`desktop-update:${action}`, (event) => {
       const win = window();
       if (!win || win.isDestroyed() || event.sender !== win.webContents ||

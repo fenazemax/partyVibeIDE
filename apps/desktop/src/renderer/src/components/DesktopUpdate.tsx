@@ -37,6 +37,28 @@ type Action = 'check' | 'download' | 'install';
 const inProgress = (state: DesktopUpdateState | null) =>
   state && ['checking', 'downloading', 'verifying', 'installing'].includes(state.phase);
 
+export function GitHubReleaseButton({ update, header = false }: { update: DesktopUpdateState; header?: boolean }) {
+  const [opening, setOpening] = useState(false);
+  const title = `Открыть GitHub Releases в браузере · Установка вручную: ${update.manualAsset}`;
+  async function openRelease() {
+    setOpening(true);
+    try {
+      await window.partyvibe.openDesktopRelease();
+    } catch {
+      useAdeStore.getState().setToast('Не удалось открыть GitHub Releases в браузере.');
+    } finally {
+      setOpening(false);
+    }
+  }
+  return (
+    <button type="button" title={title} aria-label={title} disabled={opening} onClick={() => void openRelease()}
+      className="inline-flex items-center justify-center gap-1.5 rounded-md bg-[var(--accent-soft)] px-2.5 py-1 font-medium text-[var(--accent)] hover:bg-[var(--bg-hover)] disabled:opacity-50">
+      {header ? <span className="tabular max-w-[14vw] truncate">Update · {update.version}</span> : 'GitHub Releases'}
+      <span aria-hidden="true">↗</span>
+    </button>
+  );
+}
+
 export function DesktopUpdate({ onDialogChange }: { onDialogChange: (open: boolean) => void }) {
   const [update, setUpdate] = useState<DesktopUpdateState | null>(null);
   const [open, setOpen] = useState(false);
@@ -51,7 +73,7 @@ export function DesktopUpdate({ onDialogChange }: { onDialogChange: (open: boole
     latest.current = state;
     setUpdate(state);
     if (state.phase === 'installing') setOpen(true);
-    if (['disabled', 'checking', 'idle'].includes(state.phase)) setOpen(false);
+    if (['disabled', 'checking', 'idle', 'manual'].includes(state.phase)) setOpen(false);
   }, []);
 
   useEffect(() => {
@@ -80,6 +102,7 @@ export function DesktopUpdate({ onDialogChange }: { onDialogChange: (open: boole
   }, [open, onDialogChange]);
 
   if (!update || ['disabled', 'checking', 'idle'].includes(update.phase)) return null;
+  if (update.phase === 'manual') return <GitHubReleaseButton update={update} header />;
   const { phase, version, currentVersion, size, notes, message, percent } = update;
   const installing = phase === 'installing' || pending === 'install';
   const blockers = open && phase === 'ready' ? restartBlockers(store, drafts) : [];

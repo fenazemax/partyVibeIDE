@@ -46,6 +46,7 @@ export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
+  openDesktopRelease: () => Promise<void>;
   downloadDesktopUpdate: () => Promise<DesktopUpdateState>;
   installDesktopUpdate: () => Promise<DesktopUpdateState>;
   onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
@@ -313,6 +314,7 @@ const api: PartyVibeAPI = {
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
+  openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),
   downloadDesktopUpdate: () => ipcRenderer.invoke('desktop-update:download'),
   installDesktopUpdate: () => ipcRenderer.invoke('desktop-update:install'),
   onDesktopUpdate: (cb) => {

@@ -3,6 +3,7 @@ import { Copy, Upload, X } from 'lucide-react';
 import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
+import { GitHubReleaseButton } from './DesktopUpdate';
 import { UserAvatar } from './UserAvatar';
 
 const BUSY_SEND_OPTIONS: Array<{ value: BusySendMode; label: string; hint: string }> = [
@@ -53,23 +54,28 @@ function UpdateStatus() {
   }
 
   const phase = update?.phase;
-  const canCheck = phase === 'idle' || phase === 'error' || phase === 'available';
+  const canCheck = phase === 'idle' || phase === 'error' || phase === 'available' || phase === 'manual';
   const message = phase === 'disabled' ? 'В этой сборке обновления устанавливаются вручную.'
     : checking || phase === 'checking' ? 'Проверяю обновления…'
     : phase === 'error' ? update?.message
+    : phase === 'manual' ? `Версия ${update?.version} · Установка вручную, без цифровой подписи.`
     : update?.version ? `Версия ${update.version} · см. Update в верхней панели.`
     : result;
   return (
     <div className="flex items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3 text-[12px]">
-      <div>
+      <div className="min-w-0">
         <div className="tabular font-medium text-[var(--text-primary)]">PartyVibeIDE {update?.currentVersion}</div>
         <div role="status" className="text-[var(--text-secondary)]">{message}</div>
+        {phase === 'manual' && <div className="text-[var(--text-secondary)] [overflow-wrap:anywhere]">{update?.manualAsset}</div>}
       </div>
       {(canCheck || phase === 'checking') && (
-        <button type="button" disabled={!canCheck || checking} onClick={() => void check()}
-          className="shrink-0 rounded-md border border-[var(--border-strong)] px-2 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50">
-          Проверить обновления
-        </button>
+        <div className="flex shrink-0 flex-col gap-2">
+          {update?.phase === 'manual' && <GitHubReleaseButton update={update} />}
+          <button type="button" disabled={!canCheck || checking} onClick={() => void check()}
+            className="rounded-md border border-[var(--border-strong)] px-2 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50">
+            Проверить обновления
+          </button>
+        </div>
       )}
     </div>
   );

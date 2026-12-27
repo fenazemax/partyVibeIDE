@@ -220,6 +220,16 @@ async function smoke(screenshots) {
   await wait('current desktop version in profile', () => button(profile(), 'Проверить обновления'));
   button(profile(), 'Проверить обновления').click();
   await wait('manual update check', () => button(profile(), 'Проверить обновления')?.disabled);
+  const manual = () => document.querySelector('header button[title^="Открыть GitHub Releases"]');
+  await wait('unsigned release link', () => manual()?.textContent.includes('Update · 1.2.4')
+    && profile()?.textContent.includes('PartyVibeIDE-1.2.4-mac-arm64.dmg'));
+  button(profile(), 'Отмена').click();
+  await wait('manual update outside profile', () => !profile() && !details());
+  manual().click();
+  await wait('manual release opened without installation', () => !manual() && !details());
+  document.querySelector('header button[title^="Открыть профиль"]').click();
+  await wait('check for signed updates', () => button(profile(), 'Проверить обновления'));
+  button(profile(), 'Проверить обновления').click();
   await wait('available update', () => update()?.textContent.includes('Update · 1.2.4')
     && profile()?.textContent.includes('Версия 1.2.4'));
   button(profile(), 'Отмена').click();
@@ -578,7 +588,7 @@ app.once('browser-window-created', (_, win) => {
   // No feed access or real installation. Keep the real preload subscription and invocations.
   const release = { currentVersion: '1.2.3', version: '1.2.4', notes: 'Тестовый выпуск', size: 1048576 };
   let state = { currentVersion: release.currentVersion, phase: 'idle' };
-  let downloads = 0, checks = 0, installs = 0;
+  let downloads = 0, checks = 0, installs = 0, links = 0;
   const emit = (phase, data) => {
     state = { ...release, phase, ...data };
     win.webContents.send('desktop-update:state', state);
@@ -586,10 +596,16 @@ app.once('browser-window-created', (_, win) => {
   };
   const pause = () => new Promise(resolve => setTimeout(resolve, 350));
   stub('desktop-update:get', () => state);
+  stub('desktop-update:openRelease', (_, ...args) => {
+    if (args.length || state.phase !== 'manual' || downloads || installs) throw new Error('Unexpected manual update action');
+    links++;
+    emit('idle');
+  });
   stub('desktop-update:check', async () => {
     checks++;
     emit('checking');
     await pause();
+    if (checks === 1) return emit('manual', { manualAsset: 'PartyVibeIDE-1.2.4-mac-arm64.dmg' });
     return emit('available');
   });
   stub('desktop-update:download', async () => {
@@ -713,8 +729,8 @@ app.once('browser-window-created', (_, win) => {
   });
   win.setContentSize(1024, 640);
   function finish(error, result) {
-    if (!error && (checks !== 2 || downloads !== 2 || installs !== 1)) {
-      error = new Error(`Unexpected update IPC counts: ${JSON.stringify({ checks, downloads, installs })}`);
+    if (!error && (checks !== 3 || downloads !== 2 || installs !== 1 || links !== 1)) {
+      error = new Error(`Unexpected update IPC counts: ${JSON.stringify({ checks, downloads, installs, links })}`);
     }
     if (error) console.error(error);
     else console.log('PASS: independent shells, collaboration and private TUI streaming, drafts, recovery and cancellation', result);
