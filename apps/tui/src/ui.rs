@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::App,
     history,
-    protocol::{MAX_BYTES, Role, Status},
+    protocol::{MAX_BYTES, Role, Status, ToolStatus},
     text::Rows,
     theme::Palette,
 };
@@ -138,17 +138,40 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     );
     let editor = Rect::new(area.x + 2, y + pad, area.width - 3, lines);
     let draft = &app.drafts[&app.active];
+    let selection = draft.selection();
     let start = (cursor + 1).saturating_sub(lines as usize);
+    let sel_style = Style::new().bg(p.primary).fg(p.base);
     for i in 0..lines {
-        let text = draft.rows.line(&draft.text, start + i as usize);
-        let content = if draft.text.is_empty() {
-            "Write a message…".fg(p.muted)
-        } else if text.starts_with('/') && start + i as usize == 0 {
-            text.fg(p.secondary)
+        let row_idx = start + i as usize;
+        let (row_start, row_end) = draft.rows.line_range(&draft.text, row_idx);
+        let text = &draft.text[row_start..row_end];
+        if draft.text.is_empty() {
+            frame.render_widget("Write a message…".fg(p.muted), row(editor, i));
+            continue;
+        }
+        let base_style = if text.starts_with('/') && row_idx == 0 {
+            Style::new().fg(p.secondary)
         } else {
-            Span::raw(text)
+            Style::new()
         };
-        frame.render_widget(content, row(editor, i));
+        if let Some((sel_start, sel_end)) = selection
+            && sel_start < row_end
+            && sel_end > row_start
+        {
+            let a = sel_start.max(row_start);
+            let b = sel_end.min(row_end);
+            let mut spans = Vec::with_capacity(3);
+            if a > row_start {
+                spans.push(Span::styled(&draft.text[row_start..a], base_style));
+            }
+            spans.push(Span::styled(&draft.text[a..b], sel_style));
+            if b < row_end {
+                spans.push(Span::styled(&draft.text[b..row_end], base_style));
+            }
+            frame.render_widget(Line::from(spans), row(editor, i));
+        } else {
+            frame.render_widget(Span::styled(text, base_style), row(editor, i));
+        }
     }
     if context > 0 {
         let area = Rect::new(editor.x, y + height - context, editor.width, context);
@@ -194,7 +217,9 @@ fn intro(frame: &mut Frame, app: &App, area: Rect, composer: u16, p: Palette) ->
         frame.render_widget(Line::from(wordmark).centered(), row(area, y));
     }
 
-    let first = if app.model.is_some() {
+    let first = if app.is_cli_account() {
+        ("/usage", "Check provider usage")
+    } else if app.model.is_some() {
         ("/inspect", "Ask about files")
     } else if area.width < 34 {
         ("/connect", "Use ChatGPT")
@@ -240,7 +265,11 @@ fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
         );
         return;
     };
-    let mut plan = vec!["Using ChatGPT plan".fg(p.muted), "  /usage".fg(p.secondary)];
+    let plan_label = match app.provider_label() {
+        Some(provider) => format!("{provider} CLI"),
+        None => "Using ChatGPT plan".to_string(),
+    };
+    let mut plan = vec![plan_label.fg(p.muted), "  /usage".fg(p.secondary)];
     if area.height == 2 {
         frame.render_widget(
             Span::raw(fit(name, area.width.into()))
@@ -256,7 +285,7 @@ fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
 }
 
 fn transcript(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) {
-    use history::Line::{Speaker, Text};
+    use history::Line::{Speaker, Text, Tool};
     let lines = app.history.visible(area.width.into(), area.height.into());
     for (i, line) in lines.into_iter().enumerate() {
         let line = match line {
@@ -271,6 +300,22 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) {
                 let width = (area.width as usize).saturating_sub(state.width());
                 let name = fit(model.unwrap_or("Local demo"), width);
                 Line::from(vec![Span::raw(name).bold().fg(p.secondary), state])
+            }
+            Tool(status, text, is_output) => {
+                let style = if is_output {
+                    if status == ToolStatus::Error {
+                        Style::new().fg(p.warning)
+                    } else {
+                        Style::new().fg(p.muted)
+                    }
+                } else {
+                    match status {
+                        ToolStatus::Running => Style::new().fg(p.secondary).bold(),
+                        ToolStatus::Done => Style::new().fg(p.muted),
+                        ToolStatus::Error => Style::new().fg(p.warning).bold(),
+                    }
+                };
+                Line::from(Span::styled(text, style))
             }
             Text(text) => Line::from(text),
         };
@@ -322,19 +367,32 @@ fn footer(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
             frame.render_widget("Draft".fg(p.muted), area);
         }
     } else {
-        let (key, label) = if app.history.loading {
-            ("", "Loading history…")
+        let running_tool_name = app
+            .running()
+            .then(|| app.history.running_tool().map(|t| format!("⚙ {}", t.name)))
+            .flatten();
+        let (key, label): (&str, Cow<'_, str>) = if app.history.loading {
+            ("", "Loading history…".into())
         } else if !app.history.following() {
-            ("End", "latest")
+            ("↑ history · End", "to follow".into())
+        } else if let Some(tool_label) = running_tool_name {
+            ("Esc", format!("stop · {tool_label}").into())
         } else if app.running() {
-            ("Esc", "stop streaming")
+            ("Esc", "stop streaming".into())
         } else if draft.starts_with('/') && !draft.starts_with("/inspect ") {
-            ("Enter", "run")
+            ("Enter", "run".into())
         } else {
-            ("Enter", "send")
+            ("Enter", "send".into())
         };
         let mut hints = vec![key.fg(p.text), format!(" {label}").fg(p.muted)];
-        if area.width >= 48 {
+        if app.history.has_tools() && area.width >= 56 {
+            let toggle_hint = if app.history.tools_expanded() {
+                "   ctrl + o to collapse"
+            } else {
+                "   ctrl + o to expand"
+            };
+            hints.push(toggle_hint.fg(p.muted));
+        } else if area.width >= 54 {
             hints.extend(["   Ctrl+J".fg(p.text), " new line".fg(p.muted)]);
         }
         let commands = Line::from(vec!["Ctrl+P".fg(p.text), " commands".fg(p.muted)]);

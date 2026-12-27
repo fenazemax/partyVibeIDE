@@ -112,11 +112,18 @@ fn entry(app: &App, panel: Panel, i: usize, width: usize, p: Palette) -> (Line<'
     let mut right = Span::default();
     let left = match panel {
         Panel::Commands => {
-            if let Some((name, detail, key)) = app.commands().nth(i) {
-                if width >= 38 || key == "Esc" {
-                    right = key.fg(p.muted);
+            if let Some(cmd) = app.commands().into_iter().nth(i) {
+                if !cmd.shortcut.is_empty() && (width >= 38 || cmd.shortcut == "Esc") {
+                    right = Span::raw(cmd.shortcut).fg(p.muted);
+                } else if cmd.is_provider && !cmd.badge.is_empty() && width >= 34 {
+                    right = Span::raw(format!("[{}]", cmd.badge)).fg(p.secondary);
                 }
-                Line::from(vec![format!("{name:<12}").fg(p.secondary), detail.into()])
+                let name_col = format!("{:<12}", cmd.name);
+                let detail_w = width.saturating_sub(name_col.len() + right.width() + 2);
+                Line::from(vec![
+                    Span::raw(name_col).fg(p.secondary),
+                    Span::raw(fit(&cmd.label, detail_w).into_owned()),
+                ])
             } else {
                 Line::from("No matching commands".fg(p.muted))
             }
