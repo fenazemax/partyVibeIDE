@@ -627,20 +627,25 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
       if (!source || source.visibility !== 'party' || store.publisher(source.id) !== socket) return;
       const existing = terminalByWorktree.get(source.id);
+      const sameSession = existing?.sessionId === msg.sessionId;
+      const agentType = msg.agentType ?? (sameSession ? existing.agentType : undefined);
+      const snapshotData =
+        msg.data !== undefined ? msg.data.slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
       if (msg.active) {
         terminalByWorktree.set(source.id, {
           sessionId: msg.sessionId,
-          agentType: msg.agentType ?? existing?.agentType,
+          agentType,
           active: true,
           exitCode: null,
-          data: existing?.sessionId === msg.sessionId ? existing.data : '',
+          data: snapshotData !== undefined ? snapshotData : (sameSession ? existing.data : ''),
           spaceId: source.spaceId,
           ownerId: userId,
         });
       } else {
-        if (!existing || existing.sessionId !== msg.sessionId) return;
+        if (!existing || !sameSession) return;
         existing.active = false;
         existing.exitCode = msg.exitCode ?? null;
+        if (snapshotData !== undefined) existing.data = snapshotData;
       }
       const space = store.getSpaceById(source.spaceId);
       if (!space) return;
@@ -650,9 +655,10 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           type: 'pty.state',
           worktreeId: source.id,
           sessionId: msg.sessionId,
-          agentType: msg.agentType ?? existing?.agentType,
+          ...(agentType ? { agentType } : {}),
           active: msg.active,
           exitCode: msg.active ? null : (msg.exitCode ?? null),
+          ...(snapshotData !== undefined ? { data: snapshotData } : {}),
         });
       }
       return;

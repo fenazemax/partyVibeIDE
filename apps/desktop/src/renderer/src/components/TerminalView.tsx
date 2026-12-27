@@ -87,6 +87,7 @@ function TerminalView({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
   const [status, setStatus] = useState('Подключение...');
   const [shells, setShells] = useState<ShellOption[]>([]);
   const [selectedShell, setSelectedShell] = useState<string>(() => {
@@ -149,6 +150,7 @@ function TerminalView({
     fitRef.current = fit;
 
     const sessionId = `${ptyId}:${crypto.randomUUID()}`;
+    sessionIdRef.current = sessionId;
     let active = true;
     const offData = window.partyvibe.onPtyData(({ id, data }) => {
       if (id === sessionId) term.write(data);
@@ -185,6 +187,7 @@ function TerminalView({
 
     return () => {
       active = false;
+      if (sessionIdRef.current === sessionId) sessionIdRef.current = null;
       ro.disconnect();
       onResize.dispose();
       onInput.dispose();
@@ -199,13 +202,16 @@ function TerminalView({
 
   useEffect(() => {
     if (!visible || !shellsLoaded) return;
+    if (shareWithParty && sessionIdRef.current) {
+      window.partyvibe.setActiveSharedPty(sessionIdRef.current);
+    }
     const frame = requestAnimationFrame(() => {
       if (!containerRef.current?.clientWidth) return;
       fitRef.current?.fit();
       termRef.current?.focus();
     });
     return () => cancelAnimationFrame(frame);
-  }, [visible, shellsLoaded, restartTick, selectedShell]);
+  }, [visible, shareWithParty, shellsLoaded, restartTick, selectedShell]);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">

@@ -1,5 +1,5 @@
-import { lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import { isSecretFile, type FileTreeEntry } from '@partyvibe/shared';
 
@@ -106,8 +106,68 @@ export function writeWorktreeFile(rootPath: string, relPath: string, content: st
   writeFileSync(target, content, 'utf8');
 }
 
+const GIT_STATE_FILES = new Set([
+  'HEAD',
+  'index',
+  'packed-refs',
+  'MERGE_HEAD',
+  'REBASE_HEAD',
+  'CHERRY_PICK_HEAD',
+  'ORIG_HEAD',
+]);
+
+function normalizePathForCompare(p: string): string {
+  const norm = resolve(p).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+export function resolveGitDirs(worktreePath: string): {
+  gitDir: string;
+  commonDir: string;
+} | null {
+  const dotGit = join(worktreePath, '.git');
+  const st = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!st) return null;
+
+  let gitDir: string | null = null;
+  if (st.isDirectory()) {
+    gitDir = resolve(dotGit);
+  } else if (st.isFile()) {
+    try {
+      const content = readFileSync(dotGit, 'utf8');
+      const match = /^gitdir:\s*(.+)$/m.exec(content);
+      if (match?.[1]) {
+        gitDir = resolve(worktreePath, match[1].trim());
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!gitDir || !existsSync(gitDir)) return null;
+
+  let commonDir = gitDir;
+  const commonDirFile = join(gitDir, 'commondir');
+  const commonSt = lstatSync(commonDirFile, { throwIfNoEntry: false });
+  if (commonSt?.isFile()) {
+    try {
+      const rel = readFileSync(commonDirFile, 'utf8').trim();
+      if (rel) {
+        const resolved = resolve(gitDir, rel);
+        if (existsSync(resolved)) {
+          commonDir = resolved;
+        }
+      }
+    } catch {
+      // fall back to gitDir
+    }
+  }
+
+  return { gitDir, commonDir };
+}
+
 export class WorktreeWatcher {
   private watcher: FSWatcher | null = null;
+  private gitWatcher: FSWatcher | null = null;
   private timer: NodeJS.Timeout | null = null;
   private currentPath: string | null = null;
 
@@ -144,6 +204,48 @@ export class WorktreeWatcher {
     this.watcher.on('change', trigger);
     this.watcher.on('unlink', trigger);
     this.watcher.on('error', (error) => console.warn('Worktree watcher:', error));
+
+    const gitDirs = resolveGitDirs(worktreePath);
+    if (gitDirs) {
+      const { gitDir, commonDir } = gitDirs;
+      const refsHeadsDir = join(commonDir, 'refs', 'heads');
+      const watchTargets = [gitDir];
+      if (existsSync(refsHeadsDir)) watchTargets.push(refsHeadsDir);
+      if (commonDir !== gitDir) watchTargets.push(commonDir);
+
+      const normGitDir = normalizePathForCompare(gitDir);
+      const normCommonDir = normalizePathForCompare(commonDir);
+      const normRefsHeads = normalizePathForCompare(refsHeadsDir);
+
+      this.gitWatcher = chokidar.watch(watchTargets, {
+        ignoreInitial: true,
+        followSymlinks: false,
+        ignored: (p: string) => {
+          const norm = normalizePathForCompare(p);
+          if (norm === normGitDir || norm === normCommonDir || norm === normRefsHeads) {
+            return false;
+          }
+          if (norm.startsWith(`${normRefsHeads}/`)) {
+            return norm.endsWith('.lock');
+          }
+          const parent = normalizePathForCompare(dirname(p));
+          const name = basename(p);
+          if (parent === normGitDir) {
+            return !GIT_STATE_FILES.has(name);
+          }
+          if (normCommonDir !== normGitDir && parent === normCommonDir) {
+            return name !== 'packed-refs';
+          }
+          return true;
+        },
+        depth: 6,
+      });
+
+      this.gitWatcher.on('add', trigger);
+      this.gitWatcher.on('change', trigger);
+      this.gitWatcher.on('unlink', trigger);
+      this.gitWatcher.on('error', (error) => console.warn('Worktree git watcher:', error));
+    }
   }
 
   stop(): void {
@@ -154,6 +256,10 @@ export class WorktreeWatcher {
     if (this.watcher) {
       void this.watcher.close();
       this.watcher = null;
+    }
+    if (this.gitWatcher) {
+      void this.gitWatcher.close();
+      this.gitWatcher = null;
     }
     this.currentPath = null;
   }

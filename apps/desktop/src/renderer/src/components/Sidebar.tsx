@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -25,12 +25,14 @@ import {
   UserPlus,
   Users,
   Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import type { RemoteWorktree, WorktreeVisibility } from '@partyvibe/shared';
 import { voiceManager } from '../services/voiceManager';
 import { useAdeStore } from '../store/adeStore';
 import { linkedPeers } from '../store/threads';
+import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { UserAvatar } from './UserAvatar';
 import { FriendThreads } from './PartyThreads';
 
@@ -71,6 +73,9 @@ export function Sidebar() {
     voiceDeafened,
     voicePeersBySpace,
     voiceSpeakingUserIds,
+    voicePeerAudio,
+    streamVolume,
+    streamMuted,
     addProject,
     createNewProject,
     removeProject,
@@ -98,6 +103,10 @@ export function Sidebar() {
     leaveVoice,
     toggleVoiceMute,
     toggleVoiceDeafen,
+    setVoicePeerVolume,
+    toggleVoicePeerLocalMute,
+    setStreamVolume,
+    toggleStreamMute,
     setToast,
   } = useAdeStore();
 
@@ -166,6 +175,12 @@ export function Sidebar() {
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [selectedMicId, setSelectedMicId] = useState('');
   const [selectedSpeakerId, setSelectedSpeakerId] = useState('');
+  const [audioMenu, setAudioMenu] = useState<
+    | { kind: 'voice'; userId: string; title: string; pos: AudioContextMenuPosition }
+    | { kind: 'stream'; title: string; pos: AudioContextMenuPosition }
+    | null
+  >(null);
+  const closeAudioMenu = useCallback(() => setAudioMenu(null), []);
 
   const loadAudioDevices = async () => {
     try {
@@ -1233,6 +1248,15 @@ export function Sidebar() {
                                                               false,
                                                             );
                                                           }}
+                                                          onContextMenu={(e) => {
+                                                            e.preventDefault();
+                                                            e.stopPropagation();
+                                                            setAudioMenu({
+                                                              kind: 'stream',
+                                                              title: `${rwt.ownerHandle.split('#')[0]} · ${rwt.streamInfo!.title}`,
+                                                              pos: { x: e.clientX, y: e.clientY },
+                                                            });
+                                                          }}
                                                           onKeyDown={(e) => {
                                                             if (e.key === 'Enter' || e.key === ' ') {
                                                               e.stopPropagation();
@@ -1485,14 +1509,49 @@ export function Sidebar() {
                   )}
 
                   {(voicePeersBySpace[activeSpace.id] ?? []).length > 0 && (
-                    <div className="space-y-1.5">
+                    <div className="space-y-1">
                       {(voicePeersBySpace[activeSpace.id] ?? []).map((vp) => {
-                        const isSpeaking = voiceSpeakingUserIds.includes(vp.userId) && !vp.muted;
+                        const isMe = vp.userId === party.user?.id;
+                        const peerAudio = voicePeerAudio[vp.userId] ?? {
+                          volume: 100,
+                          muted: false,
+                        };
+                        const isLocallyMuted = !isMe && peerAudio.muted;
+                        const isVolumeModified = !isMe && !isLocallyMuted && peerAudio.volume !== 100;
+                        const isSpeaking =
+                          voiceSpeakingUserIds.includes(vp.userId) &&
+                          !vp.muted &&
+                          !isLocallyMuted &&
+                          (!voiceDeafened || isMe);
                         const member = activeSpace.members.find((m) => m.id === vp.userId);
+                        const displayName = vp.handle.split('#')[0] ?? vp.handle;
+
                         return (
                           <div
                             key={vp.userId}
-                            className="flex items-center justify-between text-[13px]"
+                            onContextMenu={
+                              isMe
+                                ? undefined
+                                : (e) => {
+                                    e.preventDefault();
+                                    setAudioMenu({
+                                      kind: 'voice',
+                                      userId: vp.userId,
+                                      title: displayName,
+                                      pos: { x: e.clientX, y: e.clientY },
+                                    });
+                                  }
+                            }
+                            title={
+                              isMe
+                                ? undefined
+                                : isLocallyMuted
+                                  ? `${displayName}: замьючен локально (ПКМ для настройки)`
+                                  : `${displayName}: громкость ${peerAudio.volume}% (ПКМ для настройки)`
+                            }
+                            className={`flex items-center justify-between gap-2 rounded-md px-1.5 py-1 text-[13px] transition-colors duration-150 ${
+                              isMe ? '' : 'hover:bg-[var(--bg-hover)]'
+                            }`}
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <span
@@ -1500,7 +1559,7 @@ export function Sidebar() {
                                   isSpeaking
                                     ? 'ring-2 ring-[var(--sem-add)] shadow-[0_0_8px_rgba(56,193,114,0.6)]'
                                     : ''
-                                }`}
+                                } ${isLocallyMuted ? 'opacity-50' : ''}`}
                               >
                                 <UserAvatar
                                   username={vp.handle}
@@ -1511,15 +1570,61 @@ export function Sidebar() {
                               </span>
                               <span
                                 className={`truncate ${
-                                  isSpeaking
-                                    ? 'font-medium text-[var(--sem-add)]'
-                                    : 'text-[var(--text-primary)]'
+                                  isLocallyMuted
+                                    ? 'text-[var(--text-muted)] line-through'
+                                    : isSpeaking
+                                      ? 'font-medium text-[var(--sem-add)]'
+                                      : 'text-[var(--text-primary)]'
                                 }`}
                               >
-                                {vp.handle.split('#')[0]}
+                                {displayName}
                               </span>
                             </div>
-                            {vp.muted && <MicOff className="h-3.5 w-3.5 text-[var(--sem-del)]" />}
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              {!isMe && (
+                                <button
+                                  type="button"
+                                  aria-label={`Настроить звук для ${displayName}`}
+                                  onClick={(e) => {
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    setAudioMenu({
+                                      kind: 'voice',
+                                      userId: vp.userId,
+                                      title: displayName,
+                                      pos: { x: rect.left, y: rect.bottom + 4 },
+                                    });
+                                  }}
+                                  className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors duration-150 hover:bg-[var(--bg-canvas)] ${
+                                    isLocallyMuted
+                                      ? 'text-[var(--sem-warn)]'
+                                      : isVolumeModified
+                                        ? 'text-[var(--accent)]'
+                                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                  title={
+                                    isLocallyMuted
+                                      ? 'Замьючен локально'
+                                      : `Громкость: ${peerAudio.volume}%`
+                                  }
+                                >
+                                  {isLocallyMuted ? (
+                                    <VolumeX className="h-3.5 w-3.5" />
+                                  ) : isVolumeModified ? (
+                                    <span className="tabular font-mono-code text-[11px]">
+                                      {peerAudio.volume}%
+                                    </span>
+                                  ) : (
+                                    <Volume2 className="h-3.5 w-3.5 opacity-60" />
+                                  )}
+                                </button>
+                              )}
+                              {vp.muted && (
+                                <span title="Микрофон выключен">
+                                  <MicOff className="h-3.5 w-3.5 text-[var(--sem-del)]" />
+                                </span>
+                              )}
+                            </div>
                           </div>
                         );
                       })}
@@ -1589,6 +1694,34 @@ export function Sidebar() {
           )}
         </div>
       )}
+      <AudioContextMenu
+        open={audioMenu !== null}
+        position={audioMenu?.pos ?? null}
+        title={audioMenu?.title ?? ''}
+        volume={
+          audioMenu?.kind === 'voice'
+            ? (voicePeerAudio[audioMenu.userId]?.volume ?? 100)
+            : streamVolume
+        }
+        muted={
+          audioMenu?.kind === 'voice'
+            ? (voicePeerAudio[audioMenu.userId]?.muted ?? false)
+            : streamMuted
+        }
+        muteLabel={audioMenu?.kind === 'voice' ? 'Локально замьютить' : 'Выключить звук'}
+        unmuteLabel={audioMenu?.kind === 'voice' ? 'Локально размьютить' : 'Включить звук'}
+        onVolumeChange={(v) => {
+          if (!audioMenu) return;
+          if (audioMenu.kind === 'voice') setVoicePeerVolume(audioMenu.userId, v);
+          else setStreamVolume(v);
+        }}
+        onToggleMute={() => {
+          if (!audioMenu) return;
+          if (audioMenu.kind === 'voice') toggleVoicePeerLocalMute(audioMenu.userId);
+          else toggleStreamMute();
+        }}
+        onClose={closeAudioMenu}
+      />
     </aside>
   );
 }

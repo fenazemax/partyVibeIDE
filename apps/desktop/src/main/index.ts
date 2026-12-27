@@ -8,21 +8,23 @@ import {
   getAgentDescriptor,
   resolveAgentExecutable,
 } from '@partyvibe/agent-adapters';
-import type {
-  AgentEvent,
-  AgentType,
-  CanvasStroke,
-  DesktopCaptureSource,
-  DiffFileStatus,
-  ProjectRecord,
-  ShellOption,
-  StreamInfo,
-  WatcherActivity,
-  WorktreeSnapshot,
-  WorktreeVisibility,
+import {
+  redactSecrets,
+  REMOTE_TERMINAL_BUFFER_LIMIT,
+  sensitivePrompt,
+  type AgentEvent,
+  type AgentType,
+  type CanvasStroke,
+  type DesktopCaptureSource,
+  type DiffFileStatus,
+  type ProjectRecord,
+  type ShellOption,
+  type StreamInfo,
+  type WatcherActivity,
+  type WorktreeSnapshot,
+  type WorktreeVisibility,
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
-import { sensitivePrompt } from '@partyvibe/shared';
 import { AgentSessionManager } from '../daemon/agent-manager';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
@@ -79,6 +81,7 @@ interface SharedPtyInfo {
   localWorktreeId: string;
   sessionId: string;
   agentType?: AgentType;
+  buffer: string;
 }
 const sharedPtySessions = new Map<string, SharedPtyInfo>();
 const sharedPtyByWorktree = new Map<string, string>();
@@ -91,6 +94,13 @@ const sharedPtyOutbox = new Map<string, {
 const SHARED_PTY_FLUSH_MS = 40;
 const SHARED_PTY_FLUSH_BYTES = 16 * 1024;
 const SHARED_PTY_CHUNK_MAX = 48 * 1024;
+
+function clearSharedPtyOutbox(localWorktreeId: string, sessionId?: string): void {
+  const box = sharedPtyOutbox.get(localWorktreeId);
+  if (!box || (sessionId !== undefined && box.sessionId !== sessionId)) return;
+  if (box.timer) clearTimeout(box.timer);
+  sharedPtyOutbox.delete(localWorktreeId);
+}
 
 function flushSharedPtyOutput(localWorktreeId: string, sessionId?: string): void {
   const box = sharedPtyOutbox.get(localWorktreeId);
@@ -126,20 +136,46 @@ function queueSharedPtyOutput(info: SharedPtyInfo, data: string): void {
   }
 }
 
+function setActiveSharedPty(ptyId: string): void {
+  const info = sharedPtySessions.get(ptyId);
+  if (!info) return;
+  if (sharedPtyByWorktree.get(info.localWorktreeId) === info.sessionId) return;
+  clearSharedPtyOutbox(info.localWorktreeId);
+  sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
+  partyClient?.emitLocalPtyState(
+    info.localWorktreeId,
+    info.sessionId,
+    info.agentType,
+    true,
+    null,
+    redactSecrets(info.buffer),
+  );
+}
+
 function unsharePty(ptyId: string, exitCode: number | null): void {
   const info = sharedPtySessions.get(ptyId);
   if (!info) return;
-  flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
+  const wasActive = sharedPtyByWorktree.get(info.localWorktreeId) === ptyId;
   sharedPtySessions.delete(ptyId);
-  if (sharedPtyByWorktree.get(info.localWorktreeId) === ptyId) {
-    sharedPtyByWorktree.delete(info.localWorktreeId);
-  }
+  if (!wasActive) return;
+  flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
+  sharedPtyByWorktree.delete(info.localWorktreeId);
   partyClient?.emitLocalPtyState(info.localWorktreeId, info.sessionId, info.agentType, false, exitCode);
 }
 
 function announceSharedPtys(): void {
-  for (const info of sharedPtySessions.values()) {
-    partyClient?.emitLocalPtyState(info.localWorktreeId, info.sessionId, info.agentType, true, null);
+  for (const sessionId of sharedPtyByWorktree.values()) {
+    const info = sharedPtySessions.get(sessionId);
+    if (!info) continue;
+    clearSharedPtyOutbox(info.localWorktreeId, info.sessionId);
+    partyClient?.emitLocalPtyState(
+      info.localWorktreeId,
+      info.sessionId,
+      info.agentType,
+      true,
+      null,
+      redactSecrets(info.buffer),
+    );
   }
 }
 
@@ -716,12 +752,19 @@ function registerIpcHandlers(): void {
           localWorktreeId: opts.localWorktreeId,
           sessionId: opts.id,
           ...(opts.agentType && opts.agentType !== 'pty' ? { agentType: opts.agentType } : {}),
+          buffer: '',
         };
-        const previous = sharedPtyByWorktree.get(info.localWorktreeId);
-        if (previous && previous !== info.sessionId) unsharePty(previous, null);
+        clearSharedPtyOutbox(info.localWorktreeId);
         sharedPtySessions.set(info.sessionId, info);
         sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
-        partyClient?.emitLocalPtyState(info.localWorktreeId, info.sessionId, info.agentType, true, null);
+        partyClient?.emitLocalPtyState(
+          info.localWorktreeId,
+          info.sessionId,
+          info.agentType,
+          true,
+          null,
+          '',
+        );
       }
 
       term.onData((data) => {
@@ -730,7 +773,12 @@ function registerIpcHandlers(): void {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
         const shared = sharedPtySessions.get(opts.id);
-        if (shared) queueSharedPtyOutput(shared, data);
+        if (shared) {
+          shared.buffer = (shared.buffer + data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT);
+          if (sharedPtyByWorktree.get(shared.localWorktreeId) === shared.sessionId) {
+            queueSharedPtyOutput(shared, data);
+          }
+        }
       });
 
       term.onExit(({ exitCode }) => {
@@ -765,6 +813,10 @@ function registerIpcHandlers(): void {
       }
     },
   );
+
+  ipcMain.on('pty:activate', (_event, id: string) => {
+    setActiveSharedPty(id);
+  });
 
   ipcMain.on('pty:kill', (_event, id: string) => {
     const term = ptySessions.get(id);

@@ -442,6 +442,7 @@ export type PartyWsClientMsg =
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
+      data?: string;
     }
   | {
       type: 'pty.output';
@@ -565,6 +566,7 @@ export type PartyWsServerMsg =
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
+      data?: string;
     }
   | { type: 'pty.output'; worktreeId: string; sessionId: string; data: string }
   | { type: 'pty.clear'; worktreeId: string }

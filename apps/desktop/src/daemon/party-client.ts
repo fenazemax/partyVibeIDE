@@ -6,6 +6,7 @@ import {
   isSecretFile,
   redactDraft,
   redactSecrets,
+  REMOTE_TERMINAL_BUFFER_LIMIT,
   type AgentEvent,
   type AgentType,
   type CanvasStroke,
@@ -722,11 +723,14 @@ export class PartyNetworkClient {
     agentType: AgentType | undefined,
     active: boolean,
     exitCode: number | null = null,
+    data?: string,
   ): void {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
     const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
     if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
+    const snapshotData =
+      data !== undefined ? redactSecrets(data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
     this.sendWs({
       type: 'pty.state',
       spaceId,
@@ -735,6 +739,7 @@ export class PartyNetworkClient {
       ...(agentType ? { agentType } : {}),
       active,
       ...(active ? {} : { exitCode }),
+      ...(snapshotData !== undefined ? { data: snapshotData } : {}),
     });
   }
 
