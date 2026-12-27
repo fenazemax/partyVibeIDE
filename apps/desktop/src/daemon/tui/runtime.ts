@@ -3,6 +3,22 @@ import { DatabaseSync } from 'node:sqlite';
 
 const PAGE_SIZE = 50;
 const MAX_PROMPT_BYTES = 16_384;
+const THEMES = ['lucent-orng', 'black', 'white'] as const;
+type Theme = typeof THEMES[number];
+type Binding = { account: string; model: string; modelName: string };
+
+export interface AgentTurn {
+  account: string;
+  model: string;
+  tree: string;
+  session: string;
+  input: { role: 'user' | 'assistant'; content: string }[];
+  signal: AbortSignal;
+}
+export type NativeAgent = (turn: AgentTurn, delta: (text: string) => void) => Promise<void>;
+
+// Only curated, local messages can cross the private terminal boundary.
+export class AgentError extends Error {}
 
 type Status = 'streaming' | 'complete' | 'cancelled' | 'interrupted';
 interface Message {
@@ -12,11 +28,14 @@ interface Message {
   role: 'user' | 'assistant';
   text: string;
   status: Status;
+  model?: string | null;
 }
 interface Page { messages: Message[]; more: boolean }
 export type RuntimeEvent =
-  | ({ type: 'state'; worktree: string; active: string; accepted?: string;
-       sessions: { id: string; title: string; busy: boolean }[] } & Page)
+  | ({ type: 'state'; worktree: string; active: string; accepted?: string; theme: Theme;
+       sessions: { id: string; title: string; busy: boolean }[] } & Page & Partial<Binding>)
+  | { type: 'theme'; name: Theme }
+  | { type: 'notice'; message: string }
   | ({ type: 'older'; session: string } & Page)
   | ({ type: 'delta'; session: string } & Omit<Message, 'role'>)
   | { type: 'error'; message: string };
@@ -33,7 +52,9 @@ interface Run {
   id: number;
   runId: string;
   seq: number;
-  timer: NodeJS.Timeout;
+  abort: AbortController;
+  account?: string;
+  timer?: NodeJS.Timeout;
 }
 
 // The runtime is the only writer. A pane is a view onto a worktree; closing it
@@ -42,8 +63,10 @@ export class TuiRuntime {
   private readonly db: DatabaseSync;
   private readonly panes = new Map<string, Pane>();
   private readonly runs = new Map<string, Run>();
+  private theme: Theme = 'lucent-orng';
 
-  constructor(file: string, private readonly activity: (busy: boolean) => void = () => {}) {
+  constructor(file: string, private readonly activity: (busy: boolean) => void = () => {},
+    private readonly agent?: NativeAgent) {
     this.db = new DatabaseSync(file);
     try {
       // Don't mark another running desktop's conversations as interrupted.
@@ -61,16 +84,28 @@ export class TuiRuntime {
           created INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS transcript ON messages(session, id);
+        CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS bindings (
+          session TEXT PRIMARY KEY REFERENCES sessions(id),
+          account TEXT NOT NULL, model TEXT NOT NULL, modelName TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS run_models (run TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
         UPDATE messages SET status = 'interrupted', seq = seq + 1 WHERE status = 'streaming';
       `);
+      const theme = this.db.prepare("SELECT value FROM preferences WHERE key='theme'").get()?.value;
+      this.theme = THEMES.find(item => item === theme) ?? 'lucent-orng';
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
 
-  attach(client: string, tree: string, label: string, emit: Pane['emit']): void {
+  attach(client: string, tree: string, label: string, emit: Pane['emit'], legacyTree?: string): void {
     try {
+      // Adopt the original demo-only history once. Never import a provider
+      // session from an earlier checkout at the same path.
+      if (legacyTree) this.db.prepare(`UPDATE sessions SET tree = ? WHERE tree = ?
+        AND NOT EXISTS (SELECT 1 FROM bindings WHERE session = sessions.id)`).run(tree, legacyTree);
       const recent = this.db.prepare('SELECT id FROM sessions WHERE tree = ? ORDER BY visited DESC LIMIT 1').get(tree);
       const pane = { tree, label, emit, session: recent ? String(recent.id) : this.create(tree) };
       this.panes.set(client, pane);
@@ -87,21 +122,49 @@ export class TuiRuntime {
   }
 
   close(): void {
-    for (const run of this.runs.values()) clearInterval(run.timer);
+    for (const run of this.runs.values()) {
+      clearInterval(run.timer);
+      run.abort.abort();
+    }
     this.runs.clear();
     this.panes.clear();
     this.db.close();
   }
 
-  private create(tree: string): string {
+  logout(account: string): void {
+    for (const [session, run] of this.runs) {
+      if (run.account === account) this.append(session, '', 'cancelled');
+    }
+  }
+
+  private binding(session: string): Binding | undefined {
+    const row = this.db.prepare('SELECT account, model, modelName FROM bindings WHERE session = ?').get(session);
+    if (row) return { account: String(row.account), model: String(row.model), modelName: String(row.modelName) };
+  }
+
+  private bind(session: string, selection: Binding) {
+    this.db.prepare('INSERT OR REPLACE INTO bindings(session, account, model, modelName) VALUES (?, ?, ?, ?)')
+      .run(session, selection.account, selection.model, selection.modelName);
+  }
+
+  private create(tree: string, selection?: Binding): string {
     const session = randomUUID();
-    this.db.prepare(`INSERT INTO sessions(id, tree, visited)
-      SELECT ?, ?, COALESCE(MAX(visited), 0) + 1 FROM sessions WHERE tree = ?`).run(session, tree, tree);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`INSERT INTO sessions(id, tree, visited)
+        SELECT ?, ?, COALESCE(MAX(visited), 0) + 1 FROM sessions WHERE tree = ?`).run(session, tree, tree);
+      if (selection) this.bind(session, selection);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
     return session;
   }
 
   private page(session: string, before = Number.MAX_SAFE_INTEGER): Page {
-    const rows = this.db.prepare(`SELECT id, run, seq, role, text, status FROM messages
+    const rows = this.db.prepare(`SELECT id, run, seq, role, text, status, name AS model
+      FROM messages LEFT JOIN run_models USING(run)
       WHERE session = ? AND id < ? ORDER BY id DESC LIMIT ?`).all(session, before, PAGE_SIZE + 1);
     const messages = rows.slice(0, PAGE_SIZE).reverse() as unknown as Message[];
     // A storage failure can prevent even the terminal update from being saved.
@@ -118,7 +181,8 @@ export class TuiRuntime {
   private snapshot(pane: Pane, accepted?: string): void {
     const rows = this.db.prepare('SELECT id, title FROM sessions WHERE tree = ? ORDER BY visited DESC').all(pane.tree);
     pane.emit({
-      type: 'state', worktree: pane.label, active: pane.session, ...(accepted && { accepted }),
+      type: 'state', worktree: pane.label, active: pane.session, theme: this.theme,
+      ...this.binding(pane.session), ...(accepted && { accepted }),
       sessions: rows.map(row => ({
         id: String(row.id), title: String(row.title ?? 'New session'), busy: this.runs.has(String(row.id)),
       })),
@@ -133,8 +197,16 @@ export class TuiRuntime {
     if (!input || typeof input !== 'object') return reject('Invalid command');
     const cmd = input as Record<string, unknown>;
     try {
-      if (cmd.type === 'new') {
-        pane.session = this.create(pane.tree);
+      if (cmd.type === 'theme') {
+        const name = THEMES.find(item => item === cmd.name);
+        if (!name) return reject('Unknown theme');
+        this.db.prepare("INSERT OR REPLACE INTO preferences(key, value) VALUES ('theme', ?)").run(name);
+        this.theme = name;
+        for (const target of this.panes.values()) target.emit({ type: 'theme', name });
+        return;
+      }
+      if (cmd.type === 'new' || cmd.type === 'demo') {
+        pane.session = this.create(pane.tree, cmd.type === 'new' ? this.binding(pane.session) : undefined);
         return this.snapshot(pane);
       }
       const session = cmd.session;
@@ -148,6 +220,22 @@ export class TuiRuntime {
         return this.snapshot(pane);
       }
       if (session !== pane.session) return reject('Session changed');
+      if (cmd.type === 'select') {
+        const { account, model, name } = cmd;
+        if (typeof account !== 'string' || !account || typeof model !== 'string' || !model ||
+            typeof name !== 'string' || !name) return reject('Choose a model from /models');
+        const previous = this.binding(session);
+        const selection = { account, model, modelName: name };
+        // A new account never inherits another registration's context or a local demo transcript.
+        if (previous ? previous.account !== account :
+          this.db.prepare('SELECT 1 FROM messages WHERE session = ? LIMIT 1').get(session)) {
+          pane.session = this.create(pane.tree, selection);
+        } else {
+          if (this.runs.has(session)) return reject('Stop the reply before changing models');
+          this.bind(session, selection);
+        }
+        return this.snapshot(pane);
+      }
       if (cmd.type === 'older' && typeof cmd.before === 'number' && Number.isSafeInteger(cmd.before) && cmd.before > 0) {
         return pane.emit({ type: 'older', session, ...this.page(session, cmd.before) });
       }
@@ -159,14 +247,36 @@ export class TuiRuntime {
       if (this.runs.has(session)) return reject('A reply is already running');
       if (typeof cmd.text !== 'string' || !cmd.text.trim() || Buffer.byteLength(cmd.text) > MAX_PROMPT_BYTES ||
           cmd.text.includes('\0')) return reject('Enter a prompt of up to 16 KiB');
-      this.start(pane, cmd.text);
+      const binding = this.binding(session);
+      if (binding && !this.agent) return reject('ChatGPT is unavailable');
+      if (!binding && /^\/inspect(?:\s|$)/.test(cmd.text.trim())) return reject('Choose a model first: /connect');
+      this.start(pane, cmd.text, binding);
     } catch {
       reject('Local session storage unavailable. Check disk space and try again.');
     }
   }
 
-  private start(pane: Pane, text: string): void {
+  private context(session: string): AgentTurn['input'] {
+    // Send only complete turn pairs from this session. Never replay cancelled
+    // prompts, partial replies or tool outputs on the next request.
+    const history: AgentTurn['input'] = [];
+    const pairs = this.db.prepare(`SELECT u.text AS question, a.text AS answer
+      FROM messages a JOIN messages u ON u.id = a.id - 1 AND u.session = a.session AND u.run = a.run
+      WHERE a.session = ? AND a.role = 'assistant' AND a.status = 'complete' AND u.role = 'user'
+      ORDER BY a.id DESC LIMIT 12`).all(session);
+    let remaining = 64 * 1024;
+    for (const pair of pairs) {
+      const question = String(pair.question), answer = String(pair.answer);
+      remaining -= Buffer.byteLength(question) + Buffer.byteLength(answer);
+      if (remaining < 0) break;
+      history.unshift({ role: 'user', content: question }, { role: 'assistant', content: answer });
+    }
+    return history;
+  }
+
+  private start(pane: Pane, text: string, binding?: Binding): void {
     const { session, tree } = pane;
+    const input = binding ? this.context(session) : [];
     const run = randomUUID();
     const now = Date.now();
     let id: number;
@@ -176,6 +286,7 @@ export class TuiRuntime {
         VALUES (?, ?, ?, ?, ?, ?)`);
       insert.run(session, run, 'user', text, 'complete', now);
       id = Number(insert.run(session, run, 'assistant', '', 'streaming', now).lastInsertRowid);
+      if (binding) this.db.prepare('INSERT INTO run_models(run, name) VALUES (?, ?)').run(run, binding.modelName);
       this.db.prepare(`UPDATE sessions SET title = substr(?, 1, 72) WHERE id = ? AND title IS NULL`)
         .run(text.trim().replace(/\s+/g, ' '), session);
       this.db.exec('COMMIT');
@@ -184,20 +295,50 @@ export class TuiRuntime {
       throw error;
     }
 
-    // Offline fixture: exercise real streaming, cancellation and recovery
-    // without invoking an installed agent, running a tool or sending a prompt.
+    const active: Run = { tree, id, runId: run, seq: 0, abort: new AbortController(), account: binding?.account };
+    this.runs.set(session, active);
+    this.activity(true);
+    try {
+      this.snapshot(pane, session);
+    } catch (error) {
+      this.append(session, '', 'interrupted');
+      throw error;
+    }
+    if (binding) {
+      input.push({ role: 'user', content: text });
+      void this.respond(active, { session, tree, account: binding.account, model: binding.model,
+        input, signal: active.abort.signal });
+      return;
+    }
+
+    // Explicit local demo; a failed provider request never falls back here.
     const parts = [
       'Simulated reply. ', `Saved your ${Array.from(text).length}-character prompt `,
       'in this local session. ', 'No model was called ', 'and no project files were changed.\n\n',
       'Try /new to start another session ', 'or /sessions to return to this one.',
     ];
-    const timer = setInterval(() => {
+    active.timer = setInterval(() => {
       const part = parts.shift()!;
       this.append(session, part, parts.length ? 'streaming' : 'complete');
     }, 180);
-    this.runs.set(session, { tree, id, runId: run, seq: 0, timer });
-    this.activity(true);
-    this.snapshot(pane, session);
+  }
+
+  private async respond(run: Run, turn: AgentTurn): Promise<void> {
+    const { session } = turn;
+    const current = () => this.runs.get(session) === run && !turn.signal.aborted;
+    try {
+      await this.agent!(turn, text => {
+        if (current() && text) this.append(session, text, 'streaming');
+      });
+      if (current()) this.append(session, '', 'complete');
+    } catch (error) {
+      if (!current()) return;
+      this.append(session, '', 'interrupted');
+      const message = error instanceof AgentError ? error.message : 'ChatGPT connection interrupted. Try again.';
+      for (const pane of this.panes.values()) {
+        if (pane.session === session) pane.emit({ type: 'notice', message });
+      }
+    }
   }
 
   private append(session: string, text: string, status: Status): void {
@@ -215,6 +356,7 @@ export class TuiRuntime {
     if (status !== 'streaming') {
       clearInterval(run.timer);
       this.runs.delete(session);
+      run.abort.abort();
       this.activity(this.runs.size > 0);
     }
     for (const pane of this.panes.values()) {
