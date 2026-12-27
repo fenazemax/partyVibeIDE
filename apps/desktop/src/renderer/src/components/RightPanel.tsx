@@ -303,7 +303,12 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 aria-selected={active}
                 onClick={() => {
                   setRightTab(t.id);
-                  if (t.id === 'diff' || t.id === 'files' || t.id === 'stream') {
+                  if (t.id === 'diff' || t.id === 'files') {
+                    updateWatcherActivity(t.id);
+                    if (hasAnyWorktree) {
+                      void refreshDiffAndFiles();
+                    }
+                  } else if (t.id === 'stream') {
                     updateWatcherActivity(t.id);
                   } else {
                     updateWatcherActivity('chat');
