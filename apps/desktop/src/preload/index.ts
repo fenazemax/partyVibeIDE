@@ -17,6 +17,8 @@ import type {
   DiffFileStatus,
   DiffFileSummary,
   FileTreeEntry,
+  GitCommitResult,
+  GitCommitSummary,
   IceServerConfig,
   PartySessionSnapshot,
   PartyWsServerMsg,
@@ -103,6 +105,12 @@ export interface PartyVibeAPI {
   // Git & Files
   branchHealth: (cwd: string, base?: string, fetchRemote?: boolean) => Promise<BranchHealthInfo>;
   getDiffSummary: (worktreePath: string) => Promise<DiffFileSummary[]>;
+  gitLog: (cwd: string) => Promise<GitCommitSummary[]>;
+  gitCommit: (opts: {
+    cwd: string;
+    message: string;
+    stageAll?: boolean;
+  }) => Promise<GitCommitResult>;
   getFileDiff: (
     worktreePath: string,
     relPath: string,
@@ -397,6 +405,8 @@ const api: PartyVibeAPI = {
   },
 
   getDiffSummary: (worktreePath) => ipcRenderer.invoke('git:diffSummary', worktreePath),
+  gitLog: (cwd) => ipcRenderer.invoke('git:log', cwd),
+  gitCommit: (opts) => ipcRenderer.invoke('git:commit', opts),
   getFileDiff: (worktreePath, relPath, status) =>
     ipcRenderer.invoke('git:fileDiff', { worktreePath, relPath, status }),
   getFileTree: (worktreePath) => ipcRenderer.invoke('fs:tree', worktreePath),

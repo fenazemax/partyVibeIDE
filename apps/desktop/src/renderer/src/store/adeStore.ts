@@ -239,6 +239,7 @@ interface AdeState {
   runningChatByWorktree: Record<string, string | undefined>;
   tuiActivity: TuiActivity;
   busySendMode: BusySendMode;
+  vscodeDiffTree: boolean;
   themeId: AppThemeId;
   promptQueueByChat: Record<string, QueuedPromptItem[]>;
   queuePausedByChat: Record<string, QueuePauseReason | undefined>;
@@ -297,6 +298,7 @@ interface AdeState {
   setSelectedModel: (model: string) => void;
   setSelectedEffort: (effort: EffortLevel) => void;
   setBusySendMode: (mode: BusySendMode) => void;
+  setVscodeDiffTree: (enabled: boolean) => void;
   setThemeId: (themeId: AppThemeId) => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
   setSpannerStatus: (projectRoot: string, status: SpannerCgStatus) => void;
@@ -505,6 +507,16 @@ function extractConversationTurns(events: AgentEvent[]): Array<{ role: 'user' | 
 
 let fileRequest = 0;
 let diffRequest = 0;
+const VSCODE_DIFF_STORAGE_KEY = 'partyvibe:diffAsVscode:v1';
+
+function loadVscodeDiffTree(): boolean {
+  try {
+    return localStorage.getItem(VSCODE_DIFF_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 let refreshRequest = 0;
 let voiceRequest = 0;
 let streamRequest = 0;
@@ -607,6 +619,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   runningChatByWorktree: {},
   tuiActivity: { busy: false, dirtyWorktrees: [] },
   busySendMode: loadBusySendMode(),
+  vscodeDiffTree: loadVscodeDiffTree(),
   themeId: loadSavedThemeId(),
   promptQueueByChat: {},
   queuePausedByChat: {},
@@ -838,6 +851,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   setBusySendMode: (mode) => {
     saveBusySendMode(mode);
     set({ busySendMode: mode });
+  },
+  setVscodeDiffTree: (enabled) => {
+    try {
+      localStorage.setItem(VSCODE_DIFF_STORAGE_KEY, enabled ? '1' : '0');
+    } catch {
+      // Keep the setting for this session when storage is unavailable.
+    }
+    set({ vscodeDiffTree: enabled });
   },
   setThemeId: (themeId) => {
     const applied = applyThemeToDocument(themeId);

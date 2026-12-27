@@ -24,6 +24,8 @@ import { useAdeStore, type RightTab } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { CodeViewer } from './CodeViewer';
+import { DiffChangesTree } from './DiffChangesTree';
+import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
 import { WorktreeTerminals } from './TerminalView';
 import { PinnedActivity } from './PartyThreads';
@@ -108,6 +110,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
     selectedDiffFile,
     fileDiffDetail,
     remoteDiffError,
+    vscodeDiffTree,
     selectDiffFile,
     refreshDiffAndFiles,
     fileTree,
@@ -150,6 +153,42 @@ export function RightPanel({ visible }: { visible: boolean }) {
     }
   });
   const [draggingDiffList, setDraggingDiffList] = useState(false);
+  const [sourcePanelWidth, setSourcePanelWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('partyvibe:diffSourcePanelWidth'));
+      return Number.isFinite(n) && n >= 180 && n <= 460 ? n : 260;
+    } catch {
+      return 260;
+    }
+  });
+  const [draggingSourcePanel, setDraggingSourcePanel] = useState(false);
+
+  const startSourcePanelResize = (startX: number) => {
+    const startW = sourcePanelWidth;
+    setDraggingSourcePanel(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.min(460, Math.max(180, Math.round(startW + ev.clientX - startX)));
+      setSourcePanelWidth(next);
+      try {
+        localStorage.setItem('partyvibe:diffSourcePanelWidth', String(next));
+      } catch {
+        // ignore
+      }
+    };
+    const onUp = () => {
+      setDraggingSourcePanel(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
 
   const startDiffListResize = (startY: number) => {
     const maxHeight = Math.min(440, Math.floor(window.innerHeight / 2));
@@ -384,6 +423,52 @@ export function RightPanel({ visible }: { visible: boolean }) {
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               Выбери worktree слева для просмотра изменений.
             </div>
+          ) : vscodeDiffTree && activeWorktree && !activeRemoteWorktree ? (
+            <div className="flex min-h-0 flex-1">
+              <div
+                style={{ width: sourcePanelWidth, maxWidth: '65%' }}
+                className="flex min-w-0 shrink-0 flex-col border-r border-[var(--border-hairline)]"
+              >
+                <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                  {overlaps.size > 0 && (
+                    <div className="px-2 py-1 text-[12px] text-[var(--sem-warn)]">
+                      Общих файлов по последним данным: {overlaps.size}. Проверь изменения перед слиянием.
+                    </div>
+                  )}
+                  <DiffSourceControlPanel
+                    worktree={activeWorktree}
+                    files={diffSummary}
+                    selectedPath={selectedDiffFile?.path ?? null}
+                    overlaps={overlaps}
+                    onSelect={(file) => void selectDiffFile(file)}
+                    onCommitted={() => refreshDiffAndFiles()}
+                  />
+                </div>
+              </div>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Изменить ширину панели изменений"
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  startSourcePanelResize(e.clientX);
+                }}
+                className={`w-1 shrink-0 cursor-col-resize transition-colors duration-150 ${
+                  draggingSourcePanel
+                    ? 'bg-[var(--accent)]'
+                    : 'bg-transparent hover:bg-[var(--accent)]/60'
+                }`}
+              />
+              <DiffViewer
+                detail={fileDiffDetail}
+                fallbackPath={selectedDiffFile?.path}
+                remoteError={remoteDiffError}
+                diffOnly={diffOnly}
+                mode={diffMode}
+                onModeChange={setDiffMode}
+              />
+            </div>
           ) : diffSummary.length === 0 ? (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               {activeRemoteWorktree && !activeRemoteWorktree.isOnline
@@ -401,7 +486,14 @@ export function RightPanel({ visible }: { visible: boolean }) {
                     Общих файлов по последним данным: {overlaps.size}. Проверь изменения перед слиянием.
                   </div>
                 )}
-                {diffSummary.map((f) => (
+                {vscodeDiffTree ? (
+                  <DiffChangesTree
+                    files={diffSummary}
+                    selectedPath={selectedDiffFile?.path ?? null}
+                    overlaps={overlaps}
+                    onSelect={(file) => void selectDiffFile(file)}
+                  />
+                ) : diffSummary.map((f) => (
                   <button
                     key={f.path}
                     type="button"
