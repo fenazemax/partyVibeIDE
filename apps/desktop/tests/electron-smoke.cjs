@@ -172,6 +172,64 @@ async function smoke() {
       || s.right > columns[i + 1].right || s.bottom > innerHeight)) {
     throw new Error(`Invalid layout: ${JSON.stringify({ columns, screens })}`);
   }
+
+  const update = () => document.querySelector('header button[aria-haspopup="dialog"]');
+  const details = () => document.querySelector('dialog[open]');
+  const button = (root, text) => [...(root?.querySelectorAll('button') ?? [])]
+    .find(el => el.textContent.trim() === text);
+  const restart = () => button(details(), 'Перезапустить и установить');
+  function edit(el, value) {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  await wait('available update', () => update()?.textContent.includes('Update · 1.2.4'));
+  update().click();
+  await wait('download progress', () => details()?.querySelector('progress')?.value === 37);
+  await wait('retry failed download', () => button(details(), 'Повторить'));
+  button(details(), 'Повторить').click();
+  await wait('new check succeeded', () => !details() && update()?.textContent.includes('1.2.4'));
+  update().click();
+  await wait('verification', () => details()?.textContent.includes('Проверка обновления'));
+  await wait('explicit restart choice', () => restart() && !restart().disabled);
+  if (!details().textContent.includes('1.2.3') || !details().textContent.includes('Тестовый выпуск')) {
+    throw new Error('Missing update details');
+  }
+  button(details(), 'Позже').click();
+  await wait('defer without disturbing shells', () => !details() && !grid.inert && String(pids()) === String(ids));
+
+  await window.partyvibe.partySetActiveSpace('room');
+  const roomTab = () => [...tools.querySelectorAll('[role="tab"]')].find(el => el.textContent.startsWith('Пати'));
+  const draft = () => tools.querySelector('input[placeholder^="Написать"]');
+  roomTab().click();
+  await wait('party composer', draft);
+  edit(draft(), 'Не отправлять');
+  await window.partyvibe.partySetActiveSpace(null);
+  await wait('previous room hidden', () => !draft());
+  tab('Файлы').click();
+  await wait('editable fixture', () => button(tools, 'change.txt'));
+  button(tools, 'change.txt').click();
+  const editor = () => tools.querySelector('textarea:not(.xterm-helper-textarea)');
+  await wait('file loaded', () => editor()?.value.includes('Diff fixture'));
+  edit(editor(), 'Не потерять');
+  update().click();
+  await wait('file and hidden room block restart', () => restart()?.disabled
+    && details().textContent.includes('Файлы') && details().textContent.includes('черновики'));
+  button(details(), 'Позже').click();
+  await wait('file edits preserved', () => !grid.inert && editor()?.value === 'Не потерять');
+  button(tools, 'Сохранить').click();
+  await wait('file saved', () => button(tools, 'Сохранить')?.disabled);
+  await window.partyvibe.partySetActiveSpace('room');
+  roomTab().click();
+  await wait('draft preserved', () => draft()?.value === 'Не отправлять');
+  edit(draft(), '');
+  update().click();
+  await wait('restart re-enabled', () => restart() && !restart().disabled);
+  restart().click();
+  await wait('install lock', () => grid.inert && details()?.textContent.includes('Подготовка к перезапуску')
+    && !button(details(), 'Позже'));
+  await wait('main-process blocker', () => details()?.textContent.includes('Закройте терминалы') && !restart()?.disabled);
+  button(details(), 'Позже').click();
+  await wait('workspace unlocked', () => !grid.inert && draft());
   return { pids: ids, viewport: [innerWidth, innerHeight], controls: controls.length, columns: columns.map(c => c.width),
     screens: screens.map(s => [s.width, s.height]) };
 }
@@ -193,6 +251,38 @@ app.once('browser-window-created', (_, win) => {
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, handler);
   }
+  // No feed access or real installation. Keep the real preload subscription and invocations.
+  const release = { currentVersion: '1.2.3', version: '1.2.4', notes: 'Тестовый выпуск', size: 1048576 };
+  let state = { ...release, phase: 'available' };
+  let downloads = 0, checks = 0, installs = 0;
+  const emit = (phase, data) => {
+    state = { ...release, phase, ...data };
+    win.webContents.send('desktop-update:state', state);
+    return state;
+  };
+  const pause = () => new Promise(resolve => setTimeout(resolve, 350));
+  stub('desktop-update:get', () => state);
+  stub('desktop-update:check', async () => {
+    checks++;
+    emit('checking');
+    await pause();
+    return emit('available');
+  });
+  stub('desktop-update:download', async () => {
+    downloads++;
+    emit('downloading', { percent: 37 });
+    await pause();
+    if (downloads === 1) return emit('error', { message: 'Сеть недоступна' });
+    emit('verifying');
+    await pause();
+    return emit('ready');
+  });
+  stub('desktop-update:install', async () => {
+    installs++;
+    emit('installing');
+    await pause();
+    return emit('ready', { message: 'Закройте терминалы.' });
+  });
   stub('agents:detect', () => [{ type: 'pty', label: 'Universal PTY Shell', available: true }]);
   stub('agents:usage', () => []);
   stub('agents:models', () => []);
@@ -206,6 +296,9 @@ app.once('browser-window-created', (_, win) => {
   });
   win.setContentSize(1024, 640);
   function finish(error, result) {
+    if (!error && (checks !== 1 || downloads !== 2 || installs !== 1)) {
+      error = new Error(`Unexpected update IPC counts: ${JSON.stringify({ checks, downloads, installs })}`);
+    }
     if (error) console.error(error);
     else console.log('PASS: independent shells survived panel switches and spectator removal', result);
     win.destroy();

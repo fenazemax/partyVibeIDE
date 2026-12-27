@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import type { AgentType } from '@partyvibe/shared';
 import { chatKey, useAdeStore } from '../store/adeStore';
+import { useUpdateDraft } from '../store/updateDrafts';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { StreamPickerModal } from './StreamPickerModal';
@@ -158,6 +159,8 @@ export function AgentWorkspace() {
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [commentingAnchor, setCommentingAnchor] = useState<string | null>(null);
   const [commentText, setCommentText] = useState('');
+  useUpdateDraft('workspace', Object.values(drafts).some(Boolean));
+  useUpdateDraft('comment', Boolean(commentText));
   const [drawTool, setDrawTool] = useState<DrawTool>('off');
   const [drawColor, setDrawColor] = useState(CANVAS_COLORS[0]!);
   const [hideDrawings, setHideDrawings] = useState(false);

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Network, PanelLeft, PanelRight, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
+import { DesktopUpdate } from './components/DesktopUpdate';
 import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
@@ -46,6 +47,7 @@ export function App() {
   } = useAdeStore();
 
   const [profileOpen, setProfileOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const [sidebar, setSidebar] = useState(true);
   const [panel, setPanel] = useState(true);
   const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
@@ -232,6 +234,8 @@ export function App() {
             </button>
           )}
 
+          <DesktopUpdate onDialogChange={setUpdateOpen} />
+
           {party?.user && (
             <button
               type="button"
@@ -262,6 +266,7 @@ export function App() {
       </header>
 
       <div
+        inert={updateOpen}
         className="grid min-h-0 flex-1 overflow-hidden"
         style={{
           gridTemplateColumns: `${leftWidth}px ${leftGrip}px minmax(0, 1fr) ${rightGrip}px ${rightWidth}px`,
@@ -304,7 +309,7 @@ export function App() {
           }`}
         />
         <div className="min-h-0 min-w-0 overflow-hidden" inert={!panel}>
-          <RightPanel visible={panel && !profileOpen} />
+          <RightPanel visible={panel && !profileOpen && !updateOpen} />
         </div>
       </div>
 
