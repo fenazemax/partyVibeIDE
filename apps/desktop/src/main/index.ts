@@ -342,6 +342,7 @@ function submitOpenCode(
   emit: (event: AgentEvent, localOnly?: boolean) => void,
   model?: string,
   attachments?: SavedAttachment[],
+  share?: ThreadTarget,
 ) {
   // Keep the draft until OpenCode accepts this prompt. The live event feed
   // continues independently, but stop must wait for its final status.
@@ -353,7 +354,7 @@ function submitOpenCode(
         resolve({ ok: true });
       }
       emit(event);
-    }, attachments).catch((err: unknown) => {
+    }, attachments, share).catch((err: unknown) => {
       if (err instanceof Error && err.name === 'AbortError') return;
       const detail = err instanceof Error ? err.message : String(err);
       if (!submitted) {
@@ -721,6 +722,7 @@ function registerIpcHandlers(): void {
       if (!opts.prompt.trim() && savedAttachments.length === 0) {
         throw new Error('Введите сообщение или прикрепите изображение');
       }
+      const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
       const existingNative = nativeRuns.get(opts.worktreeId);
       if (existingNative) {
         if (
@@ -733,13 +735,17 @@ function registerIpcHandlers(): void {
             opts.prompt,
             opts.delivery,
             savedAttachments,
+            share,
           );
           return { ok: true, inboxId: submitted.inboxId, delivery: submitted.delivery };
         }
         throw new Error('OpenCode ещё работает в этом worktree');
       }
+      if (opts.agentType === 'opencode' && opts.delivery) {
+        // Never turn a stale inbox submission into a new, independently published run.
+        throw new Error('Ответ OpenCode уже завершён. Проверь видимость и отправь сообщение заново.');
+      }
       const runId = crypto.randomUUID();
-      const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
       const publish = partyClient.beginAgentRun(opts.worktreeId, opts.cwd, opts.agentType, share, opts.chatId, runId);
       const emit = (event: AgentEvent, localOnly = false) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -763,6 +769,7 @@ function registerIpcHandlers(): void {
           emit,
           opts.model,
           savedAttachments,
+          share,
         );
       }
       const ok = await agentManager.runPrompt(

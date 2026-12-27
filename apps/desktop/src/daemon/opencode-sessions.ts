@@ -25,7 +25,8 @@ import {
 } from '@partyvibe/shared';
 import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { OpenCodeSessionAction } from '../preload/collaboration';
+import { isDeepStrictEqual } from 'node:util';
+import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
 import type { SavedAttachment } from './attachments';
 import type { LocalStateStore } from './store';
 
@@ -260,6 +261,7 @@ type PendingInboxEntry = {
 
 type Run = {
   controller: AbortController;
+  share?: ThreadTarget;
   client?: OpenCodeClient;
   sessionID?: string;
   interrupting?: Promise<unknown>;
@@ -291,10 +293,16 @@ export class OpenCodeSessions {
     text: string,
     delivery: PromptDelivery,
     attachments?: SavedAttachment[],
+    share?: ThreadTarget,
   ): Promise<{ inboxId: string; delivery: PromptDelivery }> {
     const run = this.runs.get(chatId);
     if (!run || !run.client || !run.sessionID) {
       throw new Error('Сессия OpenCode сейчас не активна');
+    }
+    // The inbox and its replies use the original run's single event stream.
+    // Filtering only the delivered user_message would still expose the reply.
+    if (!isDeepStrictEqual(run.share, share)) {
+      throw new Error('Видимость сообщения отличается от текущего ответа OpenCode. Дождись его завершения или останови его и отправь сообщение заново.');
     }
     const files = attachments?.length
       ? attachments.map((att) => ({
@@ -611,6 +619,7 @@ export class OpenCodeSessions {
     chatId: string, cwd: string, text: string, selected: string | undefined,
     emit: (event: AgentEvent) => void,
     attachments?: SavedAttachment[],
+    share?: ThreadTarget,
   ): Promise<void> {
     const saved = this.store.getState().openCodeSessions[chatId];
     if (this.runs.has(chatId) || this.attaching.has(chatId) || (saved && this.inUse(saved))) {
@@ -618,6 +627,7 @@ export class OpenCodeSessions {
     }
     const run: Run = {
       controller: new AbortController(),
+      share,
       emit,
       pendingInbox: new Map(),
       pendingPermissions: new Map(),

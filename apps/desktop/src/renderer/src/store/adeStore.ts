@@ -336,7 +336,7 @@ interface AdeState {
   promoteQueuedPromptToSteer: (chatId: string, itemId: string) => Promise<void>;
   resumePromptQueue: (chatId: string) => Promise<void>;
   clearPromptQueue: (chatId: string) => Promise<void>;
-  drainPromptQueue: (chatId: string) => Promise<void>;
+  drainPromptQueue: (chatId: string, resumed?: boolean) => Promise<void>;
   handleOpenCodeInbox: (
     chatId: string,
     update:
@@ -370,6 +370,30 @@ export function currentThreadTarget(state: AdeState): ThreadTarget | undefined {
   return {
     ownerId: party.user.id, serverUrl: party.serverUrl, spaceId: space.id, worktreeId: remote.id,
     thread: { id: `${selectedAgent}_${session.threadId}`, agentType: selectedAgent },
+  };
+}
+
+const AUDIENCE_CHANGED = 'Аудитория изменилась. Вернись в исходный чат и нажми «Продолжить» или отправь сообщение заново.';
+
+function audienceMatches(state: AdeState, audience: QueuedPromptItem['audience'], resumed = false): boolean {
+  if (!audience) return true;
+  // Reconnecting or revoking sharing requires an explicit resume, even back
+  // in the same room. Resume never authorizes a different thread or audience.
+  return (resumed || state.audienceVersion === audience.version) &&
+    JSON.stringify(currentThreadTarget(state)) === JSON.stringify(audience.target);
+}
+
+// A stopped CLI process doesn't emit idle. If a steer is held instead of
+// replacing it, leave the chat ready for a manual retry.
+function stoppedAgentState(state: AdeState, worktreeId: string, chatId: string | undefined): Partial<AdeState> {
+  const running = state.runningChatByWorktree[worktreeId];
+  if (running && running !== chatId) return {};
+  return {
+    runningChatByWorktree: { ...state.runningChatByWorktree, [worktreeId]: undefined },
+    agentStatusByWorktree: { ...state.agentStatusByWorktree, [worktreeId]: 'idle' },
+    ...(chatId && state.promptQueueByChat[chatId]?.length
+      ? { queuePausedByChat: { ...state.queuePausedByChat, [chatId]: 'stopped' } }
+      : {}),
   };
 }
 
@@ -2047,6 +2071,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const chatId = activeSessionIdByWorktree[activeWorktree.id];
     if (!chatId) throw new Error('Выбери сессию');
 
+    const share = privateTurn || sensitivePrompt(prompt) ? undefined : currentThreadTarget(state);
+    const audience = share && { target: share, version: state.audienceVersion };
     const runningChatId = runningChatByWorktree[activeWorktree.id];
     const isThisChatRunning = runningChatId === chatId;
 
@@ -2064,6 +2090,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           prompt: prompt.trim(),
           ...(hasImages ? { attachments } : {}),
           privateTurn,
+          audience,
           agentType: selectedAgent,
           model: selectedModel.trim(),
           effort: selectedEffort,
@@ -2084,7 +2111,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           const res = await window.partyvibe.runAgentPrompt({
             worktreeId: activeWorktree.id,
             chatId,
-            share: privateTurn || sensitivePrompt(prompt) ? undefined : currentThreadTarget(get()),
+            share,
             cwd: activeWorktree.path,
             agentType: selectedAgent,
             prompt: prompt.trim(),
@@ -2127,6 +2154,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           prompt: prompt.trim(),
           ...(hasImages ? { attachments } : {}),
           privateTurn,
+          audience,
           agentType: selectedAgent,
           model: selectedModel.trim(),
           effort: selectedEffort,
@@ -2148,6 +2176,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
       // CLI steer fallback: interrupt current process and immediately start the new prompt
       await window.partyvibe.stopAgent(activeWorktree.id);
+      if (!audienceMatches(get(), audience)) {
+        set((s) => stoppedAgentState(s, activeWorktree.id, chatId));
+        throw new Error('Аудитория изменилась. Проверь видимость и отправь сообщение заново.');
+      }
     }
 
     const contextTurns = selectedAgent === 'kimi'
@@ -2156,7 +2188,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const result = await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
       chatId,
-      share: privateTurn || sensitivePrompt(prompt) ? undefined : currentThreadTarget(get()),
+      share,
       cwd: activeWorktree.path,
       agentType: selectedAgent,
       prompt: prompt.trim(),
@@ -2170,14 +2202,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   removeQueuedPrompt: async (chatId, itemId) => {
-    const queue = get().promptQueueByChat[chatId] ?? [];
-    const { removed, queue: nextQueue } = removeQueuedPromptItem(queue, itemId);
+    const state = get();
+    const queue = state.promptQueueByChat[chatId] ?? [];
+    const removed = queue.find((item) => item.id === itemId);
     if (!removed) return null;
+    // Returning a queued message to the composer must not make it a live
+    // draft in a different audience. Invalidate the composer's captured key.
+    const holdDraft = currentThreadTarget(state) && (!removed.audience || !audienceMatches(state, removed.audience));
     if (removed.inboxId) {
       await window.partyvibe.openCodeInboxCancel({ chatId, inboxId: removed.inboxId }).catch(() => {});
     }
+    const { queue: nextQueue } = removeQueuedPromptItem(get().promptQueueByChat[chatId] ?? [], itemId);
     set((s) => ({
       promptQueueByChat: { ...s.promptQueueByChat, [chatId]: nextQueue },
+      ...(holdDraft ? { audienceVersion: s.audienceVersion + 1 } : {}),
       ...(nextQueue.length === 0 ? { queuePausedByChat: withoutKey(s.queuePausedByChat, chatId) } : {}),
     }));
     return removed;
@@ -2186,7 +2224,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   promoteQueuedPromptToSteer: async (chatId, itemId) => {
     const queue = get().promptQueueByChat[chatId] ?? [];
     const target = queue.find((item) => item.id === itemId);
-    if (!target) return;
+    if (!target || target.status === 'sending') return;
+    if (!audienceMatches(get(), target.audience)) {
+      if (!target.inboxId) {
+        set((s) => ({ queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'stopped' } }));
+      }
+      get().setToast(AUDIENCE_CHANGED);
+      return;
+    }
 
     if (target.inboxId) {
       await window.partyvibe.openCodeInboxUpdate({
@@ -2203,20 +2248,26 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
-    // CLI agent: remove from queue, stop current turn, and send immediately
-    const { queue: remaining } = removeQueuedPromptItem(queue, itemId);
+    // Keep the item queued while stopping: the audience can change during IPC.
+    set((s) => ({ queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'stopped' } }));
+    await window.partyvibe.stopAgent(target.worktreeId);
+    const { removed, queue: remaining } = removeQueuedPromptItem(get().promptQueueByChat[chatId] ?? [], itemId);
+    if (!removed || !audienceMatches(get(), target.audience)) {
+      set((s) => stoppedAgentState(s, target.worktreeId, chatId));
+      if (removed) get().setToast(AUDIENCE_CHANGED);
+      return;
+    }
     set((s) => ({
       promptQueueByChat: { ...s.promptQueueByChat, [chatId]: remaining },
       queuePausedByChat: withoutKey(s.queuePausedByChat, chatId),
     }));
-    await window.partyvibe.stopAgent(target.worktreeId);
     const contextTurns = target.agentType === 'kimi'
       ? extractConversationTurns(get().chatEventsBySession[chatId] ?? [])
       : undefined;
     await window.partyvibe.runAgentPrompt({
       worktreeId: target.worktreeId,
       chatId: target.chatId,
-      share: target.privateTurn || sensitivePrompt(target.prompt) ? undefined : currentThreadTarget(get()),
+      share: target.audience?.target,
       cwd: target.cwd,
       agentType: target.agentType,
       prompt: target.prompt,
@@ -2232,7 +2283,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set((s) => ({
       queuePausedByChat: withoutKey(s.queuePausedByChat, chatId),
     }));
-    await get().drainPromptQueue(chatId);
+    await get().drainPromptQueue(chatId, true);
   },
 
   clearPromptQueue: async (chatId) => {
@@ -2248,13 +2299,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }));
   },
 
-  drainPromptQueue: async (chatId) => {
+  drainPromptQueue: async (chatId, resumed = false) => {
     const state = get();
     if (state.queuePausedByChat[chatId]) return;
     const queue = state.promptQueueByChat[chatId] ?? [];
     const { next, rest } = shiftNextLocalQueuedItem(queue);
     if (!next) return;
     if (state.runningChatByWorktree[next.worktreeId]) return;
+    if (!audienceMatches(state, next.audience, resumed)) {
+      set((s) => ({ queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'stopped' } }));
+      state.setToast(AUDIENCE_CHANGED);
+      return;
+    }
     set((s) => ({
       promptQueueByChat: { ...s.promptQueueByChat, [chatId]: rest },
     }));
@@ -2265,7 +2321,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const res = await window.partyvibe.runAgentPrompt({
         worktreeId: next.worktreeId,
         chatId: next.chatId,
-        share: next.privateTurn || sensitivePrompt(next.prompt) ? undefined : currentThreadTarget(get()),
+        share: next.audience?.target,
         cwd: next.cwd,
         agentType: next.agentType,
         prompt: next.prompt,
@@ -2345,16 +2401,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   stopAgent: async () => {
-    const { activeWorktree, runningChatByWorktree, promptQueueByChat } = get();
+    const { activeWorktree, runningChatByWorktree } = get();
     if (!activeWorktree) return;
     const chatId = runningChatByWorktree[activeWorktree.id];
     await window.partyvibe.stopAgent(activeWorktree.id);
-    set((s) => ({
-      runningChatByWorktree: { ...s.runningChatByWorktree, [activeWorktree.id]: undefined },
-      agentStatusByWorktree: { ...s.agentStatusByWorktree, [activeWorktree.id]: 'idle' },
-      ...(chatId && (promptQueueByChat[chatId]?.length ?? 0) > 0
-        ? { queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'stopped' } }
-        : {}),
-    }));
+    set((s) => stoppedAgentState(s, activeWorktree.id, chatId));
   },
 }));
