@@ -62,6 +62,24 @@ export class TuiHost {
   ) {}
 
   get busy(): boolean { return this.running || this.submissions > 0; }
+  private pendingTheme?: string;
+
+  setTheme(appThemeId: string): void {
+    const map: Record<string, string> = {
+      default: 'lucent-orng',
+      nord: 'nord',
+      dracula: 'dracula',
+      'cursor-dark': 'cursor-dark',
+      black: 'black',
+    };
+    const tuiTheme = map[appThemeId];
+    if (!tuiTheme) return;
+    this.pendingTheme = tuiTheme;
+    if (this.worker) {
+      this.post({ type: 'theme', name: tuiTheme });
+    }
+  }
+
   get dirtyWorktrees(): string[] {
     return Array.from(this.panes.values()).filter(p => p.dirty || p.input.pending).map(p => p.tree);
   }
@@ -80,6 +98,9 @@ export class TuiHost {
     });
     const provider = this.provider = new TuiProvider(store, this.window);
     this.worker = worker;
+    if (this.pendingTheme) {
+      this.post({ type: 'theme', name: this.pendingTheme });
+    }
     worker.on('message', (msg: RuntimeResponse) => {
       if (worker !== this.worker) return;
       if (msg.type === 'consult') {

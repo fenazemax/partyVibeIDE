@@ -4,6 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { getThemeById } from '../themes';
 import { classifyTerminalKeyEvent } from '../utils/terminalInput';
 import type { TuiAppearance } from '../../../preload/tui';
 import {
@@ -60,6 +61,12 @@ const TERMINAL_THEME = {
 const TUI_THEMES = {
   'lucent-orng': { background: '#100e0d', foreground: '#fff7f1', cursor: '#ee7948',
     cursorAccent: '#100e0d', selectionBackground: '#ec5b2b66' },
+  nord: { background: '#2e3440', foreground: '#eceff4', cursor: '#88c0d0',
+    cursorAccent: '#2e3440', selectionBackground: '#88c0d055' },
+  dracula: { background: '#282a36', foreground: '#f8f8f2', cursor: '#bd93f9',
+    cursorAccent: '#282a36', selectionBackground: '#bd93f955' },
+  'cursor-dark': { background: '#181818', foreground: '#e4e4e4', cursor: '#4f8ff7',
+    cursorAccent: '#181818', selectionBackground: '#4f8ff755' },
   black: { background: '#000000', foreground: '#f5f5f5', cursor: '#ffffff',
     cursorAccent: '#000000', selectionBackground: '#ffffff55' },
   white: { background: '#ffffff', foreground: '#181818', cursor: '#000000',
@@ -218,6 +225,14 @@ function TerminalView({
     }
   };
 
+  const themeId = useAdeStore((s) => s.themeId);
+
+  useEffect(() => {
+    if (!tui && termRef.current) {
+      termRef.current.options.theme = getThemeById(themeId).terminal;
+    }
+  }, [themeId, tui]);
+
   useEffect(() => {
     if (!shellsLoaded) return;
     const container = containerRef.current;
@@ -231,7 +246,7 @@ function TerminalView({
       fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
       fontSize: 13,
       lineHeight: 1.35,
-      theme: tui ? TUI_THEMES['lucent-orng'] : TERMINAL_THEME,
+      theme: tui ? TUI_THEMES['lucent-orng'] : getThemeById(useAdeStore.getState().themeId).terminal,
     });
     term.attachCustomKeyEventHandler((ev) => {
       if (tui && ev.type === 'keydown' && !ev.isComposing && ev.keyCode !== 229 &&
@@ -553,6 +568,8 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
   const termHostRef = useRef<HTMLDivElement | null>(null);
   const terminal = useAdeStore((s) => s.remoteTerminalByWorktree[worktree.id]);
   const setCenterMode = useAdeStore((s) => s.setCenterMode);
+  const themeId = useAdeStore((s) => s.themeId);
+  const remoteTermRef = useRef<Terminal | null>(null);
   const canView = worktree.isOnline && worktree.visibility === 'party';
   const [layout, setLayout] = useState<{
     hasFixedSize: boolean;
@@ -571,6 +588,12 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
   });
 
   useEffect(() => {
+    if (remoteTermRef.current) {
+      remoteTermRef.current.options.theme = getThemeById(themeId).terminal;
+    }
+  }, [themeId]);
+
+  useEffect(() => {
     const viewport = viewportRef.current;
     const termHost = termHostRef.current;
     if (!viewport || !termHost) return;
@@ -582,8 +605,9 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
       fontSize: 13,
       lineHeight: 1.35,
       scrollback: 5000,
-      theme: TERMINAL_THEME,
+      theme: getThemeById(useAdeStore.getState().themeId).terminal,
     });
+    remoteTermRef.current = term;
     term.attachCustomKeyEventHandler((ev) => {
       const decision = classifyTerminalKeyEvent(ev, {
         isMac: IS_MAC,

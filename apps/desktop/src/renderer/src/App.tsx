@@ -10,6 +10,7 @@ import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { UserAvatar } from './components/UserAvatar';
 import { voiceManager } from './services/voiceManager';
 import { useAdeStore } from './store/adeStore';
+import { applyThemeToDocument } from './themes';
 
 const SPLITTER_WIDTH = 4;
 const MIN_WORKSPACE_WIDTH = 400;
@@ -61,6 +62,11 @@ export function App() {
   const [draggingPane, setDraggingPane] = useState<'left' | 'right' | null>(null);
   const [platform, setPlatform] = useState<string>('win32');
   const [tuiEnabled, setTuiEnabled] = useState(false);
+
+  const themeId = useAdeStore((s) => s.themeId);
+  useEffect(() => {
+    applyThemeToDocument(themeId);
+  }, [themeId]);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);

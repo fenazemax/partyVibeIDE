@@ -667,7 +667,7 @@ fn themes_preview_locally_apply_once_and_restore_current_theme_on_escape() {
     assert_eq!(background(&mut app), Theme::White.palette().base);
     assert!(wire(&mut app).is_empty());
     enter(&mut app, "/themes");
-    assert_eq!(app.selected, 2);
+    assert_eq!(app.selected, 5);
     key(&mut app, KeyCode::Home);
     key(&mut app, KeyCode::Enter);
     assert_eq!(wire(&mut app), [r#"{"type":"theme","name":"lucent-orng"}"#]);

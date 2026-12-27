@@ -46,6 +46,7 @@ export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
   getMinimizeToTray: () => Promise<boolean>;
   setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
+  setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
   openDesktopRelease: () => Promise<void>;
@@ -326,6 +327,8 @@ const api: PartyVibeAPI = {
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
   getMinimizeToTray: () => ipcRenderer.invoke('settings:getMinimizeToTray'),
   setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
+  setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
+    ipcRenderer.invoke('window:setTheme', opts),
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
   openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),

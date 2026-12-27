@@ -878,6 +878,33 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
   ipcMain.handle('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
+  ipcMain.handle(
+    'window:setTheme',
+    (_e, opts: { themeId?: string; backgroundColor?: string; symbolColor?: string }) => {
+      if (typeof opts?.themeId === 'string') {
+        tui.setTheme(opts.themeId);
+      }
+      if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+      const hex = /^#[0-9a-fA-F]{6}$/;
+      const bg = typeof opts?.backgroundColor === 'string' && hex.test(opts.backgroundColor)
+        ? opts.backgroundColor
+        : null;
+      const sym = typeof opts?.symbolColor === 'string' && hex.test(opts.symbolColor)
+        ? opts.symbolColor
+        : null;
+      if (bg) {
+        mainWindow.setBackgroundColor(bg);
+      }
+      if (process.platform !== 'darwin' && bg && sym && typeof mainWindow.setTitleBarOverlay === 'function') {
+        try {
+          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: 47 });
+        } catch {
+          // ignore on platforms without titleBarOverlay support
+        }
+      }
+      return { ok: true };
+    },
+  );
   ipcMain.handle('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);
     return { ok: true };

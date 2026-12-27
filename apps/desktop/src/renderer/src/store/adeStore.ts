@@ -1,5 +1,10 @@
 import { create } from 'zustand';
 import {
+  applyThemeToDocument,
+  loadSavedThemeId,
+  type AppThemeId,
+} from '../themes';
+import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
   type AgentBackgroundTask,
   type AgentEvent,
@@ -183,6 +188,7 @@ interface AdeState {
   runningChatByWorktree: Record<string, string | undefined>;
   tuiActivity: TuiActivity;
   busySendMode: BusySendMode;
+  themeId: AppThemeId;
   promptQueueByChat: Record<string, QueuedPromptItem[]>;
   queuePausedByChat: Record<string, QueuePauseReason | undefined>;
   pendingQuestionsByChat: Record<string, Array<Extract<AgentEvent, { type: 'question' }>>>;
@@ -238,6 +244,7 @@ interface AdeState {
   setSelectedModel: (model: string) => void;
   setSelectedEffort: (effort: 'low' | 'medium' | 'high' | 'xhigh') => void;
   setBusySendMode: (mode: BusySendMode) => void;
+  setThemeId: (themeId: AppThemeId) => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
   setSpannerStatus: (projectRoot: string, status: SpannerCgStatus) => void;
   setPartySnapshot: (snapshot: PartySessionSnapshot) => void;
@@ -489,6 +496,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   runningChatByWorktree: {},
   tuiActivity: { busy: false, dirtyWorktrees: [] },
   busySendMode: loadBusySendMode(),
+  themeId: loadSavedThemeId(),
   promptQueueByChat: {},
   queuePausedByChat: {},
   pendingQuestionsByChat: {},
@@ -561,6 +569,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   setBusySendMode: (mode) => {
     saveBusySendMode(mode);
     set({ busySendMode: mode });
+  },
+  setThemeId: (themeId) => {
+    const applied = applyThemeToDocument(themeId);
+    set({ themeId: applied.id });
   },
   setVoiceSpeakingUserIds: (voiceSpeakingUserIds) => set({ voiceSpeakingUserIds }),
   setSpannerStatus: (projectRoot, status) =>
