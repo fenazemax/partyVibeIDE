@@ -78,6 +78,12 @@ test('TUI RPC requires a versioned one-use hello, handles split UTF-8 and drops 
       assert.deepEqual(events, []);
     }
 
+    // A client already waiting at handshake time must be cut off as soon as
+    // the first valid hello claims the channel, on pipes and sockets alike.
+    const waiting = connect(channel.path);
+    t.after(() => { waiting.destroy(); });
+    await once(waiting, 'connect');
+    const rejected = once(waiting, 'close');
     const peer = connect(channel.path);
     t.after(() => { peer.destroy(); });
     const reply = once(peer, 'data');
@@ -87,13 +93,18 @@ test('TUI RPC requires a versioned one-use hello, handles split UTF-8 and drops 
     peer.write(bytes.subarray(0, split));
     peer.write(bytes.subarray(split));
     assert.equal(String((await reply)[0]), '{"type":"received"}\n');
-    assert.deepEqual(events, ['connected', command]);
-    const replay = connect(channel.path);
-    await once(replay, 'error');
+    await rejected;
     assert.deepEqual(events, ['connected', command]);
 
+    // Windows can queue a new connect while the last pipe instance is busy,
+    // even after server.close(). Release that instance before probing again.
+    const closed = once(peer, 'close');
     peer.write('x'.repeat(100_001));
-    await disconnected;
+    await Promise.all([disconnected, closed]);
+    const replay = connect(channel.path);
+    t.after(() => { replay.destroy(); });
+    await once(replay, 'error');
+    assert.deepEqual(events, ['connected', command]);
     channel.close();
     if (process.platform !== 'win32') assert.equal(existsSync(dirname(channel.path)), false);
   });

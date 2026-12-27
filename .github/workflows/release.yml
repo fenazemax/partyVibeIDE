@@ -13,7 +13,7 @@ permissions:
 # Select the next version only after the previous release finishes. A later
 # master push also picks up any intermediate changes skipped by concurrency.
 concurrency:
-  group: desktop-github-releases
+  group: unsigned-desktop-production
   cancel-in-progress: false
 
 jobs:
@@ -61,7 +61,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.version != ''
     strategy:
-      fail-fast: false
+      # A release always requires both platforms. Free the other runner on failure.
+      fail-fast: true
       matrix:
         include:
           - os: macos-15
