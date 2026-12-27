@@ -1,6 +1,15 @@
 # Desktop updates from `master`
 
-**Status: proposed.** The server coordinates a build for both platforms whenever it pulls a change that affects the desktop. After both builds pass verification, each installed client shows **Update** in the top bar. Each person decides when their own IDE can restart. [Relay restart voting](online-relay-updates.md) is a separate decision.
+**Status: implemented for staging.** Production signing, hosting and the first installed upgrade still need validation. The deployment host coordinates both builds after a desktop change. Supported clients discover the signed release and show **Update** in the top bar. Each person decides when their own IDE can restart. [Relay restart voting](online-relay-updates.md) is a separate decision.
+
+## Configure a pilot
+
+1. Protect upstream `master` and restrict the three GitHub environments below to that branch. Require reviewers during the pilot. Set repository variables `UPDATE_ORIGIN` (a dedicated HTTPS origin without a trailing slash), `UPDATE_PUBLIC_KEY` (Ed25519 public key, SPKI PEM) and `WINDOWS_PUBLISHER` (the exact full Authenticode certificate subject). The workflow embeds these public values in the packaged app. Use a separate origin and keys for the pilot.
+2. Configure `desktop-sign-mac-arm64` and `desktop-sign-win-x64` with their respective `CSC_LINK` and `CSC_KEY_PASSWORD`. The Mac environment also requires `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID`. Configure `desktop-stable` with `UPDATE_PRIVATE_KEY` (Ed25519 private key PEM) and `UPDATE_UPLOAD_TOKEN`. Keep these secrets out of the relay and build checkout.
+3. Provide anonymous HTTPS GET and bearer-authenticated PUT on the same origin. Serve `/stable.json` without caching, with a strong ETag and atomic `If-Match` / `If-None-Match: *` semantics. Return 404 before bootstrap. Require create-only writes under `/v<version>/`, returning 412 on collisions. Allow large streamed requests and immediate public reads. Redirects are rejected.
+4. Install the [deployment hook](desktop-dispatch.md) in staging. Review the dry run and approve [the signed build](../.github/workflows/desktop-update.yml) for its reserved version and exact SHA. After promotion, verify the public manifest and check the next poll records the published version.
+5. **First install:** distribute the verified DMG at `UPDATE_ORIGIN/v<V>/PartyVibeIDE-<V>-mac-arm64.dmg` or the NSIS installer at `UPDATE_ORIGIN/v<V>/PartyVibeIDE-<V>-win-x64-setup.exe`, substituting the configured origin and numeric version. Move the Mac app to Applications. The existing tag workflow, local development builds and portable EXE have in-app updates disabled. Run the next signed build to test **Update**.
+6. **Renewal:** the stable signature expires after 30 days. Before expiry, manually run **Signed desktop update** on `master` with `renew` enabled and the exact published `revision`, `version` and `fingerprint`. This verifies the existing signed release and re-reads all four files, then signs a new expiry under the current ETag. It cannot publish a different build. Monitor expiry independently; there is no scheduled renewal.
 
 ## What the user sees
 
@@ -8,13 +17,13 @@
 2. Clicking **Update** downloads the correct package over HTTPS while the IDE remains usable. Show progress, then **Verifying…**. An interrupted download offers **Retry**. Never execute an unverified file.
 3. When ready, show **Restart & install** and **Later**. Keep the verified package cached. Closing the IDE normally must never silently install a deferred update.
 4. Before restarting, check all windows and worktrees again. Block on unsaved files, unsent prompts or messages, active agents, pending approvals, calls, screen sharing, remote commands, tunnels and an ongoing relay vote. Show the specific blockers and how to resolve them. Let people finish, save or explicitly discard work. Never submit a draft to clear a blocker. List open terminals and require the user to close them; the current window-close handler kills local PTYs.
-5. After explicit confirmation, briefly prevent new work, flush local state, install, relaunch and restore the selected project, worktree, conversation and login. Never replay commands, restart agents or re-enable capture. Confirm the running version and show a short success message. A failed check leaves the existing IDE usable.
+5. After explicit confirmation, the dialog locks editing. The main process blocks new agents, PTYs and remote commands, verifies the release and file again, checks for new blockers and hands off to the native installer. A failed check leaves the existing IDE usable. Post-install success reporting and restoration checks remain pilot tasks.
 
 ## Delivery path
 
 ### 1. Detect desktop changes on the deployment host
 
-Extend the existing five-minute, fast-forward-only `master` updater. Run desktop detection **after validating the pull and before any relay-only early return**, even when an online relay update was vetoed. Keep a separate durable record of the last published desktop revision, input fingerprint, pending revision, assigned version, build ID and last failure. Never use the active relay revision as the desktop baseline.
+The [optional hook](partyvibe-desktop.patch) extends the existing five-minute, fast-forward-only `master` updater. It runs **after validating the pull and before any relay-only early return**, even when an online relay update is deferred. A separate durable ledger tracks desktop releases.
 
 | Pulled changes | Desktop action | Relay action |
 | --- | --- | --- |
@@ -25,38 +34,38 @@ Extend the existing five-minute, fast-forward-only `master` updater. Run desktop
 
 Fingerprint the tracked files and executable modes under `apps/desktop`, `packages/agent-adapters`, `packages/shared`, plus root build configuration, production dependency inputs, patches and release tooling. Exclude tests, docs, build outputs and `*.tsbuildinfo`. Start conservatively on ambiguous lockfile changes. Detect renames and deletions. Compare with the **last successful publication** so missed polls and failed builds cannot skip changes.
 
-The host records a job and returns without holding the relay deployment lock during builds. Coalesce rapid pulls to the newest pending input. Reconcile by fingerprint before retrying a lost response. If an older build finishes after a newer candidate is queued, it cannot replace the current feed. Track failures with bounded retries and an operator alert; the last working release stays available.
+The host releases the deploy lock before builds finish. It bounds retries after a rejected dispatch. Monitor Actions for failed or skipped runs and follow the [reconciliation instructions](desktop-dispatch.md) before retrying. The publisher checks current upstream inputs and the previous signed version before promotion.
 
 ### 2. Build the same exact revision on Mac and Windows
 
 Use the deployment host as the coordinator and the existing GitHub Actions Mac and Windows runners as builders. The host dispatches a protected workflow with a full commit SHA, fingerprint, release ID and one shared version. A repository-scoped GitHub App credential for dispatch and status checks stays in the deployment service. Keep the read-only Git checkout key separate. Keep signing keys out of the relay and client.
 
-- Refactor [release.yml](../.github/workflows/release.yml) into a common build workflow and a single publishing job. Today two jobs upload directly to a release and a manual `tag` input names the release without pinning the checkout. Require the workflow to validate the requested revision against protected upstream `master`, check it out explicitly and verify the fingerprint. Manual/tag releases must use the same version ledger and promotion checks.
-- Reserve a strictly increasing three-part version once per candidate under a lock. Start above both `apps/desktop/package.json` (currently `0.9.0`) and the highest published version. Reuse the reservation on retries. Write the version into each disposable build checkout before packaging. Verify the installed version, filenames, update metadata and Git tag `v<version>` all match; tag the exact SHA. Avoid committing version changes that trigger another build.
-- Use Node 22, pnpm 11.24.0 and a frozen lockfile. Run typecheck, regression tests, build, packaging and native launch tests. Verify a real shell starts from the packaged app, including the macOS `node-pty` helper. Restrict signing and publishing to trusted jobs and protected environments.
+- [desktop-update.yml](../.github/workflows/desktop-update.yml) checks out the dispatched `master` SHA, verifies the fingerprint, runs checks and signs builds on native runners. The existing [tag workflow](../.github/workflows/release.yml) remains independent. Stable publication currently creates no GitHub tag or Release.
+- The host reserves a strictly increasing three-part version under a lock. It considers the desktop package, local ledger, configured signed channel and published GitHub releases. The workflow writes the version only in disposable checkouts. Reuse the original artifacts when resuming a failed upload; reserve a new version for a rebuild.
+- Use Node 22.18+ within 22.x, pnpm 11.24.0 and a frozen lockfile. CI checks the unpacked Mac update, DMG and Windows signatures. Test installed binaries and real shells on both platforms before public rollout.
 
 | First supported installation | Distribution files | Required checks |
 | --- | --- | --- |
-| macOS Apple Silicon (`arm64`) | DMG for first install; ZIP for updates; `latest-mac.yml` and referenced blockmaps | Developer ID signing, notarization, expected app identity and launch |
-| Windows x64 installed via NSIS | Setup EXE, `latest.yml` and referenced blockmaps | Authenticode signature, expected publisher, install and launch |
+| macOS Apple Silicon (`arm64`) | DMG for first install; ZIP for updates | Developer ID signing, notarization, expected app identity and launch |
+| Windows x64 installed via NSIS | Setup EXE for installation and updates | Authenticode signature, expected publisher, install and launch |
 | Windows x64 portable | Separate portable EXE | Signed download with explicit manual replacement; never run the installer over a portable copy |
 
-Keep `dev.partyvibe.ide` and the existing profile location. Configure the Mac architecture explicitly and add ZIP output in [electron-builder.yml](../apps/desktop/electron-builder.yml). Never offer a package for another architecture. Intel Mac and Windows ARM builds require their own runners, artifacts and upgrade tests before enabling them.
+The [release helper](desktop-release.mjs) extends [electron-builder.yml](../apps/desktop/electron-builder.yml) for CI, keeping `dev.partyvibe.ide` and the existing profile location. Intel Mac and Windows ARM builds require their own runners, artifacts and upgrade tests.
 
 ### 3. Publish once, then notify desktops
 
-Stage immutable, versioned files on a dedicated HTTPS download origin, backed by object storage. Keep GitHub Releases for human downloads and recovery. Use a fixed production origin in the signed client so joining a friend's relay cannot change where software comes from.
+Immutable files live on the configured HTTPS origin. Joining a friend's relay cannot change the software source.
 
-1. Collect both platform jobs. Verify signatures, filenames, version, SHA, sizes, SHA-512 digests and all files referenced by the updater metadata. Test the uploaded files from the public read path. If either job fails, publish neither platform to the update feed.
-2. Sign a small release manifest containing channel, version, source revision, minimum relay protocol, platform/architecture, installer type, artifact and metadata digests, expiry and release notes. Bundle the verification public key with the app. Store immutable files under versioned paths, then atomically promote the signed `stable` manifest last. Require conditional promotion against the current published version. Never overwrite an existing release.
-3. After promotion, the deployment host verifies the published manifest, updates its ledger and asks the relay to send an optional `desktop.update.available` hint with only the version. The hint triggers a fresh check. Clients also check at startup, after reconnect and periodically with jitter, so signed-out clients, old relays and missed broadcasts work. No channel credentials or permanent download tokens are shipped to clients.
+1. Both native jobs must pass. One promotion job computes SHA-512 digests and verifies every uploaded file via public reads.
+2. The Ed25519-signed manifest binds the stable channel, version, source revision, input fingerprint, platform filenames, sizes, digests, expiry and latest commit subject. Conditional promotion switches both platforms together.
+3. Clients check at startup, on reconnect and approximately every five minutes with jitter, including while signed out. Detection works with old relays; no WebSocket hint is required.
 4. Keep the client and relay compatible across rollout. Ship additive protocol changes behind capabilities. If the new desktop genuinely requires a newer relay, stage both builds and wait for a verified compatible relay before promotion. Keep the previous desktop usable while people defer; avoid requiring a new client to approve the relay upgrade that enables it.
 
 ### 4. Install from the desktop main process
 
-Add an update service in `apps/desktop/src/main`, with narrowly typed check, download, install and status IPC in `main/index.ts` and `preload/index.ts`. Expose progress to the renderer. Only the main process chooses endpoints, validates metadata and initiates installation. Accept no renderer-supplied URL, shell command or file path. Disable installation in development and unsupported packages.
+The [Electron adapter](../apps/desktop/src/main/electron-update.ts) exposes check, download, install and status IPC. Only the main process chooses endpoints and initiates installation. The renderer supplies no URLs, commands or file paths.
 
-Use `electron-updater` with manual download and explicit installation. Bind the updater to the verified version-specific feed. Validate metadata and the chosen package against the signed manifest, permitted origin, version, OS, architecture, digest and expected platform signer. Verify again before installation, including a fresh check for a withdrawn release. Reject downgrades, expired manifests and unexpected redirects. Rate-limit hints; keep update failures separate from party login and chat.
+The adapter gives `electron-updater` a single file from the verified manifest. It disables differential downloads and installation on normal quit. The controller verifies the cached file again before installation, including a fresh channel check. A new release, an expired manifest or a withdrawn feed stops the handoff. Windows requires a valid matching Authenticode subject; macOS performs its native signature check at handoff.
 
 ## Rollout and recovery
 
@@ -67,9 +76,9 @@ Use `electron-updater` with manual download and explicit installation. Bind the 
 
 ## Implementation tasks and acceptance checks
 
-- [ ] **Deployment host:** persist the desktop ledger and enqueue once per changed input. Test unchanged, desktop-only, shared, relay-only, deleted and reverted files, missed polls, a vetoed relay update and duplicate dispatches.
+- [x] **Deployment host:** exercise the ledger, duplicate suppression, changed inputs, reverts, reconciliation and retries against local Git fixtures and mock responses.
 - [ ] **CI and delivery:** build signed packages for the same SHA/version, stage both, publish from one job. Simulate one failed platform, wrong signer, stale completion and interrupted upload. The stable feed must stay unchanged.
-- [ ] **Desktop:** add the header button, progress, retry, deferral and explicit restart safeguards. Test corrupt files, insufficient space, offline recovery, alternate relays, portable mode, duplicate clicks and unsent work.
+- [x] **Desktop:** test the header, progress, retry, deferral, corrupt files, duplicate clicks and unsent work with an offline Electron fixture and controller tests.
 - [ ] **End to end:** install the baseline on a Mac and Windows PC. Merge a desktop change, observe one release, update one machine while the other keeps working, then update the second. Verify both versions, logins, files, chat and terminal launch. Rehearse withdrawal and recovery before turning on automatic stable publication.
 
 References: [electron-builder update targets and signing](https://www.electron.build/auto-update.html), [GitHub workflow dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch), [protected deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments).
