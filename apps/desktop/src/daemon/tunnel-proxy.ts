@@ -147,6 +147,11 @@ export async function forwardPreviewRequest(opts: PreviewRequest): Promise<Tunne
 
 export class LocalTunnelProxyManager {
   private servers = new Map<string, { server: http.Server; localPort: number }>();
+  private opening = 0;
+
+  hasTunnels(): boolean {
+    return this.opening > 0 || this.servers.size > 0;
+  }
 
   async openTunnel(
     targetWorktreeId: string,
@@ -200,10 +205,15 @@ export class LocalTunnelProxyManager {
       }
     });
 
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, LOOPBACK, () => resolve());
-    });
+    this.opening++;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, LOOPBACK, () => resolve());
+      });
+    } finally {
+      this.opening--;
+    }
 
     const addr = server.address() as AddressInfo;
     this.servers.set(key, { server, localPort: addr.port });

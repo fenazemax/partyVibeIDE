@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { DesktopUpdateState } from './desktop-update';
 import type {
   AgentEvent,
   AgentType,
@@ -35,6 +36,11 @@ export interface SystemInfo {
 
 export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
+  getDesktopUpdate: () => Promise<DesktopUpdateState>;
+  checkDesktopUpdate: () => Promise<DesktopUpdateState>;
+  downloadDesktopUpdate: () => Promise<DesktopUpdateState>;
+  installDesktopUpdate: () => Promise<DesktopUpdateState>;
+  onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
 
   // Projects & Worktrees
   listProjects: () => Promise<ProjectRecord[]>;
@@ -245,6 +251,15 @@ export interface PartyVibeAPI {
 
 const api: PartyVibeAPI = {
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
+  getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
+  checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
+  downloadDesktopUpdate: () => ipcRenderer.invoke('desktop-update:download'),
+  installDesktopUpdate: () => ipcRenderer.invoke('desktop-update:install'),
+  onDesktopUpdate: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state);
+    ipcRenderer.on('desktop-update:state', listener);
+    return () => ipcRenderer.removeListener('desktop-update:state', listener);
+  },
 
   listProjects: () => ipcRenderer.invoke('projects:list'),
   pickAndAddProject: () => ipcRenderer.invoke('projects:pickAndAdd'),

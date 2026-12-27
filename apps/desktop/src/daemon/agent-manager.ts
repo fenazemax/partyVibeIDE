@@ -15,6 +15,10 @@ export class AgentSessionManager {
   private activeProcs = new Map<string, ChildProcess>();
   private preparing = new Map<string, symbol>();
 
+  hasActiveRun(): boolean {
+    return this.activeProcs.size > 0 || this.preparing.size > 0;
+  }
+
   async runPrompt(
     worktreeId: string,
     cwd: string,

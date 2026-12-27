@@ -46,6 +46,7 @@ export class PartyNetworkClient {
   private watching: { worktreeId: string; activity?: WatcherActivity } | null = null;
   private pendingRpcs = new Map<string, PendingRpc>();
   private pendingExec = new Map<string, RemoteExecRequest>();
+  private runningScripts = 0;
   private pendingTunnelReqs = new Map<
     string,
     { resolve: (res: TunnelHttpResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
@@ -79,6 +80,14 @@ export class PartyNetworkClient {
 
   getSnapshot(): PartySessionSnapshot {
     return this.snapshot;
+  }
+
+  desktopUpdateBlocker(): string | undefined {
+    if (this.pendingExec.size) return 'Ответьте на запросы запуска скриптов.';
+    if (this.runningScripts) return 'Дождитесь завершения запущенных по запросу скриптов.';
+    if (this.pendingTunnelReqs.size || [...this.sharedPortsByLocalId.values()].some(ports => ports.length)) {
+      return 'Остановите общий доступ к портам и дождитесь завершения запросов.';
+    }
   }
 
   private emitSnapshot(): void {
@@ -722,6 +731,9 @@ export class PartyNetworkClient {
       env: process.env,
     });
 
+    // A running process survives loss of the relay connection.
+    this.runningScripts++;
+    child.once('close', () => { this.runningScripts--; });
     let finished = false;
     const sendChunk = (chunk: string, done = false, exitCode?: number) => {
       if (finished || socket !== this.ws || !this.canRunScript(request)) return;
