@@ -1,0 +1,13 @@
+--- a/partyvibe-update
++++ b/partyvibe-update
+@@ -81,5 +81,10 @@
+ sha=$("${gitcmd[@]}" rev-parse HEAD)
+ [[ $sha =~ ^[a-f0-9]{40}$ && $sha == "$("${gitcmd[@]}" rev-parse refs/remotes/origin/master)" ]] ||
+   { echo 'Checkout diverged from origin/master' >&2; exit 1; }
++# Keep the pull lock through dispatch only. No relay decision depends on a client build.
++if [[ $mode == auto && -f /etc/systemd/system/partyvibe-desktop.service ]]; then
++  systemctl start partyvibe-desktop.service ||
++    echo 'Desktop dispatch failed; inspect partyvibe-desktop.service' >&2
++fi
+ release=$base/releases/$sha
+ if [[ $current == "$release" ]]; then

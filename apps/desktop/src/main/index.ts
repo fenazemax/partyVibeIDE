@@ -61,6 +61,7 @@ import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
+import { registerDesktopUpdates } from './electron-update';
 
 const requestedPort = Number(process.env.PARTYVIBE_CDP_PORT);
 const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535
@@ -73,6 +74,7 @@ let stateStore: LocalStateStore;
 let openCode: OpenCodeSessions;
 const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
+let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
 let activeWatchedWorktreeId: string | null = null;
 const worktreeWatcher = new WorktreeWatcher();
 const agentManager = new AgentSessionManager();
@@ -276,6 +278,7 @@ function createWindow(): void {
     mainWindow = null;
   });
   partyClient.initAutoConnect();
+  desktopUpdates.refresh();
 }
 
 function submitOpenCode(
@@ -601,6 +604,7 @@ function registerIpcHandlers(): void {
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
+      desktopUpdates.assertCanStartWork();
       if (nativeRuns.has(opts.worktreeId)) throw new Error('OpenCode ещё работает в этом worktree');
       if (partyClient.submissionsPaused()) throw new Error('Дождись подключения или выбери «Позже».');
       const savedAttachments = validateAndSaveAttachments(
@@ -738,6 +742,7 @@ function registerIpcHandlers(): void {
         shareWithParty?: boolean;
       },
     ) => {
+      desktopUpdates.assertCanStartWork();
       const existing = ptySessions.get(opts.id);
       if (existing) {
         existing.kill();
@@ -1010,8 +1015,10 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(
     'party:sharePort',
-    (_e, opts: { localWorktreeId: string; port: number; label?: string }) =>
-      partyClient.sharePort(opts.localWorktreeId, opts.port, opts.label),
+    (_e, opts: { localWorktreeId: string; port: number; label?: string }) => {
+      desktopUpdates.assertCanStartWork();
+      return partyClient.sharePort(opts.localWorktreeId, opts.port, opts.label);
+    },
   );
   ipcMain.handle(
     'party:unsharePort',
@@ -1021,6 +1028,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'party:openTunnel',
     async (_e, opts: { targetWorktreeId: string; port: number }) => {
+      desktopUpdates.assertCanStartWork();
       const localUrl = await tunnelProxy.openTunnel(
         opts.targetWorktreeId,
         opts.port,
@@ -1081,6 +1089,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'party:requestExec',
     (_e, opts: { targetWorktreeId: string; scriptName: string }) => {
+      desktopUpdates.assertCanStartWork();
       partyClient.requestRemoteExec(opts.targetWorktreeId, opts.scriptName);
       return { ok: true };
     },
@@ -1088,6 +1097,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'party:respondExec',
     (_e, opts: { execId: string; approved: boolean }) => {
+      if (opts.approved) desktopUpdates.assertCanStartWork();
       return { ok: partyClient.respondRemoteExec(opts.execId, opts.approved === true) };
     },
   );
@@ -1170,6 +1180,7 @@ app.whenReady().then(() => {
     });
     return response === 1;
   });
+  let connected = false;
   partyClient = new PartyNetworkClient(
     stateStore,
     (msg) => {
@@ -1178,12 +1189,20 @@ app.whenReady().then(() => {
       }
     },
     (snapshot) => {
+      if (snapshot.connected && !connected) desktopUpdates.refresh();
+      connected = snapshot.connected;
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('party:snapshot', snapshot);
       }
     },
     announceSharedPtys,
   );
+  desktopUpdates = registerDesktopUpdates(() => mainWindow, () => {
+    if (nativeRuns.size || agentManager.hasActiveRun()) return 'Дождитесь завершения работы агентов.';
+    if (ptySessions.size) return `Закройте терминалы во всех рабочих деревьях (открыто: ${ptySessions.size}).`;
+    if (tunnelProxy.hasTunnels()) return 'Выйдите из PartyVibe, чтобы закрыть открытые туннели.';
+    return partyClient.desktopUpdateBlocker();
+  });
   registerIpcHandlers();
   createWindow();
 

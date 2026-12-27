@@ -50,6 +50,7 @@ export class PartyNetworkClient {
   private watching: { worktreeId: string; activity?: WatcherActivity } | null = null;
   private pendingRpcs = new Map<string, PendingRpc>();
   private pendingExec = new Map<string, RemoteExecRequest>();
+  private runningScripts = 0;
   private pendingTunnelReqs = new Map<
     string,
     { resolve: (res: TunnelHttpResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
@@ -88,6 +89,16 @@ export class PartyNetworkClient {
     return this.snapshot;
   }
 
+  desktopUpdateBlocker(): string | undefined {
+    if (this.getRelayRestart()) return 'Дождитесь окончания голосования или перезапуска сервера.';
+    if (this.pendingExec.size) return 'Ответьте на запросы запуска скриптов.';
+    if (this.runningScripts) return 'Дождитесь завершения запущенных по запросу скриптов.';
+    if (this.pendingRpcs.size || this.ws?.bufferedAmount) return 'Дождитесь завершения обмена данными с пати.';
+    if (this.pendingTunnelReqs.size || [...this.sharedPortsByLocalId.values()].some(ports => ports.length)) {
+      return 'Остановите общий доступ к портам и дождитесь завершения запросов.';
+    }
+  }
+
   // Keep the proposal and this desktop's decision only for this live connection.
   getRelayRestart() {
     if (this.restart && this.restart.expiresAt <= Date.now()) this.restart = null;
@@ -105,7 +116,7 @@ export class PartyNetworkClient {
     const restart = this.getRelayRestart();
     if (!this.snapshot.connected || restart?.phase !== 'pending' || restart.requestId !== requestId ||
         typeof agree !== 'boolean' || restart.localVote === false || restart.localVote === agree) return false;
-    if (agree && (this.pendingExec.size || this.pendingRpcs.size || this.pendingTunnelReqs.size ||
+    if (agree && (this.pendingExec.size || this.runningScripts || this.pendingRpcs.size || this.pendingTunnelReqs.size ||
         this.sharedRuns.size || this.ws?.bufferedAmount)) return false;
     if (!this.sendWs({ type: 'relay.restart.vote', requestId, agree })) return false;
     // A yes can be withdrawn with Later until the relay announces approval.
@@ -867,6 +878,9 @@ export class PartyNetworkClient {
       env: process.env,
     });
 
+    // A running process survives loss of the relay connection.
+    this.runningScripts++;
+    child.once('close', () => { this.runningScripts--; });
     let finished = false;
     const sendChunk = (chunk: string, done = false, exitCode?: number) => {
       if (finished || socket !== this.ws || !this.canRunScript(request)) return;

@@ -21,6 +21,7 @@ import {
 import type { BrowserState, FileTreeEntry } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
 import { useAdeStore, type RightTab } from '../store/adeStore';
+import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { WorktreeTerminals } from './TerminalView';
 import { PinnedActivity } from './PartyThreads';
@@ -138,6 +139,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
     activeWorktree ? linkedPeers(party, projectLinks, activeWorktree.projectId) : []);
   const diffMode = diffOnly ? 'unified' : preferredDiff;
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  useUpdateDraft('party', Object.values(chatDrafts).some(Boolean));
   const [diffListHeight, setDiffListHeight] = useState<number>(() => {
     try {
       const n = Number(localStorage.getItem('partyvibe:diffListHeight'));

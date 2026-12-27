@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
 import type { CanvasCursor, CanvasPin, CanvasPoint, CanvasStroke } from '@partyvibe/shared';
+import { useUpdateDraft } from '../store/updateDrafts';
 
 export type DrawTool = 'off' | 'pen' | 'laser' | 'pin';
 
@@ -56,6 +57,7 @@ export function ChatCanvasOverlay({
   const [draftPoints, setDraftPoints] = useState<CanvasPoint[] | null>(null);
   const [draftPin, setDraftPin] = useState<CanvasPoint | null>(null);
   const [draftPinText, setDraftPinText] = useState('');
+  useUpdateDraft('canvas', Boolean(draftPinText || draftPoints?.length));
   const [openPinId, setOpenPinId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const lastCursorSentRef = useRef(0);

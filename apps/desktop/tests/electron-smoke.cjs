@@ -201,6 +201,64 @@ async function smoke() {
       || s.right > columns[i + 1].right || s.bottom > innerHeight)) {
     throw new Error(`Invalid layout: ${JSON.stringify({ columns, screens })}`);
   }
+
+  const update = () => document.querySelector('header button[aria-haspopup="dialog"]');
+  const details = () => document.querySelector('dialog[open]');
+  const button = (root, text) => [...(root?.querySelectorAll('button') ?? [])]
+    .find(el => el.textContent.trim() === text);
+  const restart = () => button(details(), 'Перезапустить и установить');
+  function edit(el, value) {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  await wait('available update', () => update()?.textContent.includes('Update · 1.2.4'));
+  update().click();
+  await wait('download progress', () => details()?.querySelector('progress')?.value === 37);
+  await wait('retry failed download', () => button(details(), 'Повторить'));
+  button(details(), 'Повторить').click();
+  await wait('new check succeeded', () => !details() && update()?.textContent.includes('1.2.4'));
+  update().click();
+  await wait('verification', () => details()?.textContent.includes('Проверка обновления'));
+  await wait('explicit restart choice', () => restart() && !restart().disabled);
+  if (!details().textContent.includes('1.2.3') || !details().textContent.includes('Тестовый выпуск')) {
+    throw new Error('Missing update details');
+  }
+  button(details(), 'Позже').click();
+  await wait('defer without disturbing shells', () => !details() && !grid.inert && String(pids()) === String(ids));
+
+  await window.partyvibe.partySetActiveSpace('room');
+  const roomTab = () => [...tools.querySelectorAll('[role="tab"]')].find(el => el.textContent.startsWith('Пати'));
+  const draft = () => tools.querySelector('input[placeholder^="Написать"]');
+  roomTab().click();
+  await wait('party composer', draft);
+  edit(draft(), 'Не отправлять');
+  await window.partyvibe.partySetActiveSpace(null);
+  await wait('previous room hidden', () => !draft());
+  tab('Файлы').click();
+  await wait('editable fixture', () => button(tools, 'change.txt'));
+  button(tools, 'change.txt').click();
+  const editor = () => tools.querySelector('textarea:not(.xterm-helper-textarea)');
+  await wait('file loaded', () => editor()?.value.includes('Diff fixture'));
+  edit(editor(), 'Не потерять');
+  update().click();
+  await wait('file and hidden room block restart', () => restart()?.disabled
+    && details().textContent.includes('Файлы') && details().textContent.includes('черновики'));
+  button(details(), 'Позже').click();
+  await wait('file edits preserved', () => !grid.inert && editor()?.value === 'Не потерять');
+  button(tools, 'Сохранить').click();
+  await wait('file saved', () => button(tools, 'Сохранить')?.disabled);
+  await window.partyvibe.partySetActiveSpace('room');
+  roomTab().click();
+  await wait('draft preserved', () => draft()?.value === 'Не отправлять');
+  edit(draft(), '');
+  update().click();
+  await wait('restart re-enabled', () => restart() && !restart().disabled);
+  restart().click();
+  await wait('install lock', () => grid.inert && details()?.textContent.includes('Подготовка к перезапуску')
+    && !button(details(), 'Позже'));
+  await wait('main-process blocker', () => details()?.textContent.includes('Закройте терминалы') && !restart()?.disabled);
+  button(details(), 'Позже').click();
+  await wait('workspace unlocked', () => !grid.inert && draft());
   tab('Чат').click();
   choose(workspace.querySelector('[aria-label="Выбор агента"]'), 'opencode');
   await window.partyvibe.partySetActiveSpace('room');
@@ -218,6 +276,20 @@ async function smoke() {
     composer().dispatchEvent(new Event('input', { bubbles: true }));
   };
   const agent = workspace.querySelector('[aria-label="Выбор агента"]');
+  const image = new DataTransfer();
+  const gif = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), c => c.charCodeAt(0));
+  image.items.add(new File([gif], 'draft.gif', { type: 'image/gif' }));
+  const fileInput = workspace.querySelector('input[type=file]');
+  fileInput.files = image.files;
+  fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+  const removeImage = () => workspace.querySelector('[aria-label="Удалить вложение draft.gif"]');
+  await wait('attachment without text', () => removeImage() && !composer().value);
+  update().click();
+  await wait('attachment blocks install', () => restart()?.disabled && details().textContent.includes('вложения'));
+  button(details(), 'Позже').click();
+  await wait('unsent attachment preserved', () => !grid.inert && removeImage());
+  removeImage().click();
+  await wait('attachment cleared', () => !removeImage());
   choose(agent, 'claude');
   await wait('Claude chat', () => composer()?.placeholder.includes('claude'));
   enterText('DB_PASSWORD=never-send');
@@ -226,6 +298,10 @@ async function smoke() {
   await wait('editing a sensitive draft requires consent', () => workspace.innerText.includes('Приватный черновик'));
   choose(agent, 'codex');
   await wait('Codex has a separate draft', () => composer()?.placeholder.includes('codex') && !composer().value);
+  update().click();
+  await wait('hidden Claude draft blocks install', () => restart()?.disabled && details().textContent.includes('черновики'));
+  button(details(), 'Позже').click();
+  await wait('hidden draft preserved', () => !grid.inert && !details());
   choose(agent, 'claude');
   await wait('Claude draft stays private', () => composer()?.value === 'never-send' &&
     workspace.innerText.includes('Приватный черновик'));
@@ -236,9 +312,9 @@ async function smoke() {
   await window.partyvibe.partySetActiveSpace(null);
   await wait('clear on leaving', () => document.title === 'draft cleared');
   await window.partyvibe.partySetActiveSpace('room');
-  const button = text => [...workspace.querySelectorAll('button')].find(el => el.innerText.trim() === text);
-  await wait('draft held after returning to room', () => button('Поделиться в «Room»'));
-  button('Поделиться в «Room»').click();
+  const workspaceButton = text => button(workspace, text);
+  await wait('draft held after returning to room', () => workspaceButton('Поделиться в «Room»'));
+  workspaceButton('Поделиться в «Room»').click();
   await wait('share with room after confirmation', () => document.title === 'draft published');
   workspace.querySelector('button[title^="Меняет видимость"]').click();
   await wait('private chat clears draft', () => document.title === 'draft cleared' && composer().value === 'draft visible');
@@ -256,6 +332,10 @@ async function smoke() {
       proposal().innerText.includes('Ждём остальных') && voteButton('Разрешить перезапуск').disabled);
   };
   await propose('postpone');
+  update().click();
+  await wait('relay vote blocks install', () => restart()?.disabled && details().textContent.includes('голосования'));
+  button(details(), 'Позже').click();
+  await wait('return to relay vote', () => !grid.inert && !details());
   voteButton('Позже').click();
   await wait('restart postponed', () => !proposal());
   await propose('agree');
@@ -274,13 +354,13 @@ async function smoke() {
   await wait('private run', () => document.title === 'private run' && !composer().value);
   workspace.querySelector('button[title^="Меняет видимость"]').click();
   await wait('public source chat', () => workspace.innerText.includes('Черновик видит вся пати'));
-  button('Сессии OpenCode').click();
-  await wait('OpenCode session browser', () => workspace.querySelector('dialog[open]') && button('Продолжить'));
-  button('Архив').click();
-  await wait('archived sessions', () => button('Восстановить'));
-  button('Архив').click();
-  await wait('active sessions', () => button('Продолжить'));
-  button('Продолжить').click();
+  workspaceButton('Сессии OpenCode').click();
+  await wait('OpenCode session browser', () => workspace.querySelector('dialog[open]') && workspaceButton('Продолжить'));
+  workspaceButton('Архив').click();
+  await wait('archived sessions', () => workspaceButton('Восстановить'));
+  workspaceButton('Архив').click();
+  await wait('active sessions', () => workspaceButton('Продолжить'));
+  workspaceButton('Продолжить').click();
   await wait('resume in private chat', () => !workspace.querySelector('dialog[open]') &&
     workspace.innerText.includes('Приватный чат') && workspace.innerText.includes('imported history'));
   if (document.title !== 'private run') throw new Error('Unexpected agent or draft IPC');
@@ -313,6 +393,38 @@ app.once('browser-window-created', (_, win) => {
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, handler);
   }
+  // No feed access or real installation. Keep the real preload subscription and invocations.
+  const release = { currentVersion: '1.2.3', version: '1.2.4', notes: 'Тестовый выпуск', size: 1048576 };
+  let state = { ...release, phase: 'available' };
+  let downloads = 0, checks = 0, installs = 0;
+  const emit = (phase, data) => {
+    state = { ...release, phase, ...data };
+    win.webContents.send('desktop-update:state', state);
+    return state;
+  };
+  const pause = () => new Promise(resolve => setTimeout(resolve, 350));
+  stub('desktop-update:get', () => state);
+  stub('desktop-update:check', async () => {
+    checks++;
+    emit('checking');
+    await pause();
+    return emit('available');
+  });
+  stub('desktop-update:download', async () => {
+    downloads++;
+    emit('downloading', { percent: 37 });
+    await pause();
+    if (downloads === 1) return emit('error', { message: 'Сеть недоступна' });
+    emit('verifying');
+    await pause();
+    return emit('ready');
+  });
+  stub('desktop-update:install', async () => {
+    installs++;
+    emit('installing');
+    await pause();
+    return emit('ready', { message: 'Закройте терминалы.' });
+  });
   stub('agents:detect', () => [{ type: 'pty', label: 'Universal PTY Shell', available: true },
     { type: 'claude', label: 'Claude', available: false },
     { type: 'codex', label: 'Codex', available: false },
@@ -386,6 +498,9 @@ app.once('browser-window-created', (_, win) => {
   });
   win.setContentSize(1024, 640);
   function finish(error, result) {
+    if (!error && (checks !== 1 || downloads !== 2 || installs !== 1)) {
+      error = new Error(`Unexpected update IPC counts: ${JSON.stringify({ checks, downloads, installs })}`);
+    }
     if (error) console.error(error);
     else console.log('PASS: independent shells survived panel switches and spectator removal', result);
     win.destroy();

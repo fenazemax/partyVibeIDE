@@ -1,0 +1,175 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Check, Download, RefreshCw, X } from 'lucide-react';
+import type { DesktopUpdateState } from '../../../preload/desktop-update';
+import { useAdeStore } from '../store/adeStore';
+import { useUpdateDrafts } from '../store/updateDrafts';
+
+function restartBlockers(store = useAdeStore.getState(), drafts = useUpdateDrafts.getState()) {
+  const reasons: string[] = [];
+  if (store.relayRestart) reasons.push('Дождись окончания голосования или перезапуска сервера.');
+  if (store.openFileDirty) reasons.push('Сохрани изменения во вкладке «Файлы».');
+  if (drafts.workspace) reasons.push('Отправь или очисти черновики и вложения в чатах агента и в режиме наблюдения.');
+  if (drafts.party) reasons.push('Отправь или очисти черновики во всех комнатах на вкладке «Пати».');
+  if (drafts.comment) reasons.push('Отправь или очисти комментарий к ответу агента.');
+  if (drafts.canvas) reasons.push('Заверши рисунок или комментарий на холсте.');
+
+  // The status map also contains observed agents on other people's machines.
+  const statuses = Object.values(store.worktreesByProject).flat().map(w => store.agentStatusByWorktree[w.id]);
+  if (statuses.includes('waiting_approval')) reasons.push('Ответь на запрос разрешения от агента.');
+  if (statuses.some(s => s === 'thinking' || s === 'tool_running') ||
+      Object.values(store.runningChatByWorktree).some(Boolean)) {
+    reasons.push('Дождись завершения работы агентов или останови их во всех проектах.');
+  }
+  if (store.pendingExecRequests.length) reasons.push('Ответь на запросы запуска команд от участников пати.');
+  if (store.voiceSpaceId) reasons.push('Выйди из голосового канала.');
+  if (store.broadcastingWorktreeId || store.broadcastingInfo?.active) reasons.push('Останови трансляцию окна.');
+  if (store.watchingStreamWorktreeId || store.remoteVideoStream) reasons.push('Заверши просмотр стрима.');
+  return reasons;
+}
+
+type Action = 'check' | 'download' | 'install';
+const inProgress = (state: DesktopUpdateState | null) =>
+  state && ['checking', 'downloading', 'verifying', 'installing'].includes(state.phase);
+
+export function DesktopUpdate({ onDialogChange }: { onDialogChange: (open: boolean) => void }) {
+  const [update, setUpdate] = useState<DesktopUpdateState | null>(null);
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState<Action | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const busy = useRef(false);
+  const latest = useRef<DesktopUpdateState | null>(null);
+  const store = useAdeStore();
+  const drafts = useUpdateDrafts();
+
+  const receive = useCallback((state: DesktopUpdateState) => {
+    latest.current = state;
+    setUpdate(state);
+    if (state.phase === 'installing') setOpen(true);
+    if (['disabled', 'checking', 'idle'].includes(state.phase)) setOpen(false);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const off = window.partyvibe.onDesktopUpdate(receive);
+    void window.partyvibe.getDesktopUpdate().then(state => {
+      // The initial snapshot can arrive after a live state notification.
+      if (active && !latest.current) receive(state);
+    }).catch(() => { /* The next main-process check can still notify us. */ });
+    return () => {
+      active = false;
+      off();
+    };
+  }, [receive]);
+
+  useLayoutEffect(() => {
+    const el = dialog.current;
+    if (!open || !el) return;
+    // Keep editors inaccessible throughout the install IPC, including re-verification.
+    el.showModal();
+    onDialogChange(true);
+    return () => {
+      el.close();
+      onDialogChange(false);
+    };
+  }, [open, onDialogChange]);
+
+  if (!update || ['disabled', 'checking', 'idle'].includes(update.phase)) return null;
+  const { phase, version, currentVersion, size, notes, message, percent } = update;
+  const installing = phase === 'installing' || pending === 'install';
+  const blockers = open && phase === 'ready' ? restartBlockers(store, drafts) : [];
+  const loading = phase === 'downloading' || phase === 'verifying' || installing;
+  const label = installing ? 'Установка…' : phase === 'downloading' ? `${percent ?? 0}%`
+    : phase === 'verifying' ? 'Проверка…' : phase === 'error' ? 'Ошибка' : version;
+
+  async function request(action: Action) {
+    if (busy.current || !update || latest.current !== update) return;
+    if (action === 'install' && (update.phase !== 'ready' || !dialog.current?.open || restartBlockers().length)) return;
+    busy.current = true;
+    setPending(action);
+    try {
+      const next = await (action === 'install' ? window.partyvibe.installDesktopUpdate()
+        : action === 'download' ? window.partyvibe.downloadDesktopUpdate()
+        : window.partyvibe.checkDesktopUpdate());
+      // Progress events may precede the reply; don't overwrite a newer terminal
+      // state (e.g. an installation failure) with a late progress snapshot.
+      if (latest.current === update || (inProgress(latest.current) && !inProgress(next))) {
+        receive(next);
+      }
+    } catch {
+      receive({ ...update, phase: action === 'install' ? 'ready' : 'error',
+        message: 'Не удалось выполнить обновление. Попробуй ещё раз.' });
+    } finally {
+      busy.current = false;
+      setPending(null);
+    }
+  }
+
+  return (
+    <>
+      <button type="button" aria-haspopup="dialog" aria-expanded={open}
+        title={`Обновление PartyVibe: ${currentVersion} → ${version ?? 'новая версия'}`}
+        className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-soft)] px-2.5 py-1 font-medium text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+        onClick={() => {
+          setOpen(true);
+          if (phase === 'available') void request('download');
+        }}>
+        {loading ? <RefreshCw size={14} className="animate-spin" /> : phase === 'ready'
+          ? <Check size={14} /> : <Download size={14} />}
+        <span className="tabular max-w-[14vw] truncate">Update · {label}</span>
+      </button>
+      {open && (
+        <dialog ref={dialog} aria-labelledby="desktop-update-title"
+          className="app-no-drag m-auto max-h-[85vh] w-full max-w-md space-y-4 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-5 text-[13px] text-[var(--text-primary)] shadow-2xl backdrop:bg-black/60"
+          onKeyDown={e => { if (installing && e.key === 'Escape') e.preventDefault(); }}
+          onCancel={e => { e.preventDefault(); if (!installing) setOpen(false); }}>
+          <div className="flex items-center justify-between">
+            <h2 id="desktop-update-title" className="text-[16px] font-semibold">Обновление PartyVibe</h2>
+            {!installing && (
+              <button type="button" aria-label="Закрыть" onClick={() => setOpen(false)}
+                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+                <X size={16} />
+              </button>
+            )}
+          </div>
+          <p className="tabular text-[var(--text-secondary)]">
+            Установлена {currentVersion}{version && <> → <b className="text-[var(--text-primary)]">{version}</b></>}
+            {size && size > 0 ? ` · ${(size / 1048576).toFixed(1)} МБ` : null}
+          </p>
+          {notes && <p className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[var(--text-secondary)] [overflow-wrap:anywhere]">{notes}</p>}
+          <div role="status" className="space-y-2">
+            {installing ? 'Подготовка к перезапуску…' : phase === 'downloading' ? (
+              <>
+                <p className="tabular">Загрузка · {percent ?? 0}%</p>
+                <progress aria-label="Загрузка обновления" max={100} value={percent}
+                  className="block h-1.5 w-full accent-[var(--accent)]" />
+              </>
+            ) : phase === 'verifying' ? 'Проверка обновления…'
+              : phase === 'ready' ? 'Обновление готово. Установка перезапустит PartyVibe.'
+              : phase === 'error' ? 'Ошибка обновления' : 'Доступна новая версия.'}
+            {message && !installing && <p className="text-[var(--sem-warn)] [overflow-wrap:anywhere]">{message}</p>}
+            {blockers.length > 0 && (
+              <ul className="list-disc space-y-1 pl-4 text-[var(--sem-warn)]">
+                {blockers.map(reason => <li key={reason}>{reason}</li>)}
+              </ul>
+            )}
+          </div>
+          {!installing && (
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setOpen(false)}
+                className="rounded-md border border-[var(--border-strong)] px-3 py-2 hover:bg-[var(--bg-elevated)]">
+                {loading ? 'Свернуть' : 'Позже'}
+              </button>
+              {!loading && (
+                <button type="button" disabled={!!pending || blockers.length > 0}
+                  onClick={() => void request(phase === 'ready' ? 'install' : phase === 'error' ? 'check' : 'download')}
+                  className="rounded-md bg-[var(--accent)] px-3 py-2 font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40">
+                  {phase === 'ready' ? 'Перезапустить и установить' : phase === 'error' ? 'Повторить' : 'Скачать'}
+                </button>
+              )}
+            </div>
+          )}
+        </dialog>
+      )}
+    </>
+  );
+}

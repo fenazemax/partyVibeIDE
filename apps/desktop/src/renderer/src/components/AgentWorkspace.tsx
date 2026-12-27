@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { AGENT_DRAFT_TEXT_LIMIT, MAX_IMAGE_ATTACHMENTS, type AgentType } from '@partyvibe/shared';
 import { chatKey, currentThreadTarget, useAdeStore } from '../store/adeStore';
+import { useUpdateDraft } from '../store/updateDrafts';
 import { legacyThread, remoteProjectKey, sensitivePrompt, threadEvents, threadList } from '../store/threads';
 import {
   extractImagesFromClipboard,
@@ -200,6 +201,10 @@ export function AgentWorkspace() {
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [commentingAnchor, setCommentingAnchor] = useState<string | null>(null);
   const [commentText, setCommentText] = useState('');
+  const [preparingImages, setPreparingImages] = useState(0);
+  useUpdateDraft('workspace', preparingImages > 0 || Object.values(drafts).some(item => !!item.text)
+    || Object.values(draftAttachments).some(items => items.length > 0));
+  useUpdateDraft('comment', Boolean(commentText));
   const [drawTool, setDrawTool] = useState<DrawTool>('off');
   const [drawColor, setDrawColor] = useState(CANVAS_COLORS[0]!);
   const [hideDrawings, setHideDrawings] = useState(false);
@@ -350,6 +355,7 @@ export function AgentWorkspace() {
     const overflow = files.length > remainingSlots;
     const prepared: ComposerImageAttachment[] = [];
     const errors: string[] = [];
+    setPreparingImages(count => count + 1);
     for (const file of batch) {
       try {
         prepared.push(await prepareImageAttachment(file));
@@ -357,6 +363,7 @@ export function AgentWorkspace() {
         errors.push(err instanceof Error ? err.message : String(err));
       }
     }
+    setPreparingImages(count => count - 1);
     if (prepared.length > 0) {
       setDraftAttachments((prev) => ({
         ...prev,

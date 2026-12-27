@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { DesktopUpdateState } from './desktop-update';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type {
   AgentEvent,
@@ -40,6 +41,11 @@ export type DesktopRestart = RelayRestart & { localVote?: boolean };
 
 export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
+  getDesktopUpdate: () => Promise<DesktopUpdateState>;
+  checkDesktopUpdate: () => Promise<DesktopUpdateState>;
+  downloadDesktopUpdate: () => Promise<DesktopUpdateState>;
+  installDesktopUpdate: () => Promise<DesktopUpdateState>;
+  onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
 
@@ -264,6 +270,15 @@ export interface PartyVibeAPI {
 const api: PartyVibeAPI = {
   branchHealth: (cwd, base, fetchRemote) => ipcRenderer.invoke('git:branchHealth', cwd, base, fetchRemote),
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
+  getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
+  checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
+  downloadDesktopUpdate: () => ipcRenderer.invoke('desktop-update:download'),
+  installDesktopUpdate: () => ipcRenderer.invoke('desktop-update:install'),
+  onDesktopUpdate: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state);
+    ipcRenderer.on('desktop-update:state', listener);
+    return () => ipcRenderer.removeListener('desktop-update:state', listener);
+  },
   readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
 
