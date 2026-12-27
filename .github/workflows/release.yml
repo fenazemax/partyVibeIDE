@@ -65,7 +65,8 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: macos-15
+          # Use Intel capacity for the build host. The product stays arm64.
+          - os: macos-15-intel
             platform: mac
             arch: arm64
             ext: dmg
@@ -92,6 +93,15 @@ jobs:
       - run: pnpm test:tui
       - run: pnpm --filter @partyvibe/server exec tsx --test ../desktop/tests/tui-channel.test.mts
       - run: pnpm build
+      - name: Stage the Apple Silicon TUI after host-native tests
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --release --manifest-path apps/tui/Cargo.toml \
+            --target-dir apps/tui/target --target aarch64-apple-darwin
+          install -m 755 apps/tui/target/aarch64-apple-darwin/release/partyvibe-tui apps/desktop/out/tui/partyvibe-tui
+          lipo -verify_arch arm64 apps/desktop/out/tui/partyvibe-tui
       - name: Package unsigned production installers
         working-directory: apps/desktop
         env:
@@ -109,8 +119,11 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = "$VERSION"
           test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = dev.partyvibe.ide
           test -x "$app/Resources/tui/partyvibe-tui"
-          lipo -verify_arch arm64 "$app/Resources/tui/partyvibe-tui"
-          test -x "$app/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper"
+          pty="$app/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64"
+          test -x "$pty/spawn-helper"
+          for binary in "$app/MacOS/PartyVibeIDE" "$app/Resources/tui/partyvibe-tui" "$pty/spawn-helper" "$pty/pty.node"; do
+            lipo -verify_arch arm64 "$binary"
+          done
       - name: Verify Windows installers and native helpers
         if: runner.os == 'Windows'
         working-directory: apps/desktop/release
