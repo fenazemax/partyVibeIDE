@@ -1520,6 +1520,58 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
   ipcMain.handle(
+    'party:predictionCreate',
+    (
+      _e,
+      opts: {
+        spaceId: string;
+        preset: 'no_errors' | 'more_than_5_files' | 'under_60s' | 'agent_apologizes' | 'custom';
+        question: string;
+        optionA: string;
+        optionB: string;
+        targetWorktreeId?: string;
+        lockSeconds?: number;
+      },
+    ) => {
+      partyClient.createPrediction(opts);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:predictionBet',
+    (
+      _e,
+      opts: { spaceId: string; predictionId: string; outcome: 'A' | 'B'; amount: number },
+    ) => {
+      partyClient.placePredictionBet(opts);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:predictionLock',
+    (_e, opts: { spaceId: string; predictionId: string }) => {
+      partyClient.lockPrediction(opts.spaceId, opts.predictionId);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:predictionResolve',
+    (
+      _e,
+      opts: { spaceId: string; predictionId: string; winningOutcome: 'A' | 'B' },
+    ) => {
+      partyClient.resolvePrediction(opts.spaceId, opts.predictionId, opts.winningOutcome);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:predictionCancel',
+    (_e, opts: { spaceId: string; predictionId: string }) => {
+      partyClient.cancelPrediction(opts.spaceId, opts.predictionId);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
     'party:sendSideComment',
     (
       _e,

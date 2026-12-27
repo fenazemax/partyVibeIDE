@@ -52,6 +52,7 @@ import { AgentQuestionDialog } from './AgentQuestionDialog';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
+import { PredictionMiniPill } from './PredictionWidget';
 import { StreamPickerModal } from './StreamPickerModal';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
 import { UserAvatar } from './UserAvatar';
@@ -897,6 +898,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             <GitBranch className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             <span className="truncate">{activeRemoteWorktree ? activeRemoteWorktree.branch : activeWorktree!.branch}</span>
           </span>
+          <PredictionMiniPill />
         </div>
 
         {isSpectator && activeRemoteWorktree && (

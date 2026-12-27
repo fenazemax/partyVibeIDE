@@ -22,6 +22,8 @@ import type {
   IceServerConfig,
   PartySessionSnapshot,
   PartyWsServerMsg,
+  PredictionOutcomeKey,
+  PredictionPresetId,
   ProjectRecord,
   PromptDelivery,
   PromptImageAttachment,
@@ -277,6 +279,28 @@ export interface PartyVibeAPI {
     payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null,
   ) => Promise<{ ok: boolean }>;
   partySendChat: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partyPredictionCreate: (opts: {
+    spaceId: string;
+    preset: PredictionPresetId;
+    question: string;
+    optionA: string;
+    optionB: string;
+    targetWorktreeId?: string;
+    lockSeconds?: number;
+  }) => Promise<{ ok: boolean }>;
+  partyPredictionBet: (opts: {
+    spaceId: string;
+    predictionId: string;
+    outcome: PredictionOutcomeKey;
+    amount: number;
+  }) => Promise<{ ok: boolean }>;
+  partyPredictionLock: (spaceId: string, predictionId: string) => Promise<{ ok: boolean }>;
+  partyPredictionResolve: (
+    spaceId: string,
+    predictionId: string,
+    winningOutcome: PredictionOutcomeKey,
+  ) => Promise<{ ok: boolean }>;
+  partyPredictionCancel: (spaceId: string, predictionId: string) => Promise<{ ok: boolean }>;
   partyDraft: (target: ThreadTarget, text: string) => Promise<boolean>;
   partyRefreshThreadHistory: (worktreeId: string) => Promise<void>;
   partyStopSharingChat: (worktreeId: string, chatId: string) => Promise<void>;
@@ -539,6 +563,14 @@ const api: PartyVibeAPI = {
   partyPublishWorktrees: () => ipcRenderer.invoke('party:publishWorktrees'),
   partyWatchWorktree: (worktreeId) => ipcRenderer.invoke('party:watchWorktree', worktreeId),
   partySendChat: (spaceId, text) => ipcRenderer.invoke('party:sendChat', { spaceId, text }),
+  partyPredictionCreate: (opts) => ipcRenderer.invoke('party:predictionCreate', opts),
+  partyPredictionBet: (opts) => ipcRenderer.invoke('party:predictionBet', opts),
+  partyPredictionLock: (spaceId, predictionId) =>
+    ipcRenderer.invoke('party:predictionLock', { spaceId, predictionId }),
+  partyPredictionResolve: (spaceId, predictionId, winningOutcome) =>
+    ipcRenderer.invoke('party:predictionResolve', { spaceId, predictionId, winningOutcome }),
+  partyPredictionCancel: (spaceId, predictionId) =>
+    ipcRenderer.invoke('party:predictionCancel', { spaceId, predictionId }),
   partyDraft: (target, text) => ipcRenderer.invoke('party:draft', target, text),
   partyRefreshThreadHistory: (worktreeId) => ipcRenderer.invoke('party:refreshThreadHistory', worktreeId),
   partyStopSharingChat: (worktreeId, chatId) => ipcRenderer.invoke('party:stopSharingChat', worktreeId, chatId),

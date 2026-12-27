@@ -29,6 +29,7 @@ import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
 import { WorktreeTerminals } from './TerminalView';
 import { PinnedActivity } from './PartyThreads';
+import { PredictionPanel } from './PredictionWidget';
 import { linkedPeers, overlappingFiles } from '../store/threads';
 
 function FileTreeNode({
@@ -332,6 +333,11 @@ export function RightPanel({ visible }: { visible: boolean }) {
       setRightTab('diff');
     }
   }, [rightTab, hasLiveStream, setRightTab]);
+  const activePrediction = activeSpace?.predictionState?.prediction ?? null;
+  const hasActivePrediction = Boolean(
+    activePrediction &&
+      (activePrediction.status === 'open' || activePrediction.status === 'locked'),
+  );
   const tabs: { id: RightTab; label: string; count?: number; pulse?: boolean }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
@@ -342,7 +348,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
       id: 'party',
       label: 'Пати',
       count: activeSpace?.chatMessages.length,
-      pulse: activeSpaceLiveStreams.length > 0,
+      pulse: activeSpaceLiveStreams.length > 0 || hasActivePrediction,
     },
   ];
 
@@ -949,6 +955,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   })}
                 </div>
               )}
+              <PredictionPanel space={activeSpace} />
               <PinnedActivity />
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
                 {activeSpace.chatMessages.length === 0 ? (

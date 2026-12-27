@@ -18,6 +18,7 @@ import type { AgentType, RemoteTerminalSnapshot } from '@partyvibe/shared';
 import { cachedThreads, PartyServerStore, verifyToken } from './store.js';
 import { parseClientMessage } from './messages.js';
 import { listenForUpdates, RestartWindow } from './restart.js';
+import { PredictionManager } from './predictions.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -90,6 +91,26 @@ function hasSharedCanvas(): boolean {
   return false;
 }
 
+const predictions = new PredictionManager({
+  onStateChange: (spaceId, state) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    const enriched = predictions.getState(spaceId, space.memberIds);
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'prediction.state', state: enriched });
+    }
+  },
+  onSummaryChat: (spaceId, actorUserId, text) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    const chatMsg = store.addPartyChatMessage(spaceId, actorUserId, text);
+    if (!chatMsg) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+    }
+  },
+});
+
 const restart = new RestartWindow<WebSocket>(
   () => Array.from(socketsByUser.values()).flatMap((set) => [...set]),
   (notice) => {
@@ -98,6 +119,7 @@ const restart = new RestartWindow<WebSocket>(
   },
   () => shuttingDown || routes.size > 0 || voiceBySpace.size > 0 || streamByWorktree.size > 0 ||
     pendingWrites > 0 || activeExec.size > 0 || store.hasActiveAgent() || hasSharedCanvas() ||
+    predictions.hasActivePrediction() ||
     Array.from(draftingUntil.values()).some((until) => until > Date.now()) ||
     Array.from(terminalByWorktree).some(([id, terminal]) => terminal.active && watchersByWorktree.has(id)) ||
     Array.from(socketsByUser.values()).some((set) => [...set].some((ws) => ws.readyState !== 1 || ws.bufferedAmount > 0)),
@@ -191,6 +213,10 @@ function broadcastStateToUsers(userIds: Iterable<string>): void {
     if (snapshot) {
       for (const sp of snapshot.spaces) {
         sp.voiceParticipants = Array.from(voiceBySpace.get(sp.id)?.values() ?? []);
+        sp.predictionState = predictions.getState(
+          sp.id,
+          sp.members.map((m) => m.id),
+        );
       }
       sendToUser(uid, { type: 'state.sync', snapshot });
     }
@@ -497,7 +523,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     if (msg.type === 'party.chat' || msg.type === 'side.comment' || msg.type === 'agent.event' ||
         (msg.type === 'agent.draft' && msg.text) || msg.type === 'exec.request' ||
         msg.type === 'rpc.request' || msg.type === 'tunnel.http.req' || msg.type === 'voice.join' ||
-        msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add') {
+        msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add' ||
+        msg.type === 'prediction.create' || msg.type === 'prediction.bet' ||
+        msg.type === 'prediction.lock' || msg.type === 'prediction.resolve' || msg.type === 'prediction.cancel') {
       restart.cancel();
     }
 
@@ -600,6 +628,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         const after = cachedThreads(wt.cachedEvents);
         sync = event.type === 'status' || before.length !== after.length ||
           before.some((t, i) => t.id !== after[i]?.id || t.agentType !== after[i]?.agentType);
+        predictions.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
       }
       for (const memberId of space.memberIds) {
         if (memberId !== userId) sendToUser(memberId, outgoing);
@@ -623,6 +652,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           diffSummary: msg.diffSummary,
         });
       }
+      predictions.observeDiffUpdate(wt.spaceId, wt.id, msg.diffSummary);
       return;
     }
 
@@ -712,6 +742,120 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!space) return;
       for (const memberId of space.memberIds) {
         sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.create') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      let target:
+        | {
+            worktreeId: string;
+            worktreeName: string;
+            ownerId: string;
+            visibility: 'party' | 'diff_only' | 'private';
+            initialDiffCount: number;
+          }
+        | undefined;
+      if (msg.targetWorktreeId) {
+        const wt = store.getWorktreeById(msg.targetWorktreeId);
+        if (!wt || wt.spaceId !== space.id || wt.visibility === 'private') {
+          socket.send(JSON.stringify({ type: 'error', message: 'Целевой worktree недоступен в этом пространстве.' }));
+          return;
+        }
+        target = {
+          worktreeId: wt.id,
+          worktreeName: wt.name,
+          ownerId: wt.ownerId,
+          visibility: wt.visibility,
+          initialDiffCount: wt.diffSummary.filter((f) => !f.isSecret).length,
+        };
+      }
+      const res = predictions.create({
+        spaceId: space.id,
+        creator: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+        preset: msg.preset,
+        question: msg.question,
+        optionA: msg.optionA,
+        optionB: msg.optionB,
+        target,
+        lockSeconds: msg.lockSeconds,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.bet') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const res = predictions.bet({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actor: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+        outcome: msg.outcome,
+        amount: msg.amount,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.lock') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = predictions.lock({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actorUserId: userId,
+        spaceOwnerId: space.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.resolve') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = predictions.resolve({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actorUserId: userId,
+        spaceOwnerId: space.ownerId,
+        winningOutcome: msg.winningOutcome,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.cancel') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = predictions.cancel({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actorUserId: userId,
+        spaceOwnerId: space.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
       }
       return;
     }
@@ -1185,6 +1329,7 @@ function shutdown(signal: NodeJS.Signals | 'approved-update'): void {
   if (shuttingDown) return;
   shuttingDown = true;
   if (releaseWatchTimer) clearInterval(releaseWatchTimer);
+  predictions.dispose();
   restart.cancel();
   closeUpdateSocket?.();
   app.log.info({ signal }, 'Draining relay');
