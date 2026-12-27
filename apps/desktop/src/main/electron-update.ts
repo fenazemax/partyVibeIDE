@@ -20,6 +20,7 @@ import {
   cleanupOldUpdateArtifacts,
   consumeUpdateStatusOnStartup,
   detectWindowsInstallScope,
+  launchWindowsDetachedPowerShell,
   updateLogPath,
   updateStatusPath,
   windowsInstallDirForExecPath,
@@ -65,8 +66,6 @@ async function launchUnsignedInstallerAndQuit(
   });
 
   if (process.platform === 'win32') {
-    const root = process.env.SystemRoot || 'C:\\Windows';
-    const powershell = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const scriptPath = join(tmpdir(), `partyvibe-update-${Date.now()}.ps1`);
     const portableTarget = asset === 'win-x64-portable.exe' ? process.env.PORTABLE_EXECUTABLE_FILE : undefined;
     const relaunchExe = portableTarget || process.execPath;
@@ -80,25 +79,29 @@ async function launchUnsignedInstallerAndQuit(
     });
     // Prefix UTF-8 BOM so Windows PowerShell 5.1 always decodes non-ASCII paths cleanly.
     writeFileSync(scriptPath, `\uFEFF${psScript}`, 'utf8');
-    await spawnDetached(
-      powershell,
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-      {
-        windowsHide: true,
-        env: {
-          ...process.env,
-          PV_UPDATE_FILE: file,
-          PV_TARGET_EXE: portableTarget ?? '',
-          PV_RELAUNCH_EXE: relaunchExe,
-          PV_INSTALL_DIR: installDir,
-          PV_LOG_FILE: logFile,
-          PV_STATUS_FILE: statusFile,
-          PV_TARGET_VERSION: release.version,
-          PV_PREVIOUS_VERSION: currentVersion,
-          PV_STARTED_AT: startedAt,
-        },
-      },
-    );
+    try {
+      await launchWindowsDetachedPowerShell(scriptPath, {
+        ...process.env,
+        PV_UPDATE_FILE: file,
+        PV_TARGET_EXE: portableTarget ?? '',
+        PV_RELAUNCH_EXE: relaunchExe,
+        PV_INSTALL_DIR: installDir,
+        PV_LOG_FILE: logFile,
+        PV_STATUS_FILE: statusFile,
+        PV_TARGET_VERSION: release.version,
+        PV_PREVIOUS_VERSION: currentVersion,
+        PV_STARTED_AT: startedAt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      writeFileSync(
+        logFile,
+        `[${new Date().toISOString()}] Detached PowerShell launcher failed (${msg}), opening installer interactively.\n`,
+        { encoding: 'utf8', flag: 'a' },
+      );
+      const openError = await shell.openPath(file);
+      if (openError) throw new Error(openError);
+    }
     beforeQuit?.();
     app.quit();
     return;

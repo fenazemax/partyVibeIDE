@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -18,6 +18,7 @@ import {
   cleanupOldUpdateArtifacts,
   consumeUpdateStatusOnStartup,
   detectWindowsInstallScope,
+  launchWindowsDetachedPowerShell,
   updateLogPath,
   updateStatusPath,
   writePendingUpdateStatus,
@@ -245,3 +246,35 @@ test('startup status consumption and artifact cleanup report failures once and r
   assert.equal(existsSync(staleScript), false);
   assert.equal(existsSync(freshScript), true);
 });
+
+test(
+  'launchWindowsDetachedPowerShell actually executes detached script with PV_* env vars',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'partyvibe-win-ps-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const scriptPath = join(dir, 'updater-check.ps1');
+    const outPath = join(dir, 'marker.txt');
+    writeFileSync(
+      scriptPath,
+      `\uFEFF[System.IO.File]::WriteAllText($env:PV_MARKER_OUT, "ok:$($env:PV_TARGET_VERSION)", [System.Text.UTF8Encoding]::new($false))\n`,
+      'utf8',
+    );
+
+    await launchWindowsDetachedPowerShell(scriptPath, {
+      ...process.env,
+      PV_MARKER_OUT: outPath,
+      PV_TARGET_VERSION: '0.9.7',
+    });
+
+    let written = '';
+    for (let i = 0; i < 40; i++) {
+      if (existsSync(outPath)) {
+        written = readFileSync(outPath, 'utf8').trim();
+        if (written) break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(written, 'ok:0.9.7');
+  },
+);
