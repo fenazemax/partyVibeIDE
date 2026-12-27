@@ -21,8 +21,12 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { AgentType } from '@partyvibe/shared';
-import { chatKey, useAdeStore } from '../store/adeStore';
+import { AGENT_DRAFT_TEXT_LIMIT, type AgentType } from '@partyvibe/shared';
+import { chatKey, currentThreadTarget, useAdeStore } from '../store/adeStore';
+import { legacyThread, remoteProjectKey, sensitivePrompt, threadEvents, threadList } from '../store/threads';
+import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
+import { OpenCodeControls } from './OpenCodeControls';
+import { BranchHealth } from './BranchHealth';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { StreamPickerModal } from './StreamPickerModal';
@@ -98,6 +102,7 @@ function resolveModelForFamily(fam: ModelFamily, effort: EffortLevel): string {
 }
 
 export function AgentWorkspace() {
+  const state = useAdeStore();
   const {
     activeWorktree,
     activeRemoteWorktree,
@@ -112,6 +117,10 @@ export function AgentWorkspace() {
     centerMode,
     setCenterMode,
     chatEventsByWorktree,
+    draftsByWorktree,
+    remoteThreadId,
+    sessionsByWorktree,
+    setChatPrivate,
     chatEventsBySession,
     activeSessionIdByWorktree,
     runningChatByWorktree,
@@ -145,15 +154,33 @@ export function AgentWorkspace() {
     stopWindowStream,
     watchRemoteStream,
     updateWatcherActivity,
-  } = useAdeStore();
+  } = state;
 
   const chatId = activeWorktree && activeSessionIdByWorktree[activeWorktree.id];
+  const session = activeWorktree && sessionsByWorktree[activeWorktree.id]?.find((item) => item.id === chatId);
+  const target = currentThreadTarget(state);
+  const audience = target ? JSON.stringify([state.audienceVersion, target, !!party?.supportsDrafts]) : '';
   const localKey = chatId && chatKey(chatId, selectedAgent);
   const draftKey = activeRemoteWorktree
-    ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : localKey ?? '';
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const prompt = drafts[draftKey] ?? '';
-  const setPrompt = (text: string) => setDrafts((prev) => ({ ...prev, [draftKey]: text }));
+    ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : `${selectedAgent}:${chatId}`;
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const [drafts, setDrafts] = useState<Record<string, { text: string; audience: string }>>({});
+  const draft = drafts[draftKey];
+  const prompt = draft?.text ?? '';
+  const setPrompt = (text: string) => setDrafts((prev) => ({
+    ...prev, [draftKey]: {
+      text,
+      // Editing a held draft (including removing a secret prefix) cannot silently make it public.
+      audience: sensitivePrompt(text) || (prev[draftKey]?.text && prev[draftKey]?.audience !== audience)
+        ? '' : audience,
+    },
+  }));
+  // A draft typed offline, privately or in another room needs a fresh sharing decision.
+  const held = Boolean(prompt && draft?.audience !== audience);
+  const sensitive = sensitivePrompt(prompt);
+  const liveDraft = target && !held && !sensitive && party?.supportsDrafts && centerMode === 'chat'
+    && prompt.length <= AGENT_DRAFT_TEXT_LIMIT;
+  useLiveDraft(liveDraft ? target : undefined, prompt);
   const [newName, setNewName] = useState('');
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [commentingAnchor, setCommentingAnchor] = useState<string | null>(null);
@@ -252,7 +279,12 @@ export function AgentWorkspace() {
   const isBroadcastingThisWt = Boolean(
     activeWorktree && broadcastingWorktreeId === activeWorktree.id && broadcastingInfo?.active,
   );
-  const events = activeRemoteWorktree ? chatEventsByWorktree[activeRemoteWorktree.id] ?? []
+  const remoteEvents = activeRemoteWorktree ? chatEventsByWorktree[activeRemoteWorktree.id] ?? [] : [];
+  const remoteDraft = activeRemoteWorktree ? draftsByWorktree[activeRemoteWorktree.id] : undefined;
+  const rows = activeRemoteWorktree ? threadList(activeRemoteWorktree, remoteEvents, remoteDraft) : [];
+  const threadId = activeRemoteWorktree ? remoteThreadId ?? rows[0]?.id ?? legacyThread : legacyThread;
+  const visibleDraft = remoteDraft?.thread.id === threadId ? remoteDraft : undefined;
+  const events = activeRemoteWorktree ? threadEvents(remoteEvents, threadId)
     : localKey ? chatEventsBySession[localKey] ?? [] : [];
   const comments = globalCanvasWorktreeId ? sideCommentsByWorktree[globalCanvasWorktreeId] ?? [] : [];
   const canvasStrokes = globalCanvasWorktreeId
@@ -271,7 +303,8 @@ export function AgentWorkspace() {
       : agentStatusByWorktree[currentWorktreeId] ?? 'idle'
     : 'idle';
   const isRunning = status === 'thinking' || status === 'tool_running' || status === 'waiting_approval';
-  const runningElsewhere = isRunning && activeWorktree && runningChatByWorktree[activeWorktree.id] !== chatId;
+  const runningElsewhere = isRunning && (activeWorktree ? runningChatByWorktree[activeWorktree.id] !== chatId
+    : Boolean(activeRemoteWorktree && threadList(activeRemoteWorktree, remoteEvents)[0]?.id !== threadId));
   const canShare = party?.connected && myPublishedWorktree?.isOnline && activeWorktree?.visibility === 'party';
   const canSubmit = activeRemoteWorktree ? party?.connected : agents.length && !isRunning && selectedAgent !== 'pty';
 
@@ -281,11 +314,11 @@ export function AgentWorkspace() {
     setSelectedScript('');
     setShowPortForm(false);
     setShowStreamPicker(false);
-  }, [currentWorktreeId, party?.activeSpaceId, localKey]);
+  }, [currentWorktreeId, party?.activeSpaceId, localKey, threadId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [currentWorktreeId, localKey, events.length]);
+  }, [currentWorktreeId, localKey, events.length, threadId, Boolean(visibleDraft)]);
 
   // Empty state (no local or remote worktree selected)
   if (!activeWorktree && !activeRemoteWorktree) {
@@ -366,11 +399,17 @@ export function AgentWorkspace() {
 
   const handleSubmit = async () => {
     if (!prompt.trim() || !canSubmit) return;
+    const current = useAdeStore.getState();
+    if (current.activeWorktree?.id !== activeWorktree?.id ||
+        current.activeRemoteWorktree?.id !== activeRemoteWorktree?.id ||
+        current.audienceVersion !== state.audienceVersion ||
+        (activeWorktree && (current.activeSessionIdByWorktree[activeWorktree.id] !== chatId ||
+          current.selectedAgent !== selectedAgent))) return;
     const text = prompt;
     try {
       if (isSpectator) await partySendChat(text);
-      else await sendPrompt(text);
-      setDrafts((prev) => prev[draftKey] === text ? { ...prev, [draftKey]: '' } : prev);
+      else await sendPrompt(text, !target || held || sensitive);
+      setDrafts((prev) => prev[draftKey] === draft ? { ...prev, [draftKey]: { text: '', audience: '' } } : prev);
     } catch (error) {
       useAdeStore.getState().setToast(String(error));
     }
@@ -434,6 +473,18 @@ export function AgentWorkspace() {
                 const local = store.projects.flatMap((p) => store.worktreesByProject[p.id] ?? []);
                 void store.selectWorktree(local.find((w) => w.id === last) ?? local[0] ?? null);
               }}>К своему проекту</button>
+            {party && activeRemoteWorktree.projectKey && state.projects.length > 0 && (
+              <select aria-label="Связать с локальным проектом"
+                title="Показывать ветки друга в своём проекте и отмечать общие файлы в Diff. Связь видна только тебе."
+                className="max-w-48 truncate rounded bg-[var(--bg-elevated)] px-2 py-1 text-[12px]"
+                value={state.projectLinks[remoteProjectKey(party, activeRemoteWorktree)] ?? ''}
+                onChange={(e) => state.linkProject(activeRemoteWorktree, e.target.value)}>
+                <option value="">Связать с проектом…</option>
+                {state.projects.map((project) => (
+                  <option key={project.id} value={project.id}>{project.name} · {project.rootPath}</option>
+                ))}
+              </select>
+            )}
           </div>
 
           {activeRemoteWorktree.isOnline && activeRemoteWorktree.visibility === 'party' && (
@@ -700,6 +751,11 @@ export function AgentWorkspace() {
         )}
       </div>
 
+      {activeWorktree && <BranchHealth key={activeWorktree.id} worktree={activeWorktree} />}
+      {activeRemoteWorktree && !showRemoteTerminal && (
+        <ThreadPicker wt={activeRemoteWorktree} rows={rows} current={threadId} />
+      )}
+
       {/* Share local port bar */}
       {canShare && showPortForm && activeWorktree && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-5 py-2 text-[13px]">
@@ -916,7 +972,7 @@ export function AgentWorkspace() {
                   Владелец открыл этот worktree в режиме <b>Только Diff</b>. Изменённые строки
                   и контекст доступны на вкладке Diff в правой панели.
                 </div>
-              ) : events.length === 0 ? (
+              ) : events.length === 0 && !visibleDraft ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">
                   {isSpectator ? (
                     <>
@@ -937,7 +993,7 @@ export function AgentWorkspace() {
               ) : (
                 turns.map((turn, idx) => (
                   <AgentTurnBlock
-                    key={turn.id}
+                    key={`${threadId}:${turn.id}`}
                     turn={turn}
                     isLiveTurn={isRunning && !runningElsewhere && idx === turns.length - 1}
                     isSpectator={isSpectator}
@@ -962,6 +1018,7 @@ export function AgentWorkspace() {
                   </span>
                 </div>
               )}
+              {visibleDraft && <DraftPreview draft={visibleDraft} />}
               <div ref={bottomRef} />
             </div>
           </div>
@@ -974,7 +1031,37 @@ export function AgentWorkspace() {
               </div>
             )}
             <div className="mx-auto max-w-[70ch] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)]">
+              {activeWorktree && session && activeWorktree.visibility === 'party' && selectedAgent !== 'pty' && (
+                <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
+                  <button type="button" aria-pressed={!!session.privateChat}
+                    title="Меняет видимость промптов и ответов. Приватный режим останавливает трансляцию текущего ответа. Уже показанный текст останется у зрителей. Файлы и терминалы публикуются отдельно."
+                    className="inline-flex min-w-0 items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--accent)]"
+                    onClick={() => {
+                      const value = !session.privateChat;
+                      setChatPrivate(activeWorktree, session.id, value);
+                      if (prompt) setDrafts((prev) => ({ ...prev, [draftKey]: { text: prompt, audience: '' } }));
+                    }}>
+                    {session.privateChat || !target || held || sensitive
+                      ? <EyeOff className="size-3.5 shrink-0" /> : <Eye className="size-3.5 shrink-0 text-[var(--accent)]" />}
+                    <span className="truncate">{session.privateChat ? 'Приватный чат · открыть для пати'
+                      : sensitive ? 'Возможный секрет · приватный запрос'
+                      : held ? 'Приватный черновик' : !target ? 'Чат не публикуется'
+                      : liveDraft ? `Черновик видит вся пати · ${activeSpace?.name}` : 'Пати увидит запрос после отправки'}</span>
+                  </button>
+                  {held && target && !sensitive && (
+                    <button type="button" className="text-[var(--accent)]"
+                      onClick={() => setDrafts((prev) => ({ ...prev, [draftKey]: { text: prompt, audience } }))}>
+                      Поделиться в «{activeSpace?.name}»
+                    </button>
+                  )}
+                </div>
+              )}
+              {activeWorktree && selectedAgent === 'opencode' && (
+                <OpenCodeControls key={localKey} worktree={activeWorktree} prompt={prompt}
+                  setPrompt={setPrompt} busy={isRunning} inputRef={inputRef} />
+              )}
               <textarea
+                ref={inputRef}
                 rows={2}
                 value={prompt}
                 maxLength={isSpectator ? 2000 : undefined}

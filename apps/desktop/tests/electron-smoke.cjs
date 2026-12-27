@@ -2,7 +2,7 @@
 // pnpm --filter @partyvibe/desktop exec electron tests/electron-smoke.cjs
 const { app, ipcMain } = require('electron');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 
@@ -95,9 +95,14 @@ async function smoke() {
 
   // Exercise input and rendered output without touching the system clipboard.
   async function probe(phase) {
+    // The terminal fits and restores focus on the frame after it becomes visible.
+    let fitted = false;
+    requestAnimationFrame(() => requestAnimationFrame(() => { fitted = true; }));
+    await wait(`${phase} terminal layout`, () => fitted && visible());
     await Promise.all(ids.map(async (pid, i) => {
       const el = terminals()[i];
       const input = el.querySelector('textarea');
+      input.focus();
       const clipboardData = new DataTransfer();
       const name = i ? 'right' : 'center';
       const init = phase === 'start' ? `pane=${name}; ` : '';
@@ -138,6 +143,30 @@ async function smoke() {
   const remoteCard = () => [...sidebar.querySelectorAll('button')].find(el => el.textContent.includes('guest · remote'));
   const localCard = () => [...sidebar.querySelectorAll('.cursor-pointer')].find(el => el.textContent.includes('main'));
   tab('Пати').click();
+  const peer = () => [...sidebar.querySelectorAll('button')].find(el => el.textContent.includes('guest · feature'));
+  await wait('party worktree with chats', peer);
+  peer().click();
+  const choose = (el, value) => {
+    el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const threadPicker = () => workspace.querySelector('select[aria-label="Сессия друга"]');
+  await wait('live unsent draft', () => threadPicker() && workspace.innerText.includes('unsent fixture'));
+  choose(workspace.querySelector('[aria-label="Связать с локальным проектом"]'), 'fixture');
+  choose(threadPicker(), 'chat_B');
+  await wait('second agent thread', () => workspace.innerText.includes('second answer') &&
+    !workspace.innerText.includes('first answer') && !workspace.innerText.includes('unsent fixture'));
+  const pin = [...workspace.querySelectorAll('button')].find(el => el.textContent.includes('Закрепить в Пати'));
+  pin.click();
+  await wait('pinned activity', () => tools.innerText.includes('second answer'));
+  tab('Мои').click();
+  await wait('explicit project link', () => sidebar.innerText.includes('guest · feature'));
+  localCard().click();
+  await wait('local workspace beside pinned activity', () =>
+    workspace.querySelector('[aria-label="Выбор агента"]') && tools.innerText.includes('second answer'));
+  tools.querySelector('[role="tab"]').click();
+  await wait('same-file advisory', () => tools.innerText.includes('guest#0002 · feature'));
+  tab('Пати').click();
   await wait('remote worktree', remoteCard);
   remoteCard().click();
   await wait('spectator', () => grid.querySelector('h2')?.textContent === 'remote' && hidden());
@@ -172,11 +201,96 @@ async function smoke() {
       || s.right > columns[i + 1].right || s.bottom > innerHeight)) {
     throw new Error(`Invalid layout: ${JSON.stringify({ columns, screens })}`);
   }
+  tab('Чат').click();
+  choose(workspace.querySelector('[aria-label="Выбор агента"]'), 'opencode');
+  await window.partyvibe.partySetActiveSpace('room');
+  const composer = () => workspace.querySelector('textarea[placeholder^="Задача для"]');
+  await wait('party draft indicator', () => composer() && workspace.innerText.includes('Черновик видит вся пати'));
+  const branchDetails = workspace.querySelector('[aria-label="Обновить локальный статус"]').parentElement.firstElementChild;
+  branchDetails.click();
+  await wait('local branch monitor', () => workspace.innerText.includes('main · Есть незакоммиченные изменения'));
+  if (!workspace.querySelector('[aria-label="Базовая ветка"]').nextElementSibling.disabled) {
+    throw new Error('Fetch enabled in a project without remotes');
+  }
+  branchDetails.click();
+  const enterText = (value) => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(composer(), value);
+    composer().dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const agent = workspace.querySelector('[aria-label="Выбор агента"]');
+  choose(agent, 'claude');
+  await wait('Claude chat', () => composer()?.placeholder.includes('claude'));
+  enterText('DB_PASSWORD=never-send');
+  await wait('sensitive input held back', () => workspace.innerText.includes('Возможный секрет'));
+  enterText('never-send');
+  await wait('editing a sensitive draft requires consent', () => workspace.innerText.includes('Приватный черновик'));
+  choose(agent, 'codex');
+  await wait('Codex has a separate draft', () => composer()?.placeholder.includes('codex') && !composer().value);
+  choose(agent, 'claude');
+  await wait('Claude draft stays private', () => composer()?.value === 'never-send' &&
+    workspace.innerText.includes('Приватный черновик'));
+  choose(agent, 'opencode');
+  await wait('OpenCode draft restored', () => composer()?.placeholder.includes('opencode') && !composer().value);
+  enterText('draft visible');
+  await wait('draft IPC', () => document.title === 'draft published');
+  await window.partyvibe.partySetActiveSpace(null);
+  await wait('clear on leaving', () => document.title === 'draft cleared');
+  await window.partyvibe.partySetActiveSpace('room');
+  const button = text => [...workspace.querySelectorAll('button')].find(el => el.innerText.trim() === text);
+  await wait('draft held after returning to room', () => button('Поделиться в «Room»'));
+  button('Поделиться в «Room»').click();
+  await wait('share with room after confirmation', () => document.title === 'draft published');
+  workspace.querySelector('button[title^="Меняет видимость"]').click();
+  await wait('private chat clears draft', () => document.title === 'draft cleared' && composer().value === 'draft visible');
+  const proposal = () => document.querySelector('[role="dialog"][aria-label="Перезапуск сервера пати"]');
+  const voteButton = label => [...(proposal()?.querySelectorAll('button') ?? [])]
+    .find(el => el.innerText.trim() === label);
+  const propose = async (id) => {
+    await window.partyvibe.partyRefreshThreadHistory(id);
+    await wait('restart proposal', () => proposal()?.querySelector('[role="timer"]') &&
+      document.activeElement === voteButton('Позже') && proposal().innerText.includes('0 из 2'));
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    if (document.activeElement.dispatchEvent(enter)) throw new Error('Enter must not vote');
+    voteButton('Разрешить перезапуск').click();
+    await wait('waiting for second desktop', () => proposal()?.innerText.includes('1 из 2') &&
+      proposal().innerText.includes('Ждём остальных') && voteButton('Разрешить перезапуск').disabled);
+  };
+  await propose('postpone');
+  voteButton('Позже').click();
+  await wait('restart postponed', () => !proposal());
+  await propose('agree');
+  await window.partyvibe.partyRefreshThreadHistory('unanimous');
+  await wait('restart approved', () => document.querySelector('[data-phase="approved"]') && !proposal());
+  await window.partyvibe.partyRefreshThreadHistory('reconnected');
+  await wait('draft survives reconnect', () => !document.querySelector('[data-phase="approved"]') &&
+    composer()?.value === 'draft visible' && workspace.innerText.includes('Приватный чат'));
+  if (String(pids()) !== String(ids)) throw new Error('Relay restart replaced local terminals');
+  enterText('/rev');
+  await wait('slash picker', () => workspace.querySelector('button[title="Review staged changes"]'));
+  workspace.querySelector('button[title="Review staged changes"]').click();
+  await wait('command inserted without submission', () => composer().value === '/review ' && document.activeElement === composer());
+  enterText('private prompt');
+  workspace.querySelector('button[title="Отправить (Enter)"]').click();
+  await wait('private run', () => document.title === 'private run' && !composer().value);
+  workspace.querySelector('button[title^="Меняет видимость"]').click();
+  await wait('public source chat', () => workspace.innerText.includes('Черновик видит вся пати'));
+  button('Сессии OpenCode').click();
+  await wait('OpenCode session browser', () => workspace.querySelector('dialog[open]') && button('Продолжить'));
+  button('Архив').click();
+  await wait('archived sessions', () => button('Восстановить'));
+  button('Архив').click();
+  await wait('active sessions', () => button('Продолжить'));
+  button('Продолжить').click();
+  await wait('resume in private chat', () => !workspace.querySelector('dialog[open]') &&
+    workspace.innerText.includes('Приватный чат') && workspace.innerText.includes('imported history'));
+  if (document.title !== 'private run') throw new Error('Unexpected agent or draft IPC');
   return { pids: ids, viewport: [innerWidth, innerHeight], controls: controls.length, columns: columns.map(c => c.width),
     screens: screens.map(s => [s.width, s.height]) };
 }
 
 app.once('browser-window-created', (_, win) => {
+  // The test may run behind the user's editor. Keep the terminal fit and redraw frames running.
+  win.webContents.setBackgroundThrottling(false);
   win.webContents.session.webRequest.onBeforeRequest(({ url }, done) => {
     done({ cancel: /^(https?|wss?):/.test(url) });
   });
@@ -186,18 +300,84 @@ app.once('browser-window-created', (_, win) => {
     name: 'remote', projectName: 'example', branch: 'remote', visibility: 'diff_only',
     isOnline: true, agentStatus: 'idle', watchers: [], sharedPorts: [], whitelistedScripts: [],
     diffSummary: [{ path: 'remote.txt', status: 'M', additions: 1, deletions: 0 }] };
-  const snapshot = { connected: true, user, serverUrl: 'https://example.invalid', activeSpaceId: 'room',
+  const first = { id: 'chat_A', agentType: 'opencode' };
+  const second = { id: 'chat_B', agentType: 'claude' };
+  const peer = { ...remote, id: 'wt:guest:feature', name: 'feature', branch: 'feature', projectKey: 'clone',
+    visibility: 'party', spaceId: 'room', threads: [first, second],
+    diffSummary: [{ path: 'change.txt', status: 'M', additions: 1, deletions: 0, isSecret: false }] };
+  const own = { ...peer, ownerId: user.id, id: 'published', localId: `fixture:${realpathSync.native(project).toLowerCase()}` };
+  const snapshot = { connected: true, supportsDrafts: true, user, serverUrl: 'https://example.invalid', activeSpaceId: 'room',
     friends: [], incomingRequests: [], outgoingRequests: [],
-    spaces: [{ id: 'room', name: 'Room', ownerId: user.id, members: [user], worktrees: [remote], chatMessages: [] }] };
+    spaces: [{ id: 'room', name: 'Room', ownerId: user.id, members: [user], worktrees: [remote, peer, own], chatMessages: [] }] };
   function stub(channel, handler) {
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, handler);
   }
-  stub('agents:detect', () => [{ type: 'pty', label: 'Universal PTY Shell', available: true }]);
+  stub('agents:detect', () => [{ type: 'pty', label: 'Universal PTY Shell', available: true },
+    { type: 'claude', label: 'Claude', available: false },
+    { type: 'codex', label: 'Codex', available: false },
+    { type: 'opencode', label: 'OpenCode', available: false }]);
   stub('agents:usage', () => []);
   stub('agents:models', () => []);
+  let resumed;
+  stub('opencode:history', (_, id) => resumed && resumed === id
+    ? [{ type: 'user_message', id: 'old', ts: 1, text: 'imported history' }] : []);
+  stub('opencode:commands', () => [{ name: 'review', description: 'Review staged changes' }]);
+  stub('opencode:sessions', (_, cwd, archived) => [
+    { id: archived ? 'archived' : 'original', title: 'Example', updated: 1234, busy: false },
+  ]);
+  stub('opencode:manage', (_, cwd, input) => {
+    if (input.action !== 'resume' || input.sessionId !== 'original' || !input.chatId?.startsWith('sess_')) {
+      throw new Error('Expected a fresh local binding');
+    }
+    resumed = input.chatId;
+  });
+  stub('party:draft', (_, target, text) => {
+    if (target.worktreeId !== own.id || target.thread.agentType !== 'opencode' ||
+      !['draft visible', ''].includes(text)) throw new Error('Invalid shared draft');
+    return win.webContents.executeJavaScript(text ? 'document.title="draft published"' : 'document.title="draft cleared"');
+  });
+  stub('agents:runPrompt', async (_, opts) => {
+    if (opts.share || opts.prompt !== 'private prompt') throw new Error('Private prompt must stay on this machine');
+    await win.webContents.executeJavaScript('document.title="private run"');
+    return { ok: true };
+  });
   stub('party:getSnapshot', () => snapshot);
-  stub('party:watchWorktree', () => ({ ok: true }));
+  let proposal;
+  const notify = () => win.webContents.send('party:event', { type: 'relay.restart', restart: proposal });
+  // Drive the offline relay fixture via a read-only stub. Real socket voting is tested in party.test.mts.
+  stub('party:refreshThreadHistory', (_, id) => {
+    if (id === 'reconnected') {
+      win.webContents.send('party:snapshot', { ...snapshot, connected: false });
+      win.webContents.send('party:snapshot', snapshot);
+      return;
+    }
+    if (id === 'unanimous') {
+      proposal = { ...proposal, agreed: 2, phase: 'approved', expiresAt: Date.now() + 10000 };
+    } else {
+      proposal = { requestId: id, revision: 'a'.repeat(40), expiresAt: Date.now() + 60000,
+        phase: 'pending', agreed: 0, total: 2 };
+    }
+    notify();
+  });
+  stub('party:voteRestart', (_, id, agree) => {
+    if (id !== proposal.requestId || proposal.phase !== 'pending' || agree === !!proposal.agreed) {
+      throw new Error('Unexpected vote');
+    }
+    proposal = { ...proposal, agreed: agree ? 1 : 0, phase: agree ? 'pending' : 'cancelled' };
+    notify();
+    return true;
+  });
+  stub('party:watchWorktree', (_, id) => {
+    if (id === peer.id) {
+      win.webContents.send('party:event', { type: 'worktree.history', worktreeId: id, comments: [], strokes: [],
+        events: [first, second].map((thread, index) => ({ type: 'assistant_text', id: thread.id,
+          messageId: 'shared', ts: 1, thread, delta: index ? 'second answer' : 'first answer', done: true })) });
+      win.webContents.send('party:event', { type: 'agent.draft', worktreeId: id, thread: first, text: 'unsent fixture' });
+    }
+    return { ok: true };
+  });
+  stub('party:remoteFileTree', () => []);
   stub('party:remoteFileDiff', () => ({ path: 'remote.txt', unifiedDiff: '+remote change' }));
   stub('party:setActiveSpace', (_, activeSpaceId) => {
     snapshot.activeSpaceId = activeSpaceId;

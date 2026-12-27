@@ -23,6 +23,8 @@ import { streamManager } from '../services/streamManager';
 import { useAdeStore, type RightTab } from '../store/adeStore';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { WorktreeTerminals } from './TerminalView';
+import { PinnedActivity } from './PartyThreads';
+import { linkedPeers, overlappingFiles } from '../store/threads';
 
 function FileTreeNode({
   entry,
@@ -96,6 +98,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
     activeWorktree,
     activeRemoteWorktree,
     party,
+    projectLinks,
     rightTab,
     setRightTab,
     diffSummary,
@@ -131,6 +134,8 @@ export function RightPanel({ visible }: { visible: boolean }) {
 
   const [preferredDiff, setDiffMode] = useState<'unified' | 'split'>('unified');
   const diffOnly = activeRemoteWorktree?.visibility === 'diff_only';
+  const overlaps = overlappingFiles(diffSummary,
+    activeWorktree ? linkedPeers(party, projectLinks, activeWorktree.projectId) : []);
   const diffMode = diffOnly ? 'unified' : preferredDiff;
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [diffListHeight, setDiffListHeight] = useState<number>(() => {
@@ -377,6 +382,11 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 style={{ height: diffListHeight, maxHeight: '50vh' }}
                 className="shrink-0 space-y-0.5 overflow-y-auto p-2"
               >
+                {overlaps.size > 0 && (
+                  <div className="px-2 py-1 text-[12px] text-[var(--sem-warn)]">
+                    Общих файлов по последним данным: {overlaps.size}. Проверь изменения перед слиянием.
+                  </div>
+                )}
                 {diffSummary.map((f) => (
                   <button
                     key={f.path}
@@ -401,6 +411,12 @@ export function RightPanel({ visible }: { visible: boolean }) {
                         {f.status}
                       </span>
                       <span className="truncate font-mono-code text-[12px]">{f.path}</span>
+                      {overlaps.has(f.path) && (
+                        <span title={overlaps.get(f.path)?.join('\n')}
+                          className="max-w-32 truncate text-[11px] text-[var(--sem-warn)]">
+                          {overlaps.get(f.path)?.[0]}
+                        </span>
+                      )}
                       {f.isSecret && <Lock className="h-3 w-3 shrink-0 text-[var(--sem-warn)]" />}
                     </span>
                     <span className="shrink-0 font-mono-code tabular text-[12px]">
@@ -858,6 +874,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
             </div>
           ) : (
             <>
+              <PinnedActivity />
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
                 {activeSpace.chatMessages.length === 0 ? (
                   <div className="text-[13px] text-[var(--text-muted)]">

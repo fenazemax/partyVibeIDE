@@ -1,7 +1,10 @@
 import {
+  AGENT_DRAFT_TEXT_LIMIT,
   AgentEventSchema,
   AgentStatusSchema,
   AgentTypeSchema,
+  CollaborationIdSchema,
+  PartyThreadSchema,
   WorktreeVisibilitySchema,
   type PartyWsClientMsg,
 } from '@partyvibe/shared';
@@ -49,6 +52,7 @@ const diffSummary = list(z.object({
 
 const published = z.object({
   localId: localWorktreeId,
+  projectKey: CollaborationIdSchema.optional(),
   projectName: z.string().max(512),
   name: z.string().max(512),
   branch: z.string().max(4096),
@@ -96,6 +100,7 @@ function body(maxBytes: number) {
 }
 
 const clientMessage = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('relay.restart.vote'), requestId: CollaborationIdSchema, agree: z.boolean() }),
   z.object({ type: z.literal('ping'), ts: z.number().finite() }),
   z.object({ type: z.literal('worktree.publish'), spaceId: id, worktrees: list(published, 256) }),
   z.object({
@@ -103,6 +108,10 @@ const clientMessage = z.discriminatedUnion('type', [
     activity: z.enum(['chat', 'diff', 'files', 'stream', 'drawing']).optional(),
   }),
   z.object({ type: z.literal('agent.event'), ...local, event }),
+  z.object({ type: z.literal('agent.history'), worktreeId }),
+  z.object({
+    type: z.literal('agent.draft'), ...local, thread: PartyThreadSchema, text: z.string().max(AGENT_DRAFT_TEXT_LIMIT),
+  }),
   z.object({ type: z.literal('diff.update'), ...local, diffSummary }),
   z.object({
     type: z.literal('pty.state'), ...local, sessionId: ptySessionId,

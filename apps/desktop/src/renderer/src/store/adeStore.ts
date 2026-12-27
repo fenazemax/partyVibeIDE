@@ -15,6 +15,7 @@ import {
   type PartySessionSnapshot,
   type PartyWsServerMsg,
   type ProjectRecord,
+  type RelayRestart,
   type RemoteExecRequest,
   type RemoteTerminalSnapshot,
   type RemoteWorktree,
@@ -30,12 +31,17 @@ import {
 } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
 import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
+import type { ThreadTarget } from '../../../preload/collaboration';
+import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
 
 export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
 export type CenterMode = 'chat' | 'pty';
+export type RestartPrompt = RelayRestart & { localVote?: boolean; sending?: boolean };
 
 export interface AgentChatSession {
   id: string;
+  threadId: string;
+  privateChat?: boolean;
   worktreeId: string;
   title: string;
   agentType: AgentType;
@@ -44,6 +50,15 @@ export interface AgentChatSession {
 }
 
 const SESSIONS_STORAGE_KEY = 'partyvibe:chatSessions:v1';
+const PROJECT_LINKS = 'partyvibe:projectLinks:v1';
+
+function loadProjectLinks(): Record<string, string> {
+  try {
+    const links = JSON.parse(localStorage.getItem(PROJECT_LINKS) ?? '{}');
+    if (links && typeof links === 'object' && !Array.isArray(links)) return links;
+  } catch { /* Start with no links when storage is unavailable. */ }
+  return {};
+}
 
 interface PersistedSessions {
   sessionsByWorktree: Record<string, AgentChatSession[]>;
@@ -58,6 +73,9 @@ function loadPersistedSessions(): PersistedSessions {
       return { sessionsByWorktree: {}, activeSessionIdByWorktree: {}, chatEventsBySession: {} };
     }
     const parsed = JSON.parse(raw) as Partial<PersistedSessions>;
+    for (const sessions of Object.values(parsed.sessionsByWorktree ?? {})) {
+      for (const session of sessions) session.threadId ??= crypto.randomUUID();
+    }
     return {
       sessionsByWorktree: parsed.sessionsByWorktree ?? {},
       activeSessionIdByWorktree: parsed.activeSessionIdByWorktree ?? {},
@@ -110,6 +128,8 @@ const initialPersistedSessions = loadPersistedSessions();
 
 interface AdeState {
   projects: ProjectRecord[];
+  projectLinks: Record<string, string>;
+  linkProject: (wt: RemoteWorktree, localProjectId: string) => void;
   worktreesByProject: Record<string, WorktreeInfo[]>;
   activeWorktree: WorktreeInfo | null;
   activeRemoteWorktree: RemoteWorktree | null;
@@ -122,6 +142,11 @@ interface AdeState {
   rightTab: RightTab;
 
   chatEventsByWorktree: Record<string, AgentEvent[]>;
+  draftsByWorktree: Record<string, LiveDraft>;
+  audienceVersion: number;
+  remoteThreadId: string | null;
+  pinnedThread: ThreadRef | null;
+  pinThread: (target: ThreadRef | null) => void;
   sessionsByWorktree: Record<string, AgentChatSession[]>;
   activeSessionIdByWorktree: Record<string, string>;
   chatEventsBySession: Record<string, AgentEvent[]>;
@@ -138,6 +163,7 @@ interface AdeState {
   spannerByProjectRoot: Record<string, SpannerCgStatus>;
 
   party: PartySessionSnapshot | null;
+  relayRestart: RestartPrompt | null;
   voiceSpaceId: string | null;
   voiceMuted: boolean;
   voiceDeafened: boolean;
@@ -192,9 +218,11 @@ interface AdeState {
   setWorktreeVisibility: (wt: WorktreeInfo, visibility: WorktreeVisibility) => Promise<void>;
   selectWorktree: (wt: WorktreeInfo | null, chat?: 'new' | { id: string }) => Promise<void>;
   createChatSession: (wt: WorktreeInfo) => Promise<void>;
+  attachOpenCodeChat: (wt: WorktreeInfo, chatId: string, title: string) => void;
+  setChatPrivate: (wt: WorktreeInfo, chatId: string, value: boolean) => void;
   selectChatSession: (wt: WorktreeInfo, sessionId: string) => Promise<void>;
   deleteChatSession: (worktreeId: string, sessionId: string) => void;
-  selectRemoteWorktree: (rwt: RemoteWorktree) => Promise<void>;
+  selectRemoteWorktree: (rwt: RemoteWorktree, threadId?: string) => Promise<void>;
 
   partyLogin: (serverUrl: string, username: string, password?: string) => Promise<void>;
   partyUpdateProfile: (patch: {
@@ -205,6 +233,7 @@ interface AdeState {
     avatarDataUrl?: string | null;
   }) => Promise<void>;
   partyLogout: () => Promise<void>;
+  partyVoteRestart: (requestId: string, agree: boolean) => Promise<void>;
   partySetActiveSpace: (spaceId: string) => Promise<void>;
   partySendFriendRequest: (handle: string) => Promise<void>;
   partyRespondFriendRequest: (requestId: string, action: 'accept' | 'decline') => Promise<void>;
@@ -219,7 +248,7 @@ interface AdeState {
     anchorId: string,
     text: string,
     emoji?: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   commitCanvasStroke: (stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'>) => void;
   clearCanvas: (worktreeId: string) => void;
   addCanvasPin: (worktreeId: string, x: number, y: number, text: string) => void;
@@ -259,8 +288,23 @@ interface AdeState {
   saveOpenFile: () => Promise<void>;
 
   pushAgentEvent: (worktreeId: string, event: AgentEvent, chatId?: string, source?: AgentType) => void;
-  sendPrompt: (prompt: string) => Promise<void>;
+  sendPrompt: (prompt: string, privateTurn?: boolean) => Promise<void>;
   stopAgent: () => Promise<void>;
+}
+
+export function currentThreadTarget(state: AdeState): ThreadTarget | undefined {
+  const { activeWorktree: wt, party, selectedAgent } = state;
+  if (state.relayRestart?.phase === 'approved' || state.relayRestart?.localVote !== undefined) return;
+  if (wt?.visibility !== 'party' || !party?.connected || !party.user || selectedAgent === 'pty') return;
+  const space = party.spaces.find((item) => item.id === party.activeSpaceId);
+  const remote = space?.worktrees.find((item) => item.ownerId === party.user!.id && item.localId === wt.id);
+  if (!space || !remote?.isOnline || remote.visibility !== 'party') return;
+  const session = state.sessionsByWorktree[wt.id]?.find((item) => item.id === state.activeSessionIdByWorktree[wt.id]);
+  if (!session?.threadId || session.privateChat) return;
+  return {
+    ownerId: party.user.id, serverUrl: party.serverUrl, spaceId: space.id, worktreeId: remote.id,
+    thread: { id: `${selectedAgent}_${session.threadId}`, agentType: selectedAgent },
+  };
 }
 
 function canDiscardFile(state: AdeState): boolean {
@@ -272,9 +316,27 @@ let diffRequest = 0;
 let refreshRequest = 0;
 let voiceRequest = 0;
 let streamRequest = 0;
+const draftExpiry = new Map<string, ReturnType<typeof setTimeout>>();
+
+function cancelDraftExpiry(id: string) {
+  clearTimeout(draftExpiry.get(id));
+  draftExpiry.delete(id);
+}
 
 export const useAdeStore = create<AdeState>((set, get) => ({
   projects: [],
+  projectLinks: loadProjectLinks(),
+  linkProject: (wt, projectId) => {
+    const { party, projectLinks, projects } = get();
+    if (!party?.user || !wt.projectKey || wt.spaceId !== party.activeSpaceId) return;
+    if (projectId && !projects.some((project) => project.id === projectId)) return;
+    const key = remoteProjectKey(party, wt);
+    const next = projectId ? { ...projectLinks, [key]: projectId } : withoutKey(projectLinks, key);
+    set({ projectLinks: next });
+    try {
+      localStorage.setItem(PROJECT_LINKS, JSON.stringify(next));
+    } catch { get().setToast('Связь проектов сохранена только до перезапуска'); }
+  },
   worktreesByProject: {},
   activeWorktree: null,
   activeRemoteWorktree: null,
@@ -287,6 +349,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   rightTab: 'diff',
 
   chatEventsByWorktree: {},
+  draftsByWorktree: {},
+  audienceVersion: 0,
+  remoteThreadId: null,
+  pinnedThread: null,
+  pinThread: (target) => set({ pinnedThread: target, ...(target ? { rightTab: 'party' as const } : {}) }),
   sessionsByWorktree: initialPersistedSessions.sessionsByWorktree,
   activeSessionIdByWorktree: initialPersistedSessions.activeSessionIdByWorktree,
   chatEventsBySession: initialPersistedSessions.chatEventsBySession,
@@ -303,6 +370,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   spannerByProjectRoot: {},
 
   party: null,
+  relayRestart: null,
   voiceSpaceId: null,
   voiceMuted: false,
   voiceDeafened: false,
@@ -369,6 +437,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const roomChanged = snapshot.activeSpaceId !== state.party?.activeSpaceId ||
       snapshot.user?.id !== state.party?.user?.id || snapshot.serverUrl !== state.party?.serverUrl;
     const reset = !snapshot.connected || roomChanged;
+    const reconnected = !roomChanged && snapshot.connected && !state.party?.connected;
     const clearRemote = currentRemote && (!updatedRemote?.isOnline ||
       updatedRemote.visibility !== currentRemote.visibility);
     if (clearRemote) {
@@ -391,10 +460,26 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (currentRemote && (!updatedRemote?.isOnline || updatedRemote.visibility !== 'party')) {
       remoteTerminalByWorktree = withoutKey(remoteTerminalByWorktree, currentRemote.id);
     }
+    const shared = new Set(space?.worktrees.filter((wt) => wt.visibility === 'party').map((wt) => wt.id));
+    const live = new Set(space?.worktrees.filter((wt) => wt.isOnline && shared.has(wt.id)).map((wt) => wt.id));
+    for (const id of draftExpiry.keys()) {
+      if (reset || !live.has(id)) cancelDraftExpiry(id);
+    }
     set({
       party: snapshot,
+      // A relay vote belongs to the connection, not the selected space.
+      relayRestart: snapshot.connected && snapshot.serverUrl === state.party?.serverUrl &&
+        snapshot.user?.id === state.party?.user?.id ? state.relayRestart : null,
+      audienceVersion: reset ? state.audienceVersion + 1 : state.audienceVersion,
       voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
+      chatEventsByWorktree: roomChanged || reconnected ? {} : Object.fromEntries(
+        Object.entries(state.chatEventsByWorktree).filter(([id]) => shared.has(id))),
+      draftsByWorktree: reset ? {} : Object.fromEntries(
+        Object.entries(state.draftsByWorktree).filter(([id]) => live.has(id))),
+      remoteThreadId: roomChanged || updatedRemote?.visibility !== 'party' ? null : state.remoteThreadId,
+      pinnedThread: !roomChanged && state.pinnedThread && shared.has(state.pinnedThread.worktreeId)
+        ? state.pinnedThread : null,
       remoteTerminalByWorktree,
       pendingExecRequests: reset ? [] : state.pendingExecRequests.filter((req) =>
         space?.members.some((m) => m.id === req.requesterUserId) &&
@@ -407,14 +492,75 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       } : {}),
       ...(updatedRemote?.isOnline ? { diffSummary: updatedRemote.diffSummary } : {}),
     });
+    const pinnedId = get().pinnedThread?.worktreeId;
+    if (reconnected && snapshot.supportsThreadHistory && pinnedId && pinnedId !== updatedRemote?.id) {
+      // Refresh the pin without moving the active worktree watch or requesting files/terminal output.
+      void window.partyvibe.partyRefreshThreadHistory(pinnedId).catch(() =>
+        get().setToast('Не удалось обновить закреплённый чат'));
+    }
     if (currentRemote && !updatedRemote) void window.partyvibe.partyWatchWorktree(null);
     if (updatedRemote?.isOnline && (!currentRemote?.isOnline || clearRemote)) void get().refreshDiffAndFiles();
   },
 
   handlePartyEvent: (msg) => {
+    if (msg.type === 'relay.restart') {
+      const { party, relayRestart } = get();
+      if (!party?.connected) return;
+      const { restart } = msg;
+      const same = relayRestart?.requestId === restart.requestId;
+      if (restart.phase === 'cancelled' || restart.expiresAt <= Date.now()) {
+        if (same) set({ relayRestart: null });
+      } else {
+        set({ relayRestart: {
+          ...restart,
+          localVote: same ? relayRestart.localVote : undefined,
+          sending: same && relayRestart.sending,
+        } });
+      }
+      return;
+    }
+    if (msg.type === 'agent.history') {
+      const { party, pinnedThread } = get();
+      const space = party?.spaces.find((sp) => sp.id === party.activeSpaceId);
+      if (!party?.connected || pinnedThread?.worktreeId !== msg.worktreeId ||
+          !space?.worktrees.some((wt) => wt.id === msg.worktreeId && wt.visibility === 'party')) return;
+      set((s) => ({ chatEventsByWorktree: { ...s.chatEventsByWorktree, [msg.worktreeId]: msg.events } }));
+      return;
+    }
+    if (msg.type === 'agent.draft' || msg.type === 'agent.event') {
+      const party = get().party;
+      const wt = party?.spaces.find((sp) => sp.id === party.activeSpaceId)
+        ?.worktrees.find((item) => item.id === msg.worktreeId);
+      if (!party?.connected || !wt?.isOnline || wt.visibility !== 'party') return;
+      if (msg.type === 'agent.draft') {
+        const id = wt.id;
+        const draft = { thread: msg.thread, text: msg.text };
+        if (!draft.text && get().draftsByWorktree[id]?.thread.id !== draft.thread.id) return;
+        cancelDraftExpiry(id);
+        set((s) => ({ draftsByWorktree: draft.text
+          ? { ...s.draftsByWorktree, [id]: draft }
+          : withoutKey(s.draftsByWorktree, id) }));
+        if (draft.text) draftExpiry.set(id, setTimeout(() => {
+          draftExpiry.delete(id);
+          set((s) => ({ draftsByWorktree: withoutKey(s.draftsByWorktree, id) }));
+        }, 12_000));
+      } else {
+        if (msg.event.type === 'user_message' && get().draftsByWorktree[wt.id]?.thread.id === msg.event.thread?.id) {
+          cancelDraftExpiry(wt.id);
+          set((s) => ({ draftsByWorktree: withoutKey(s.draftsByWorktree, wt.id) }));
+        }
+        get().pushAgentEvent(wt.id, msg.event);
+      }
+      return;
+    }
     if (msg.type === 'worktree.history') {
+      const party = get().party;
+      const wt = party?.spaces.find((sp) => sp.id === party.activeSpaceId)
+        ?.worktrees.find((item) => item.id === msg.worktreeId);
+      if (party && !wt) return;
       set((s) => ({
-        chatEventsByWorktree: { ...s.chatEventsByWorktree, [msg.worktreeId]: msg.events },
+        chatEventsByWorktree: { ...s.chatEventsByWorktree,
+          [msg.worktreeId]: wt?.visibility === 'party' ? msg.events : [] },
         sideCommentsByWorktree: { ...s.sideCommentsByWorktree, [msg.worktreeId]: msg.comments },
         canvasStrokesByWorktree: { ...s.canvasStrokesByWorktree, [msg.worktreeId]: msg.strokes },
         canvasPinsByWorktree: { ...s.canvasPinsByWorktree, [msg.worktreeId]: msg.pins ?? [] },
@@ -576,11 +722,6 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
-    if (msg.type === 'agent.event') {
-      get().pushAgentEvent(msg.worktreeId, msg.event);
-      return;
-    }
-
     if (msg.type === 'diff.update') {
       set((s) => s.party ? {
         party: {
@@ -666,8 +807,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   loadInitial: async () => {
     // A slow CLI or quota lookup must never overwrite a newer live snapshot.
-    void window.partyvibe.partyGetSnapshot().then((snapshot) => {
-      if (!get().party) get().setPartySnapshot(snapshot);
+    void window.partyvibe.partyGetSnapshot().then(({ relayRestart, ...snapshot }) => {
+      if (get().party) return;
+      get().setPartySnapshot(snapshot);
+      if (snapshot.connected && relayRestart && relayRestart.expiresAt > Date.now()) set({ relayRestart });
     }).catch((err) => get().setToast(String(err)));
     void window.partyvibe.getAgentsUsage().then((agentUsage) => set({ agentUsage })).catch(() => {});
     void window.partyvibe.detectAgents().then((agents) => {
@@ -840,6 +983,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (visibility !== 'party' && get().broadcastingWorktreeId === wt.id) get().stopWindowStream();
     const updated = { ...wt, visibility };
     set((s) => ({
+      audienceVersion: visibility !== 'party' ? s.audienceVersion + 1 : s.audienceVersion,
       activeWorktree: s.activeWorktree?.id === wt.id ? updated : s.activeWorktree,
       ...(visibility !== 'party' ? { sharedPortsByLocalId: { ...s.sharedPortsByLocalId, [wt.id]: [] } } : {}),
       worktreesByProject: {
@@ -870,6 +1014,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         session = {
           // The first chat keeps the OpenCode mapping used before multi-session support.
           id: list.length ? `sess_${crypto.randomUUID()}` : wt.id,
+          threadId: crypto.randomUUID(),
           worktreeId: wt.id, title: 'Новая сессия', agentType: state.selectedAgent,
           createdAt: now, updatedAt: now,
         };
@@ -883,7 +1028,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
       }
     }
-    const selection = { sessionsByWorktree, activeSessionIdByWorktree, ...(chat ? { centerMode: 'chat' as const } : {}) };
+    const selection = { sessionsByWorktree, activeSessionIdByWorktree,
+      ...(chat ? { centerMode: 'chat' as const } : wt && get().selectedAgent === 'pty' ? { centerMode: 'pty' as const } : {}) };
     if (sameWorktree) {
       // Changing chats must not close the editor, restart file watches or discard edits.
       set(selection);
@@ -915,6 +1061,32 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   createChatSession: (wt) => get().selectWorktree(wt, 'new'),
+  attachOpenCodeChat: (wt, chatId, title) => {
+    const state = get();
+    if (state.activeWorktree?.id !== wt.id) return;
+    const now = Date.now();
+    const session: AgentChatSession = {
+      id: chatId, threadId: crypto.randomUUID(), title, privateChat: true,
+      agentType: 'opencode', worktreeId: wt.id, createdAt: now, updatedAt: now,
+    };
+    const sessionsByWorktree = { ...state.sessionsByWorktree,
+      [wt.id]: [session, ...(state.sessionsByWorktree[wt.id] ?? [])] };
+    const activeSessionIdByWorktree = { ...state.activeSessionIdByWorktree, [wt.id]: chatId };
+    savePersistedSessions({ sessionsByWorktree, activeSessionIdByWorktree, chatEventsBySession: state.chatEventsBySession });
+    state.setSelectedAgent('opencode');
+    set({ sessionsByWorktree, activeSessionIdByWorktree, centerMode: 'chat' });
+  },
+  setChatPrivate: (wt, chatId, value) => {
+    const state = get();
+    if (value) {
+      void window.partyvibe.partyStopSharingChat(wt.id, chatId).catch(() =>
+        get().setToast('Не удалось остановить публикацию ответа. Останови агента.'));
+    }
+    const sessionsByWorktree = { ...state.sessionsByWorktree, [wt.id]:
+      (state.sessionsByWorktree[wt.id] ?? []).map((item) => item.id === chatId ? { ...item, privateChat: value } : item) };
+    savePersistedSessions({ ...state, sessionsByWorktree });
+    set({ sessionsByWorktree, audienceVersion: value ? state.audienceVersion + 1 : state.audienceVersion });
+  },
   selectChatSession: (wt, id) => get().selectWorktree(wt, { id }),
 
   deleteChatSession: (worktreeId, sessionId) => {
@@ -954,7 +1126,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  selectRemoteWorktree: async (rwt) => {
+  selectRemoteWorktree: async (rwt, threadId) => {
+    if (get().activeRemoteWorktree?.id === rwt.id) {
+      set({ remoteThreadId: threadId ?? null, centerMode: 'chat' });
+      return;
+    }
     if (!canDiscardFile(get())) return;
     fileRequest++;
     diffRequest++;
@@ -962,6 +1138,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
+      remoteThreadId: threadId ?? null,
       centerMode: 'chat',
       ...(rwt.visibility !== 'party'
         ? { remoteTerminalByWorktree: withoutKey(get().remoteTerminalByWorktree, rwt.id) }
@@ -1003,6 +1180,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   partyLogout: async () => {
     await window.partyvibe.partyLogout();
     get().setToast('Вышел из пати');
+  },
+
+  partyVoteRestart: async (requestId, agree) => {
+    const { party, relayRestart } = get();
+    if (!party?.connected || relayRestart?.requestId !== requestId || relayRestart.phase !== 'pending' ||
+        relayRestart.expiresAt <= Date.now() || relayRestart.sending ||
+        relayRestart.localVote === false || relayRestart.localVote === agree) return;
+    set({ relayRestart: { ...relayRestart, sending: true } });
+    const sent = await window.partyvibe.partyVoteRestart(requestId, agree).catch(() => false);
+    // Progress, cancellation or even a new proposal may arrive before the IPC reply.
+    const current = get().relayRestart;
+    if (current?.requestId !== requestId || current.phase !== 'pending') return;
+    set({ relayRestart: { ...current, sending: false, localVote: sent ? agree : current.localVote } });
+    if (!sent) get().setToast('Не удалось отправить ответ на запрос перезапуска.');
   },
 
   partySetActiveSpace: async (spaceId) => {
@@ -1074,6 +1265,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   partySendChat: async (text) => {
     if (!get().party?.connected) throw new Error('Пати недоступна. Дождись подключения.');
+    if (get().relayRestart?.phase === 'approved') {
+      throw new Error('Сервер пати перезапускается. Отправь сообщение после подключения.');
+    }
     if (text.length > 2000) throw new Error('Сообщение в пати ограничено 2000 символами');
     const spaceId = get().party?.activeSpaceId;
     if (!spaceId || !text.trim()) return;
@@ -1082,14 +1276,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   partySendSideComment: async (anchorType, anchorId, text, emoji) => {
     const remote = get().activeRemoteWorktree;
-    if (!remote) return;
-    await window.partyvibe.partySendSideComment({
-      worktreeId: remote.id,
-      anchorType,
-      anchorId,
-      text,
-      emoji,
-    });
+    if (!remote) return false;
+    try {
+      await window.partyvibe.partySendSideComment({ worktreeId: remote.id, anchorType, anchorId, text, emoji });
+      return true;
+    } catch (err) {
+      get().setToast(String(err));
+      return false;
+    }
   },
 
   commitCanvasStroke: (stroke) => {
@@ -1523,7 +1717,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   pushAgentEvent: (worktreeId, event, chatId, source) => {
     set((state) => {
       // Local replies stay with the chat that sent the prompt, even if the user
-      // switched cards mid-turn. Spectator events only have a remote worktree ID.
+      // switched cards mid-turn. Spectator events stay outside local persisted sessions.
       if (chatId && !state.sessionsByWorktree[worktreeId]?.some((s) => s.id === chatId)) return state;
       if (event.type === 'status') {
         return {
@@ -1544,7 +1738,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
       if (event.type === 'assistant_text') {
         const idx = prev.findIndex(
-          (e) => e.type === 'assistant_text' && e.messageId === event.messageId,
+          (e) => e.type === 'assistant_text' && e.messageId === event.messageId && sameRun(e, event),
         );
         if (idx >= 0) {
           const existing = prev[idx] as Extract<AgentEvent, { type: 'assistant_text' }>;
@@ -1558,7 +1752,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         }
       } else if (event.type === 'thinking') {
         const idx = prev.findIndex(
-          (e) => e.type === 'thinking' && e.messageId === event.messageId,
+          (e) => e.type === 'thinking' && e.messageId === event.messageId && sameRun(e, event),
         );
         if (idx >= 0) {
           const existing = prev[idx] as Extract<AgentEvent, { type: 'thinking' }>;
@@ -1566,7 +1760,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           next[idx] = { ...existing, ts: event.ts, delta: existing.delta + event.delta };
         }
       } else if (event.type === 'tool_call') {
-        const idx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId);
+        const idx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId && sameRun(e, event));
         if (idx >= 0) {
           const existing = prev[idx] as Extract<AgentEvent, { type: 'tool_call' }>;
           next = [...prev];
@@ -1578,7 +1772,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           };
         }
       } else if (event.type === 'tool_result') {
-        const callIdx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId);
+        const callIdx = prev.findIndex((e) => e.type === 'tool_call' && e.callId === event.callId && sameRun(e, event));
         next = [...prev];
         if (callIdx >= 0) {
           const existing = next[callIdx] as Extract<AgentEvent, { type: 'tool_call' }>;
@@ -1592,7 +1786,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
       const finalList = next ?? [...prev, event];
       if (!chatId) {
-        return { chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: finalList } };
+        return { chatEventsByWorktree: { ...state.chatEventsByWorktree, [worktreeId]: finalList.slice(-500) } };
       }
 
       const chatEventsBySession = { ...state.chatEventsBySession, [key]: finalList };
@@ -1617,7 +1811,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
   },
 
-  sendPrompt: async (prompt) => {
+  sendPrompt: async (prompt, privateTurn = false) => {
     const { activeWorktree, activeSessionIdByWorktree, selectedAgent, selectedModel, selectedEffort } = get();
     if (!activeWorktree || !prompt.trim()) return;
     const chatId = activeSessionIdByWorktree[activeWorktree.id];
@@ -1625,6 +1819,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const result = await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
       chatId,
+      share: privateTurn || sensitivePrompt(prompt) ? undefined : currentThreadTarget(get()),
       cwd: activeWorktree.path,
       agentType: selectedAgent,
       prompt: prompt.trim(),

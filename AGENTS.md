@@ -15,4 +15,13 @@
 - For WebSocket changes, update `PartyWsClientMsg` / `PartyWsServerMsg` in `packages/shared/src/index.ts` alongside `apps/server/src/index.ts` and desktop `daemon/party-client.ts`. The client handles `state.sync`, RPC and tunnel messages before forwarding other events to the renderer.
 - Use the relay-provided `RemoteWorktree.id` for RPCs. The same local worktree can have different IDs in different spaces. The relay forwards `localWorktreeId` to the owner. Keep visibility checks and secret filtering on the owner's machine before sending content. Snapshot export also filters files in `daemon/git-service.ts`.
 
-Use `/team <task>` for the opt-in OpenCode workflow defined in `opencode.json`: implementation, verification, optional README updates, then review.
+## Multi-agent workflow
+
+Use `/team <task>` in OpenCode or explicitly request delegation. The primary agent coordinates the four subagents defined in `opencode.json`. Give each agent the task, expected behavior, and files it owns. Keep parallel edits in separate files.
+
+1. `code` implements the change and reports the changed paths and cases to verify.
+2. `tests` adds focused regression coverage, edits only test files, and runs the relevant checks above. Report the commands, results, and any gaps.
+3. `docs` runs alongside `tests` when README updates are requested. Keep `README.md`, `README.ru.md`, and `README.zh.md` aligned with verified behavior.
+4. `review` inspects the combined changes without editing files. Report regressions by severity with file and line references, especially across IPC, worktrees, and relay permissions.
+
+The primary agent sends confirmed issues back to the responsible agent, reruns affected checks, and summarizes the changes and remaining gaps.
