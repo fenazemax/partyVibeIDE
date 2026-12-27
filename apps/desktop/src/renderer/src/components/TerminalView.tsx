@@ -4,6 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { parseTuiAccountAgent } from '../store/worktreePrefs';
 import { getThemeById } from '../themes';
 import { classifyTerminalKeyEvent } from '../utils/terminalInput';
 import type { TuiAppearance } from '../../../preload/tui';
@@ -81,6 +82,7 @@ interface TerminalViewProps {
   tui?: boolean;
   shareWithParty?: boolean;
   visible?: boolean;
+  onTuiAccountChange?: (agent: AgentType) => void;
   onBackToChat?: () => void;
   onClose: () => void;
 }
@@ -88,12 +90,14 @@ interface TerminalViewProps {
 // Each open terminal owns its xterm screen and PTY until explicitly closed
 // or its worktree disappears. Changing tabs only changes visibility.
 export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
-  const { activeWorktree, selectedAgent, centerMode, rightTab, projects,
-    worktreesByProject, setCenterMode, setRightTab } = useAdeStore();
+  const { activeWorktree, worktreePrefsById, defaultAgent, selectedAgent, centerMode, rightTab, projects,
+    worktreesByProject, setCenterMode, setRightTab, setWorktreeTuiAgent } = useAdeStore();
   const [sessions, setSessions] = useState<Array<{ id: string; worktree: string; agent?: AgentType; tui: boolean }>>([]);
-  const tui = panel === 'agent' && centerMode === 'tui';
-  const agent = panel === 'agent' && !tui ? selectedAgent : undefined;
-  const visible = panel === 'agent' ? tui || centerMode === 'pty' : rightTab === 'terminal';
+  const tui = panel === 'agent' && Boolean(activeWorktree) && centerMode === 'tui';
+  const agent = panel === 'agent' && !tui
+    ? (activeWorktree ? (worktreePrefsById[activeWorktree.id]?.ptyAgent ?? selectedAgent) : selectedAgent)
+    : undefined;
+  const visible = panel === 'agent' ? Boolean(activeWorktree) && (tui || centerMode === 'pty') : rightTab === 'terminal';
   const worktree = visible ? activeWorktree?.id : undefined;
   const current = worktree ? `${panel}:${tui ? 'tui' : agent ?? 'shell'}:${worktree}` : null;
   useEffect(() => {
@@ -112,16 +116,20 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
     const wt = worktrees.find((w) => w.id === session.worktree);
     if (!wt) return null;
     const show = session.id === current;
+    const sessionAgentType = session.tui
+      ? (worktreePrefsById[session.worktree]?.tuiAgent ?? (defaultAgent !== 'pty' ? defaultAgent : 'agy'))
+      : session.agent;
     return (
       <div key={session.id} className={show ? 'min-h-0 min-w-0 flex-1 overflow-hidden' : 'hidden'}>
         <TerminalView
           ptyId={session.id}
           cwd={wt.path}
           visible={show}
-          agentType={session.tui ? selectedAgent : session.agent}
+          agentType={sessionAgentType}
           localWorktreeId={session.worktree}
           tui={session.tui}
           shareWithParty={panel === 'agent'}
+          onTuiAccountChange={session.tui ? (nextAgent) => setWorktreeTuiAgent(session.worktree, nextAgent) : undefined}
           onBackToChat={panel === 'agent' ? () => setCenterMode('chat') : undefined}
           onClose={() => {
             if (panel === 'agent') setCenterMode('chat');
@@ -142,6 +150,7 @@ function TerminalView({
   tui = false,
   shareWithParty = false,
   visible = true,
+  onTuiAccountChange,
   onBackToChat,
   onClose,
 }: TerminalViewProps) {
@@ -162,17 +171,28 @@ function TerminalView({
   const [appearance, setAppearance] = useState<TuiAppearance>();
   const displayedPane = useRef<string | undefined>(undefined);
   const initialTuiAgentRef = useRef<AgentType | undefined>(agentType);
+  const lastAppliedTuiAgentRef = useRef<AgentType | undefined>(agentType);
+  const visibleRef = useRef(visible);
+  const onTuiAccountChangeRef = useRef(onTuiAccountChange);
+  useEffect(() => {
+    visibleRef.current = visible;
+  }, [visible]);
+  useEffect(() => {
+    onTuiAccountChangeRef.current = onTuiAccountChange;
+  }, [onTuiAccountChange]);
   useEffect(() => {
     displayedPane.current = appearance?.id;
   }, [appearance]);
   useEffect(() => {
     if (!tui || !agentType || agentType === 'pty') return;
     initialTuiAgentRef.current = agentType;
+    if (lastAppliedTuiAgentRef.current === agentType) return;
+    lastAppliedTuiAgentRef.current = agentType;
     const id = sessionIdRef.current;
     if (!id) return;
     void window.partyvibe.selectTuiAgent(id, agentType).catch(() => {});
-    if (visible) termRef.current?.focus();
-  }, [tui, agentType, visible]);
+    if (visibleRef.current) termRef.current?.focus();
+  }, [tui, agentType]);
   const palette = TUI_THEMES[appearance?.theme ?? 'lucent-orng'];
   const [exited, setExited] = useState(false);
   const [restartTick, setRestartTick] = useState(0);
@@ -305,6 +325,12 @@ function TerminalView({
       displayedPane.current = next.id;
       term.options.theme = TUI_THEMES[next.theme];
       setAppearance(next);
+      const parsedAgent = parseTuiAccountAgent(next.account);
+      if (parsedAgent) {
+        lastAppliedTuiAgentRef.current = parsedAgent;
+        initialTuiAgentRef.current = parsedAgent;
+        onTuiAccountChangeRef.current?.(parsedAgent);
+      }
     });
     const offExit = window.partyvibe.onPtyExit(({ id, exitCode, message }) => {
       if (id === sessionId) {
@@ -567,7 +593,7 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const termHostRef = useRef<HTMLDivElement | null>(null);
   const terminal = useAdeStore((s) => s.remoteTerminalByWorktree[worktree.id]);
-  const setCenterMode = useAdeStore((s) => s.setCenterMode);
+  const setRemoteCenterMode = useAdeStore((s) => s.setRemoteCenterMode);
   const themeId = useAdeStore((s) => s.themeId);
   const remoteTermRef = useRef<Terminal | null>(null);
   const canView = worktree.isOnline && worktree.visibility === 'party';
@@ -752,7 +778,7 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => setCenterMode('chat')}
+            onClick={() => setRemoteCenterMode('chat')}
             className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
             title="Вернуться в ChatUI"
           >
