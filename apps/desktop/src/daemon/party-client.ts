@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import WebSocket from 'ws';
 import {
+  AGENT_DRAFT_TEXT_LIMIT,
+  AgentEventRedactor,
   isSecretFile,
-  redactAgentEvent,
+  redactDraft,
   redactSecrets,
   REMOTE_TERMINAL_BUFFER_LIMIT,
   type AgentEvent,
@@ -29,6 +31,8 @@ import {
   readPackageScripts,
 } from './git-service';
 import type { LocalStateStore } from './store';
+import type { DesktopRestart } from '../preload';
+import type { ThreadTarget } from '../preload/collaboration';
 import { forwardPreviewRequest, type TunnelHttpResponse } from './tunnel-proxy';
 
 interface PendingRpc {
@@ -57,7 +61,10 @@ export class PartyNetworkClient {
   >();
   private sharedPortsByLocalId = new Map<string, SharedPort[]>();
   private readonly agentStatus = new Map<string, Extract<AgentEvent, { type: 'status' }>['state']>();
+  private readonly sharedRuns = new Map<string, { chatId?: string; publish: (event: AgentEvent) => void }>();
+  private readonly diffRefreshes = new Map<string, NodeJS.Timeout>();
   private snapshot: PartySessionSnapshot;
+  private restart: DesktopRestart | null = null;
 
   constructor(
     private readonly stateStore: LocalStateStore,
@@ -83,11 +90,38 @@ export class PartyNetworkClient {
   }
 
   desktopUpdateBlocker(): string | undefined {
+    if (this.getRelayRestart()) return 'Дождитесь окончания голосования или перезапуска сервера.';
     if (this.pendingExec.size) return 'Ответьте на запросы запуска скриптов.';
     if (this.runningScripts) return 'Дождитесь завершения запущенных по запросу скриптов.';
+    if (this.pendingRpcs.size || this.ws?.bufferedAmount) return 'Дождитесь завершения обмена данными с пати.';
     if (this.pendingTunnelReqs.size || [...this.sharedPortsByLocalId.values()].some(ports => ports.length)) {
       return 'Остановите общий доступ к портам и дождитесь завершения запросов.';
     }
+  }
+
+  // Keep the proposal and this desktop's decision only for this live connection.
+  getRelayRestart() {
+    if (this.restart && this.restart.expiresAt <= Date.now()) this.restart = null;
+    return this.restart;
+  }
+
+  // Once this socket votes yes, the next message from another desktop could
+  // close admission. Pause submissions before the final notice makes the round trip.
+  submissionsPaused(): boolean {
+    const proposal = this.getRelayRestart();
+    return proposal?.phase === 'approved' || proposal?.localVote !== undefined;
+  }
+
+  voteRestart(requestId: string, agree: boolean): boolean {
+    const restart = this.getRelayRestart();
+    if (!this.snapshot.connected || restart?.phase !== 'pending' || restart.requestId !== requestId ||
+        typeof agree !== 'boolean' || restart.localVote === false || restart.localVote === agree) return false;
+    if (agree && (this.pendingExec.size || this.runningScripts || this.pendingRpcs.size || this.pendingTunnelReqs.size ||
+        this.sharedRuns.size || this.ws?.bufferedAmount)) return false;
+    if (!this.sendWs({ type: 'relay.restart.vote', requestId, agree })) return false;
+    // A yes can be withdrawn with Later until the relay announces approval.
+    restart.localVote = agree;
+    return true;
   }
 
   private emitSnapshot(): void {
@@ -191,6 +225,7 @@ export class PartyNetworkClient {
 
   setActiveSpace(spaceId: string | null): PartySessionSnapshot {
     if (spaceId !== this.snapshot.activeSpaceId) {
+      this.clearSharedRuns();
       this.watchRemoteWorktree(null);
       this.pendingExec.clear();
       this.sharedPortsByLocalId.clear();
@@ -276,6 +311,7 @@ export class PartyNetworkClient {
     if (!activeSpaceId || !data.spaces.some((s) => s.id === activeSpaceId)) {
       activeSpaceId = data.spaces[0]?.id ?? null;
       if (activeSpaceId !== this.snapshot.activeSpaceId) {
+        this.clearSharedRuns();
         this.sharedPortsByLocalId.clear();
         this.worktreeMetaByLocalId.clear();
         this.watching = null;
@@ -285,6 +321,8 @@ export class PartyNetworkClient {
     this.snapshot = {
       ...this.snapshot,
       ...data,
+      supportsDrafts: data.supportsDrafts === true,
+      supportsThreadHistory: data.supportsThreadHistory === true,
       activeSpaceId,
     };
     for (const [id, request] of this.pendingExec) {
@@ -376,6 +414,32 @@ export class PartyNetworkClient {
         return;
       }
 
+      if (msg.type === 'relay.restart') {
+        const { restart } = msg;
+        if (!this.snapshot.connected || !restart || typeof restart.requestId !== 'string' || !restart.requestId ||
+            typeof restart.revision !== 'string' || !restart.revision || !Number.isFinite(restart.expiresAt) ||
+            !Number.isSafeInteger(restart.agreed) || !Number.isSafeInteger(restart.total) ||
+            !['pending', 'approved', 'cancelled'].includes(restart.phase)) return;
+
+        const current = this.getRelayRestart();
+        const same = current?.requestId === restart.requestId;
+        // Compute the local countdown from the server's remaining time. Vote
+        // progress must never extend it, even when the two clocks disagree.
+        if (typeof msg.serverTime === 'number' && Number.isFinite(msg.serverTime)) {
+          const limit = restart.phase === 'pending' ? 60_000 : 10_000;
+          restart.expiresAt = same && current.phase === restart.phase
+            ? current.expiresAt : Date.now() + Math.min(limit, restart.expiresAt - msg.serverTime);
+        }
+        if (same && (current.revision !== restart.revision ||
+            (restart.phase === 'pending' && (current.phase !== 'pending' || current.expiresAt !== restart.expiresAt)))) return;
+        if (restart.phase === 'cancelled' || restart.expiresAt <= Date.now()) {
+          if (same) this.restart = null;
+        } else {
+          this.restart = { ...restart, localVote: same ? current.localVote : undefined };
+        }
+        // Forward the original notice, not the local vote, through party:event.
+      }
+
       if (msg.type === 'rpc.request') {
         void this.handleIncomingRpc(msg);
         return;
@@ -414,7 +478,12 @@ export class PartyNetworkClient {
 
       if (msg.type === 'exec.request') {
         const { request } = msg;
-        if (this.pendingExec.has(request.execId) || this.pendingExec.size >= 20 || !this.canRunScript(request)) return;
+        if (this.pendingExec.has(request.execId)) return;
+        if (this.pendingExec.size >= 20 || !this.canRunScript(request)) {
+          this.sendWs({ type: 'exec.decision', execId: request.execId, worktreeId: request.worktreeId,
+            requesterUserId: request.requesterUserId, approved: false });
+          return;
+        }
         this.pendingExec.set(request.execId, request);
       }
 
@@ -468,6 +537,8 @@ export class PartyNetworkClient {
 
   private clearConnection(): void {
     this.publication++;
+    this.restart = null;
+    this.clearSharedRuns();
     this.pendingExec.clear();
     this.worktreeMetaByLocalId.clear();
     if (this.pingTimer) clearInterval(this.pingTimer);
@@ -558,6 +629,7 @@ export class PartyNetworkClient {
           const whitelistedScripts = wt.visibility === 'party' ? readPackageScripts(wt.path) : [];
           payloads.push({
             localId: wt.id,
+            projectKey: /^[a-zA-Z0-9_-]{1,80}$/.test(proj.id) ? proj.id : undefined,
             projectName: proj.name,
             name: wt.name,
             branch: wt.branch,
@@ -580,19 +652,80 @@ export class PartyNetworkClient {
     }
   }
 
-  emitLocalAgentEvent(localWorktreeId: string, event: AgentEvent): void {
-    if (event.type === 'status') this.agentStatus.set(localWorktreeId, event.state);
-    const spaceId = this.snapshot.activeSpaceId;
-    if (!spaceId || !this.snapshot.connected) return;
-    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
-    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return;
+  private publicationFor(target: ThreadTarget) {
+    const snapshot = this.snapshot;
+    if (!snapshot.connected || target.serverUrl !== snapshot.serverUrl ||
+        target.spaceId !== snapshot.activeSpaceId || target.ownerId !== snapshot.user?.id) return;
+    const space = snapshot.spaces.find((item) => item.id === target.spaceId);
+    const wt = space?.worktrees.find((item) => item.id === target.worktreeId && item.ownerId === target.ownerId);
+    if (!wt?.isOnline || wt.visibility !== 'party') return;
+    const meta = this.worktreeMetaByLocalId.get(wt.localId);
+    if (meta && this.stateStore.getWorktreeVisibility(meta.path) === 'party') {
+      return { localId: wt.localId, path: meta.path };
+    }
+  }
 
-    this.sendWs({
-      type: 'agent.event',
-      spaceId,
-      localWorktreeId,
-      event: redactAgentEvent(event),
+  sendDraft(target: ThreadTarget, text: string): boolean {
+    if (this.submissionsPaused()) return false;
+    if (!this.snapshot.supportsDrafts || typeof text !== 'string' || text.length > AGENT_DRAFT_TEXT_LIMIT) return false;
+    const wt = this.publicationFor(target);
+    if (!wt) return false;
+    return this.sendWs({
+      type: 'agent.draft', spaceId: target.spaceId, localWorktreeId: wt.localId,
+      thread: target.thread, text: redactDraft(text),
     });
+  }
+
+  // A run can only publish to the worktree and room visible when Send was pressed.
+  beginAgentRun(localId: string, cwd: string, agentType: AgentType, target?: ThreadTarget,
+    chatId?: string, runId = crypto.randomUUID()) {
+    this.endAgentRun(localId);
+    const wt = target && this.publicationFor(target);
+    if (!target || wt?.localId !== localId || wt.path !== cwd || target.thread.agentType !== agentType) {
+      return () => {};
+    }
+    const redactor = new AgentEventRedactor();
+    const publish = (event: AgentEvent) => {
+      if (this.sharedRuns.get(localId)?.publish !== publish) return;
+      if (this.publicationFor(target)?.path !== cwd) {
+        this.sharedRuns.delete(localId);
+        this.agentStatus.delete(localId);
+        return;
+      }
+      if (event.type === 'thinking') return;
+      if (event.type === 'status') {
+        this.agentStatus.set(localId, event.state);
+        if (event.state === 'idle' || event.state === 'error') this.sharedRuns.delete(localId);
+      }
+      this.sendWs({
+        type: 'agent.event', spaceId: target.spaceId, localWorktreeId: localId,
+        event: { ...redactor.redact(event), thread: target.thread, runId },
+      });
+    };
+    this.sharedRuns.set(localId, { chatId, publish });
+    return publish;
+  }
+
+  endAgentRun(localId: string, chatId?: string) {
+    const run = this.sharedRuns.get(localId);
+    if (!run || (chatId !== undefined && run.chatId !== chatId)) return;
+    run.publish({ type: 'status', state: 'idle', id: crypto.randomUUID(), ts: Date.now() });
+  }
+
+  private clearSharedRuns() {
+    this.sharedRuns.clear();
+    this.agentStatus.clear();
+    for (const timer of this.diffRefreshes.values()) clearTimeout(timer);
+    this.diffRefreshes.clear();
+  }
+
+  revokeSharing(path: string) {
+    for (const [id, meta] of this.worktreeMetaByLocalId) {
+      if (meta.path !== path) continue;
+      this.endAgentRun(id);
+      this.agentStatus.delete(id);
+      this.worktreeMetaByLocalId.delete(id);
+    }
   }
 
   emitLocalPtyState(
@@ -634,6 +767,20 @@ export class PartyNetworkClient {
       sessionId,
       data: redactSecrets(data),
     });
+  }
+
+  // Only the selected worktree has a file watcher. Refresh other agent worktrees after tools and completion.
+  refreshPublishedDiff(localId: string, cwd: string) {
+    const meta = this.worktreeMetaByLocalId.get(localId);
+    if (!meta || meta.path !== cwd || this.stateStore.getWorktreeVisibility(cwd) === 'private') return;
+    clearTimeout(this.diffRefreshes.get(localId));
+    this.diffRefreshes.set(localId, setTimeout(() => {
+      this.diffRefreshes.delete(localId);
+      if (this.worktreeMetaByLocalId.get(localId) !== meta) return;
+      void getDiffSummary(cwd).then((diff) => {
+        if (this.worktreeMetaByLocalId.get(localId) === meta) this.emitLocalDiffUpdate(localId, diff);
+      }).catch(() => { /* The worktree may have been removed while the agent finished. */ });
+    }, 350));
   }
 
   emitLocalDiffUpdate(localWorktreeId: string, diffSummary: DiffFileSummary[]): void {
@@ -837,6 +984,15 @@ export class PartyNetworkClient {
     this.sendWs({ type: 'worktree.watch', worktreeId, activity });
   }
 
+  refreshThreadHistory(worktreeId: string) {
+    const { connected, supportsThreadHistory, spaces, activeSpaceId } = this.snapshot;
+    if (!connected || !supportsThreadHistory) return;
+    const space = spaces.find((item) => item.id === activeSpaceId);
+    if (space?.worktrees.some((wt) => wt.id === worktreeId && wt.visibility === 'party')) {
+      this.sendWs({ type: 'agent.history', worktreeId });
+    }
+  }
+
   sendStreamStatus(localWorktreeId: string, streamInfo: StreamInfo | null): void {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
@@ -862,6 +1018,9 @@ export class PartyNetworkClient {
 
   sendPartyChat(spaceId: string, text: string): void {
     if (!text.trim()) return;
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления. Текст сохранён.');
+    }
     if (!this.snapshot.connected || !this.sendWs({ type: 'party.chat', spaceId, text })) {
       throw new Error('Сообщение не отправлено: нет связи с пати');
     }
@@ -874,7 +1033,10 @@ export class PartyNetworkClient {
     text: string,
     emoji?: string,
   ): void {
-    this.sendWs({ type: 'side.comment', worktreeId, anchorType, anchorId, text, emoji });
+    if (!this.snapshot.connected || this.submissionsPaused() ||
+        !this.sendWs({ type: 'side.comment', worktreeId, anchorType, anchorId, text, emoji })) {
+      throw new Error('Комментарий не отправлен. Попробуй после подключения.');
+    }
   }
 
   callRpc<T>(

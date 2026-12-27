@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentEvent, AgentType, DetectedAgent } from '@partyvibe/shared';
 
@@ -149,6 +149,25 @@ export async function resolveAgentLaunch(command: string): Promise<AgentLaunch> 
 
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
 
+export const DEFAULT_IMAGE_ONLY_PROMPT = 'Посмотри прикреплённые изображения.';
+
+/**
+ * Formats prompt text with saved image file paths for CLI agents that do not
+ * have a dedicated `--image` / `--file` flag in print mode (agy, claude, kimi).
+ */
+export function buildPromptWithImagePaths(prompt: string, imagePaths?: string[]): string {
+  const cleanPrompt = prompt.trim();
+  if (!imagePaths || imagePaths.length === 0) return cleanPrompt;
+  const header = cleanPrompt || DEFAULT_IMAGE_ONLY_PROMPT;
+  const list = imagePaths.map((p) => `- ${p}`).join('\n');
+  return `${header}\n\nAttached image files (inspect them with your file/image reading tool):\n${list}`;
+}
+
+function uniqueImageDirs(imagePaths?: string[]): string[] {
+  if (!imagePaths || imagePaths.length === 0) return [];
+  return [...new Set(imagePaths.map((p) => dirname(p)))];
+}
+
 export interface AgentDescriptor {
   type: Exclude<AgentType, 'pty'>;
   label: string;
@@ -156,7 +175,21 @@ export interface AgentDescriptor {
   versionArgs: string[];
   interactiveArgs: string[];
   models: AgentModelOption[];
-  buildPromptArgs: (prompt: string, model?: string, effort?: AgentEffort) => string[];
+  /**
+   * Builds CLI arguments for non-interactive prompts.
+   * Image delivery by agent:
+   * - `codex`: native `--image <file>` flag per attachment on `codex exec`.
+   * - `opencode` (CLI): native `--file <file>` flag per attachment on `opencode run`.
+   *   (Native OpenCode sessions in `opencode-sessions.ts` pass inline `files` directly to `client.session.prompt`.)
+   * - `agy`, `claude`: `--add-dir <dir>` to grant read access + file paths appended to the prompt.
+   * - `kimi`: file paths appended to the prompt.
+   */
+  buildPromptArgs: (
+    prompt: string,
+    model?: string,
+    effort?: AgentEffort,
+    imagePaths?: string[],
+  ) => string[];
 }
 
 export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
@@ -167,9 +200,10 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     versionArgs: ['--version'],
     interactiveArgs: ['--dangerously-skip-permissions'],
     models: [{ id: '', label: 'По умолчанию' }],
-    buildPromptArgs: (prompt, model, effort) => [
+    buildPromptArgs: (prompt, model, effort, imagePaths) => [
       '-p',
-      prompt,
+      buildPromptWithImagePaths(prompt, imagePaths),
+      ...uniqueImageDirs(imagePaths).flatMap((dir) => ['--add-dir', dir]),
       ...(model ? ['--model', model] : []),
       ...(effort && (!model || !/-(low|medium|high|xhigh)$/i.test(model))
         ? ['--effort', effort]
@@ -191,9 +225,10 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       { id: 'claude-opus-4-1', label: 'Claude Opus 4.1' },
       { id: 'claude-haiku-3-5', label: 'Claude Haiku 3.5' },
     ],
-    buildPromptArgs: (prompt, model) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
       '-p',
-      prompt,
+      buildPromptWithImagePaths(prompt, imagePaths),
+      ...uniqueImageDirs(imagePaths).flatMap((dir) => ['--add-dir', dir]),
       ...(model ? ['--model', model] : []),
       '--output-format',
       'stream-json',
@@ -212,11 +247,12 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       { id: 'o3', label: 'o3' },
       { id: 'o4-mini', label: 'o4-mini' },
     ],
-    buildPromptArgs: (prompt, model) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
       'exec',
       '--json',
       ...(model ? ['--model', model] : []),
-      prompt,
+      ...(imagePaths ?? []).flatMap((p) => ['--image', p]),
+      prompt.trim() || (imagePaths?.length ? DEFAULT_IMAGE_ONLY_PROMPT : ''),
     ],
   },
   {
@@ -228,12 +264,13 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     models: [
       { id: '', label: 'По умолчанию' },
     ],
-    buildPromptArgs: (prompt, model) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
       'run',
       '--format',
       'json',
       ...(model ? ['--model', model] : []),
-      prompt,
+      ...(imagePaths ?? []).flatMap((p) => ['--file', p]),
+      prompt.trim() || (imagePaths?.length ? DEFAULT_IMAGE_ONLY_PROMPT : ''),
     ],
   },
   {
@@ -246,10 +283,10 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       { id: '', label: 'По умолчанию' },
       { id: 'kimi-k2', label: 'Kimi K2' },
     ],
-    buildPromptArgs: (prompt, model) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
       ...(model ? ['--model', model] : []),
       '-p',
-      prompt,
+      buildPromptWithImagePaths(prompt, imagePaths),
     ],
   },
 ] as const;

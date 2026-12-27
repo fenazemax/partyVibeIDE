@@ -1,4 +1,4 @@
-import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -11,11 +11,14 @@ import {
 import {
   redactSecrets,
   REMOTE_TERMINAL_BUFFER_LIMIT,
+  sensitivePrompt,
+  type AgentEvent,
   type AgentType,
   type CanvasStroke,
   type DesktopCaptureSource,
   type DiffFileStatus,
   type ProjectRecord,
+  type PromptImageAttachment,
   type ShellOption,
   type StreamInfo,
   type WatcherActivity,
@@ -24,6 +27,9 @@ import {
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { validateAndSaveAttachments, type SavedAttachment } from '../daemon/attachments';
+import { branchHealth } from '../daemon/branch-health';
+import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
@@ -178,7 +184,17 @@ function announceSharedPtys(): void {
 }
 
 function createWindow(): void {
-  Menu.setApplicationMenu(null);
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        { role: 'appMenu' },
+        { role: 'editMenu' },
+        { role: 'windowMenu' },
+      ]),
+    );
+  } else {
+    Menu.setApplicationMenu(null);
+  }
 
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -265,7 +281,15 @@ function createWindow(): void {
   desktopUpdates.refresh();
 }
 
-function submitOpenCode(worktreeId: string, chatId: string, cwd: string, prompt: string, model?: string) {
+function submitOpenCode(
+  worktreeId: string,
+  chatId: string,
+  cwd: string,
+  prompt: string,
+  emit: (event: AgentEvent, localOnly?: boolean) => void,
+  model?: string,
+  attachments?: SavedAttachment[],
+) {
   // Keep the draft until OpenCode accepts this prompt. The live event feed
   // continues independently, but stop must wait for its final status.
   return new Promise<{ ok: boolean }>((resolve, reject) => {
@@ -275,9 +299,8 @@ function submitOpenCode(worktreeId: string, chatId: string, cwd: string, prompt:
         submitted = true;
         resolve({ ok: true });
       }
-      mainWindow?.webContents.send('agents:event', { worktreeId, chatId, event, source: 'opencode' });
-      partyClient.emitLocalAgentEvent(worktreeId, event);
-    }).catch((err: unknown) => {
+      emit(event);
+    }, attachments).catch((err: unknown) => {
       if (err instanceof Error && err.name === 'AbortError') return;
       const detail = err instanceof Error ? err.message : String(err);
       if (!submitted) {
@@ -285,15 +308,24 @@ function submitOpenCode(worktreeId: string, chatId: string, cwd: string, prompt:
         return;
       }
       const id = crypto.randomUUID();
-      mainWindow?.webContents.send('agents:event', { worktreeId, chatId, source: 'opencode',
-        event: { id, ts: Date.now(), type: 'assistant_text', messageId: id, done: true,
-          delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` } });
+      emit({ id, ts: Date.now(), type: 'assistant_text', messageId: id, done: true,
+        delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` }, true);
     }).finally(() => {
       resolve({ ok: false });
       nativeRuns.delete(worktreeId);
     });
     nativeRuns.set(worktreeId, { chatId, done: run });
   });
+}
+
+async function localWorktree(cwd: string) {
+  for (const project of stateStore.getState().projects) {
+    const trees = await listWorktrees(project.rootPath, project.id, (path) =>
+      stateStore.getWorktreeVisibility(path)).catch(() => []);
+    const tree = trees.find((item) => item.path === cwd);
+    if (tree) return tree;
+  }
+  throw new Error('Выбери локальный worktree проекта');
 }
 
 function registerIpcHandlers(): void {
@@ -305,6 +337,12 @@ function registerIpcHandlers(): void {
     chrome: process.versions.chrome,
     cdpPort: CDP_PORT,
   }));
+
+  ipcMain.handle('clipboard:readText', () => clipboard.readText());
+  ipcMain.handle('clipboard:writeText', (_e, text: string) => {
+    clipboard.writeText(typeof text === 'string' ? text : '');
+    return { ok: true };
+  });
 
   // --- Projects & Worktrees ---
   ipcMain.handle('projects:list', () => stateStore.getState().projects);
@@ -410,6 +448,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'worktrees:setVisibility',
     (_e, opts: { worktreePath: string; visibility: WorktreeVisibility }) => {
+      if (opts.visibility !== 'party') partyClient?.revokeSharing(opts.worktreePath);
       stateStore.setWorktreeVisibility(opts.worktreePath, opts.visibility);
       void partyClient?.publishAllLocalWorktrees();
       return { ok: true };
@@ -444,6 +483,10 @@ function registerIpcHandlers(): void {
   );
 
   // --- Git Diff & Files ---
+  ipcMain.handle('git:branchHealth', async (_e, cwd: string, base?: string, fetchRemote?: boolean) => {
+    const tree = await localWorktree(cwd);
+    return branchHealth(tree.path, base, fetchRemote === true);
+  });
   ipcMain.handle('git:diffSummary', async (_e, worktreePath: string) => {
     return getDiffSummary(worktreePath);
   });
@@ -534,6 +577,15 @@ function registerIpcHandlers(): void {
         : fetchAgentModels(opts.agentType, opts.forceRefresh),
   );
   ipcMain.handle('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
+  ipcMain.handle('opencode:commands', async (_e, cwd: string) =>
+    openCode.commands((await localWorktree(cwd)).path));
+  ipcMain.handle('opencode:sessions', async (_e, cwd: string, archived: boolean, search: string) =>
+    openCode.sessions((await localWorktree(cwd)).path, archived, search));
+  ipcMain.handle('opencode:manage', async (_e, cwd: string, input: OpenCodeSessionAction) => {
+    const tree = await localWorktree(cwd);
+    if (nativeRuns.has(tree.id)) throw new Error('Сначала дождись ответа OpenCode');
+    return openCode.manage(tree.path, input);
+  });
   ipcMain.handle('opencode:new', (_e, id: string) => openCode.reset(id));
 
   ipcMain.handle(
@@ -543,34 +595,62 @@ function registerIpcHandlers(): void {
       opts: {
         worktreeId: string;
         chatId: string;
+        share?: ThreadTarget;
         cwd: string;
         agentType: AgentType;
         prompt: string;
+        attachments?: PromptImageAttachment[];
         model?: string;
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
       },
     ) => {
       desktopUpdates.assertCanStartWork();
       if (nativeRuns.has(opts.worktreeId)) throw new Error('OpenCode ещё работает в этом worktree');
+      if (partyClient.submissionsPaused()) throw new Error('Дождись подключения или выбери «Позже».');
+      const savedAttachments = validateAndSaveAttachments(
+        app.getPath('userData'),
+        opts.chatId,
+        opts.attachments,
+      );
+      if (!opts.prompt.trim() && savedAttachments.length === 0) {
+        throw new Error('Введите сообщение или прикрепите изображение');
+      }
+      const runId = crypto.randomUUID();
+      const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
+      const publish = partyClient.beginAgentRun(opts.worktreeId, opts.cwd, opts.agentType, share, opts.chatId, runId);
+      const emit = (event: AgentEvent, localOnly = false) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('agents:event', {
+            worktreeId: opts.worktreeId, chatId: opts.chatId, source: opts.agentType, event: { ...event, runId },
+          });
+        }
+        if (!localOnly) publish(event);
+        if (opts.worktreeId !== activeWatchedWorktreeId && (event.type === 'tool_result' ||
+            (event.type === 'status' && (event.state === 'idle' || event.state === 'error')))) {
+          partyClient.refreshPublishedDiff(opts.worktreeId, opts.cwd);
+        }
+      };
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId);
-        return submitOpenCode(opts.worktreeId, opts.chatId, opts.cwd, opts.prompt, opts.model);
+        return submitOpenCode(
+          opts.worktreeId,
+          opts.chatId,
+          opts.cwd,
+          opts.prompt,
+          emit,
+          opts.model,
+          savedAttachments,
+        );
       }
       const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
         opts.agentType,
         opts.prompt,
-        (wtId, ev) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('agents:event', {
-              worktreeId: wtId, chatId: opts.chatId, source: opts.agentType, event: ev,
-            });
-          }
-          partyClient?.emitLocalAgentEvent(wtId, ev);
-        },
+        (_wtId, ev) => emit(ev),
         opts.model,
         opts.effort,
+        savedAttachments,
       );
       return { ok };
     },
@@ -582,9 +662,7 @@ function registerIpcHandlers(): void {
       openCode.stop(run.chatId);
       await run.done;
     } else if (agentManager.stop(worktreeId)) {
-      partyClient.emitLocalAgentEvent(worktreeId, {
-        type: 'status', state: 'idle', id: crypto.randomUUID(), ts: Date.now(),
-      });
+      partyClient.endAgentRun(worktreeId);
     }
     return { ok: true };
   });
@@ -818,7 +896,15 @@ function registerIpcHandlers(): void {
   ipcMain.handle('browser:getState', () => browserManager?.getState());
 
   // --- Party Online v0.2 ---
-  ipcMain.handle('party:getSnapshot', () => partyClient.getSnapshot());
+  // A vote may have started before the renderer subscribed to party:event.
+  ipcMain.handle('party:getSnapshot', () => ({
+    ...partyClient.getSnapshot(), relayRestart: partyClient.getRelayRestart(),
+  }));
+  ipcMain.handle('party:voteRestart', (_e, requestId: string, agree: boolean) => {
+    // A private run can block consent without announcing it to the party.
+    if (agree && (nativeRuns.size || agentManager.hasActiveRun())) return false;
+    return partyClient.voteRestart(requestId, agree);
+  });
   ipcMain.handle('party:getIceServers', () => partyClient.getIceServers());
   ipcMain.handle(
     'party:login',
@@ -874,6 +960,12 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
+  ipcMain.handle('party:draft', (_e, target: ThreadTarget, text: string) =>
+    partyClient.sendDraft(target, text));
+  ipcMain.handle('party:refreshThreadHistory', (_e, worktreeId: string) =>
+    partyClient.refreshThreadHistory(worktreeId));
+  ipcMain.handle('party:stopSharingChat', (_e, worktreeId: string, chatId: string) =>
+    partyClient.endAgentRun(worktreeId, chatId));
   ipcMain.handle('party:sendChat', (_e, opts: { spaceId: string; text: string }) => {
     partyClient.sendPartyChat(opts.spaceId, opts.text);
     return { ok: true };

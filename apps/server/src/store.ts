@@ -12,6 +12,7 @@ import type {
   FriendRequestItem,
   PartyChatMessage,
   PartySpace,
+  PartyThread,
   PartyUser,
   PublishedWorktreePayload,
   RemoteWorktree,
@@ -56,6 +57,7 @@ interface StoredWorktree {
   id: string;
   localId: string;
   spaceId: string;
+  projectKey?: string;
   projectName: string;
   name: string;
   branch: string;
@@ -77,6 +79,19 @@ interface DbSchema {
   worktrees: StoredWorktree[];
   chatMessages: PartyChatMessage[];
   sideComments: SideComment[];
+}
+
+const CACHED_EVENT_LIMIT = 100;
+
+// The history is the only thread index: eviction and visibility changes remove
+// a thread as soon as its last event disappears.
+export function cachedThreads(events: AgentEvent[]): PartyThread[] {
+  const threads = new Map<string, PartyThread>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const thread = events[i]?.thread;
+    if (thread && !threads.has(thread.id)) threads.set(thread.id, thread);
+  }
+  return [...threads.values()];
 }
 
 const AVATAR_COLORS = [
@@ -218,6 +233,11 @@ export class PartyServerStore {
     return this.publishers.has(id);
   }
 
+  hasActiveAgent(): boolean {
+    return this.db.worktrees.some((wt) => this.isPublished(wt.id) && wt.visibility === 'party' &&
+      wt.agentStatus !== 'idle' && wt.agentStatus !== 'error');
+  }
+
   publisher(id: string): object | undefined {
     return this.publishers.get(id);
   }
@@ -227,6 +247,7 @@ export class PartyServerStore {
   readonly #secret: string;
   private db: DbSchema;
   private queuedSave?: NodeJS.Timeout;
+  private unsaved = false;
 
   constructor(dataDir: string) {
     this.filePath = join(dataDir, 'partyvibe-server.json');
@@ -239,7 +260,7 @@ export class PartyServerStore {
     for (const wt of this.db.worktrees) {
       if (seen.has(wt.id)) wt.id = `wt:${wt.ownerId}:${wt.spaceId}:${wt.localId}`;
       seen.add(wt.id);
-      if (wt.visibility === 'diff_only') wt.cachedEvents = [];
+      wt.cachedEvents = wt.visibility === 'party' ? wt.cachedEvents.slice(-CACHED_EVENT_LIMIT) : [];
     }
   }
 
@@ -298,7 +319,15 @@ export class PartyServerStore {
   private save(): void {
     clearTimeout(this.queuedSave);
     this.queuedSave = undefined;
+    // The timer may already be cleared when a disk write fails. Preserve the
+    // obligation to save until the atomic replacement actually succeeds.
+    this.unsaved = true;
     writePrivateFile(this.filePath, JSON.stringify(this.db, null, 2), 'replace');
+    this.unsaved = false;
+  }
+
+  flushPendingSave(): void {
+    if (this.queuedSave || this.unsaved) this.save();
   }
 
   toPublicUser(
@@ -635,6 +664,7 @@ export class PartyServerStore {
       keptIds.add(globalId);
       this.publishers.set(globalId, connection);
       if (existing) {
+        existing.projectKey = p.projectKey;
         existing.projectName = p.projectName;
         existing.name = p.name;
         existing.branch = p.branch;
@@ -651,6 +681,7 @@ export class PartyServerStore {
           id: globalId,
           localId: p.localId,
           spaceId,
+          projectKey: p.projectKey,
           projectName: p.projectName,
           name: p.name,
           branch: p.branch,
@@ -687,9 +718,11 @@ export class PartyServerStore {
     wt.lastSeenAt = Date.now();
     if (event.type === 'status') {
       wt.agentStatus = event.state;
+      if (event.thread || event.runId) wt.cachedEvents.push(event);
     } else if (event.type === 'assistant_text') {
       const idx = wt.cachedEvents.findIndex(
-        (e) => e.type === 'assistant_text' && e.messageId === event.messageId,
+        (e) => e.type === 'assistant_text' && e.messageId === event.messageId &&
+          e.thread?.id === event.thread?.id && e.runId === event.runId,
       );
       if (idx >= 0) {
         const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'assistant_text' }>;
@@ -705,13 +738,19 @@ export class PartyServerStore {
       wt.cachedEvents.push(event);
     }
 
-    if (wt.cachedEvents.length > 100) {
-      wt.cachedEvents = wt.cachedEvents.slice(-100);
+    if (wt.cachedEvents.length > CACHED_EVENT_LIMIT) {
+      wt.cachedEvents = wt.cachedEvents.slice(-CACHED_EVENT_LIMIT);
     }
     // Keep the live feed immediate without rewriting and fsyncing the entire
     // database on every token. Completion and status changes flush immediately.
     if (event.type === 'assistant_text' && !event.done) {
-      this.queuedSave ??= setTimeout(() => this.save(), 500);
+      this.queuedSave ??= setTimeout(() => {
+        try {
+          this.save();
+        } catch {
+          console.error('Relay database write failed; pending output retained for retry');
+        }
+      }, 500);
     } else {
       this.save();
     }
@@ -888,6 +927,7 @@ export class PartyServerStore {
               id: w.id,
               localId: w.localId,
               spaceId: w.spaceId,
+              projectKey: w.projectKey,
               projectName: w.projectName,
               name: w.name,
               branch: w.branch,
@@ -898,6 +938,7 @@ export class PartyServerStore {
               isOnline: live,
               agentStatus: live ? w.agentStatus : 'idle',
               agentType: w.agentType,
+              ...(w.visibility === 'party' ? { threads: cachedThreads(w.cachedEvents) } : {}),
               diffSummary: live ? w.diffSummary : [],
               sharedPorts: live && w.visibility === 'party' ? w.sharedPorts ?? [] : [],
               whitelistedScripts: live && w.visibility === 'party' ? w.whitelistedScripts ?? [] : [],
@@ -920,6 +961,8 @@ export class PartyServerStore {
       });
 
     return {
+      supportsDrafts: true,
+      supportsThreadHistory: true,
       user: this.toPublicUser(me, onlineUserIds, activeWorktreeByUser),
       friends,
       incomingRequests,

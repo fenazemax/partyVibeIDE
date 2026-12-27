@@ -26,6 +26,7 @@ function fixture(t: TestContext, approve: ConstructorParameters<typeof OpenCodeS
   const session = { id: 's', location: { directory: cwd }, model, time: {} };
   const routes: Record<string, (call: Call) => unknown> = {
     session: () => ({ data: session }),
+    'session/active': () => ({ data: {} }),
     'session/s': () => ({ data: session }),
     'session/s/prompt': () => ({ data: inbox }),
     'session/s/interrupt': () => ({ interrupted: true }),
@@ -169,6 +170,29 @@ test('refuses moved, mismatched or archived sessions before reading or prompting
     await assert.rejects(f.run(), /новый чат/);
   }
   assert.ok(f.paths().every((p) => p === 'session/s'));
+});
+
+test('original worktree binding checks external activity before model switch or prompt even without time.busy', async (t) => {
+  const f = fixture(t);
+  f.saved.a = 's';
+  f.routes['session/active'] = () => ({ data: { s: { type: 'running' } } });
+  await assert.rejects(f.run(`${selection}#high`), /занята/);
+  await assert.rejects(f.run(), /занята/);
+  assert.deepEqual(f.paths(), ['session/s', 'session/active', 'session/s', 'session/active']);
+  assert.deepEqual(f.states(), ['thinking', 'idle', 'thinking', 'idle']);
+  assert.deepEqual(f.saved, { a: 's' });
+});
+
+test('failed or malformed activity checks never submit, switch models or interrupt a saved session', async (t) => {
+  const f = fixture(t);
+  f.saved.a = 's';
+  f.routes['session/active'] = () => new Response(null, { status: 503 });
+  await assert.rejects(f.run(`${selection}#high`));
+  f.routes['session/active'] = () => ({ data: [] });
+  await assert.rejects(f.run(), /занятость/);
+  assert.deepEqual(f.paths(), ['session/s', 'session/active', 'session/s', 'session/active']);
+  assert.deepEqual(f.states(), ['thinking', 'idle', 'thinking', 'idle']);
+  assert.deepEqual(f.saved, { a: 's' });
 });
 
 test('concurrent worktrees share a feed but cannot consume or stop each other’s turns', async (t) => {

@@ -1,9 +1,44 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, RotateCw, Terminal as TerminalIcon, X } from 'lucide-react';
+import { ArrowLeft, ClipboardPaste, Copy, RotateCw, Terminal as TerminalIcon, Trash2, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { REMOTE_TERMINAL_BUFFER_LIMIT, type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { classifyTerminalKeyEvent } from '../utils/terminalInput';
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
+
+async function readClipboardTextSafe(): Promise<string> {
+  try {
+    if (window.partyvibe?.readClipboardText) {
+      return await window.partyvibe.readClipboardText();
+    }
+  } catch {
+    // fallback to browser clipboard API
+  }
+  try {
+    return await navigator.clipboard.readText();
+  } catch {
+    return '';
+  }
+}
+
+async function writeClipboardTextSafe(text: string): Promise<void> {
+  if (!text) return;
+  try {
+    if (window.partyvibe?.writeClipboardText) {
+      await window.partyvibe.writeClipboardText(text);
+      return;
+    }
+  } catch {
+    // fallback to browser clipboard API
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // ignore clipboard errors
+  }
+}
 
 const SHELL_PREF_KEY = 'partyvibe:preferredShell';
 const TERMINAL_THEME = {
@@ -99,6 +134,23 @@ function TerminalView({
   });
   const [shellsLoaded, setShellsLoaded] = useState(false);
   const [restartTick, setRestartTick] = useState(0);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('blur', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
 
   useEffect(() => {
     let active = true;
@@ -141,6 +193,36 @@ function TerminalView({
       fontSize: 13,
       lineHeight: 1.35,
       theme: TERMINAL_THEME,
+    });
+    term.attachCustomKeyEventHandler((ev) => {
+      const decision = classifyTerminalKeyEvent(ev, {
+        isMac: IS_MAC,
+        hasSelection: term.hasSelection(),
+      });
+      if (decision.action === 'copy') {
+        ev.preventDefault();
+        const selection = term.getSelection();
+        if (selection) {
+          void writeClipboardTextSafe(selection);
+          term.clearSelection();
+        }
+        return false;
+      }
+      if (decision.action === 'paste') {
+        ev.preventDefault();
+        void readClipboardTextSafe().then((text) => {
+          if (text && termRef.current === term) {
+            term.paste(text);
+          }
+        });
+        return false;
+      }
+      if (decision.action === 'input') {
+        ev.preventDefault();
+        term.input(decision.data, true);
+        return false;
+      }
+      return true;
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -268,7 +350,88 @@ function TerminalView({
           </button>
         </div>
       </div>
-      <div ref={containerRef} className="mx-3 my-2 min-h-0 min-w-0 flex-1 overflow-hidden" />
+      <div
+        ref={containerRef}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setContextMenu({
+            x: Math.min(e.clientX, Math.max(8, window.innerWidth - 180)),
+            y: Math.min(e.clientY, Math.max(8, window.innerHeight - 160)),
+          });
+        }}
+        className="mx-3 my-2 min-h-0 min-w-0 flex-1 overflow-hidden"
+      />
+      {contextMenu && (
+        <div
+          role="menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 min-w-[164px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 text-[13px] text-[var(--text-primary)] shadow-2xl"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!termRef.current?.hasSelection()}
+            onClick={() => {
+              const sel = termRef.current?.getSelection();
+              if (sel) {
+                void writeClipboardTextSafe(sel);
+                termRef.current?.clearSelection();
+              }
+              setContextMenu(null);
+              termRef.current?.focus();
+            }}
+            className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>Копировать</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setContextMenu(null);
+              const t = termRef.current;
+              void readClipboardTextSafe().then((text) => {
+                if (text && t && termRef.current === t) {
+                  t.paste(text);
+                }
+                termRef.current?.focus();
+              });
+            }}
+            className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>Вставить</span>
+          </button>
+          <div className="my-1 border-t border-[var(--border-hairline)]" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              termRef.current?.selectAll();
+              setContextMenu(null);
+              termRef.current?.focus();
+            }}
+            className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+          >
+            <span>Выделить всё</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              termRef.current?.clear();
+              setContextMenu(null);
+              termRef.current?.focus();
+            }}
+            className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+          >
+            <Trash2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>Очистить</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -292,6 +455,23 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
       lineHeight: 1.35,
       scrollback: 5000,
       theme: TERMINAL_THEME,
+    });
+    term.attachCustomKeyEventHandler((ev) => {
+      const decision = classifyTerminalKeyEvent(ev, {
+        isMac: IS_MAC,
+        hasSelection: term.hasSelection(),
+        readOnly: true,
+      });
+      if (decision.action === 'copy') {
+        ev.preventDefault();
+        const selection = term.getSelection();
+        if (selection) {
+          void writeClipboardTextSafe(selection);
+          term.clearSelection();
+        }
+        return false;
+      }
+      return true;
     });
     const fit = new FitAddon();
     term.loadAddon(fit);

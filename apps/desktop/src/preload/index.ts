@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopUpdateState } from './desktop-update';
+import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type {
   AgentEvent,
   AgentType,
@@ -16,6 +17,8 @@ import type {
   PartySessionSnapshot,
   PartyWsServerMsg,
   ProjectRecord,
+  PromptImageAttachment,
+  RelayRestart,
   SharedPort,
   ShellOption,
   SpannerCgStatus,
@@ -34,6 +37,8 @@ export interface SystemInfo {
   cdpPort: number;
 }
 
+export type DesktopRestart = RelayRestart & { localVote?: boolean };
+
 export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
@@ -41,6 +46,8 @@ export interface PartyVibeAPI {
   downloadDesktopUpdate: () => Promise<DesktopUpdateState>;
   installDesktopUpdate: () => Promise<DesktopUpdateState>;
   onDesktopUpdate: (cb: (state: DesktopUpdateState) => void) => () => void;
+  readClipboardText: () => Promise<string>;
+  writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
 
   // Projects & Worktrees
   listProjects: () => Promise<ProjectRecord[]>;
@@ -77,6 +84,7 @@ export interface PartyVibeAPI {
   onWorktreeChanged: (cb: (payload: { worktreePath: string }) => void) => () => void;
 
   // Git & Files
+  branchHealth: (cwd: string, base?: string, fetchRemote?: boolean) => Promise<BranchHealthInfo>;
   getDiffSummary: (worktreePath: string) => Promise<DiffFileSummary[]>;
   getFileDiff: (
     worktreePath: string,
@@ -107,13 +115,19 @@ export interface PartyVibeAPI {
     cwd?: string,
   ) => Promise<Array<{ id: string; label: string }>>;
   openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
+  openCodeCommands: (cwd: string) => Promise<Array<{ name: string; description?: string }>>;
+  openCodeSessions: (cwd: string, archived: boolean, search: string) =>
+    Promise<Array<{ id: string; title: string; updated: number; busy: boolean }>>;
+  manageOpenCodeSession: (cwd: string, input: OpenCodeSessionAction) => Promise<void>;
   newOpenCodeSession: (id: string) => Promise<void>;
   runAgentPrompt: (opts: {
     worktreeId: string;
     chatId: string;
+    share?: ThreadTarget;
     cwd: string;
     agentType: AgentType;
     prompt: string;
+    attachments?: PromptImageAttachment[];
     model?: string;
     effort?: 'low' | 'medium' | 'high' | 'xhigh';
   }) => Promise<{ ok: boolean }>;
@@ -158,7 +172,8 @@ export interface PartyVibeAPI {
   onBrowserState: (cb: (state: BrowserState) => void) => () => void;
 
   // Party Online v0.2 - v0.5
-  partyGetSnapshot: () => Promise<PartySessionSnapshot>;
+  partyGetSnapshot: () => Promise<PartySessionSnapshot & { relayRestart: DesktopRestart | null }>;
+  partyVoteRestart: (requestId: string, agree: boolean) => Promise<boolean>;
   partyGetIceServers: () => Promise<IceServerConfig[]>;
   partyLogin: (
     serverUrl: string,
@@ -186,6 +201,9 @@ export interface PartyVibeAPI {
     payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null,
   ) => Promise<{ ok: boolean }>;
   partySendChat: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partyDraft: (target: ThreadTarget, text: string) => Promise<boolean>;
+  partyRefreshThreadHistory: (worktreeId: string) => Promise<void>;
+  partyStopSharingChat: (worktreeId: string, chatId: string) => Promise<void>;
   partySendSideComment: (opts: {
     worktreeId: string;
     anchorType: 'message' | 'diff_line';
@@ -250,6 +268,7 @@ export interface PartyVibeAPI {
 }
 
 const api: PartyVibeAPI = {
+  branchHealth: (cwd, base, fetchRemote) => ipcRenderer.invoke('git:branchHealth', cwd, base, fetchRemote),
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
@@ -260,6 +279,8 @@ const api: PartyVibeAPI = {
     ipcRenderer.on('desktop-update:state', listener);
     return () => ipcRenderer.removeListener('desktop-update:state', listener);
   },
+  readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
+  writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
 
   listProjects: () => ipcRenderer.invoke('projects:list'),
   pickAndAddProject: () => ipcRenderer.invoke('projects:pickAndAdd'),
@@ -311,6 +332,9 @@ const api: PartyVibeAPI = {
   fetchAgentModels: (agentType, forceRefresh, cwd) =>
     ipcRenderer.invoke('agents:models', { agentType, forceRefresh, cwd }),
   openCodeHistory: (id, cwd) => ipcRenderer.invoke('opencode:history', id, cwd),
+  openCodeCommands: (cwd) => ipcRenderer.invoke('opencode:commands', cwd),
+  openCodeSessions: (cwd, archived, search) => ipcRenderer.invoke('opencode:sessions', cwd, archived, search),
+  manageOpenCodeSession: (cwd, input) => ipcRenderer.invoke('opencode:manage', cwd, input),
   newOpenCodeSession: (id) => ipcRenderer.invoke('opencode:new', id),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
   stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
@@ -360,6 +384,7 @@ const api: PartyVibeAPI = {
   },
 
   partyGetSnapshot: () => ipcRenderer.invoke('party:getSnapshot'),
+  partyVoteRestart: (requestId, agree) => ipcRenderer.invoke('party:voteRestart', requestId, agree),
   partyGetIceServers: () => ipcRenderer.invoke('party:getIceServers'),
   partyLogin: (serverUrl, username, password) =>
     ipcRenderer.invoke('party:login', { serverUrl, username, password }),
@@ -378,6 +403,9 @@ const api: PartyVibeAPI = {
   partyPublishWorktrees: () => ipcRenderer.invoke('party:publishWorktrees'),
   partyWatchWorktree: (worktreeId) => ipcRenderer.invoke('party:watchWorktree', worktreeId),
   partySendChat: (spaceId, text) => ipcRenderer.invoke('party:sendChat', { spaceId, text }),
+  partyDraft: (target, text) => ipcRenderer.invoke('party:draft', target, text),
+  partyRefreshThreadHistory: (worktreeId) => ipcRenderer.invoke('party:refreshThreadHistory', worktreeId),
+  partyStopSharingChat: (worktreeId, chatId) => ipcRenderer.invoke('party:stopSharingChat', worktreeId, chatId),
   partySendSideComment: (opts) => ipcRenderer.invoke('party:sendSideComment', opts),
   partyRemoteFileTree: (targetWorktreeId) =>
     ipcRenderer.invoke('party:remoteFileTree', targetWorktreeId),

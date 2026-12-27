@@ -6,8 +6,9 @@ import { useUpdateDrafts } from '../store/updateDrafts';
 
 function restartBlockers(store = useAdeStore.getState(), drafts = useUpdateDrafts.getState()) {
   const reasons: string[] = [];
+  if (store.relayRestart) reasons.push('Дождись окончания голосования или перезапуска сервера.');
   if (store.openFileDirty) reasons.push('Сохрани изменения во вкладке «Файлы».');
-  if (drafts.workspace) reasons.push('Отправь или очисти черновики в чатах агента и в режиме наблюдения.');
+  if (drafts.workspace) reasons.push('Отправь или очисти черновики и вложения в чатах агента и в режиме наблюдения.');
   if (drafts.party) reasons.push('Отправь или очисти черновики во всех комнатах на вкладке «Пати».');
   if (drafts.comment) reasons.push('Отправь или очисти комментарий к ответу агента.');
   if (drafts.canvas) reasons.push('Заверши рисунок или комментарий на холсте.');

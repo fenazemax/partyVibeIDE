@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { PartyWsClientMsg, PublishedWorktreePayload } from '@partyvibe/shared';
+import type { AgentEvent, PartyWsClientMsg, PublishedWorktreePayload } from '@partyvibe/shared';
 import { parseClientMessage } from '../src/messages.js';
 
 const spaceId = 'space';
 const localWorktreeId = 'project:/home/user/my project';
 const worktreeId = `wt:owner:${spaceId}:${localWorktreeId}`;
 const local = { spaceId, localWorktreeId };
+const thread = { id: 'chat_A-1', agentType: 'claude' } as const;
 const target = { targetWorktreeId: worktreeId };
 const reply = { reqId: 'req', requesterUserId: 'user' };
 const exec = { execId: 'exec', requesterUserId: 'user', worktreeId };
@@ -25,9 +26,12 @@ const tunnel = { ...target, reqId: 'req', port: 3000, method: 'GET', path: '/?a=
 test('preserves the client message variants, including optional and opaque fields', () => {
   const examples: { [K in PartyWsClientMsg['type']]: Omit<Extract<PartyWsClientMsg, { type: K }>, 'type'> } = {
     ping: { ts: 1 },
+    'relay.restart.vote': { requestId: 'restart_a', agree: false },
     'worktree.publish': { spaceId, worktrees: [tree] },
     'worktree.watch': { worktreeId, activity: 'drawing' },
+    'agent.history': { worktreeId },
     'agent.event': { ...local, event: { type: 'assistant_text', id: 'a', ts: 1, messageId: 'm', delta: '', done: true } },
+    'agent.draft': { ...local, thread, text: 'typing' },
     'diff.update': { ...local, diffSummary: [file] },
     'pty.state': { ...local, sessionId: 'pty-1', agentType: 'claude', active: true, exitCode: null, data: 'screen' },
     'pty.output': { ...local, sessionId: 'pty-1', data: 'hello' },
@@ -60,6 +64,52 @@ test('preserves the client message variants, including optional and opaque field
   }
 });
 
+test('thread and run metadata belong inside agent events, not the envelope or publication', () => {
+  const events: AgentEvent[] = [
+    { type: 'status', id: 's', ts: 1, state: 'thinking' },
+    { type: 'user_message', id: 'u', ts: 2, text: 'hello' },
+    { type: 'thinking', id: 't', ts: 3, messageId: 'm', delta: 'checking' },
+    { type: 'tool_call', id: 'c', ts: 4, callId: 'c', name: 'read', inputSummary: '', status: 'running' },
+    { type: 'tool_result', id: 'r', ts: 5, callId: 'c', outputSnippet: 'ok' },
+    { type: 'assistant_text', id: 'a', ts: 6, messageId: 'm', delta: 'hello' },
+    { type: 'pty_chunk', id: 'p', ts: 7, data: 'output' },
+  ];
+  const maxId = 'aB_9-'.repeat(16);
+  for (const event of events) {
+    const msg = { type: 'agent.event', ...local, event: { ...event, thread: { ...thread, id: maxId }, runId: maxId } };
+    assert.deepEqual(parseClientMessage(msg), msg, event.type);
+  }
+  const legacy = { type: 'agent.event', ...local, event: events[0] };
+  assert.deepEqual(parseClientMessage({ ...legacy, thread, runId: 'ignored' }), legacy);
+  const runOnly = { ...legacy, event: { ...legacy.event, runId: 'run_1' } };
+  assert.deepEqual(parseClientMessage(runOnly), runOnly);
+  const publish = { type: 'worktree.publish', spaceId, worktrees: [tree] };
+  assert.deepEqual(parseClientMessage({ ...publish, worktrees: [{ ...tree, threads: [thread] }] }), publish);
+});
+
+test('bounds draft text, accepts clears and validates thread and run identifiers', () => {
+  const draft = { type: 'agent.draft', ...local, thread, text: '' };
+  const event = { type: 'user_message', id: 'u', ts: 1, text: 'hello', thread };
+  const message = { type: 'agent.event', ...local, event };
+  for (const text of ['', 'x'.repeat(4000)]) {
+    assert.deepEqual(parseClientMessage({ ...draft, text, worktreeId }), { ...draft, text });
+  }
+  for (const text of [undefined, 1, 'x'.repeat(4001)]) {
+    assert.equal(parseClientMessage({ ...draft, text }), null);
+  }
+  assert.deepEqual(parseClientMessage(message), message);
+  assert.equal(parseClientMessage({ ...draft, thread: undefined }), null);
+  const badIds = ['', 'x'.repeat(81), 'chat one', 'project:/path', 'café', 1];
+  for (const runId of badIds) {
+    assert.equal(parseClientMessage({ ...message, event: { ...event, runId } }), null);
+  }
+  const badThreads = [null, { id: 'a' }, { ...thread, agentType: 'invalid' }, ...badIds.map((id) => ({ ...thread, id }))];
+  for (const invalid of badThreads) {
+    assert.equal(parseClientMessage({ ...draft, thread: invalid }), null);
+    assert.equal(parseClientMessage({ ...message, event: { ...event, thread: invalid } }), null);
+  }
+});
+
 test('allows clearing state and strips undeclared sender fields before forwarding', () => {
   for (const msg of [
     { type: 'worktree.publish', spaceId, worktrees: [] },
@@ -73,6 +123,9 @@ test('allows clearing state and strips undeclared sender fields before forwardin
 
 test('rejects malformed envelopes, nested values and excessive payloads without throwing', () => {
   for (const input of [
+    { type: 'relay.restart.vote', requestId: 'vote', agree: 'yes' },
+    { type: 'relay.restart.vote', requestId: '', agree: true },
+    { type: 'relay.restart', restart: { phase: 'approved' } },
     null, undefined, [], 'ping', {}, { type: 'pong', ts: 1 }, { type: 'ping', ts: Infinity },
     { type: 'party.chat', spaceId, text: {} },
     { type: 'party.chat', spaceId, text: 'x'.repeat(2001) },
