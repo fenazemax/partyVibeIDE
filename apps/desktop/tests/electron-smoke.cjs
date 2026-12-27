@@ -276,6 +276,20 @@ async function smoke() {
     composer().dispatchEvent(new Event('input', { bubbles: true }));
   };
   const agent = workspace.querySelector('[aria-label="Выбор агента"]');
+  const image = new DataTransfer();
+  const gif = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), c => c.charCodeAt(0));
+  image.items.add(new File([gif], 'draft.gif', { type: 'image/gif' }));
+  const fileInput = workspace.querySelector('input[type=file]');
+  fileInput.files = image.files;
+  fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+  const removeImage = () => workspace.querySelector('[aria-label="Удалить вложение draft.gif"]');
+  await wait('attachment without text', () => removeImage() && !composer().value);
+  update().click();
+  await wait('attachment blocks install', () => restart()?.disabled && details().textContent.includes('вложения'));
+  button(details(), 'Позже').click();
+  await wait('unsent attachment preserved', () => !grid.inert && removeImage());
+  removeImage().click();
+  await wait('attachment cleared', () => !removeImage());
   choose(agent, 'claude');
   await wait('Claude chat', () => composer()?.placeholder.includes('claude'));
   enterText('DB_PASSWORD=never-send');
@@ -284,6 +298,10 @@ async function smoke() {
   await wait('editing a sensitive draft requires consent', () => workspace.innerText.includes('Приватный черновик'));
   choose(agent, 'codex');
   await wait('Codex has a separate draft', () => composer()?.placeholder.includes('codex') && !composer().value);
+  update().click();
+  await wait('hidden Claude draft blocks install', () => restart()?.disabled && details().textContent.includes('черновики'));
+  button(details(), 'Позже').click();
+  await wait('hidden draft preserved', () => !grid.inert && !details());
   choose(agent, 'claude');
   await wait('Claude draft stays private', () => composer()?.value === 'never-send' &&
     workspace.innerText.includes('Приватный черновик'));
@@ -314,6 +332,10 @@ async function smoke() {
       proposal().innerText.includes('Ждём остальных') && voteButton('Разрешить перезапуск').disabled);
   };
   await propose('postpone');
+  update().click();
+  await wait('relay vote blocks install', () => restart()?.disabled && details().textContent.includes('голосования'));
+  button(details(), 'Позже').click();
+  await wait('return to relay vote', () => !grid.inert && !details());
   voteButton('Позже').click();
   await wait('restart postponed', () => !proposal());
   await propose('agree');

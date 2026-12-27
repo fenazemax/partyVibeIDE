@@ -659,6 +659,7 @@ test('relay restart requires unanimous votes and a matching updater confirmation
   const party = await joinedParty(t, true);
   const { relay, alice, bob, id } = party;
   const rejected = await requestRestart(t, party, 'a'.repeat(40));
+  assert.match(bob.client.desktopUpdateBlocker()!, /голосования/);
   assert.ok(bob.client.voteRestart(rejected.requestId, false));
   await rejected.finish('cancelled');
 
