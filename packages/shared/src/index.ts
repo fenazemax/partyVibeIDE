@@ -132,6 +132,9 @@ export interface RemoteTerminalSnapshot {
   agentType?: AgentType;
   active: boolean;
   exitCode?: number | null;
+  cols?: number;
+  rows?: number;
+  seq?: number;
   data: string;
 }
 
@@ -470,6 +473,9 @@ export type PartyWsClientMsg =
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
+      cols?: number;
+      rows?: number;
+      seq?: number;
       data?: string;
     }
   | {
@@ -477,6 +483,7 @@ export type PartyWsClientMsg =
       spaceId: string;
       localWorktreeId: string;
       sessionId: string;
+      seq?: number;
       data: string;
     }
   | { type: 'party.chat'; spaceId: string; text: string }
@@ -594,9 +601,12 @@ export type PartyWsServerMsg =
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
+      cols?: number;
+      rows?: number;
+      seq?: number;
       data?: string;
     }
-  | { type: 'pty.output'; worktreeId: string; sessionId: string; data: string }
+  | { type: 'pty.output'; worktreeId: string; sessionId: string; seq?: number; data: string }
   | { type: 'pty.clear'; worktreeId: string }
   | { type: 'party.chat'; message: PartyChatMessage }
   | { type: 'side.comment'; comment: SideComment }

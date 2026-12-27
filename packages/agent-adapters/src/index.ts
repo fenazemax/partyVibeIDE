@@ -168,6 +168,142 @@ function uniqueImageDirs(imagePaths?: string[]): string[] {
   return [...new Set(imagePaths.map((p) => dirname(p)))];
 }
 
+export interface ConversationTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+const MAX_CONTEXT_TURNS = 12;
+const MAX_CONTEXT_CHARS = 6000;
+
+/**
+ * Prepends recent conversation turns to a prompt for CLI agents that do not
+ * support native `--resume` flags (currently `kimi`).
+ */
+export function buildPromptWithConversationContext(
+  prompt: string,
+  contextTurns?: ConversationTurn[],
+): string {
+  const cleanPrompt = prompt.trim();
+  if (!contextTurns || contextTurns.length === 0) return cleanPrompt;
+  const recent = contextTurns
+    .filter((t) => t.text.trim().length > 0)
+    .slice(-MAX_CONTEXT_TURNS);
+  if (recent.length === 0) return cleanPrompt;
+
+  const lines: string[] = [];
+  let totalChars = 0;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const turn = recent[i]!;
+    const prefix = turn.role === 'user' ? 'User: ' : 'Assistant: ';
+    const snippet = turn.text.trim().slice(0, 1500);
+    const entry = `${prefix}${snippet}`;
+    if (totalChars + entry.length > MAX_CONTEXT_CHARS && lines.length > 0) break;
+    lines.unshift(entry);
+    totalChars += entry.length;
+  }
+  if (lines.length === 0) return cleanPrompt;
+  return `Previous conversation context:\n${lines.join('\n\n')}\n\nCurrent message:\n${cleanPrompt}`;
+}
+
+function cleanSessionId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || /[\r\n\0]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Extracts an external session / conversation / thread identifier from a single
+ * JSONL / stream-json output line produced by a CLI agent.
+ */
+export function extractAgentSessionId(
+  line: string,
+  agentType?: AgentType,
+): string | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const nestedInit =
+    obj.init && typeof obj.init === 'object' ? (obj.init as Record<string, unknown>) : null;
+  const nestedData =
+    obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
+
+  if (!agentType || agentType === 'codex') {
+    if (obj.type === 'thread.started' || 'thread_id' in obj || 'threadId' in obj) {
+      const id =
+        cleanSessionId(obj.thread_id) ??
+        cleanSessionId(obj.threadId) ??
+        cleanSessionId(nestedData?.thread_id);
+      if (id) return id;
+    }
+  }
+
+  if (!agentType || agentType === 'agy') {
+    if (
+      obj.event === 'init' ||
+      obj.event === 'result' ||
+      'conversation_id' in obj ||
+      'conversationId' in obj
+    ) {
+      const id =
+        cleanSessionId(obj.conversation_id) ??
+        cleanSessionId(obj.conversationId) ??
+        cleanSessionId(obj.session_id) ??
+        cleanSessionId(obj.sessionId) ??
+        cleanSessionId(nestedInit?.conversation_id) ??
+        cleanSessionId(nestedInit?.session_id) ??
+        cleanSessionId(nestedData?.conversation_id);
+      if (id) return id;
+    }
+  }
+
+  if (!agentType || agentType === 'claude') {
+    if (
+      obj.type === 'system' ||
+      obj.type === 'result' ||
+      obj.type === 'assistant' ||
+      obj.type === 'user' ||
+      'session_id' in obj
+    ) {
+      const id =
+        cleanSessionId(obj.session_id) ??
+        cleanSessionId(obj.sessionId) ??
+        cleanSessionId(nestedData?.session_id);
+      if (id) return id;
+    }
+  }
+
+  if (!agentType || agentType === 'opencode') {
+    const id = cleanSessionId(obj.sessionID) ?? cleanSessionId(obj.session_id);
+    if (id) return id;
+  }
+
+  return null;
+}
+
+const STALE_SESSION_PATTERNS = [
+  /(?:session|conversation|thread)[^\n]{0,80}(?:not found|does not exist|doesn't exist|no such|expired|invalid|missing|unknown|archived|deleted)/i,
+  /(?:no (?:such )?(?:session|conversation|thread) found|could not find (?:session|conversation|thread)|unknown (?:session|conversation|thread)|invalid session(?:_|\s)?id|failed to (?:load|resume|find|open) (?:session|conversation|thread))/i,
+];
+
+/**
+ * Returns true if CLI error output indicates that a previously saved external
+ * session/conversation/thread ID is no longer valid and should be reset.
+ */
+export function isStaleSessionError(text: string): boolean {
+  if (!text.trim()) return false;
+  return STALE_SESSION_PATTERNS.some((re) => re.test(text));
+}
+
 export interface AgentDescriptor {
   type: Exclude<AgentType, 'pty'>;
   label: string;
@@ -178,17 +314,18 @@ export interface AgentDescriptor {
   /**
    * Builds CLI arguments for non-interactive prompts.
    * Image delivery by agent:
-   * - `codex`: native `--image <file>` flag per attachment on `codex exec`.
+   * - `codex`: native `--image <file>` flag per attachment on `codex exec` / `codex exec resume`.
    * - `opencode` (CLI): native `--file <file>` flag per attachment on `opencode run`.
    *   (Native OpenCode sessions in `opencode-sessions.ts` pass inline `files` directly to `client.session.prompt`.)
    * - `agy`, `claude`: `--add-dir <dir>` to grant read access + file paths appended to the prompt.
-   * - `kimi`: file paths appended to the prompt.
+   * - `kimi`: file paths appended to the prompt; conversation continuity uses prompt context fallback.
    */
   buildPromptArgs: (
     prompt: string,
     model?: string,
     effort?: AgentEffort,
     imagePaths?: string[],
+    sessionId?: string,
   ) => string[];
 }
 
@@ -200,7 +337,8 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     versionArgs: ['--version'],
     interactiveArgs: ['--dangerously-skip-permissions'],
     models: [{ id: '', label: 'По умолчанию' }],
-    buildPromptArgs: (prompt, model, effort, imagePaths) => [
+    buildPromptArgs: (prompt, model, effort, imagePaths, sessionId) => [
+      ...(sessionId ? ['--resume', sessionId] : []),
       '-p',
       buildPromptWithImagePaths(prompt, imagePaths),
       ...uniqueImageDirs(imagePaths).flatMap((dir) => ['--add-dir', dir]),
@@ -225,7 +363,8 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       { id: 'claude-opus-4-1', label: 'Claude Opus 4.1' },
       { id: 'claude-haiku-3-5', label: 'Claude Haiku 3.5' },
     ],
-    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
+      ...(sessionId ? ['--resume', sessionId] : []),
       '-p',
       buildPromptWithImagePaths(prompt, imagePaths),
       ...uniqueImageDirs(imagePaths).flatMap((dir) => ['--add-dir', dir]),
@@ -247,11 +386,13 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       { id: 'o3', label: 'o3' },
       { id: 'o4-mini', label: 'o4-mini' },
     ],
-    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
       'exec',
+      ...(sessionId ? ['resume'] : []),
       '--json',
       ...(model ? ['--model', model] : []),
       ...(imagePaths ?? []).flatMap((p) => ['--image', p]),
+      ...(sessionId ? [sessionId] : []),
       prompt.trim() || (imagePaths?.length ? DEFAULT_IMAGE_ONLY_PROMPT : ''),
     ],
   },
@@ -264,10 +405,11 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     models: [
       { id: '', label: 'По умолчанию' },
     ],
-    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
       'run',
       '--format',
       'json',
+      ...(sessionId ? ['--session', sessionId] : []),
       ...(model ? ['--model', model] : []),
       ...(imagePaths ?? []).flatMap((p) => ['--file', p]),
       prompt.trim() || (imagePaths?.length ? DEFAULT_IMAGE_ONLY_PROMPT : ''),
@@ -283,7 +425,7 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       { id: '', label: 'По умолчанию' },
       { id: 'kimi-k2', label: 'Kimi K2' },
     ],
-    buildPromptArgs: (prompt, model, _effort, imagePaths) => [
+    buildPromptArgs: (prompt, model, _effort, imagePaths, _sessionId) => [
       ...(model ? ['--model', model] : []),
       '-p',
       buildPromptWithImagePaths(prompt, imagePaths),

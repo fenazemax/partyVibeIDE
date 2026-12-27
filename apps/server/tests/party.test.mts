@@ -421,24 +421,45 @@ test('downgrading a party worktree removes its threads and prevents further even
 test('streams owner agent pty output to spectators with buffer, exit state and visibility cleanup', async (t) => {
   const { alice, bob, worktree, rootPath } = await sharedProject(t);
   const session = 'agent:claude:pty-1';
-  alice.client.emitLocalPtyState(worktree.localId, session, 'claude', true, null);
-  await waitFor('active terminal state', () =>
+  alice.client.emitLocalPtyState(worktree.localId, session, 'claude', true, null, '', { cols: 140, rows: 42, seq: 0 });
+  const initialState = await waitFor('active terminal state', () =>
     bob.ptyStates.find((s) => s.worktreeId === worktree.id && s.sessionId === session && s.active));
-  alice.client.emitLocalPtyOutput(worktree.localId, session, 'hello \x1b[32mworld\x1b[0m\n');
-  alice.client.emitLocalPtyOutput(worktree.localId, session, 'token sk-123456789012345678901234567890');
+  assert.equal(initialState.cols, 140);
+  assert.equal(initialState.rows, 42);
+  assert.equal(initialState.seq, 0);
+  alice.client.emitLocalPtyOutput(worktree.localId, session, 'hello \x1b[32mworld\x1b[0m\n', 1);
+  alice.client.emitLocalPtyOutput(worktree.localId, session, 'token sk-123456789012345678901234567890', 2);
   await waitFor('terminal output', () =>
     bob.ptyOutput.map((o) => o.data).join('').includes('world'));
   const output = bob.ptyOutput.map((o) => o.data).join('');
   assert.match(output, /hello/);
   assert.match(output, /\[REDACTED_SECRET\]/);
   assert.ok(!output.includes('sk-123456789012345678901234567890'));
+  assert.equal(bob.ptyOutput.find((o) => o.data.includes('world'))?.seq, 1);
 
-  // A late watcher receives the buffered terminal in worktree.history.
+  // Resizing updates cols/rows in both live pty.state and worktree.history.
+  alice.client.emitLocalPtyState(
+    worktree.localId,
+    session,
+    'claude',
+    true,
+    null,
+    'hello \x1b[32mworld\x1b[0m\ntoken [REDACTED_SECRET]',
+    { cols: 110, rows: 34, seq: 2 },
+  );
+  const resizedState = await waitFor('resized terminal state', () =>
+    bob.ptyStates.find((s) => s.sessionId === session && s.cols === 110 && s.rows === 34));
+  assert.equal(resizedState.seq, 2);
+
+  // A late watcher receives the buffered terminal with exact cols/rows/seq in worktree.history.
   bob.client.watchRemoteWorktree(worktree.id);
   const history = await waitFor('terminal history', () =>
     bob.history.find((h) => h.worktreeId === worktree.id && h.terminal?.sessionId === session));
   assert.equal(history.terminal?.active, true);
   assert.equal(history.terminal?.agentType, 'claude');
+  assert.equal(history.terminal?.cols, 110);
+  assert.equal(history.terminal?.rows, 34);
+  assert.equal(history.terminal?.seq, 2);
   assert.match(history.terminal?.data ?? '', /hello/);
   assert.match(history.terminal?.data ?? '', /\[REDACTED_SECRET\]/);
 

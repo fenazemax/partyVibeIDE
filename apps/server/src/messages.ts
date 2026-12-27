@@ -22,6 +22,8 @@ const reply = { reqId: id, requesterUserId: id };
 const exec = { execId: id, requesterUserId: id, worktreeId };
 const scriptName = z.string().max(256).regex(/^[\w][\w:.-]*$/);
 const ptySessionId = z.string().max(16 * KiB).regex(/\S/);
+const ptyCols = z.number().int().min(2).max(4096);
+const ptyRows = z.number().int().min(1).max(4096);
 const error = z.string().max(8192).optional();
 const port = z.number().int().min(1).max(65535);
 const count = z.number().int().safe().nonnegative();
@@ -117,10 +119,14 @@ const clientMessage = z.discriminatedUnion('type', [
     type: z.literal('pty.state'), ...local, sessionId: ptySessionId,
     agentType: AgentTypeSchema.optional(), active: z.boolean(),
     exitCode: z.number().int().safe().nullable().optional(),
+    cols: ptyCols.optional(),
+    rows: ptyRows.optional(),
+    seq: count.optional(),
     data: z.string().max(64 * KiB).optional(),
   }),
   z.object({
     type: z.literal('pty.output'), ...local, sessionId: ptySessionId,
+    seq: count.optional(),
     data: z.string().max(64 * KiB),
   }),
   z.object({ type: z.literal('party.chat'), spaceId: id, text: z.string().max(2000).regex(/\S/) }),

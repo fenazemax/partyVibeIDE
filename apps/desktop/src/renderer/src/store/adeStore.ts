@@ -32,6 +32,7 @@ import {
 } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
 import { voiceManager, type PeerAudioSettings } from '../services/voiceManager';
+import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
 import type { ThreadTarget } from '../../../preload/collaboration';
 import type { TuiActivity } from '../../../preload/tui';
 import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
@@ -329,6 +330,29 @@ function canDiscardFile(state: AdeState): boolean {
   return !state.openFileDirty || window.confirm(`Отменить изменения в ${state.openFilePath}?`);
 }
 
+function extractConversationTurns(events: AgentEvent[]): Array<{ role: 'user' | 'assistant'; text: string }> {
+  const turns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  let currentAssistantMsgId: string | null = null;
+  for (const ev of events) {
+    if (ev.type === 'user_message' && ev.text.trim()) {
+      currentAssistantMsgId = null;
+      turns.push({ role: 'user', text: ev.text.trim() });
+    } else if (ev.type === 'assistant_text' && ev.delta) {
+      const last = turns[turns.length - 1];
+      if (last && last.role === 'assistant' && currentAssistantMsgId === ev.messageId) {
+        last.text += ev.delta;
+      } else {
+        currentAssistantMsgId = ev.messageId;
+        turns.push({ role: 'assistant', text: ev.delta });
+      }
+    }
+  }
+  return turns
+    .map((t) => ({ role: t.role, text: t.text.trim() }))
+    .filter((t) => t.text.length > 0)
+    .slice(-12);
+}
+
 let fileRequest = 0;
 let diffRequest = 0;
 let refreshRequest = 0;
@@ -587,14 +611,23 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ? { ...s.remoteTerminalByWorktree, [msg.worktreeId]: msg.terminal }
           : withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
       }));
+      emitRemoteTerminalStreamEvent({
+        type: 'snapshot',
+        worktreeId: msg.worktreeId,
+        terminal: msg.terminal ?? null,
+      });
       return;
     }
 
     if (msg.type === 'pty.state') {
+      let emitted: RemoteTerminalSnapshot | null = null;
       set((s) => {
         const prev = s.remoteTerminalByWorktree[msg.worktreeId];
         const same = prev?.sessionId === msg.sessionId;
         const agentType = msg.agentType ?? (same ? prev?.agentType : undefined);
+        const cols = msg.cols ?? (same ? prev?.cols : undefined);
+        const rows = msg.rows ?? (same ? prev?.rows : undefined);
+        const seq = msg.seq ?? (same ? prev?.seq : undefined);
         const snapshotData =
           msg.data !== undefined ? msg.data.slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
         if (msg.active) {
@@ -603,8 +636,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             ...(agentType ? { agentType } : {}),
             active: true,
             exitCode: null,
+            ...(cols !== undefined ? { cols } : {}),
+            ...(rows !== undefined ? { rows } : {}),
+            ...(seq !== undefined ? { seq } : {}),
             data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
           };
+          emitted = next;
           return {
             remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
           };
@@ -615,12 +652,24 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ...(agentType ? { agentType } : {}),
           active: false,
           exitCode: msg.exitCode ?? null,
+          ...(cols !== undefined ? { cols } : {}),
+          ...(rows !== undefined ? { rows } : {}),
+          ...(seq !== undefined ? { seq } : {}),
           data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
         };
+        emitted = next;
         return {
           remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
         };
       });
+      if (emitted) {
+        emitRemoteTerminalStreamEvent({
+          type: 'state',
+          worktreeId: msg.worktreeId,
+          terminal: emitted,
+          hasSnapshot: msg.data !== undefined,
+        });
+      }
       return;
     }
 
@@ -633,11 +682,21 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ...(same && prev.agentType ? { agentType: prev.agentType } : {}),
           active: true,
           exitCode: null,
+          ...(same && prev.cols !== undefined ? { cols: prev.cols } : {}),
+          ...(same && prev.rows !== undefined ? { rows: prev.rows } : {}),
+          ...(msg.seq !== undefined ? { seq: msg.seq } : (same && prev.seq !== undefined ? { seq: prev.seq } : {})),
           data: ((same ? prev.data : '') + msg.data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT),
         };
         return {
           remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
         };
+      });
+      emitRemoteTerminalStreamEvent({
+        type: 'output',
+        worktreeId: msg.worktreeId,
+        sessionId: msg.sessionId,
+        data: msg.data,
+        seq: msg.seq,
       });
       return;
     }
@@ -646,6 +705,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       set((s) => ({
         remoteTerminalByWorktree: withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
       }));
+      emitRemoteTerminalStreamEvent({ type: 'clear', worktreeId: msg.worktreeId });
       return;
     }
 
@@ -1124,6 +1184,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (!sessions?.some((session) => session.id === sessionId) || sessions.length < 2) return;
     const active = get().activeWorktree?.id === worktreeId && get().activeSessionIdByWorktree[worktreeId] === sessionId;
     void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(String(err)));
+    void window.partyvibe.clearAgentSession?.(sessionId)?.catch?.(() => {});
     set((s) => {
       const remaining = (s.sessionsByWorktree[worktreeId] ?? []).filter((x) => x.id !== sessionId);
       const nextBySession = { ...s.chatEventsBySession };
@@ -1845,11 +1906,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   sendPrompt: async (prompt, privateTurn = false, attachments) => {
-    const { activeWorktree, activeSessionIdByWorktree, selectedAgent, selectedModel, selectedEffort } = get();
+    const { activeWorktree, activeSessionIdByWorktree, chatEventsBySession, selectedAgent, selectedModel, selectedEffort } = get();
     const hasImages = Boolean(attachments && attachments.length > 0);
     if (!activeWorktree || (!prompt.trim() && !hasImages)) return;
     const chatId = activeSessionIdByWorktree[activeWorktree.id];
     if (!chatId) throw new Error('Выбери сессию');
+    const contextTurns = selectedAgent === 'kimi'
+      ? extractConversationTurns(chatEventsBySession[chatId] ?? [])
+      : undefined;
     const result = await window.partyvibe.runAgentPrompt({
       worktreeId: activeWorktree.id,
       chatId,
@@ -1860,6 +1924,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       ...(hasImages ? { attachments } : {}),
       model: selectedModel.trim() || undefined,
       effort: selectedEffort,
+      ...(contextTurns && contextTurns.length > 0 ? { contextTurns } : {}),
     });
     if (!result.ok) throw new Error('Отправка отменена');
   },
