@@ -101,6 +101,12 @@ pub enum Response {
         text: String,
         status: Status,
     },
+    Tool {
+        session: String,
+        id: u64,
+        run: String,
+        tool: ToolCall,
+    },
     Older {
         session: String,
         messages: Vec<Message>,
@@ -139,6 +145,30 @@ pub struct Session {
     pub busy: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatus {
+    Running,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ToolCall {
+    #[serde(rename = "callId")]
+    pub call_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    pub status: ToolStatus,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: Option<u64>,
+}
+
 #[derive(Deserialize)]
 pub struct Message {
     pub id: u64,
@@ -148,6 +178,8 @@ pub struct Message {
     pub text: String,
     pub status: Status,
     pub model: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<ToolCall>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]

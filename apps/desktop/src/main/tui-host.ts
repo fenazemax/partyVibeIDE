@@ -148,6 +148,11 @@ export class TuiHost {
                 this.post({ type: 'cli-delta', id, text });
               }
             },
+            onTool: (tool) => {
+              if (worker === this.worker && !controller.signal.aborted) {
+                this.post({ type: 'cli-tool', id, tool });
+              }
+            },
           });
           this.onTurnComplete?.(resolvedTree.id, resolvedTree.path);
         })().then(

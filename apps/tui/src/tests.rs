@@ -18,6 +18,7 @@ fn message(id: u64, text: impl Into<String>) -> Message {
         status: Status::Complete,
         model: None,
         text: text.into(),
+        tools: vec![],
     }
 }
 
@@ -1139,4 +1140,77 @@ fn conpty_decodes_modified_arrow_and_copy_csi_sequences() {
             KeyModifiers::CONTROL | KeyModifiers::SHIFT
         )))
     );
+}
+
+#[test]
+fn structured_tool_events_and_scroll_pinning_during_streaming() {
+    let mut app = app();
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: true,
+        }],
+        messages: vec![
+            message(1, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6"),
+            Message {
+                id: 2,
+                run: "run-2".into(),
+                seq: 0,
+                role: Role::Assistant,
+                status: Status::Streaming,
+                model: Some("Claude".into()),
+                text: "Working...".into(),
+                tools: vec![],
+            },
+        ],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:claude".into()),
+        model: Some("default".into()),
+        model_name: Some("Claude".into()),
+    });
+
+    app.receive(Response::Tool {
+        session: "a".into(),
+        id: 2,
+        run: "run-2".into(),
+        tool: crate::protocol::ToolCall {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "npm test".into(),
+            status: crate::protocol::ToolStatus::Running,
+            output: String::new(),
+            truncated: false,
+            duration_ms: None,
+        },
+    });
+    let live = screen(&mut app, 70, 14);
+    assert!(live.contains("bash"), "{live}");
+    assert!(live.contains("npm test"), "{live}");
+
+    // Scroll up: position stays pinned while new deltas arrive, footer shows indicator
+    key(&mut app, KeyCode::PageUp);
+    assert!(!app.history.following());
+    let pinned_view = screen(&mut app, 70, 14);
+    assert!(pinned_view.contains("↑ history"), "{pinned_view}");
+    assert!(pinned_view.contains("line 1"), "{pinned_view}");
+
+    app.receive(Response::Delta {
+        session: "a".into(),
+        id: 2,
+        run: "run-2".into(),
+        seq: 1,
+        text: "\nmore streamed tokens\nmore lines".into(),
+        status: Status::Streaming,
+    });
+    let still_pinned = screen(&mut app, 70, 14);
+    assert!(still_pinned.contains("line 1"), "{still_pinned}");
+
+    // End returns to live tail
+    key(&mut app, KeyCode::End);
+    assert!(app.history.following());
 }

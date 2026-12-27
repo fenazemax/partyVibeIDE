@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::App,
     history,
-    protocol::{MAX_BYTES, Role, Status},
+    protocol::{MAX_BYTES, Role, Status, ToolStatus},
     text::Rows,
     theme::Palette,
 };
@@ -279,7 +279,7 @@ fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
 }
 
 fn transcript(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) {
-    use history::Line::{Speaker, Text};
+    use history::Line::{Speaker, Text, Tool};
     let lines = app.history.visible(area.width.into(), area.height.into());
     for (i, line) in lines.into_iter().enumerate() {
         let line = match line {
@@ -294,6 +294,22 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) {
                 let width = (area.width as usize).saturating_sub(state.width());
                 let name = fit(model.unwrap_or("Local demo"), width);
                 Line::from(vec![Span::raw(name).bold().fg(p.secondary), state])
+            }
+            Tool(status, text, is_output) => {
+                let style = if is_output {
+                    if status == ToolStatus::Error {
+                        Style::new().fg(p.warning)
+                    } else {
+                        Style::new().fg(p.muted)
+                    }
+                } else {
+                    match status {
+                        ToolStatus::Running => Style::new().fg(p.secondary).bold(),
+                        ToolStatus::Done => Style::new().fg(p.muted),
+                        ToolStatus::Error => Style::new().fg(p.warning).bold(),
+                    }
+                };
+                Line::from(Span::styled(text, style))
             }
             Text(text) => Line::from(text),
         };
@@ -345,19 +361,25 @@ fn footer(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
             frame.render_widget("Draft".fg(p.muted), area);
         }
     } else {
-        let (key, label) = if app.history.loading {
-            ("", "Loading history…")
+        let running_tool_name = app
+            .running()
+            .then(|| app.history.running_tool().map(|t| format!("⚙ {}", t.name)))
+            .flatten();
+        let (key, label): (&str, Cow<'_, str>) = if app.history.loading {
+            ("", "Loading history…".into())
         } else if !app.history.following() {
-            ("End", "latest")
+            ("↑ history · End", "to follow".into())
+        } else if let Some(tool_label) = running_tool_name {
+            ("Esc", format!("stop · {tool_label}").into())
         } else if app.running() {
-            ("Esc", "stop streaming")
+            ("Esc", "stop streaming".into())
         } else if draft.starts_with('/') && !draft.starts_with("/inspect ") {
-            ("Enter", "run")
+            ("Enter", "run".into())
         } else {
-            ("Enter", "send")
+            ("Enter", "send".into())
         };
         let mut hints = vec![key.fg(p.text), format!(" {label}").fg(p.muted)];
-        if area.width >= 48 {
+        if area.width >= 54 {
             hints.extend(["   Ctrl+J".fg(p.text), " new line".fg(p.muted)]);
         }
         let commands = Line::from(vec!["Ctrl+P".fg(p.text), " commands".fg(p.muted)]);

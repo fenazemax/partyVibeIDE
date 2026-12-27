@@ -1,33 +1,138 @@
 use std::collections::VecDeque;
 
 use crate::{
-    protocol::{Message, Role, Status},
+    protocol::{Message, Role, Status, ToolCall, ToolStatus},
     text::{Rows, clean},
 };
+
+const MAX_TOOL_OUTPUT_LINES: usize = 12;
+
+#[derive(Clone)]
+pub struct ToolRenderLine {
+    pub status: ToolStatus,
+    pub text: String,
+    pub is_output: bool,
+}
+
+fn clean_tool(mut tool: ToolCall) -> ToolCall {
+    tool.name = clean(&tool.name, false);
+    tool.summary = clean(&tool.summary, false);
+    tool.output = clean(&tool.output, true);
+    tool
+}
+
+fn format_duration(ms: Option<u64>) -> String {
+    let Some(ms) = ms else {
+        return String::new();
+    };
+    if ms < 1000 {
+        format!(" {ms}ms")
+    } else {
+        format!(" {:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+fn build_tool_lines(tools: &[ToolCall], width: usize) -> Vec<ToolRenderLine> {
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    let w = width.max(8);
+    let mut out = Vec::new();
+    for tool in tools {
+        let icon = match tool.status {
+            ToolStatus::Running => "⟳",
+            ToolStatus::Done => "✓",
+            ToolStatus::Error => "✗",
+        };
+        let dur = format_duration(tool.duration_ms);
+        let header = if tool.summary.is_empty() {
+            format!("{icon} {}{dur}", tool.name)
+        } else {
+            format!("{icon} {}: {}{dur}", tool.name, tool.summary)
+        };
+        let mut hrows = Rows::default();
+        hrows.layout(&header, w);
+        for r in 0..hrows.len() {
+            out.push(ToolRenderLine {
+                status: tool.status,
+                text: hrows.line(&header, r).to_string(),
+                is_output: false,
+            });
+        }
+        if !tool.output.is_empty() {
+            let mut orows = Rows::default();
+            let out_w = w.saturating_sub(2).max(4);
+            orows.layout(&tool.output, out_w);
+            let shown = orows.len().min(MAX_TOOL_OUTPUT_LINES);
+            for r in 0..shown {
+                out.push(ToolRenderLine {
+                    status: tool.status,
+                    text: format!("  {}", orows.line(&tool.output, r)),
+                    is_output: true,
+                });
+            }
+            if orows.len() > MAX_TOOL_OUTPUT_LINES || tool.truncated {
+                out.push(ToolRenderLine {
+                    status: tool.status,
+                    text: "  … (output truncated)".to_string(),
+                    is_output: true,
+                });
+            }
+        }
+    }
+    out
+}
 
 struct Entry {
     message: Message,
     rows: Rows,
+    tool_width: usize,
+    tool_lines: Vec<ToolRenderLine>,
 }
 
 impl Entry {
     fn new(mut message: Message) -> Self {
         message.text = clean(&message.text, true);
         message.model = message.model.map(|name| clean(&name, false));
+        message.tools = message.tools.into_iter().map(clean_tool).collect();
         Self {
             message,
             rows: Rows::default(),
+            tool_width: 0,
+            tool_lines: Vec::new(),
         }
     }
 
-    fn height(&mut self, width: usize) -> usize {
+    fn layout_tools(&mut self, width: usize) {
+        let w = width.max(1);
+        if self.tool_width != w {
+            self.tool_width = w;
+            self.tool_lines = build_tool_lines(&self.message.tools, w);
+        }
+    }
+
+    fn invalidate_tools(&mut self) {
+        self.tool_width = 0;
+    }
+
+    fn body_rows(&mut self, width: usize) -> usize {
+        if self.message.text.is_empty() && !self.message.tools.is_empty() {
+            return 0;
+        }
         self.rows.layout(&self.message.text, width);
-        self.rows.len() + 2 // speaker, body, spacer
+        self.rows.len()
+    }
+
+    fn height(&mut self, width: usize) -> usize {
+        self.layout_tools(width);
+        let body = self.body_rows(width);
+        1 + self.tool_lines.len() + body + 1 // speaker, tools, body, spacer
     }
 }
 
 pub enum Line<'a> {
     Speaker(Role, Status, Option<&'a str>),
+    Tool(ToolStatus, &'a str, bool),
     Text(&'a str),
 }
 
@@ -40,6 +145,7 @@ struct Anchor {
 #[derive(Clone, Copy)]
 enum Position {
     Speaker,
+    Tool(usize),
     Text(usize),
     Spacer,
 }
@@ -126,11 +232,63 @@ impl History {
         }
         message.seq = seq;
         message.status = status;
+        if status != Status::Streaming {
+            let final_tool = if status == Status::Complete {
+                ToolStatus::Done
+            } else {
+                ToolStatus::Error
+            };
+            let mut changed = false;
+            for t in &mut message.tools {
+                if t.status == ToolStatus::Running {
+                    t.status = final_tool;
+                    changed = true;
+                }
+            }
+            if changed {
+                entry.tool_width = 0;
+            }
+        }
         if !text.is_empty() {
             message.text.push_str(&clean(text, true));
             entry.rows.appended(&message.text);
         }
         true
+    }
+
+    pub fn upsert_tool(&mut self, id: u64, run: &str, tool: ToolCall) -> bool {
+        let Ok(index) = self.entries.binary_search_by_key(&id, |e| e.message.id) else {
+            return false;
+        };
+        let entry = &mut self.entries[index];
+        if entry.message.role != Role::Assistant || entry.message.run != run {
+            return false;
+        }
+        let cleaned = clean_tool(tool);
+        if let Some(existing) = entry
+            .message
+            .tools
+            .iter_mut()
+            .find(|t| t.call_id == cleaned.call_id)
+        {
+            *existing = cleaned;
+        } else {
+            entry.message.tools.push(cleaned);
+        }
+        entry.invalidate_tools();
+        true
+    }
+
+    pub fn running_tool(&self) -> Option<&ToolCall> {
+        self.entries
+            .back()
+            .and_then(|e| {
+                e.message
+                    .tools
+                    .iter()
+                    .rev()
+                    .find(|t| t.status == ToolStatus::Running)
+            })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -145,6 +303,23 @@ impl History {
         self.top = None;
     }
 
+    pub fn scroll_to_top(&mut self) -> Option<u64> {
+        if self.is_empty() {
+            return None;
+        }
+        let tail = self.tail();
+        let top = Anchor::default();
+        self.top = (top < tail).then_some(Pin {
+            index: 0,
+            position: Position::Speaker,
+        });
+        if self.more && !self.loading {
+            self.loading = true;
+            return Some(self.entries[0].message.id);
+        }
+        None
+    }
+
     // Resolve the original pinned byte at each width. Re-pinning the start
     // of each rewrapped row would drift toward the beginning on every resize.
     fn anchor(&mut self) -> Anchor {
@@ -153,9 +328,17 @@ impl History {
         };
         let entry = &mut self.entries[index];
         let height = entry.height(self.width);
+        let tlen = entry.tool_lines.len();
         let line = match position {
             Position::Speaker => 0,
-            Position::Text(byte) => 1 + entry.rows.row_at(byte),
+            Position::Tool(offset) => 1 + offset.min(tlen.saturating_sub(1)),
+            Position::Text(byte) => {
+                if entry.body_rows(self.width) == 0 {
+                    1 + tlen
+                } else {
+                    1 + tlen + entry.rows.row_at(byte)
+                }
+            }
             Position::Spacer => height - 1,
         };
         Anchor { index, line }
@@ -206,12 +389,15 @@ impl History {
         self.top = (top < self.tail()).then(|| {
             let entry = &mut self.entries[top.index];
             let height = entry.height(self.width);
+            let tlen = entry.tool_lines.len();
             let position = if top.line == 0 {
                 Position::Speaker
+            } else if top.line <= tlen {
+                Position::Tool(top.line - 1)
             } else if top.line == height - 1 {
                 Position::Spacer
             } else {
-                Position::Text(entry.rows.start(top.line - 1))
+                Position::Text(entry.rows.start(top.line - 1 - tlen))
             };
             Pin {
                 index: top.index,
@@ -232,7 +418,10 @@ impl History {
         let mut lines = Vec::with_capacity(height);
         for (index, entry) in self.entries.range_mut(top.index..).enumerate() {
             let first = if index == 0 { top.line } else { 0 };
-            let end = entry.height(width).min(first + height - lines.len());
+            let total = entry.height(width);
+            let tlen = entry.tool_lines.len();
+            let body = entry.body_rows(width);
+            let end = total.min(first + height - lines.len());
             for line in first..end {
                 lines.push(if line == 0 {
                     Line::Speaker(
@@ -240,10 +429,13 @@ impl History {
                         entry.message.status,
                         entry.message.model.as_deref(),
                     )
-                } else if line > entry.rows.len() {
+                } else if line <= tlen {
+                    let tl = &entry.tool_lines[line - 1];
+                    Line::Tool(tl.status, &tl.text, tl.is_output)
+                } else if line > tlen + body {
                     Line::Text("")
                 } else {
-                    Line::Text(entry.rows.line(&entry.message.text, line - 1))
+                    Line::Text(entry.rows.line(&entry.message.text, line - 1 - tlen))
                 });
             }
             if lines.len() >= height {

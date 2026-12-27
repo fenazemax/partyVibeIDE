@@ -294,6 +294,16 @@ impl App {
                     s.busy = status == Status::Streaming;
                 }
             }
+            Response::Tool {
+                session,
+                id,
+                run,
+                tool,
+            } => {
+                if session == self.active {
+                    self.history.upsert_tool(id, &run, tool);
+                }
+            }
             Response::Older {
                 session,
                 messages,
@@ -736,9 +746,24 @@ impl App {
             Delete => draft.horizontal(true, true),
             Left => draft.move_horizontal(false, ctrl, shift),
             Right => draft.move_horizontal(true, ctrl, shift),
+            Up if !shift && draft.text.is_empty() && !self.history.following() => {
+                self.scroll(false, 1);
+            }
+            Down if !shift && draft.text.is_empty() && !self.history.following() => {
+                self.scroll(true, 1);
+            }
             Up => draft.move_vertical(false, self.editor_width, shift),
             Down => draft.move_vertical(true, self.editor_width, shift),
+            Home if ctrl && !shift => {
+                if let Some(before) = self.history.scroll_to_top() {
+                    self.outbox.push(Request::Older {
+                        session: self.active.clone(),
+                        before,
+                    });
+                }
+            }
             Home => draft.move_line_edge(false, shift),
+            End if ctrl && !shift => self.history.follow(),
             End if !shift && !self.history.following() => self.history.follow(),
             End => draft.move_line_edge(true, shift),
             PageUp => self.scroll(false, page),

@@ -7,6 +7,17 @@ const THEMES = ['lucent-orng', 'nord', 'dracula', 'cursor-dark', 'black', 'white
 type Theme = typeof THEMES[number];
 type Binding = { account: string; model: string; modelName: string };
 
+export interface ToolCallRecord {
+  callId: string;
+  name: string;
+  summary: string;
+  status: 'running' | 'done' | 'error';
+  output?: string;
+  truncated?: boolean;
+  startedAt: number;
+  durationMs?: number;
+}
+
 export interface AgentTurn {
   account: string;
   model: string;
@@ -15,7 +26,11 @@ export interface AgentTurn {
   input: { role: 'user' | 'assistant'; content: string }[];
   signal: AbortSignal;
 }
-export type NativeAgent = (turn: AgentTurn, delta: (text: string) => void) => Promise<void>;
+export type NativeAgent = (
+  turn: AgentTurn,
+  delta: (text: string) => void,
+  tool?: (event: ToolCallRecord) => void,
+) => Promise<void>;
 
 // Only curated, local messages can cross the private terminal boundary.
 export class AgentError extends Error {}
@@ -29,6 +44,7 @@ interface Message {
   text: string;
   status: Status;
   model?: string | null;
+  tools?: ToolCallRecord[];
 }
 interface Page { messages: Message[]; more: boolean }
 export type RuntimeEvent =
@@ -37,7 +53,8 @@ export type RuntimeEvent =
   | { type: 'theme'; name: Theme }
   | { type: 'notice'; message: string }
   | ({ type: 'older'; session: string } & Page)
-  | ({ type: 'delta'; session: string } & Omit<Message, 'role'>)
+  | ({ type: 'delta'; session: string } & Omit<Message, 'role' | 'tools'>)
+  | { type: 'tool'; session: string; id: number; run: string; tool: ToolCallRecord }
   | { type: 'error'; message: string };
 
 interface Pane {
@@ -90,7 +107,22 @@ export class TuiRuntime {
           account TEXT NOT NULL, model TEXT NOT NULL, modelName TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS run_models (run TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS tool_calls (
+          id INTEGER PRIMARY KEY,
+          message_id INTEGER NOT NULL REFERENCES messages(id),
+          call_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL,
+          output TEXT NOT NULL DEFAULT '',
+          truncated INTEGER NOT NULL DEFAULT 0,
+          started_at INTEGER NOT NULL,
+          duration_ms INTEGER,
+          UNIQUE(message_id, call_id)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS tool_calls_msg ON tool_calls(message_id, id);
         UPDATE messages SET status = 'interrupted', seq = seq + 1 WHERE status = 'streaming';
+        UPDATE tool_calls SET status = 'error' WHERE status = 'running';
       `);
       const theme = this.db.prepare("SELECT value FROM preferences WHERE key='theme'").get()?.value;
       this.theme = THEMES.find(item => item === theme) ?? 'lucent-orng';
@@ -167,9 +199,37 @@ export class TuiRuntime {
       FROM messages LEFT JOIN run_models USING(run)
       WHERE session = ? AND id < ? ORDER BY id DESC LIMIT ?`).all(session, before, PAGE_SIZE + 1);
     const messages = rows.slice(0, PAGE_SIZE).reverse() as unknown as Message[];
+    const toolsByMsg = new Map<number, ToolCallRecord[]>();
+    if (messages.length > 0) {
+      const ids = messages.map((m) => m.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const toolRows = this.db.prepare(
+        `SELECT message_id, call_id, name, summary, status, output, truncated, started_at, duration_ms
+         FROM tool_calls WHERE message_id IN (${placeholders}) ORDER BY id ASC`,
+      ).all(...ids);
+      for (const row of toolRows) {
+        const msgId = Number(row.message_id);
+        const list = toolsByMsg.get(msgId) ?? [];
+        list.push({
+          callId: String(row.call_id),
+          name: String(row.name),
+          summary: String(row.summary ?? ''),
+          status: (row.status === 'running' || row.status === 'done' || row.status === 'error')
+            ? row.status
+            : 'done',
+          ...(row.output ? { output: String(row.output) } : {}),
+          ...(row.truncated ? { truncated: true } : {}),
+          startedAt: Number(row.started_at),
+          ...(row.duration_ms != null ? { durationMs: Number(row.duration_ms) } : {}),
+        });
+        toolsByMsg.set(msgId, list);
+      }
+    }
     // A storage failure can prevent even the terminal update from being saved.
     // Report the same interruption on a reattach as on a full runtime restart.
     for (const message of messages) {
+      const tools = toolsByMsg.get(message.id);
+      if (tools && tools.length > 0) message.tools = tools;
       if (message.status === 'streaming' && this.runs.get(session)?.id !== message.id) {
         message.status = 'interrupted';
         message.seq++;
@@ -332,9 +392,15 @@ export class TuiRuntime {
     const { session } = turn;
     const current = () => this.runs.get(session) === run && !turn.signal.aborted;
     try {
-      await this.agent!(turn, text => {
-        if (current() && text) this.append(session, text, 'streaming');
-      });
+      await this.agent!(
+        turn,
+        text => {
+          if (current() && text) this.append(session, text, 'streaming');
+        },
+        tool => {
+          if (current()) this.recordTool(session, tool);
+        },
+      );
       if (current()) this.append(session, '', 'complete');
     } catch (error) {
       if (!current()) return;
@@ -346,12 +412,90 @@ export class TuiRuntime {
     }
   }
 
+  private recordTool(session: string, raw: ToolCallRecord): void {
+    const run = this.runs.get(session);
+    if (!run) return;
+    const MAX_TOOL_OUTPUT = 2000;
+    const rawOutput = raw.output ?? '';
+    const truncated = Boolean(raw.truncated || rawOutput.length > MAX_TOOL_OUTPUT);
+    const output = rawOutput.length > MAX_TOOL_OUTPUT ? rawOutput.slice(0, MAX_TOOL_OUTPUT) : rawOutput;
+    const tool: ToolCallRecord = {
+      callId: raw.callId,
+      name: raw.name.slice(0, 120),
+      summary: (raw.summary ?? '').slice(0, 300),
+      status: raw.status,
+      ...(output ? { output } : {}),
+      ...(truncated ? { truncated: true } : {}),
+      startedAt: raw.startedAt || Date.now(),
+      ...(raw.durationMs != null ? { durationMs: raw.durationMs } : {}),
+    };
+    try {
+      const existing = this.db
+        .prepare('SELECT started_at, name, summary, output, truncated FROM tool_calls WHERE message_id = ? AND call_id = ?')
+        .get(run.id, tool.callId) as
+        | { started_at: number; name: string; summary: string; output: string; truncated: number }
+        | undefined;
+      const startedAt = existing ? Number(existing.started_at) : tool.startedAt;
+      const name = tool.name || (existing ? String(existing.name) : 'tool');
+      const summary = tool.summary || (existing ? String(existing.summary) : '');
+      const finalOutput = output || (existing ? String(existing.output) : '');
+      const finalTruncated = truncated || Boolean(existing?.truncated);
+      const durationMs =
+        tool.durationMs ?? (tool.status !== 'running' ? Math.max(0, Date.now() - startedAt) : undefined);
+
+      this.db.prepare(`
+        INSERT INTO tool_calls(message_id, call_id, name, summary, status, output, truncated, started_at, duration_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(message_id, call_id) DO UPDATE SET
+          name = excluded.name,
+          summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE tool_calls.summary END,
+          status = excluded.status,
+          output = CASE WHEN excluded.output != '' THEN excluded.output ELSE tool_calls.output END,
+          truncated = MAX(tool_calls.truncated, excluded.truncated),
+          duration_ms = COALESCE(excluded.duration_ms, tool_calls.duration_ms)
+      `).run(
+        run.id,
+        tool.callId,
+        name,
+        summary,
+        tool.status,
+        finalOutput,
+        finalTruncated ? 1 : 0,
+        startedAt,
+        durationMs ?? null,
+      );
+
+      const merged: ToolCallRecord = {
+        callId: tool.callId,
+        name,
+        summary,
+        status: tool.status,
+        ...(finalOutput ? { output: finalOutput } : {}),
+        ...(finalTruncated ? { truncated: true } : {}),
+        startedAt,
+        ...(durationMs != null ? { durationMs } : {}),
+      };
+      for (const pane of this.panes.values()) {
+        if (pane.tree === run.tree) {
+          pane.emit({ type: 'tool', session, id: run.id, run: run.runId, tool: merged });
+        }
+      }
+    } catch {
+      // Never fail a turn because of a tool log persistence issue.
+    }
+  }
+
   private append(session: string, text: string, status: Status): void {
     const run = this.runs.get(session)!;
     const seq = ++run.seq;
     try {
       this.db.prepare('UPDATE messages SET text = text || ?, status = ?, seq = ? WHERE id = ?')
         .run(text, status, seq, run.id);
+      if (status !== 'streaming') {
+        const finalToolStatus = status === 'complete' ? 'done' : 'error';
+        this.db.prepare("UPDATE tool_calls SET status = ? WHERE message_id = ? AND status = 'running'")
+          .run(finalToolStatus, run.id);
+      }
     } catch {
       // Stop generating even when storage has failed. Recovery also marks any
       // unfinished rows on the next launch; it never replays the user prompt.
