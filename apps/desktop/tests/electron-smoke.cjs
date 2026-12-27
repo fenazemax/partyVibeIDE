@@ -215,7 +215,15 @@ async function smoke(screenshots) {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
   }
-  await wait('available update', () => update()?.textContent.includes('Update · 1.2.4'));
+  document.querySelector('header button[title^="Открыть профиль"]').click();
+  const profile = () => [...document.forms].find(form => form.textContent.includes('PartyVibeIDE 1.2.3'));
+  await wait('current desktop version in profile', () => button(profile(), 'Проверить обновления'));
+  button(profile(), 'Проверить обновления').click();
+  await wait('manual update check', () => button(profile(), 'Проверить обновления')?.disabled);
+  await wait('available update', () => update()?.textContent.includes('Update · 1.2.4')
+    && profile()?.textContent.includes('Версия 1.2.4'));
+  button(profile(), 'Отмена').click();
+  await wait('profile closed without starting download', () => !profile() && !details());
   update().click();
   await wait('download progress', () => details()?.querySelector('progress')?.value === 37);
   await wait('retry failed download', () => button(details(), 'Повторить'));
@@ -569,7 +577,7 @@ app.once('browser-window-created', (_, win) => {
   }
   // No feed access or real installation. Keep the real preload subscription and invocations.
   const release = { currentVersion: '1.2.3', version: '1.2.4', notes: 'Тестовый выпуск', size: 1048576 };
-  let state = { ...release, phase: 'available' };
+  let state = { currentVersion: release.currentVersion, phase: 'idle' };
   let downloads = 0, checks = 0, installs = 0;
   const emit = (phase, data) => {
     state = { ...release, phase, ...data };
@@ -705,7 +713,7 @@ app.once('browser-window-created', (_, win) => {
   });
   win.setContentSize(1024, 640);
   function finish(error, result) {
-    if (!error && (checks !== 1 || downloads !== 2 || installs !== 1)) {
+    if (!error && (checks !== 2 || downloads !== 2 || installs !== 1)) {
       error = new Error(`Unexpected update IPC counts: ${JSON.stringify({ checks, downloads, installs })}`);
     }
     if (error) console.error(error);

@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Copy, Upload, X } from 'lucide-react';
+import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
 import { UserAvatar } from './UserAvatar';
@@ -23,6 +24,56 @@ const BUSY_SEND_OPTIONS: Array<{ value: BusySendMode; label: string; hint: strin
 ];
 
 const COLOR_SWATCHES = ['#e85d2a', '#38c172', '#3b82f6', '#d9a036', '#ec4899', '#14b8a6'];
+
+function UpdateStatus() {
+  const [update, setUpdate] = useState<DesktopUpdateState>();
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState('');
+  useEffect(() => {
+    let active = true;
+    const off = window.partyvibe.onDesktopUpdate(setUpdate);
+    void window.partyvibe.getDesktopUpdate().then(snapshot => {
+      if (active) setUpdate(current => current ?? snapshot);
+    }).catch(() => {
+      if (active) setResult('Не удалось получить сведения об обновлениях.');
+    });
+    return () => { active = false; off(); };
+  }, []);
+
+  async function check() {
+    setChecking(true);
+    try {
+      const state = await window.partyvibe.checkDesktopUpdate();
+      setResult(state.phase === 'idle' ? 'Установлена последняя версия.' : '');
+    } catch {
+      setResult('Не удалось проверить обновления.');
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  const phase = update?.phase;
+  const canCheck = phase === 'idle' || phase === 'error' || phase === 'available';
+  const message = phase === 'disabled' ? 'В этой сборке обновления устанавливаются вручную.'
+    : checking || phase === 'checking' ? 'Проверяю обновления…'
+    : phase === 'error' ? update?.message
+    : update?.version ? `Версия ${update.version} · см. Update в верхней панели.`
+    : result;
+  return (
+    <div className="flex items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3 text-[12px]">
+      <div>
+        <div className="tabular font-medium text-[var(--text-primary)]">PartyVibeIDE {update?.currentVersion}</div>
+        <div role="status" className="text-[var(--text-secondary)]">{message}</div>
+      </div>
+      {(canCheck || phase === 'checking') && (
+        <button type="button" disabled={!canCheck || checking} onClick={() => void check()}
+          className="shrink-0 rounded-md border border-[var(--border-strong)] px-2 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50">
+          Проверить обновления
+        </button>
+      )}
+    </div>
+  );
+}
 
 async function compressAvatarFile(file: File): Promise<string> {
   const bitmap = await createImageBitmap(file);
@@ -246,6 +297,8 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
               ))}
             </div>
           </div>
+
+          <UpdateStatus />
 
           <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] pt-3">
             <button
