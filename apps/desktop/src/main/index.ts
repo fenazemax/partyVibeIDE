@@ -33,6 +33,7 @@ import { SharedTerminalMirror } from '../daemon/shared-terminal';
 import { validateAndSaveAttachments, type SavedAttachment } from '../daemon/attachments';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
+import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
@@ -445,7 +446,7 @@ function createWindow(): void {
           titleBarOverlay: {
             color: '#111210',
             symbolColor: '#f3f1ea',
-            height: 47,
+            height: TITLEBAR_OVERLAY_HEIGHT,
           },
         }
       : {}),
@@ -1066,7 +1067,7 @@ function registerIpcHandlers(): void {
       }
       if (process.platform !== 'darwin' && bg && sym && typeof mainWindow.setTitleBarOverlay === 'function') {
         try {
-          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: 47 });
+          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: TITLEBAR_OVERLAY_HEIGHT });
         } catch {
           // ignore on platforms without titleBarOverlay support
         }

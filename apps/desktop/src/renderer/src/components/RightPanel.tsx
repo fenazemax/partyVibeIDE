@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -26,7 +26,6 @@ import { useAdeStore, type RightTab } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { BranchHealth } from './BranchHealth';
-import { CodeViewer } from './CodeViewer';
 import { DiffChangesTree } from './DiffChangesTree';
 import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
@@ -37,6 +36,8 @@ import { BingoDrawer } from './BingoWidget';
 import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
 import { linkedPeers, overlappingFiles } from '../store/threads';
 import { formatUiError } from '../utils/errors';
+
+const LazyCodeEditor = lazy(() => import('./CodeEditor'));
 
 function FileTreeNode({
   entry,
@@ -649,23 +650,22 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   <div className="p-4 text-[13px] text-[var(--sem-warn)]">{remoteFileError}</div>
                 ) : openFileBinary ? (
                   <div className="p-4 text-[13px] text-[var(--text-muted)]">Бинарный файл</div>
-                ) : isSpectator ? (
-                  <CodeViewer path={openFilePath} content={openFileContent} />
                 ) : (
-                  <textarea
-                    value={openFileContent}
-                    onChange={(e) => {
-                      setOpenFileContent(e.target.value);
-                    }}
-                    onKeyDown={(e) => {
-                      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-                        e.preventDefault();
-                        void saveOpenFile();
-                      }
-                    }}
-                    spellCheck={false}
-                    className="min-h-0 flex-1 resize-none bg-transparent p-4 font-mono-code text-[13px] leading-6 text-[var(--text-primary)] focus:outline-none"
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="flex flex-1 items-center justify-center p-4 text-[12.5px] text-[var(--text-muted)]">
+                        Загрузка редактора…
+                      </div>
+                    }
+                  >
+                    <LazyCodeEditor
+                      path={openFilePath}
+                      value={openFileContent}
+                      readOnly={isSpectator}
+                      onChange={isSpectator ? undefined : setOpenFileContent}
+                      onSave={isSpectator ? undefined : () => void saveOpenFile()}
+                    />
+                  </Suspense>
                 )}
               </>
             ) : (
