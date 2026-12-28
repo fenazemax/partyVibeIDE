@@ -21,6 +21,7 @@ import {
   type PromptDelivery,
   type PromptImageAttachment,
   type ShellOption,
+  type SoundboardSoundId,
   type StreamInfo,
   type WatcherActivity,
   type WorktreeSnapshot,
@@ -1698,6 +1699,12 @@ function registerIpcHandlers(): void {
     (_e, opts: { spaceId: string; itemId: string }) => {
       partyClient.removeChallengeItem(opts.spaceId, opts.itemId);
       return { ok: true };
+    },
+  );
+  ipcMain.on(
+    'party:soundboardPlay',
+    (_e, opts: { spaceId: string; soundId: SoundboardSoundId }) => {
+      partyClient.playSoundboard(opts.spaceId, opts.soundId);
     },
   );
   handleIpc(

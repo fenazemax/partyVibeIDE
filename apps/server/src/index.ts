@@ -21,6 +21,7 @@ import { listenForUpdates, RestartWindow } from './restart.js';
 import { PredictionManager } from './predictions.js';
 import { BingoManager } from './bingo.js';
 import { BackseatManager } from './backseat.js';
+import { SoundboardRateLimiter } from './soundboard.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -38,6 +39,7 @@ const watchersByWorktree = new Map<string, Set<string>>();
 const canvasStrokesByWorktree = new Map<string, CanvasStroke[]>();
 const canvasPinsByWorktree = new Map<string, CanvasPin[]>();
 const voiceBySpace = new Map<string, Map<string, VoiceParticipant>>();
+const soundboardLimiter = new SoundboardRateLimiter();
 const streamByWorktree = new Map<string, StreamInfo>();
 interface RemoteTerminalState extends RemoteTerminalSnapshot {
   spaceId: string;
@@ -582,7 +584,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         msg.type === 'prompt.suggest' || msg.type === 'prompt.suggest.dismiss' || msg.type === 'prompt.suggest.pause' ||
         msg.type === 'question.vote' ||
         msg.type === 'challenge.optin' || msg.type === 'challenge.spin' || msg.type === 'challenge.respond' ||
-        msg.type === 'challenge.item.add' || msg.type === 'challenge.item.remove') {
+        msg.type === 'challenge.item.add' || msg.type === 'challenge.item.remove' ||
+        msg.type === 'soundboard.play') {
       restart.cancel();
     }
 
@@ -1446,6 +1449,30 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         signalType: msg.signalType,
         payload: msg.payload,
       });
+      return;
+    }
+
+    if (msg.type === 'soundboard.play') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const now = Date.now();
+      const rate = soundboardLimiter.tryConsume(space.id, userId, now);
+      if (!rate.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: rate.error }));
+        return;
+      }
+      const event = {
+        spaceId: space.id,
+        soundId: msg.soundId,
+        senderId: author.id,
+        senderHandle: `${author.username}#${author.tag}`,
+        avatarColor: author.avatarColor,
+        playedAt: now,
+      };
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, { type: 'soundboard.played', event });
+      }
       return;
     }
 

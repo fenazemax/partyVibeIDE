@@ -6,6 +6,8 @@ import {
 } from '../themes';
 import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
+  SOUNDBOARD_SPACE_COOLDOWN_MS,
+  SOUNDBOARD_USER_COOLDOWN_MS,
   type AgentBackgroundTask,
   type AgentEvent,
   type AgentNotificationPayload,
@@ -36,6 +38,8 @@ import {
   type RemoteWorktree,
   type SharedPort,
   type SideComment,
+  type SoundboardPlayEvent,
+  type SoundboardSoundId,
   type SpannerCgStatus,
   type StreamInfo,
   type StreamQuality,
@@ -64,6 +68,14 @@ import {
   playVoiceJoin,
   playVoiceLeave,
 } from '../services/notificationSounds';
+import {
+  loadSoundboardSettings,
+  playSoundboardSound,
+  resolveAgentAutoSound,
+  saveSoundboardSettings,
+  shouldPlayIncomingSoundboard,
+  type SoundboardSettings,
+} from '../services/soundboard';
 import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
 import {
   buildAgentDoneNotification,
@@ -391,6 +403,14 @@ interface AdeState {
   setBingoOpen: (open: boolean) => void;
   challengeWheelOpen: boolean;
   setChallengeWheelOpen: (open: boolean) => void;
+  soundboardOpen: boolean;
+  setSoundboardOpen: (open: boolean) => void;
+  soundboardSettings: SoundboardSettings;
+  soundboardLastEvent: SoundboardPlayEvent | null;
+  soundboardCooldownUntil: number;
+  soundboardSpaceCooldownUntil: number;
+  updateSoundboardSettings: (patch: Partial<SoundboardSettings>) => void;
+  partyPlaySoundboard: (soundId: SoundboardSoundId) => void;
   partyBingoNew: () => Promise<void>;
   partyBingoToggle: (cardId: string, cellIndex: number) => Promise<void>;
   partyBingoEdit: (cardId: string, cellIndex: number, text: string) => Promise<void>;
@@ -1453,6 +1473,43 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
+    if (msg.type === 'soundboard.played') {
+      const current = get();
+      const event = msg.event;
+      const isMe = current.party?.user?.id === event.senderId;
+      const shouldPlay = shouldPlayIncomingSoundboard({
+        settings: current.soundboardSettings,
+        voiceDeafened: current.voiceDeafened,
+        voiceSpaceId: current.voiceSpaceId,
+        activeSpaceId: current.party?.activeSpaceId ?? null,
+        eventSpaceId: event.spaceId,
+      });
+      if (shouldPlay) {
+        playSoundboardSound(event.soundId, current.soundboardSettings.volume);
+      }
+      set((s) => ({
+        soundboardLastEvent: event,
+        soundboardSpaceCooldownUntil: Math.max(
+          s.soundboardSpaceCooldownUntil,
+          event.playedAt + SOUNDBOARD_SPACE_COOLDOWN_MS,
+        ),
+        ...(isMe
+          ? {
+              soundboardCooldownUntil: Math.max(
+                s.soundboardCooldownUntil,
+                event.playedAt + SOUNDBOARD_USER_COOLDOWN_MS,
+              ),
+            }
+          : {}),
+      }));
+      setTimeout(() => {
+        if (get().soundboardLastEvent === event) {
+          set({ soundboardLastEvent: null });
+        }
+      }, 2500);
+      return;
+    }
+
     if (msg.type === 'voice.peers') {
       const current = get();
       const previous = voiceRosterBaseline.get(msg.spaceId);
@@ -2270,6 +2327,39 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   challengeWheelOpen: false,
   setChallengeWheelOpen: (challengeWheelOpen) =>
     set((s) => ({ challengeWheelOpen, bingoOpen: challengeWheelOpen ? false : s.bingoOpen })),
+  soundboardOpen: false,
+  setSoundboardOpen: (soundboardOpen) => set({ soundboardOpen }),
+  soundboardSettings: loadSoundboardSettings(),
+  soundboardLastEvent: null,
+  soundboardCooldownUntil: 0,
+  soundboardSpaceCooldownUntil: 0,
+  updateSoundboardSettings: (patch) => {
+    const next: SoundboardSettings = {
+      ...get().soundboardSettings,
+      ...patch,
+      ...(patch.volume !== undefined
+        ? { volume: Math.max(0, Math.min(100, Math.round(patch.volume))) }
+        : {}),
+    };
+    saveSoundboardSettings(next);
+    set({ soundboardSettings: next });
+  },
+  partyPlaySoundboard: (soundId) => {
+    const state = get();
+    const spaceId = state.voiceSpaceId ?? state.party?.activeSpaceId;
+    if (!spaceId || !state.party?.connected) {
+      state.setToast('Подключись к пати-комнате, чтобы использовать Soundboard');
+      return;
+    }
+    const now = Date.now();
+    if (now < state.soundboardCooldownUntil) return;
+    if (now < state.soundboardSpaceCooldownUntil) return;
+    set({
+      soundboardCooldownUntil: now + SOUNDBOARD_USER_COOLDOWN_MS,
+      soundboardSpaceCooldownUntil: now + SOUNDBOARD_SPACE_COOLDOWN_MS,
+    });
+    window.partyvibe.partySoundboardPlay(spaceId, soundId);
+  },
 
   partyBingoNew: async () => {
     const spaceId = get().party?.activeSpaceId;
@@ -2904,7 +2994,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   pushAgentEvent: (worktreeId, event, chatId, source) => {
     let shouldDrainChatId: string | null = null;
     let notificationToShow: AgentNotificationPayload | null = null;
-    let soundToPlay: 'done' | 'question' | null = null;
+    let soundToPlay: 'done' | 'error' | 'question' | null = null;
     const notificationsToClose: string[] = [];
     set((state) => {
       // Local replies stay with the chat that sent the prompt, even if the user
@@ -2937,7 +3027,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
                 context: notificationContext(state),
               });
             }
-            soundToPlay = 'done';
+            soundToPlay = event.state === 'error' ? 'error' : 'done';
           }
         } else if (runKey && event.state !== 'waiting_input') {
           stoppedAgentRuns.delete(runKey);
@@ -3125,8 +3215,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     for (const id of notificationsToClose) closeSystemNotification(id);
     if (notificationToShow) showSystemNotification(notificationToShow);
-    if (soundToPlay === 'done') playAgentDone();
-    else if (soundToPlay === 'question') playAgentQuestion();
+    if (soundToPlay) {
+      const sbSettings = get().soundboardSettings;
+      const autoSound = resolveAgentAutoSound(soundToPlay, sbSettings);
+      if (autoSound) {
+        if (!sbSettings.muted && sbSettings.volume > 0) {
+          playSoundboardSound(autoSound, sbSettings.volume);
+        }
+      } else if (soundToPlay === 'question') {
+        playAgentQuestion();
+      } else {
+        playAgentDone();
+      }
+    }
 
     if (shouldDrainChatId) {
       const targetChatId = shouldDrainChatId;

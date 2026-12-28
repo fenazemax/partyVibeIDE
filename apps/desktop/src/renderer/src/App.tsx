@@ -8,6 +8,7 @@ import { ProfileModal } from './components/ProfileModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
+import { SoundboardFloatingPill, SoundboardPopover } from './components/SoundboardPopover';
 import { UserAvatar } from './components/UserAvatar';
 import { WorkspaceHeaderControls } from './components/WorkspaceHeaderControls';
 import { voiceManager } from './services/voiceManager';
@@ -43,6 +44,8 @@ export function App() {
     party,
     relayRestart,
     pinnedThread,
+    soundboardOpen,
+    setSoundboardOpen,
     spannerByProjectRoot,
     remoteVideoStream,
     watchingStreamTitle,
@@ -189,6 +192,16 @@ export function App() {
     window.addEventListener('pointerdown', unlockSounds, { capture: true, once: true });
     window.addEventListener('keydown', unlockSounds, { capture: true, once: true });
 
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b') {
+        const st = useAdeStore.getState();
+        if (!st.party?.connected || (!st.voiceSpaceId && !st.party.activeSpaceId)) return;
+        e.preventDefault();
+        st.setSoundboardOpen(!st.soundboardOpen);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+
     return () => {
       offAgent();
       offTui();
@@ -202,6 +215,7 @@ export function App() {
       offNotification?.();
       window.removeEventListener('pointerdown', unlockSounds, { capture: true });
       window.removeEventListener('keydown', unlockSounds, { capture: true });
+      window.removeEventListener('keydown', onGlobalKeyDown);
     };
   }, [
     loadInitial,
@@ -393,6 +407,8 @@ export function App() {
 
       {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}
       <ConfirmDialog />
+      <SoundboardPopover open={soundboardOpen} onClose={() => setSoundboardOpen(false)} />
+      <SoundboardFloatingPill />
 
       {streamPiPMode && remoteVideoStream && (
         <FloatingStreamPiP
