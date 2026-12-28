@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useTurnCollapseStore } from '../store/turnCollapseStore';
 import {
   Brain,
   Check,
@@ -403,6 +404,7 @@ function MarkdownPreview({
 }
 
 interface AgentTurnBlockProps {
+  threadId: string;
   turn: AgentTurn;
   isLiveTurn: boolean;
   isSpectator: boolean;
@@ -416,6 +418,7 @@ interface AgentTurnBlockProps {
 }
 
 export function AgentTurnBlock({
+  threadId,
   turn,
   isLiveTurn,
   isSpectator,
@@ -427,7 +430,12 @@ export function AgentTurnBlock({
   onSendSideComment,
   onOpenLink,
 }: AgentTurnBlockProps) {
-  const [expanded, setExpanded] = useState(isLiveTurn);
+  const scopeKey = `${threadId}:${turn.id}`;
+  const turnKey = `turn:${scopeKey}`;
+  const collapseOverrides = useTurnCollapseStore((s) => s.overrides);
+  const setCollapseExpanded = useTurnCollapseStore((s) => s.setExpanded);
+  const savedTurnExpanded = collapseOverrides[turnKey];
+  const expanded = savedTurnExpanded !== undefined ? savedTurnExpanded : isLiveTurn;
   const [nowTs, setNowTs] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
@@ -440,11 +448,6 @@ export function AgentTurnBlock({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [lightboxSrc]);
-
-  // Auto-collapse when a live turn finishes; expand while running
-  useEffect(() => {
-    setExpanded(isLiveTurn);
-  }, [isLiveTurn]);
 
   useEffect(() => {
     if (!isLiveTurn) return;
@@ -533,7 +536,8 @@ export function AgentTurnBlock({
         <div className="space-y-2">
           <button
             type="button"
-            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+            onClick={() => setCollapseExpanded(turnKey, !expanded)}
             className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
           >
             {isLiveTurn && <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />}
@@ -559,13 +563,20 @@ export function AgentTurnBlock({
                     .find(Boolean)
                     ?.slice(0, 90);
                   const autoOpen = isLiveTurn && step.event.id === lastThinkingId;
+                  const thinkingKey = `thinking:${scopeKey}:${step.event.id}`;
+                  const savedThinking = collapseOverrides[thinkingKey];
+                  const thinkingOpen = savedThinking !== undefined ? savedThinking : autoOpen;
                   return (
-                    <details
+                    <div
                       key={step.event.id}
-                      open={autoOpen || undefined}
                       className="text-[13px] text-[var(--text-secondary)]"
                     >
-                      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-1.5 py-1 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+                      <button
+                        type="button"
+                        aria-expanded={thinkingOpen}
+                        onClick={() => setCollapseExpanded(thinkingKey, !thinkingOpen)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
                         <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]/80" />
                         <span className="shrink-0 font-medium">Рассуждения</span>
                         {preview && (
@@ -573,11 +584,13 @@ export function AgentTurnBlock({
                             · {preview}
                           </span>
                         )}
-                      </summary>
-                      <div className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 p-3 text-[12.5px] italic leading-relaxed text-[var(--text-secondary)]">
-                        {step.event.delta}
-                      </div>
-                    </details>
+                      </button>
+                      {thinkingOpen && (
+                        <div className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 p-3 text-[12.5px] italic leading-relaxed text-[var(--text-secondary)]">
+                          {step.event.delta}
+                        </div>
+                      )}
+                    </div>
                   );
                 }
 
@@ -615,10 +628,21 @@ export function AgentTurnBlock({
                 const { event: ev, result } = step;
                 const desc = describeToolStep(ev.name, ev.inputSummary);
                 const hasOutput = Boolean(result?.outputSnippet?.trim());
+                const toolKey = `tool:${scopeKey}:${ev.id}`;
+                const toolOpen = collapseOverrides[toolKey] ?? false;
 
                 return (
-                  <details key={ev.id} className="text-[13px]">
-                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md px-1.5 py-1 transition-colors duration-150 hover:bg-[var(--bg-hover)]">
+                  <div key={ev.id} className="text-[13px]">
+                    <button
+                      type="button"
+                      aria-expanded={hasOutput ? toolOpen : undefined}
+                      onClick={() => {
+                        if (hasOutput) setCollapseExpanded(toolKey, !toolOpen);
+                      }}
+                      className={`flex w-full items-center justify-between gap-3 rounded-md px-1.5 py-1 text-left transition-colors duration-150 ${
+                        hasOutput ? 'cursor-pointer hover:bg-[var(--bg-hover)]' : 'cursor-default'
+                      }`}
+                    >
                       <div className="flex min-w-0 items-center gap-2" title={ev.inputSummary || ev.name}>
                         {ev.status === 'running' ? (
                           <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
@@ -659,13 +683,13 @@ export function AgentTurnBlock({
                           <Check className="h-3.5 w-3.5 text-[var(--sem-add)]" />
                         ) : null}
                       </div>
-                    </summary>
-                    {hasOutput && (
+                    </button>
+                    {hasOutput && toolOpen && (
                       <pre className="mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-3 font-mono-code text-[13px] leading-relaxed text-[var(--text-secondary)]">
                         {result!.outputSnippet}
                       </pre>
                     )}
-                  </details>
+                  </div>
                 );
               })}
             </div>

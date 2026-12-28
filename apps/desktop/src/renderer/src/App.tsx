@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Network, PanelLeft, PanelRight, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
-import { DesktopUpdate, DesktopUpdateBanner } from './components/DesktopUpdate';
+import { DesktopUpdate, DesktopUpdateToast } from './components/DesktopUpdate';
+import { TITLEBAR_HEIGHT } from '../../preload/window-chrome';
 import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
@@ -239,16 +240,17 @@ export function App() {
   return (
     <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header
-        className={`app-drag flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] ${
+        className={`app-drag flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] ${
           platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4'
         }`}
         style={
           platform !== 'darwin'
             ? {
+                height: TITLEBAR_HEIGHT,
                 paddingRight:
                   'max(156px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 16px))',
               }
-            : undefined
+            : { height: TITLEBAR_HEIGHT }
         }
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5 pr-1">
@@ -353,8 +355,6 @@ export function App() {
         </div>
       </header>
 
-      <DesktopUpdateBanner />
-
       {relayRestart && <RelayRestart key={relayRestart.requestId} restart={relayRestart} />}
 
       <div
@@ -419,24 +419,27 @@ export function App() {
         />
       )}
 
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed right-5 bottom-5 z-50 flex max-w-sm items-center gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2.5 pr-2.5 pl-3.5 text-[13px] text-[var(--text-primary)] shadow-2xl"
-        >
-          <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--sem-add)]" />
-          <span className="leading-snug">{toast}</span>
-          <button
-            type="button"
-            onClick={() => setToast(null)}
-            className="ml-1 shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Закрыть"
+      <div className="pointer-events-none fixed right-5 bottom-5 z-50 flex flex-col items-end gap-2.5">
+        <DesktopUpdateToast hidden={updateOpen || profileOpen} />
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto flex max-w-sm items-center gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2.5 pr-2.5 pl-3.5 text-[13px] text-[var(--text-primary)] shadow-2xl"
           >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--sem-add)]" />
+            <span className="leading-snug">{toast}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="ml-1 shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="Закрыть"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

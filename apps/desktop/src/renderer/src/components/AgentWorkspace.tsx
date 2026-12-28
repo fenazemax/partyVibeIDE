@@ -907,6 +907,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 turns.map((turn, idx) => (
                   <AgentTurnBlock
                     key={`${threadId}:${turn.id}`}
+                    threadId={threadId}
                     turn={turn}
                     isLiveTurn={isRunning && !runningElsewhere && idx === turns.length - 1}
                     isSpectator={isSpectator}

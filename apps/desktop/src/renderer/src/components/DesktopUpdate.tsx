@@ -62,7 +62,7 @@ export function GitHubReleaseButton({ update, header = false }: { update: Deskto
 
 const DISMISSED_UPDATE_KEY = 'partyvibe:dismissed-update-version';
 
-export function DesktopUpdateBanner() {
+export function DesktopUpdateToast({ hidden = false }: { hidden?: boolean }) {
   const [update, setUpdate] = useState<DesktopUpdateState | null>(null);
   const [busy, setBusy] = useState(false);
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(() => {
@@ -89,6 +89,8 @@ export function DesktopUpdateBanner() {
       off();
     };
   }, []);
+
+  if (hidden) return null;
 
   const visiblePhases = ['manual', 'available', 'downloading', 'verifying', 'ready', 'installing', 'error'];
   if (!update || !update.version || !visiblePhases.includes(update.phase)) return null;
@@ -133,108 +135,129 @@ export function DesktopUpdateBanner() {
     }
   };
 
-  const blockedInBanner = update.phase === 'ready' && Boolean(update.message);
+  const blockedInToast = update.phase === 'ready' && Boolean(update.message);
   const updateMessage = update.message
     ? sanitizeUiErrorText(update.message, { action: 'обновить приложение' })
     : '';
 
+  const titleText =
+    update.phase === 'installing'
+      ? `Установка v${update.version}…`
+      : update.phase === 'verifying'
+        ? `Проверка SHA-256 · v${update.version}`
+        : update.phase === 'downloading'
+          ? `Загрузка v${update.version} · ${update.percent ?? 0}%`
+          : update.phase === 'ready'
+            ? `Готово к установке · v${update.version}`
+            : update.phase === 'error'
+              ? `Ошибка обновления до v${update.version}`
+              : `Доступно обновление v${update.version}`;
+
   return (
-    <div
-      role="region"
-      aria-label="Доступно обновление PartyVibe"
-      className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-5 py-2 text-[13px]"
+    <section
+      role="status"
+      aria-live="polite"
+      aria-label="Уведомление об обновлении PartyVibe"
+      className="pointer-events-auto w-[min(360px,calc(100vw-2.5rem))] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3.5 text-[12.5px] text-[var(--text-primary)] shadow-2xl"
     >
-      <div className="flex min-w-0 items-center gap-2.5">
-        {working ? (
-          <RefreshCw className="size-4 shrink-0 animate-spin text-[var(--accent)]" aria-hidden="true" />
-        ) : (
-          <Download className="size-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
-        )}
-        <div className="min-w-0 truncate">
-          <span className="font-semibold text-[var(--text-primary)]">
-            {update.phase === 'installing'
-              ? `Установка PartyVibe v${update.version} и перезапуск…`
-              : update.phase === 'verifying'
-                ? `Проверка SHA-256 для v${update.version}…`
-                : update.phase === 'downloading'
-                  ? `Загрузка PartyVibe v${update.version} · ${update.percent ?? 0}%`
-                  : update.phase === 'error'
-                    ? `Ошибка обновления до v${update.version}`
-                    : `Доступно обновление PartyVibe v${update.version}`}
-          </span>
-          <span className="ml-2 tabular text-[var(--text-secondary)]">
-            ({update.currentVersion} → {update.version})
-          </span>
-          {(update.phase === 'error' || blockedInBanner) && updateMessage && (
-            <span className="ml-2 text-[var(--sem-warn)]">· {updateMessage}</span>
+      <div className="flex items-start gap-2.5">
+        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+          {working ? (
+            <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : update.phase === 'ready' ? (
+            <Check className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Download className="h-4 w-4" aria-hidden="true" />
+          )}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="font-semibold leading-snug text-[var(--text-primary)]">
+                {titleText}
+              </div>
+              <div className="mt-0.5 tabular text-[11.5px] text-[var(--text-secondary)]">
+                PartyVibe {update.currentVersion} → {update.version}
+              </div>
+            </div>
+            {!working && (
+              <button
+                type="button"
+                aria-label="Скрыть уведомление об обновлении"
+                title="Скрыть до следующей версии"
+                onClick={dismiss}
+                className="-mt-0.5 -mr-1 shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          {(update.phase === 'error' || blockedInToast) && updateMessage && (
+            <p className="mt-1.5 text-[11.5px] leading-snug text-[var(--sem-warn)] [overflow-wrap:anywhere]">
+              {updateMessage}
+            </p>
+          )}
+
+          {update.phase === 'downloading' && (
+            <progress
+              aria-label="Загрузка обновления"
+              max={100}
+              value={update.percent ?? 0}
+              className="mt-2.5 block h-1.5 w-full accent-[var(--accent)]"
+            />
+          )}
+
+          {!working && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {update.phase === 'manual' ? (
+                <GitHubReleaseButton update={update} />
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void runUpdateNow(false)}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                  >
+                    {update.phase === 'error' ? 'Повторить' : 'Обновить и перезапустить'}
+                  </button>
+                  {blockedInToast && update.canForceInstall && (
+                    <button
+                      type="button"
+                      onClick={() => void runUpdateNow(true)}
+                      className="rounded-md border border-[var(--sem-warn)]/50 px-2 py-1 text-[11.5px] font-medium text-[var(--sem-warn)] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                      title="Завершить активные терминалы и агентов и установить обновление"
+                    >
+                      Всё равно перезапустить
+                    </button>
+                  )}
+                  {update.phase === 'error' && update.logPath && (
+                    <button
+                      type="button"
+                      onClick={() => void openLog()}
+                      className="rounded-md border border-[var(--border-strong)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      title={update.logPath}
+                    >
+                      Лог
+                    </button>
+                  )}
+                  {update.manualAsset && (
+                    <button
+                      type="button"
+                      onClick={() => void window.partyvibe.openDesktopRelease()}
+                      className="rounded-md border border-[var(--border-strong)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      title="Открыть GitHub Releases в браузере"
+                    >
+                      GitHub ↗
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           )}
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-2">
-        {update.phase === 'downloading' && (
-          <progress
-            aria-label="Загрузка обновления"
-            max={100}
-            value={update.percent ?? 0}
-            className="h-1.5 w-28 accent-[var(--accent)]"
-          />
-        )}
-        {update.phase === 'manual' ? (
-          <GitHubReleaseButton update={update} />
-        ) : !working && (
-          <>
-            <button
-              type="button"
-              onClick={() => void runUpdateNow(false)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1 font-medium text-white hover:bg-[var(--accent-hover)]"
-            >
-              {update.phase === 'error' ? 'Повторить' : 'Обновить и перезапустить'}
-            </button>
-            {blockedInBanner && update.canForceInstall && (
-              <button
-                type="button"
-                onClick={() => void runUpdateNow(true)}
-                className="rounded-md border border-[var(--sem-warn)]/50 px-2.5 py-1 text-[12px] font-medium text-[var(--sem-warn)] hover:bg-[var(--bg-hover)]"
-                title="Завершить активные терминалы и агентов и установить обновление"
-              >
-                Всё равно перезапустить
-              </button>
-            )}
-            {update.phase === 'error' && update.logPath && (
-              <button
-                type="button"
-                onClick={() => void openLog()}
-                className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                title={update.logPath}
-              >
-                Лог
-              </button>
-            )}
-            {update.manualAsset && (
-              <button
-                type="button"
-                onClick={() => void window.partyvibe.openDesktopRelease()}
-                className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                title="Открыть GitHub Releases в браузере"
-              >
-                GitHub ↗
-              </button>
-            )}
-          </>
-        )}
-        {!working && (
-          <button
-            type="button"
-            aria-label="Скрыть уведомление об обновлении"
-            title="Скрыть до следующей версии"
-            onClick={dismiss}
-            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <X size={15} />
-          </button>
-        )}
-      </div>
-    </div>
+    </section>
   );
 }
 
