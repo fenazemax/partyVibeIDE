@@ -19,6 +19,7 @@ import {
   type CanvasCursor,
   type CanvasPin,
   type CanvasStroke,
+  type CodeGraphStatus,
   type DetectedAgent,
   type DiffFileSummary,
   type FileDiffDetail,
@@ -28,6 +29,7 @@ import {
   type PredictionOutcomeKey,
   type PredictionPresetId,
   type ProjectRecord,
+  type PromptAttachment,
   type PromptDelivery,
   type PromptImageAttachment,
   type PromptSuggestion,
@@ -40,7 +42,6 @@ import {
   type SideComment,
   type SoundboardPlayEvent,
   type SoundboardSoundId,
-  type SpannerCgStatus,
   type StreamInfo,
   type StreamQuality,
   type VoiceParticipant,
@@ -286,7 +287,7 @@ interface AdeState {
   pendingExecRequests: RemoteExecRequest[];
   remoteExecOutputByWorktree: Record<string, string>;
   remoteTerminalByWorktree: Record<string, RemoteTerminalSnapshot>;
-  spannerByProjectRoot: Record<string, SpannerCgStatus>;
+  codeGraphByProjectRoot: Record<string, CodeGraphStatus>;
 
   party: PartySessionSnapshot | null;
   relayRestart: RestartPrompt | null;
@@ -336,7 +337,7 @@ interface AdeState {
   setVscodeDiffTree: (enabled: boolean) => void;
   setThemeId: (themeId: AppThemeId) => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
-  setSpannerStatus: (projectRoot: string, status: SpannerCgStatus) => void;
+  setCodeGraphStatus: (projectRoot: string, status: CodeGraphStatus) => void;
   setPartySnapshot: (snapshot: PartySessionSnapshot) => void;
   handlePartyEvent: (msg: PartyWsServerMsg) => void;
 
@@ -346,7 +347,7 @@ interface AdeState {
   addProject: () => Promise<void>;
   createNewProject: (name: string) => Promise<void>;
   removeProject: (projectId: string) => Promise<void>;
-  syncActiveSpannerCg: () => Promise<void>;
+  syncProjectCodeGraph: (projectRoot: string) => Promise<void>;
   refreshWorktrees: (projectId: string) => Promise<WorktreeInfo[]>;
   createWorktree: (projectId: string, name: string) => Promise<void>;
   removeWorktree: (projectId: string, worktreePath: string) => Promise<void>;
@@ -485,7 +486,7 @@ interface AdeState {
   sendPrompt: (
     prompt: string,
     privateTurn?: boolean,
-    attachments?: PromptImageAttachment[],
+    attachments?: PromptAttachment[],
     deliveryOverride?: PromptDelivery,
   ) => Promise<void>;
   stopAgent: () => Promise<void>;
@@ -731,7 +732,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   pendingExecRequests: [],
   remoteExecOutputByWorktree: {},
   remoteTerminalByWorktree: {},
-  spannerByProjectRoot: {},
+  codeGraphByProjectRoot: {},
 
   party: null,
   relayRestart: null,
@@ -997,9 +998,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set({ themeId: applied.id });
   },
   setVoiceSpeakingUserIds: (voiceSpeakingUserIds) => set({ voiceSpeakingUserIds }),
-  setSpannerStatus: (projectRoot, status) =>
+  setCodeGraphStatus: (projectRoot, status) =>
     set((s) => ({
-      spannerByProjectRoot: { ...s.spannerByProjectRoot, [projectRoot]: status },
+      codeGraphByProjectRoot: { ...s.codeGraphByProjectRoot, [projectRoot]: status },
     })),
 
   setPartySnapshot: (snapshot) => {
@@ -1659,8 +1660,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const wts = await window.partyvibe.listWorktrees(proj.id);
         wtMap[proj.id] = wts;
         if (!firstWt && wts.length > 0) firstWt = wts[0]!;
-        void window.partyvibe.getSpannerCgStatus(proj.rootPath).then((st) => {
-          get().setSpannerStatus(proj.rootPath, st);
+        void window.partyvibe.getCodeGraphStatus(proj.rootPath).then((st) => {
+          get().setCodeGraphStatus(proj.rootPath, st);
         });
       } catch {
         wtMap[proj.id] = [];
@@ -1698,15 +1699,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const res = await window.partyvibe.pickAndAddProject();
     if (!res) return;
     set({ projects: res.projects });
-    const [wts, spannerSt] = await Promise.all([
+    const [wts, cgSt] = await Promise.all([
       get().refreshWorktrees(res.project.id),
-      window.partyvibe.getSpannerCgStatus(res.project.rootPath),
+      window.partyvibe.getCodeGraphStatus(res.project.rootPath),
     ]);
-    get().setSpannerStatus(res.project.rootPath, spannerSt);
+    get().setCodeGraphStatus(res.project.rootPath, cgSt);
     void window.partyvibe.partyPublishWorktrees();
     const notes: string[] = [];
     if (res.project.autoInitializedGit) notes.push('git init');
-    if (res.spannerCreated) notes.push('spannercg.json');
+    if (cgSt.cliInstalled) notes.push('CodeGraph');
     get().setToast(
       notes.length > 0
         ? `Проект "${res.project.name}" подключён (${notes.join(', ')})`
@@ -1722,13 +1723,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const res = await window.partyvibe.createNewProject(name.trim());
     if (!res) return;
     set({ projects: res.projects });
-    const [wts, spannerSt] = await Promise.all([
+    const [wts, cgSt] = await Promise.all([
       get().refreshWorktrees(res.project.id),
-      window.partyvibe.getSpannerCgStatus(res.project.rootPath),
+      window.partyvibe.getCodeGraphStatus(res.project.rootPath),
     ]);
-    get().setSpannerStatus(res.project.rootPath, spannerSt);
+    get().setCodeGraphStatus(res.project.rootPath, cgSt);
     void window.partyvibe.partyPublishWorktrees();
-    get().setToast(`Создан проект "${res.project.name}" (git init, spannercg.json)`);
+    get().setToast(
+      cgSt.cliInstalled
+        ? `Создан проект "${res.project.name}" (git init, CodeGraph)`
+        : `Создан проект "${res.project.name}" (git init)`,
+    );
     if (wts[0]) {
       await get().selectWorktree(wts[0]);
     }
@@ -1766,18 +1771,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  syncActiveSpannerCg: async () => {
-    const { activeWorktree, projects } = get();
-    if (!activeWorktree) return;
-    const proj = projects.find((p) => p.id === activeWorktree.projectId);
-    if (!proj) return;
-    const prev = get().spannerByProjectRoot[proj.rootPath];
-    if (prev) {
-      get().setSpannerStatus(proj.rootPath, { ...prev, syncState: 'syncing' });
+  syncProjectCodeGraph: async (projectRoot) => {
+    const prev = get().codeGraphByProjectRoot[projectRoot];
+    if (prev?.syncState === 'syncing') return;
+    get().setCodeGraphStatus(projectRoot, {
+      initialized: prev?.initialized ?? false,
+      cliInstalled: prev?.cliInstalled ?? true,
+      syncState: 'syncing',
+      lastMessage: prev?.initialized ? 'Синхронизация CodeGraph…' : 'Инициализация CodeGraph…',
+    });
+    const next = await window.partyvibe.syncCodeGraph(projectRoot);
+    get().setCodeGraphStatus(projectRoot, next);
+    if (next.lastMessage) {
+      get().setToast(sanitizeUiErrorText(next.lastMessage, { action: 'синхронизировать CodeGraph' }));
     }
-    const next = await window.partyvibe.syncSpannerCg(proj.rootPath);
-    get().setSpannerStatus(proj.rootPath, next);
-    if (next.lastMessage) get().setToast(sanitizeUiErrorText(next.lastMessage, { action: 'синхронизировать SpannerCG' }));
   },
 
   refreshWorktrees: async (projectId) => {
@@ -3187,12 +3194,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const chatEventsBySession = { ...state.chatEventsBySession, [key]: finalList };
       let sessionsByWorktree = state.sessionsByWorktree;
       if (event.type === 'user_message') {
+        const imageCount = event.attachments?.length ?? 0;
+        const fileCount = event.fileAttachments?.length ?? 0;
+        const totalAtts = imageCount + fileCount;
         const autoTitle =
           event.text.trim().slice(0, 44) ||
-          (event.attachments?.length
-            ? event.attachments.length === 1
-              ? 'Изображение'
-              : `Изображения (${event.attachments.length})`
+          (totalAtts > 0
+            ? fileCount === 1 && imageCount === 0
+              ? event.fileAttachments![0]!.name.slice(0, 44)
+              : imageCount > 0 && fileCount === 0
+                ? imageCount === 1
+                  ? 'Изображение'
+                  : `Изображения (${imageCount})`
+                : `Файлы (${totalAtts})`
             : 'Новая сессия');
         sessionsByWorktree = {
           ...sessionsByWorktree,

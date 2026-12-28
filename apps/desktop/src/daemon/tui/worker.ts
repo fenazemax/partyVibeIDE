@@ -1,4 +1,11 @@
-import { AgentError, TuiRuntime, type Effort, type RuntimeEvent, type ToolCallRecord } from './runtime';
+import {
+  AgentError,
+  TuiRuntime,
+  type Effort,
+  type RuntimeEvent,
+  type ToolCallRecord,
+  type TuiAttachmentMeta,
+} from './runtime';
 import { chatGptAgent, type HostCall, UsageLimit } from './chatgpt';
 
 export type RuntimeRequest =
@@ -14,7 +21,17 @@ export type RuntimeRequest =
 export type RuntimeResponse =
   | { type: 'event'; client: string; event: RuntimeEvent }
   | { type: 'consult'; id: number; call: HostCall }
-  | { type: 'cli-turn'; id: number; account: string; model: string; effort: Effort; tree: string; session: string; prompt: string }
+  | {
+      type: 'cli-turn';
+      id: number;
+      account: string;
+      model: string;
+      effort: Effort;
+      tree: string;
+      session: string;
+      prompt: string;
+      attachments?: TuiAttachmentMeta[];
+    }
   | { type: 'cli-abort'; id: number }
   | { type: 'withdraw'; id: number }
   | { type: 'limit'; account: string }
@@ -79,6 +96,7 @@ const runtime = new TuiRuntime(process.argv[2], busy => post({ type: 'activity',
         tree: turn.tree,
         session: turn.session,
         prompt,
+        ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
       });
     });
     return;

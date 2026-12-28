@@ -33,7 +33,7 @@ const MENTION_IGNORED_SEGMENTS = new Set([
   '.next',
   '.turbo',
   '.cache',
-  '.spannercg',
+  '.codegraph',
   'coverage',
   'target',
   '.venv',

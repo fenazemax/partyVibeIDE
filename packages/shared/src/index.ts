@@ -116,9 +116,12 @@ const agentEventFields = {
   runId: CollaborationIdSchema.optional(),
 };
 
-export const MAX_IMAGE_ATTACHMENTS = 6;
+export const MAX_PROMPT_ATTACHMENTS = 6;
+export const MAX_IMAGE_ATTACHMENTS = MAX_PROMPT_ATTACHMENTS;
 export const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_IMAGE_DATA_URL_BYTES = 4 * 1024 * 1024;
+export const MAX_FILE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENTS_BYTES = 25 * 1024 * 1024;
 export const MAX_PARTY_ATTACHMENT_LENGTH = 180 * 1024;
 export const MAX_PARTY_ATTACHMENTS_TOTAL_LENGTH = 360 * 1024;
 
@@ -131,11 +134,36 @@ export const ALLOWED_IMAGE_MIME_TYPES = [
 export type AllowedImageMimeType = (typeof ALLOWED_IMAGE_MIME_TYPES)[number];
 
 export interface PromptImageAttachment {
+  kind?: 'image';
   name: string;
   mimeType: AllowedImageMimeType;
   dataUrl: string;
   previewDataUrl?: string;
+  sizeBytes?: number;
 }
+
+export interface PromptFileAttachment {
+  kind: 'file';
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl?: string;
+  filePath?: string;
+}
+
+export type PromptAttachment = PromptImageAttachment | PromptFileAttachment;
+
+export function isPromptFileAttachment(att: PromptAttachment): att is PromptFileAttachment {
+  return (att as PromptFileAttachment).kind === 'file';
+}
+
+export const UserMessageFileAttachmentSchema = z.object({
+  name: z.string(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  filePath: z.string().optional(),
+});
+export type UserMessageFileAttachment = z.infer<typeof UserMessageFileAttachmentSchema>;
 
 export const SAFE_IMAGE_DATA_URL_RE =
   /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
@@ -155,6 +183,7 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     type: z.literal('user_message'),
     text: z.string(),
     attachments: z.array(z.string()).optional(),
+    fileAttachments: z.array(UserMessageFileAttachmentSchema).optional(),
     delivery: PromptDeliverySchema.optional(),
   }),
   z.object({
@@ -283,18 +312,21 @@ export interface ProjectRecord {
   rootPath: string;
   remoteUrl: string | null;
   autoInitializedGit: boolean;
-  spannerCgRepoId?: string | null;
   addedAt: number;
 }
 
-export interface SpannerCgStatus {
-  hasProjectConfig: boolean;
-  repoId: string | null;
+export type CodeGraphSyncState =
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'needs_init'
+  | 'missing_cli'
+  | 'error';
+
+export interface CodeGraphStatus {
+  initialized: boolean;
   cliInstalled: boolean;
-  machineConfigured: boolean;
-  backend: 'cloud' | 'omni' | null;
-  endpoint: string | null;
-  syncState: 'idle' | 'syncing' | 'synced' | 'needs_setup' | 'error';
+  syncState: CodeGraphSyncState;
   lastMessage?: string;
 }
 

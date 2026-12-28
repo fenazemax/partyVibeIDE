@@ -5,8 +5,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use crate::{
     history::History,
     protocol::{
-        Account, AccountStatus, EFFORTS, Effort, MAX_BYTES, Model, ProviderCommand, Request,
-        Response, Session, Status,
+        Account, AccountStatus, Attachment, EFFORTS, Effort, MAX_ATTACHMENTS, MAX_BYTES,
+        MAX_TOTAL_ATTACHMENT_BYTES, Model, ProviderCommand, Request, Response, Session, Status,
+        format_size,
     },
     text::{Draft, clean},
     theme::{THEMES, Theme},
@@ -33,6 +34,8 @@ const COMMANDS: &[Command] = &[
     ("/effort", "Reasoning effort", "Ctrl+X E"),
     ("/usage", "Manage usage", ""),
     ("/themes", "Change theme", "Ctrl+X T"),
+    ("/attach", "Attach file(s)", ""),
+    ("/detach", "Remove attachment(s)", ""),
     ("/demo", "New local demo", ""),
     ("/inspect", "Ask about files", ""),
     ("/help", "Keyboard guide", ""),
@@ -58,6 +61,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("Ctrl+X T", "Change theme"),
     ("/provider", "Switch provider/model/effort"),
     ("/effort", "Set reasoning effort"),
+    ("/attach", "Attach file(s) or open picker"),
+    ("/detach", "Remove last/index/all files"),
     ("/inspect", "Ask about files"),
     ("", "Approve file reads"),
     ("", "for this turn only."),
@@ -230,6 +235,7 @@ pub struct App {
     pub sessions: Vec<Session>,
     pub history: History,
     pub drafts: HashMap<String, Draft>,
+    pub attachments: HashMap<String, Vec<Attachment>>,
     pub editor_width: usize,
     pub panel_height: usize,
     pub panel: Option<Panel>,
@@ -395,8 +401,16 @@ impl App {
                 .is_some_and(|(id, _)| id == &self.active)
     }
 
+    pub fn active_attachments(&self) -> &[Attachment] {
+        self.attachments
+            .get(&self.active)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn requests(&mut self) -> impl Iterator<Item = Request> + '_ {
         let dirty = self.drafts.values().any(|draft| !draft.text.is_empty())
+            || self.attachments.values().any(|list| !list.is_empty())
             || self.deferred.iter().any(Input::adds_text);
         if self.dirty != dirty {
             self.dirty = dirty;
@@ -439,6 +453,9 @@ impl App {
                         && draft.revision == *revision
                     {
                         draft.clear();
+                    }
+                    if let Some(list) = self.attachments.get_mut(id) {
+                        list.clear();
                     }
                     self.pending = None;
                 }
@@ -610,6 +627,45 @@ impl App {
             Response::Notice { message } => {
                 self.notify(&message);
                 self.keep_notice = true;
+            }
+            Response::Attached { attachments } => {
+                let mut added = 0usize;
+                let mut skipped_limit = false;
+                let mut skipped_size = false;
+                let mut last_label = String::new();
+                {
+                    let list = self.attachments.entry(self.active.clone()).or_default();
+                    let mut total: u64 = list.iter().map(|a| a.size).sum();
+                    for mut item in attachments {
+                        item.name = clean(&item.name, false);
+                        if list.iter().any(|existing| existing.id == item.id) {
+                            continue;
+                        }
+                        if list.len() >= MAX_ATTACHMENTS {
+                            skipped_limit = true;
+                            break;
+                        }
+                        if total.saturating_add(item.size) > MAX_TOTAL_ATTACHMENT_BYTES {
+                            skipped_size = true;
+                            continue;
+                        }
+                        total = total.saturating_add(item.size);
+                        last_label = format!("{} ({})", item.name, format_size(item.size));
+                        list.push(item);
+                        added += 1;
+                    }
+                }
+                if skipped_size {
+                    self.notify("Total attachment size limit (25 MB) exceeded.");
+                    self.keep_notice = true;
+                } else if skipped_limit {
+                    self.notify(&format!("Maximum {MAX_ATTACHMENTS} attachments per message."));
+                    self.keep_notice = true;
+                } else if added == 1 {
+                    self.notify(&format!("Attached {last_label}"));
+                } else if added > 1 {
+                    self.notify(&format!("Attached {added} files"));
+                }
             }
             Response::Delta {
                 session,
@@ -854,6 +910,8 @@ impl App {
                 }
             }
             "/effort" => self.open_effort_picker(),
+            "/attach" => self.outbox.push(Request::Attach { path: None }),
+            "/detach" => self.detach_args(""),
             "/usage" => self.outbox.push(Request::Usage),
             "/inspect" if self.model.is_none() => {
                 self.notify("Connect ChatGPT first with /connect.")
@@ -869,16 +927,66 @@ impl App {
         }
     }
 
+    fn detach_args(&mut self, args: &str) {
+        let arg = args.trim();
+        let Some(list) = self.attachments.get_mut(&self.active) else {
+            self.notify("No attachments in draft.");
+            return;
+        };
+        if list.is_empty() {
+            self.notify("No attachments in draft.");
+            return;
+        }
+        if arg.eq_ignore_ascii_case("all") {
+            let count = list.len();
+            list.clear();
+            self.notify(&format!("Removed {count} attachment(s)."));
+            return;
+        }
+        if arg.is_empty() {
+            if let Some(removed) = list.pop() {
+                self.notify(&format!("Removed {}.", removed.name));
+            }
+            return;
+        }
+        match arg.parse::<usize>() {
+            Ok(idx) if idx >= 1 && idx <= list.len() => {
+                let removed = list.remove(idx - 1);
+                self.notify(&format!("Removed {}.", removed.name));
+            }
+            _ => self.notify("Usage: /detach [number|all]"),
+        }
+    }
+
     fn submit(&mut self) {
         let draft = &self.drafts[&self.active];
         let text = draft.text.trim();
-        if text.is_empty() {
+        let draft_attachments = self.active_attachments().to_vec();
+        if text.is_empty() && draft_attachments.is_empty() {
             return;
         }
         let inspection = text
             .strip_prefix("/inspect")
             .is_some_and(|s| s.starts_with(char::is_whitespace));
         if text.starts_with('/') && !inspection {
+            if let Some(rest) = text.strip_prefix("/attach")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let raw_path = rest.trim().to_string();
+                self.drafts.get_mut(&self.active).unwrap().clear();
+                self.outbox.push(Request::Attach {
+                    path: (!raw_path.is_empty()).then_some(raw_path),
+                });
+                return;
+            }
+            if let Some(rest) = text.strip_prefix("/detach")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let args = rest.to_string();
+                self.drafts.get_mut(&self.active).unwrap().clear();
+                self.detach_args(&args);
+                return;
+            }
             if let Some(rest) = text.strip_prefix("/provider")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
@@ -931,6 +1039,7 @@ impl App {
             self.outbox.push(Request::Send {
                 session: self.active.clone(),
                 text: draft.text.clone(),
+                attachments: draft_attachments,
             });
         }
     }
@@ -965,6 +1074,7 @@ impl App {
                             self.outbox.push(Request::Send {
                                 session: self.active.clone(),
                                 text: cmd.name,
+                                attachments: Vec::new(),
                             });
                         }
                     } else {
@@ -1245,7 +1355,18 @@ impl App {
             }
             Enter => self.submit(),
             Tab => self.insert("\t"),
-            Backspace => draft.horizontal(false, true),
+            Backspace => {
+                if draft.text.is_empty()
+                    && self
+                        .attachments
+                        .get(&self.active)
+                        .is_some_and(|list| !list.is_empty())
+                {
+                    self.detach_args("");
+                } else {
+                    draft.horizontal(false, true);
+                }
+            }
             Delete => draft.horizontal(true, true),
             Left => draft.move_horizontal(false, ctrl, shift),
             Right => draft.move_horizontal(true, ctrl, shift),

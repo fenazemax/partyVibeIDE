@@ -3,6 +3,32 @@ use serde::{Deserialize, Serialize};
 use crate::theme::Theme;
 
 pub const MAX_BYTES: usize = 16_384;
+pub const MAX_ATTACHMENTS: usize = 6;
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+}
+
+pub fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        let kb = bytes as f64 / 1024.0;
+        if bytes < 10 * 1024 {
+            format!("{kb:.1} KB")
+        } else {
+            format!("{kb:.0} KB")
+        }
+    } else {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.1} MB")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -85,6 +111,12 @@ pub enum Request {
     Send {
         session: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
+    },
+    Attach {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     Cancel {
         session: String,
@@ -140,6 +172,9 @@ pub enum Response {
     },
     Notice {
         message: String,
+    },
+    Attached {
+        attachments: Vec<Attachment>,
     },
     Delta {
         session: String,
@@ -236,6 +271,8 @@ pub struct Message {
     pub model: Option<String>,
     #[serde(default)]
     pub tools: Vec<ToolCall>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]

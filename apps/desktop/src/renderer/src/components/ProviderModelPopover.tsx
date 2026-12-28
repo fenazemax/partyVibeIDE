@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import {
   Check,
   ChevronDown,
-  Cpu,
   Lock,
   RefreshCw,
   Search,
@@ -12,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 import type { EffortLevel } from '../store/adeStore';
+import { ProviderIcon } from './ProviderIcon';
 
 export const DEFAULT_MODELS: Array<{ id: string; label: string }> = [
   { id: '', label: 'Модель: по умолчанию' },
@@ -73,22 +73,18 @@ export function resolveModelForFamily(fam: ModelFamily, effort: EffortLevel): st
   );
 }
 
-const PROVIDER_SHORT_META: Record<string, { badge: string; shortLabel: string }> = {
-  opencode: { badge: 'OC', shortLabel: 'OpenCode' },
-  codex: { badge: 'CX', shortLabel: 'Codex' },
-  claude: { badge: 'CL', shortLabel: 'Claude' },
-  agy: { badge: 'AG', shortLabel: 'Antigravity' },
-  kimi: { badge: 'KM', shortLabel: 'Kimi' },
-  gemini: { badge: 'GM', shortLabel: 'Gemini' },
+const PROVIDER_LABELS: Record<string, string> = {
+  opencode: 'OpenCode',
+  codex: 'Codex',
+  claude: 'Claude',
+  agy: 'Antigravity',
+  kimi: 'Kimi',
+  cursor: 'Cursor',
+  gemini: 'Gemini',
 };
 
-function providerMeta(agent: DetectedAgent) {
-  const known = PROVIDER_SHORT_META[agent.type];
-  if (known) return known;
-  return {
-    badge: agent.label.slice(0, 2).toUpperCase(),
-    shortLabel: agent.label,
-  };
+function providerLabel(agent: DetectedAgent): string {
+  return PROVIDER_LABELS[agent.type] ?? agent.label;
 }
 
 interface ProviderModelPopoverProps {
@@ -264,10 +260,10 @@ export function ProviderModelPopover({
   };
 
   const triggerProviderLabel = activeAgentInfo
-    ? providerMeta(activeAgentInfo).shortLabel
+    ? providerLabel(activeAgentInfo)
     : !agents.length
       ? 'Поиск…'
-      : selectedAgent;
+      : PROVIDER_LABELS[selectedAgent] ?? selectedAgent;
 
   const triggerModelLabel = selectedModel
     ? activeFamily?.label ?? selectedModel
@@ -284,18 +280,16 @@ export function ProviderModelPopover({
         disabled={!agents.length}
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label="Выбор провайдера, модели и уровня рассуждения"
+        aria-label={`Провайдер ${triggerProviderLabel}, модель ${triggerModelLabel}${selectedAgent !== 'opencode' ? `, усилие ${activeEffortShort}` : ''}`}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex max-w-[280px] items-center gap-1.5 rounded-md border px-2 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
+        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border px-2 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
           open
             ? 'border-[var(--accent)] bg-[var(--bg-canvas)] text-[var(--text-primary)]'
             : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
         }`}
         title={`${triggerProviderLabel} · ${selectedModel || 'По умолчанию'}${selectedAgent !== 'opencode' ? ` · ${activeEffortShort}` : ''}`}
       >
-        <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-        <span className="shrink-0 font-medium">{triggerProviderLabel}</span>
-        <span className="text-[var(--text-muted)]">·</span>
+        <ProviderIcon provider={selectedAgent} className="h-4 w-4 shrink-0 text-[var(--accent)]" />
         <span className="min-w-0 truncate text-[var(--text-secondary)]">{triggerModelLabel}</span>
         {selectedAgent !== 'opencode' && (
           <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1 py-0.2 font-mono-code text-[10.5px] text-[var(--text-muted)]">
@@ -323,7 +317,7 @@ export function ProviderModelPopover({
                 className="flex flex-wrap items-center gap-1"
               >
                 {chatProviders.map((agent) => {
-                  const meta = providerMeta(agent);
+                  const label = providerLabel(agent);
                   const isPreview = previewAgent === agent.type;
                   const isCurrent = selectedAgent === agent.type;
                   return (
@@ -332,24 +326,24 @@ export function ProviderModelPopover({
                       type="button"
                       role="tab"
                       aria-selected={isPreview}
+                      aria-label={`${label}${agent.available ? '' : ' (не найден в PATH)'}`}
                       onClick={() => handleSelectProviderTab(agent.type)}
-                      title={`${agent.label}${agent.available ? '' : ' (не найден в PATH)'}`}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors duration-150 ${
+                      title={`${label}${agent.available ? '' : ' (не найден в PATH)'}`}
+                      className={`relative inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] ${
                         isPreview
-                          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] ring-1 ring-[var(--accent)]/60'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                      } ${!agent.available ? 'opacity-55' : ''}`}
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/60'
+                          : isCurrent
+                            ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      } ${!agent.available ? 'opacity-45' : ''}`}
                     >
-                      <span
-                        className={`inline-flex h-4 w-4 items-center justify-center rounded font-mono-code text-[9.5px] font-bold ${
-                          isCurrent
-                            ? 'bg-[var(--accent)] text-white'
-                            : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
-                        }`}
-                      >
-                        {meta.badge}
-                      </span>
-                      <span>{meta.shortLabel}</span>
+                      <ProviderIcon provider={agent.type} className="h-[18px] w-[18px] shrink-0" />
+                      {isCurrent && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute right-1 bottom-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+                        />
+                      )}
                     </button>
                   );
                 })}

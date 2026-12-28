@@ -6,7 +6,7 @@ import {
   detectInstalledAgents,
   fetchAgentModels,
   getAgentDescriptor,
-  resolveAgentExecutable,
+  resolveTerminalAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import {
   sensitivePrompt,
@@ -18,6 +18,7 @@ import {
   type DesktopCaptureSource,
   type DiffFileStatus,
   type ProjectRecord,
+  type PromptAttachment,
   type PromptDelivery,
   type PromptImageAttachment,
   type ShellOption,
@@ -30,9 +31,14 @@ import {
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
 import { SharedTerminalMirror } from '../daemon/shared-terminal';
-import { validateAndSaveAttachments, type SavedAttachment } from '../daemon/attachments';
+import {
+  isPathInsideAttachmentsDir,
+  validateAndSaveAttachments,
+  type SavedAttachment,
+} from '../daemon/attachments';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
+import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
@@ -62,10 +68,10 @@ import {
   removeWorktree,
 } from '../daemon/git-service';
 import {
-  ensureProjectSpannerCgConfig,
-  getSpannerCgStatus,
-  syncProjectSpannerCg,
-} from '../daemon/spannercg-service';
+  ensureProjectCodeGraphIgnore,
+  getCodeGraphStatus,
+  initOrSyncProjectCodeGraph,
+} from '../daemon/codegraph-service';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
@@ -445,7 +451,7 @@ function createWindow(): void {
           titleBarOverlay: {
             color: '#111210',
             symbolColor: '#f3f1ea',
-            height: 47,
+            height: TITLEBAR_OVERLAY_HEIGHT,
           },
         }
       : {}),
@@ -639,26 +645,33 @@ function registerIpcHandlers(): void {
   // --- Projects & Worktrees ---
   handleIpc('projects:list', () => stateStore.getState().projects);
 
+  function emitCodeGraphStatus(projectRoot: string, status: Awaited<ReturnType<typeof getCodeGraphStatus>>) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('codegraph:status', { projectRoot, status });
+    }
+  }
+
   async function registerFolderAsProject(folderPath: string) {
     const { rootPath, remoteUrl, autoInitializedGit } = await ensureGitRepo(folderPath);
-    const spanner = ensureProjectSpannerCgConfig(rootPath, remoteUrl);
+    try {
+      ensureProjectCodeGraphIgnore(rootPath);
+    } catch {
+      // Non-fatal if .gitignore cannot be updated
+    }
     const project: ProjectRecord = {
       id: `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       name: basename(rootPath),
       rootPath,
       remoteUrl,
       autoInitializedGit,
-      spannerCgRepoId: spanner.repoId,
       addedAt: Date.now(),
     };
     const projects = stateStore.upsertProject(project);
-    // Non-blocking background sync if machine SpannerCG config exists
-    void syncProjectSpannerCg(rootPath).then((st) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('spannercg:status', { projectRoot: rootPath, status: st });
-      }
-    });
-    return { project, projects, spannerCreated: spanner.created };
+    // Non-blocking background CodeGraph init/sync so project creation/opening is never blocked
+    void initOrSyncProjectCodeGraph(rootPath)
+      .then((st) => emitCodeGraphStatus(rootPath, st))
+      .catch(() => {});
+    return { project, projects };
   }
 
   handleIpc('projects:pickAndAdd', async () => {
@@ -689,15 +702,13 @@ function registerIpcHandlers(): void {
     return registerFolderAsProject(targetDir);
   });
 
-  handleIpc('spannercg:status', async (_e, projectRoot: string) => {
-    return getSpannerCgStatus(projectRoot);
+  handleIpc('codegraph:status', async (_e, projectRoot: string) => {
+    return getCodeGraphStatus(projectRoot);
   });
 
-  handleIpc('spannercg:sync', async (_e, projectRoot: string) => {
-    const status = await syncProjectSpannerCg(projectRoot);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('spannercg:status', { projectRoot, status });
-    }
+  handleIpc('codegraph:sync', async (_e, projectRoot: string) => {
+    const status = await initOrSyncProjectCodeGraph(projectRoot);
+    emitCodeGraphStatus(projectRoot, status);
     return status;
   });
 
@@ -884,6 +895,15 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
 
+  handleIpc('shell:openAttachment', async (_e, targetPath: string) => {
+    if (!isPathInsideAttachmentsDir(app.getPath('userData'), targetPath)) {
+      throw new Error('Недопустимый путь к вложению');
+    }
+    const errMsg = await shell.openPath(targetPath);
+    if (errMsg) throw new Error(errMsg);
+    return { ok: true };
+  });
+
   handleIpc('shell:openExternal', async (_e, url: string) => {
     let parsed: URL;
     try {
@@ -1066,7 +1086,7 @@ function registerIpcHandlers(): void {
       }
       if (process.platform !== 'darwin' && bg && sym && typeof mainWindow.setTitleBarOverlay === 'function') {
         try {
-          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: 47 });
+          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: TITLEBAR_OVERLAY_HEIGHT });
         } catch {
           // ignore on platforms without titleBarOverlay support
         }
@@ -1090,7 +1110,7 @@ function registerIpcHandlers(): void {
         cwd: string;
         agentType: AgentType;
         prompt: string;
-        attachments?: PromptImageAttachment[];
+        attachments?: PromptAttachment[];
         model?: string;
         effort?: 'low' | 'medium' | 'high' | 'xhigh';
         contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
@@ -1105,7 +1125,7 @@ function registerIpcHandlers(): void {
         opts.attachments,
       );
       if (!opts.prompt.trim() && savedAttachments.length === 0) {
-        throw new Error('Введите сообщение или прикрепите изображение');
+        throw new Error('Введите сообщение или прикрепите файл');
       }
       const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
       const existingNative = nativeRuns.get(opts.worktreeId);
@@ -1280,15 +1300,35 @@ function registerIpcHandlers(): void {
     if (!fromDesktop(event) || typeof id !== 'string') throw new Error('Untrusted TUI request');
     tui.selectAgent(id, agentType);
   });
+  handleIpc('tui:pickAttachments', async (event, id: string) => {
+    if (!tuiEnabled) throw new Error('TUI disabled');
+    if (!fromDesktop(event) || typeof id !== 'string') throw new Error('Untrusted TUI request');
+    return tui.pickAttachments(id);
+  });
+  handleIpc('tui:attachFiles', (event, id: string, paths: string[]) => {
+    if (!tuiEnabled) throw new Error('TUI disabled');
+    if (!fromDesktop(event) || typeof id !== 'string' || !Array.isArray(paths)) {
+      throw new Error('Untrusted TUI request');
+    }
+    return tui.attachFiles(id, paths.filter((p): p is string => typeof p === 'string'));
+  });
   ipcMain.on('tui:paste', (event, id: string, text?: string) => {
     if (!fromDesktop(event) || typeof id !== 'string') return;
-    const content = text === undefined ? clipboard.readText() : text;
-    if (typeof content === 'string') tui.input(id, content, true);
+    if (text === undefined) {
+      const clipText = clipboard.readText();
+      if (clipText) {
+        tui.input(id, clipText, true);
+      } else {
+        tui.attachClipboardImage(id);
+      }
+      return;
+    }
+    if (typeof text === 'string') tui.input(id, text, true);
   });
 
   handleIpc(
     'pty:spawn',
-    (
+    async (
       _event,
       opts: {
         id: string;
@@ -1343,7 +1383,7 @@ function registerIpcHandlers(): void {
 
       const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
       if (descriptor && chosenShell.id !== 'wsl') {
-        const { file: executable } = resolveAgentExecutable(descriptor.command);
+        const { file: executable } = await resolveTerminalAgentExecutable(descriptor.command);
         if (isAbsolute(executable)) env.PATH = `${dirname(executable)}${delimiter}${env.PATH ?? ''}`;
       }
       const spawnCols = opts.cols ?? 90;
@@ -1782,18 +1822,24 @@ function registerIpcHandlers(): void {
     );
     const folderPath = materializeWorktreeSnapshot(snapshot);
     const { rootPath, remoteUrl, autoInitializedGit } = await ensureGitRepo(folderPath);
-    const spanner = ensureProjectSpannerCgConfig(rootPath, remoteUrl);
+    try {
+      ensureProjectCodeGraphIgnore(rootPath);
+    } catch {
+      // Non-fatal
+    }
     const project: ProjectRecord = {
       id: `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       name: `${snapshot.ownerHandle.split('#')[0]}-${snapshot.projectName}`,
       rootPath,
       remoteUrl,
       autoInitializedGit,
-      spannerCgRepoId: spanner.repoId,
       addedAt: Date.now(),
     };
     stateStore.setWorktreeVisibility(rootPath, 'private');
     const projects = stateStore.upsertProject(project);
+    void initOrSyncProjectCodeGraph(rootPath)
+      .then((st) => emitCodeGraphStatus(rootPath, st))
+      .catch(() => {});
     return { project, projects, fileCount: snapshot.files.length, truncated: snapshot.truncated };
   });
   ipcMain.on(

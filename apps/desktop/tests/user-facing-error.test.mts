@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatUserError, serializeErrorForLog } from '@partyvibe/shared';
+import { formatUserError, OPENCODE_V2_REQUIRED_MESSAGE, serializeErrorForLog } from '@partyvibe/shared';
 
 const TECHNICAL = /EBUSY|EACCES|EPERM|ENOENT|ENOTFOUND|ENOSPC|Error invoking remote method|rmdir|fatal:|error:|[A-Za-z]:\\|\/home\/|\bat\s+\S+:\d+:\d+/i;
 
@@ -91,6 +91,16 @@ test('explains missing agents and OpenCode service failures', () => {
   );
   assert.equal(service, 'Не удалось запустить OpenCode: сервис не отвечает. Проверь установку и попробуй ещё раз.');
   assertHuman(service);
+});
+
+test('maps OpenCode V1 V2-permissions failures to the v2 requirement message', () => {
+  const raw = new Error(
+    'V2 permissions are not supported by OpenCode V1. Use V1 "permission" rules or run opencode2.\n' +
+    'agents.tests.permissions\nagents.docs.permissions\nagents.review.permissions',
+  );
+  const text = formatUserError(raw, { action: 'запустить OpenCode', subject: 'OpenCode' });
+  assert.equal(text, OPENCODE_V2_REQUIRED_MESSAGE);
+  assertHuman(text);
 });
 
 test('uses nested cause details for classification', () => {

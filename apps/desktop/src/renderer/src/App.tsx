@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Network, PanelLeft, PanelRight, RefreshCw, X } from 'lucide-react';
+import { PanelLeft, PanelRight, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
-import { DesktopUpdate, DesktopUpdateBanner } from './components/DesktopUpdate';
+import { DesktopUpdate, DesktopUpdateToast } from './components/DesktopUpdate';
+import { TITLEBAR_HEIGHT } from '../../preload/window-chrome';
 import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
@@ -34,10 +35,9 @@ export function App() {
     pushAgentEvent,
     handleOpenCodeInbox,
     refreshDiffAndFiles,
-    setSpannerStatus,
+    setCodeGraphStatus,
     setPartySnapshot,
     handlePartyEvent,
-    syncActiveSpannerCg,
     activeWorktree,
     activeRemoteWorktree,
     projects,
@@ -46,7 +46,6 @@ export function App() {
     pinnedThread,
     soundboardOpen,
     setSoundboardOpen,
-    spannerByProjectRoot,
     remoteVideoStream,
     watchingStreamTitle,
     streamPiPMode,
@@ -170,8 +169,8 @@ export function App() {
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();
     });
-    const offSpanner = window.partyvibe.onSpannerCgStatus(({ projectRoot, status }) => {
-      setSpannerStatus(projectRoot, status);
+    const offCodeGraph = window.partyvibe.onCodeGraphStatus(({ projectRoot, status }) => {
+      setCodeGraphStatus(projectRoot, status);
     });
     const offPartySnap = window.partyvibe.onPartySnapshot((snap) => {
       setPartySnapshot(snap);
@@ -208,7 +207,7 @@ export function App() {
       offTuiNotice();
       offInbox?.();
       offWatch();
-      offSpanner();
+      offCodeGraph();
       offPartySnap();
       offPartyEv();
       offSpeaking();
@@ -222,7 +221,7 @@ export function App() {
     pushAgentEvent,
     handleOpenCodeInbox,
     refreshDiffAndFiles,
-    setSpannerStatus,
+    setCodeGraphStatus,
     setPartySnapshot,
     handlePartyEvent,
     setVoiceSpeakingUserIds,
@@ -232,23 +231,21 @@ export function App() {
   const activeProject = activeWorktree
     ? projects.find((p) => p.id === activeWorktree.projectId) ?? null
     : null;
-  const activeSpanner = activeProject
-    ? spannerByProjectRoot[activeProject.rootPath] ?? null
-    : null;
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header
-        className={`app-drag flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] ${
+        className={`app-drag flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] ${
           platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4'
         }`}
         style={
           platform !== 'darwin'
             ? {
+                height: TITLEBAR_HEIGHT,
                 paddingRight:
                   'max(156px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 16px))',
               }
-            : undefined
+            : { height: TITLEBAR_HEIGHT }
         }
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5 pr-1">
@@ -287,33 +284,6 @@ export function App() {
         <WorkspaceHeaderControls tuiEnabled={tuiEnabled} />
 
         <div className="app-no-drag flex min-w-0 flex-1 items-center justify-end gap-2 text-[13px]">
-          {activeSpanner && (
-            <button
-              type="button"
-              onClick={() => void syncActiveSpannerCg()}
-              disabled={activeSpanner.syncState === 'syncing'}
-              className="inline-flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-              title={activeSpanner.lastMessage}
-            >
-              {activeSpanner.syncState === 'syncing' ? (
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-              ) : (
-                <Network
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    activeSpanner.syncState === 'synced'
-                      ? 'text-[var(--sem-add)]'
-                      : activeSpanner.syncState === 'error'
-                        ? 'text-[var(--sem-del)]'
-                        : 'text-[var(--text-muted)]'
-                  }`}
-                />
-              )}
-              <span className="hidden max-w-[12vw] truncate xl:inline">
-                SpannerCG{activeSpanner.repoId ? ` · ${activeSpanner.repoId}` : ''}
-              </span>
-            </button>
-          )}
-
           <DesktopUpdate onDialogChange={setUpdateOpen} />
 
           {party?.user && (
@@ -352,8 +322,6 @@ export function App() {
           </button>
         </div>
       </header>
-
-      <DesktopUpdateBanner />
 
       {relayRestart && <RelayRestart key={relayRestart.requestId} restart={relayRestart} />}
 
@@ -419,24 +387,27 @@ export function App() {
         />
       )}
 
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed right-5 bottom-5 z-50 flex max-w-sm items-center gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2.5 pr-2.5 pl-3.5 text-[13px] text-[var(--text-primary)] shadow-2xl"
-        >
-          <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--sem-add)]" />
-          <span className="leading-snug">{toast}</span>
-          <button
-            type="button"
-            onClick={() => setToast(null)}
-            className="ml-1 shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Закрыть"
+      <div className="pointer-events-none fixed right-5 bottom-5 z-50 flex flex-col items-end gap-2.5">
+        <DesktopUpdateToast hidden={updateOpen || profileOpen} />
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto flex max-w-sm items-center gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2.5 pr-2.5 pl-3.5 text-[13px] text-[var(--text-primary)] shadow-2xl"
           >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--sem-add)]" />
+            <span className="leading-snug">{toast}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="ml-1 shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="Закрыть"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

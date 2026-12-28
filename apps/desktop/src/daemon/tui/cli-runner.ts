@@ -10,7 +10,7 @@ import {
   resolveAgentLaunch,
   type AgentEffort,
 } from '@partyvibe/agent-adapters';
-import { redactSecrets, type AgentType } from '@partyvibe/shared';
+import { formatUserError, redactSecrets, type AgentType } from '@partyvibe/shared';
 import { AgentError, type ToolCallRecord } from './runtime';
 
 const CLI_PREFIX = 'cli:';
@@ -28,6 +28,16 @@ export function parseCliAgentType(account: string): AgentType | null {
 
 export function cliAccountId(agentType: AgentType): `cli:${AgentType}` {
   return `cli:${agentType}`;
+}
+
+function cliFailureMessage(detail: string, label: string, code: number | null): string {
+  const fallback = `Не удалось запустить ${label}: агент завершился с ошибкой (код ${code ?? 'unknown'}). Попробуй ещё раз.`;
+  if (!detail) return fallback;
+  return formatUserError(new Error(detail), {
+    action: `запустить ${label}`,
+    subject: label,
+    fallback,
+  });
 }
 
 export async function listCliAccounts(): Promise<
@@ -89,6 +99,7 @@ export async function runCliTurn(opts: {
   effort?: AgentEffort;
   cwd: string;
   prompt: string;
+  attachmentPaths?: string[];
   sessionId?: string;
   signal: AbortSignal;
   onSessionId: (sid: string) => void;
@@ -99,10 +110,26 @@ export async function runCliTurn(opts: {
   if (!descriptor) throw new AgentError(`Unknown agent: ${opts.agentType}`);
   if (opts.signal.aborted) throw new AgentError('Cancelled.');
 
-  const launch = await resolveAgentLaunch(descriptor.command);
+  let launch: Awaited<ReturnType<typeof resolveAgentLaunch>>;
+  try {
+    launch = await resolveAgentLaunch(descriptor.command);
+  } catch (error) {
+    throw new AgentError(
+      formatUserError(error, {
+        action: `запустить ${descriptor.label}`,
+        subject: descriptor.label,
+      }),
+    );
+  }
   if (opts.signal.aborted) throw new AgentError('Cancelled.');
   const modelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
-  const args = descriptor.buildPromptArgs(opts.prompt, modelArg, opts.effort, undefined, opts.sessionId);
+  const args = descriptor.buildPromptArgs(
+    opts.prompt,
+    modelArg,
+    opts.effort,
+    opts.attachmentPaths?.length ? opts.attachmentPaths : undefined,
+    opts.sessionId,
+  );
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -217,7 +244,12 @@ export async function runCliTurn(opts: {
       if (code === 'ENOENT') {
         finish(new AgentError(`${descriptor.label} (${descriptor.command}) не найден в PATH.`));
       } else {
-        finish(new AgentError(`${descriptor.label}: ${err.message}`));
+        finish(new AgentError(
+          formatUserError(err, {
+            action: `запустить ${descriptor.label}`,
+            subject: descriptor.label,
+          }),
+        ));
       }
     });
 
@@ -225,11 +257,15 @@ export async function runCliTurn(opts: {
       if (stdoutBuf.trim()) handleLine(stdoutBuf.replace(/\r$/, ''));
       if (opts.signal.aborted) return finish(new AgentError('Cancelled.'));
       if (code !== 0) {
-        const detail = redactSecrets(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' '));
-        if (!emitted) {
-          return finish(new AgentError(detail || `${descriptor.label} exited with code ${code ?? 'unknown'}.`));
+        const rawDetail = redactSecrets(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' ').trim());
+        if (rawDetail) {
+          console.error(`[tui:${descriptor.command}] exit ${code ?? 'unknown'}: ${rawDetail}`);
         }
-        if (detail) {
+        const detail = cliFailureMessage(rawDetail, descriptor.label, code);
+        if (!emitted) {
+          return finish(new AgentError(detail));
+        }
+        if (rawDetail) {
           if (opts.onTool) {
             opts.onTool({
               callId: `stderr-${Date.now().toString(36)}`,

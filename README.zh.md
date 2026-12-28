@@ -32,7 +32,7 @@
 | **聊天画布与 Figma 批注** | 直接在 ChatUI 上方涂鸦（随聊天滚动锚定坐标）、自动消失的激光笔、实时好友光标，以及支持一键删除的 **Figma 风格任意位置图钉评论** |
 | **预览与运行好友代码** | 通过内置 Chromium（`WebContentsView`）实时隧道访问好友本地 `localhost` 开发服务器，一键 **“拉取快照到本地”** 运行，支持需房主审批的白名单 `npm run` 脚本远程执行 |
 | **WebRTC 窗口直播与语音** | 通过 WebRTC P2P 直接推流任意原生窗口（Godot、游戏、桌面应用、网页），支持 `720p 30fps` / `1080p 60fps` 与系统音频，可在右侧标签页、全屏或可拖拽 **画中画（PiP）小窗** 观看，并内置 **WebRTC 语音房** |
-| **SpannerCG 集成** | 新建或添加项目时自动生成 `spannercg.json`，支持一键同步代码知识图谱 |
+| **本地 CodeGraph** | 新建或打开项目时自动在本地初始化 `.codegraph/`，支持一键同步代码知识图谱（无需 Docker 或 GCP） |
 | **默认隐私保护** | 文件所有者的客户端会拦截 `.env`、`*.pem`、`*.key`、`id_rsa` 等文件，并对共享文件内容、Diff 和 Agent 输出中识别出的令牌进行脱敏。 |
 
 ---
@@ -170,7 +170,6 @@ partyVibeIDE/
 │   ├── shared/               # 共享 TypeScript 类型、Zod 协议校验与密钥脱敏
 │   └── agent-adapters/       # 本地 CLI Agent 自动检测与 NDJSON 输出标准化
 ├── docker-compose.yml        # 一键部署中继服务器
-└── spannercg.json            # SpannerCG 代码图谱配置
 ```
 
 ## 开源协议

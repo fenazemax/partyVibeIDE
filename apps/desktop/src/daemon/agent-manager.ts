@@ -12,7 +12,7 @@ import {
   type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import type { AgentBackgroundTask, AgentEvent, AgentType, PromptDelivery } from '@partyvibe/shared';
-import type { SavedAttachment } from './attachments';
+import { splitSavedAttachmentsForEvent, type SavedAttachment } from './attachments';
 
 function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -94,8 +94,8 @@ export class AgentSessionManager {
       state: 'thinking',
     });
 
-    const imagePaths = attachments?.map((a) => a.filePath);
-    const previewAttachments = attachments?.map((a) => a.previewDataUrl) ?? [];
+    const attachmentPaths = attachments?.map((a) => a.filePath);
+    const { imagePreviews: previewAttachments, fileAttachments } = splitSavedAttachmentsForEvent(attachments);
     const chatId = options?.chatId;
     const savedSession =
       chatId && this.sessionStore
@@ -126,7 +126,7 @@ export class AgentSessionManager {
         effectivePrompt,
         model,
         effort,
-        imagePaths,
+        attachmentPaths,
         sessionId,
       );
       const args =
@@ -163,6 +163,7 @@ export class AgentSessionManager {
           text: prompt,
           ...(options?.delivery ? { delivery: options.delivery } : {}),
           ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
+          ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
         });
       }
 

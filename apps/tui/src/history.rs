@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    protocol::{Message, Role, Status, ToolCall, ToolStatus},
+    protocol::{Message, Role, Status, ToolCall, ToolStatus, format_size},
     text::{Rows, clean},
 };
 
@@ -160,7 +160,22 @@ struct Entry {
 
 impl Entry {
     fn new(mut message: Message) -> Self {
-        message.text = clean(&message.text, true);
+        let cleaned_text = clean(&message.text, true);
+        if !message.attachments.is_empty() {
+            let summary = message
+                .attachments
+                .iter()
+                .map(|a| format!("📎 {} ({})", clean(&a.name, false), format_size(a.size)))
+                .collect::<Vec<_>>()
+                .join("  ");
+            message.text = if cleaned_text.is_empty() {
+                summary
+            } else {
+                format!("{summary}\n{cleaned_text}")
+            };
+        } else {
+            message.text = cleaned_text;
+        }
         message.model = message.model.map(|name| clean(&name, false));
         message.tools = message.tools.into_iter().map(clean_tool).collect();
         Self {

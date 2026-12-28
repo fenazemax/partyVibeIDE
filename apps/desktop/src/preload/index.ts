@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DesktopUpdateState } from './desktop-update';
 import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
@@ -10,6 +10,7 @@ import type {
   AgentUsageSummary,
   BrowserState,
   CanvasStroke,
+  CodeGraphStatus,
   ComposerCommandOption,
   DesktopCaptureSource,
   DetectedAgent,
@@ -25,6 +26,7 @@ import type {
   PredictionOutcomeKey,
   PredictionPresetId,
   ProjectRecord,
+  PromptAttachment,
   PromptDelivery,
   PromptImageAttachment,
   RelayRestart,
@@ -32,7 +34,6 @@ import type {
   SharedPort,
   ShellOption,
   SoundboardSoundId,
-  SpannerCgStatus,
   StreamInfo,
   WatcherActivity,
   WorktreeInfo,
@@ -77,18 +78,16 @@ export interface PartyVibeAPI {
   pickAndAddProject: () => Promise<{
     project: ProjectRecord;
     projects: ProjectRecord[];
-    spannerCreated: boolean;
   } | null>;
   createNewProject: (name: string) => Promise<{
     project: ProjectRecord;
     projects: ProjectRecord[];
-    spannerCreated: boolean;
   } | null>;
   removeProject: (projectId: string) => Promise<ProjectRecord[]>;
-  getSpannerCgStatus: (projectRoot: string) => Promise<SpannerCgStatus>;
-  syncSpannerCg: (projectRoot: string) => Promise<SpannerCgStatus>;
-  onSpannerCgStatus: (
-    cb: (payload: { projectRoot: string; status: SpannerCgStatus }) => void,
+  getCodeGraphStatus: (projectRoot: string) => Promise<CodeGraphStatus>;
+  syncCodeGraph: (projectRoot: string) => Promise<CodeGraphStatus>;
+  onCodeGraphStatus: (
+    cb: (payload: { projectRoot: string; status: CodeGraphStatus }) => void,
   ) => () => void;
   listWorktrees: (projectId: string) => Promise<WorktreeInfo[]>;
   createWorktree: (projectId: string, name: string) => Promise<WorktreeInfo[]>;
@@ -132,6 +131,8 @@ export interface PartyVibeAPI {
   ) => Promise<{ ok: boolean }>;
   openInEditor: (path: string, editor?: 'code' | 'cursor') => Promise<{ ok: boolean }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;
+  openAttachment: (targetPath: string) => Promise<{ ok: boolean }>;
+  getPathForFile: (file: File) => string;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
   confirmDialog: (opts: {
     message: string;
@@ -200,7 +201,7 @@ export interface PartyVibeAPI {
     cwd: string;
     agentType: AgentType;
     prompt: string;
-    attachments?: PromptImageAttachment[];
+    attachments?: PromptAttachment[];
     model?: string;
     effort?: 'low' | 'medium' | 'high' | 'xhigh';
     contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
@@ -215,6 +216,8 @@ export interface PartyVibeAPI {
   spawnTui: (opts: TuiLaunch) => Promise<{ ok: boolean; pid: number; shell: string }>;
   selectTuiAgent: (id: string, agentType: AgentType) => Promise<void>;
   pasteTui: (id: string, text?: string) => void;
+  pickTuiAttachments: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  attachTuiFiles: (id: string, paths: string[]) => Promise<{ ok: boolean; error?: string }>;
   onTuiNotice: (cb: (message: string) => void) => () => void;
   onTuiAppearance: (cb: (appearance: TuiAppearance) => void) => () => void;
   onTuiActivity: (cb: (activity: TuiActivity) => void) => () => void;
@@ -439,15 +442,15 @@ const api: PartyVibeAPI = {
   pickAndAddProject: () => ipcRenderer.invoke('projects:pickAndAdd'),
   createNewProject: (name) => ipcRenderer.invoke('projects:createNew', name),
   removeProject: (projectId) => ipcRenderer.invoke('projects:remove', projectId),
-  getSpannerCgStatus: (projectRoot) => ipcRenderer.invoke('spannercg:status', projectRoot),
-  syncSpannerCg: (projectRoot) => ipcRenderer.invoke('spannercg:sync', projectRoot),
-  onSpannerCgStatus: (cb) => {
+  getCodeGraphStatus: (projectRoot) => ipcRenderer.invoke('codegraph:status', projectRoot),
+  syncCodeGraph: (projectRoot) => ipcRenderer.invoke('codegraph:sync', projectRoot),
+  onCodeGraphStatus: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
-      payload: { projectRoot: string; status: SpannerCgStatus },
+      payload: { projectRoot: string; status: CodeGraphStatus },
     ) => cb(payload);
-    ipcRenderer.on('spannercg:status', listener);
-    return () => ipcRenderer.removeListener('spannercg:status', listener);
+    ipcRenderer.on('codegraph:status', listener);
+    return () => ipcRenderer.removeListener('codegraph:status', listener);
   },
   listWorktrees: (projectId) => ipcRenderer.invoke('worktrees:list', projectId),
   createWorktree: (projectId, name) =>
@@ -479,6 +482,14 @@ const api: PartyVibeAPI = {
   openInEditor: (path, editor) =>
     ipcRenderer.invoke('shell:openInEditor', { path, editor }),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
+  openAttachment: (targetPath) => ipcRenderer.invoke('shell:openAttachment', targetPath),
+  getPathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
+  },
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   confirmDialog: (opts) => ipcRenderer.invoke('dialog:confirm', opts),
   reportRendererError: (report) => ipcRenderer.send('errors:log', report),
@@ -531,6 +542,8 @@ const api: PartyVibeAPI = {
   spawnTui: (opts) => ipcRenderer.invoke('tui:spawn', opts),
   selectTuiAgent: (id, agentType) => ipcRenderer.invoke('tui:selectAgent', id, agentType),
   pasteTui: (id, text) => ipcRenderer.send('tui:paste', id, text),
+  pickTuiAttachments: (id) => ipcRenderer.invoke('tui:pickAttachments', id),
+  attachTuiFiles: (id, paths) => ipcRenderer.invoke('tui:attachFiles', id, paths),
   onTuiNotice: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, message: string) => cb(message);
     ipcRenderer.on('tui:notice', listener);

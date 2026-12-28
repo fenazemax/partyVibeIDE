@@ -1,4 +1,4 @@
-import type { AgentType, PromptDelivery, PromptImageAttachment } from '@partyvibe/shared';
+import type { AgentType, PromptAttachment, PromptDelivery } from '@partyvibe/shared';
 import type { ThreadTarget } from '../../../preload/collaboration';
 
 export type BusySendMode = 'queue' | 'steer' | 'ask';
@@ -12,7 +12,7 @@ export interface QueuedPromptItem {
   worktreeId: string;
   cwd: string;
   prompt: string;
-  attachments?: PromptImageAttachment[];
+  attachments?: PromptAttachment[];
   privateTurn: boolean;
   // No audience means local-only, even if the chat is later published.
   audience?: { target: ThreadTarget; version: number };

@@ -25,6 +25,13 @@ export interface ToolCallRecord {
   durationMs?: number;
 }
 
+export interface TuiAttachmentMeta {
+  id: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+
 export interface AgentTurn {
   account: string;
   model: string;
@@ -32,6 +39,7 @@ export interface AgentTurn {
   tree: string;
   session: string;
   input: { role: 'user' | 'assistant'; content: string }[];
+  attachments?: TuiAttachmentMeta[];
   signal: AbortSignal;
 }
 export type NativeAgent = (
@@ -53,6 +61,7 @@ interface Message {
   status: Status;
   model?: string | null;
   tools?: ToolCallRecord[];
+  attachments?: TuiAttachmentMeta[];
 }
 interface Page { messages: Message[]; more: boolean }
 export type RuntimeEvent =
@@ -60,8 +69,9 @@ export type RuntimeEvent =
        sessions: { id: string; title: string; busy: boolean }[] } & Page & Partial<Binding>)
   | { type: 'theme'; name: Theme }
   | { type: 'notice'; message: string }
+  | { type: 'attached'; attachments: TuiAttachmentMeta[] }
   | ({ type: 'older'; session: string } & Page)
-  | ({ type: 'delta'; session: string } & Omit<Message, 'role' | 'tools'>)
+  | ({ type: 'delta'; session: string } & Omit<Message, 'role' | 'tools' | 'attachments'>)
   | { type: 'tool'; session: string; id: number; run: string; tool: ToolCallRecord }
   | { type: 'error'; message: string };
 
@@ -136,6 +146,10 @@ export class TuiRuntime {
       const bindingCols = this.db.prepare('PRAGMA table_info(bindings)').all();
       if (!bindingCols.some((col) => col.name === 'effort')) {
         this.db.exec("ALTER TABLE bindings ADD COLUMN effort TEXT NOT NULL DEFAULT 'medium'");
+      }
+      const messageCols = this.db.prepare('PRAGMA table_info(messages)').all();
+      if (!messageCols.some((col) => col.name === 'attachments')) {
+        this.db.exec('ALTER TABLE messages ADD COLUMN attachments TEXT');
       }
       const theme = this.db.prepare("SELECT value FROM preferences WHERE key='theme'").get()?.value;
       this.theme = THEMES.find(item => item === theme) ?? 'lucent-orng';
@@ -215,10 +229,32 @@ export class TuiRuntime {
   }
 
   private page(session: string, before = Number.MAX_SAFE_INTEGER): Page {
-    const rows = this.db.prepare(`SELECT id, run, seq, role, text, status, name AS model
+    const rows = this.db.prepare(`SELECT id, run, seq, role, text, status, name AS model, attachments
       FROM messages LEFT JOIN run_models USING(run)
       WHERE session = ? AND id < ? ORDER BY id DESC LIMIT ?`).all(session, before, PAGE_SIZE + 1);
-    const messages = rows.slice(0, PAGE_SIZE).reverse() as unknown as Message[];
+    const messages: Message[] = rows.slice(0, PAGE_SIZE).reverse().map((row): Message => {
+      let parsedAttachments: TuiAttachmentMeta[] | undefined;
+      if (typeof row.attachments === 'string' && row.attachments.trim()) {
+        try {
+          const parsed = JSON.parse(row.attachments);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            parsedAttachments = parsed as TuiAttachmentMeta[];
+          }
+        } catch {
+          // ignore malformed metadata
+        }
+      }
+      return {
+        id: Number(row.id),
+        run: String(row.run),
+        seq: Number(row.seq),
+        role: row.role === 'user' ? 'user' : 'assistant',
+        text: String(row.text),
+        status: row.status as Status,
+        model: row.model != null ? String(row.model) : null,
+        ...(parsedAttachments ? { attachments: parsedAttachments } : {}),
+      };
+    });
     const toolsByMsg = new Map<number, ToolCallRecord[]>();
     if (messages.length > 0) {
       const ids = messages.map((m) => m.id);
@@ -345,12 +381,39 @@ export class TuiRuntime {
       }
       if (cmd.type !== 'send') return reject('Unknown command');
       if (this.runs.has(session)) return reject('A reply is already running');
-      if (typeof cmd.text !== 'string' || !cmd.text.trim() || Buffer.byteLength(cmd.text) > MAX_PROMPT_BYTES ||
-          cmd.text.includes('\0')) return reject('Enter a prompt of up to 16 KiB');
+      const attachments: TuiAttachmentMeta[] = [];
+      if (Array.isArray(cmd.attachments)) {
+        for (const item of cmd.attachments) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).id === 'string' &&
+            typeof (item as Record<string, unknown>).name === 'string' &&
+            typeof (item as Record<string, unknown>).size === 'number' &&
+            typeof (item as Record<string, unknown>).mime === 'string'
+          ) {
+            const rec = item as Record<string, unknown>;
+            attachments.push({
+              id: String(rec.id),
+              name: String(rec.name),
+              size: Number(rec.size),
+              mime: String(rec.mime),
+            });
+          }
+        }
+      }
+      if (
+        typeof cmd.text !== 'string' ||
+        (!cmd.text.trim() && attachments.length === 0) ||
+        Buffer.byteLength(cmd.text) > MAX_PROMPT_BYTES ||
+        cmd.text.includes('\0')
+      ) {
+        return reject('Enter a prompt of up to 16 KiB (or attach a file)');
+      }
       const binding = this.binding(session);
       if (binding && !this.agent) return reject('ChatGPT is unavailable');
       if (!binding && /^\/inspect(?:\s|$)/.test(cmd.text.trim())) return reject('Choose a model first: /connect');
-      this.start(pane, cmd.text, binding);
+      this.start(pane, cmd.text, binding, attachments.length > 0 ? attachments : undefined);
     } catch {
       reject('Local session storage unavailable. Check disk space and try again.');
     }
@@ -374,21 +437,29 @@ export class TuiRuntime {
     return history;
   }
 
-  private start(pane: Pane, text: string, binding?: Binding): void {
+  private start(pane: Pane, text: string, binding?: Binding, attachments?: TuiAttachmentMeta[]): void {
     const { session, tree } = pane;
     const input = binding ? this.context(session) : [];
     const run = randomUUID();
     const now = Date.now();
+    const attachmentsJson = attachments && attachments.length > 0 ? JSON.stringify(attachments) : null;
+    const fallbackTitle =
+      text.trim().replace(/\s+/g, ' ') ||
+      (attachments && attachments.length === 1
+        ? attachments[0]!.name
+        : attachments && attachments.length > 1
+          ? `${attachments.length} files`
+          : 'New session');
     let id: number;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const insert = this.db.prepare(`INSERT INTO messages(session, run, role, text, status, created)
-        VALUES (?, ?, ?, ?, ?, ?)`);
-      insert.run(session, run, 'user', text, 'complete', now);
-      id = Number(insert.run(session, run, 'assistant', '', 'streaming', now).lastInsertRowid);
+      const insert = this.db.prepare(`INSERT INTO messages(session, run, role, text, status, created, attachments)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      insert.run(session, run, 'user', text, 'complete', now, attachmentsJson);
+      id = Number(insert.run(session, run, 'assistant', '', 'streaming', now, null).lastInsertRowid);
       if (binding) this.db.prepare('INSERT INTO run_models(run, name) VALUES (?, ?)').run(run, binding.modelName);
       this.db.prepare(`UPDATE sessions SET title = substr(?, 1, 72) WHERE id = ? AND title IS NULL`)
-        .run(text.trim().replace(/\s+/g, ' '), session);
+        .run(fallbackTitle, session);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -406,8 +477,16 @@ export class TuiRuntime {
     }
     if (binding) {
       input.push({ role: 'user', content: text });
-      void this.respond(active, { session, tree, account: binding.account, model: binding.model,
-        effort: binding.effort, input, signal: active.abort.signal });
+      void this.respond(active, {
+        session,
+        tree,
+        account: binding.account,
+        model: binding.model,
+        effort: binding.effort,
+        input,
+        ...(attachments ? { attachments } : {}),
+        signal: active.abort.signal,
+      });
       return;
     }
 

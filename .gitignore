@@ -24,7 +24,7 @@ release/
 *.db
 *.sqlite
 *.sqlite3
-.spannercg/
+.codegraph/
 apps/server/data/
 /data/
 artifacts/
