@@ -3,14 +3,15 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import type {
-  AgentBackgroundTask,
-  AgentEvent,
-  AgentQuestionField,
-  AgentQuestionOption,
-  AgentTodoItem,
-  AgentType,
-  DetectedAgent,
+import {
+  OPENCODE_V2_REQUIRED_MESSAGE,
+  type AgentBackgroundTask,
+  type AgentEvent,
+  type AgentQuestionField,
+  type AgentQuestionOption,
+  type AgentTodoItem,
+  type AgentType,
+  type DetectedAgent,
 } from '@partyvibe/shared';
 
 const execFileAsync = promisify(execFile);
@@ -129,6 +130,161 @@ export function findOrcaOpenCodeExecutable(): string | null {
   return null;
 }
 
+interface ExecutableCandidate {
+  file: string;
+  useShell: boolean;
+}
+
+interface ParsedExecutableVersion {
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+const OPENCODE_VERSION_CACHE_TTL_MS = 5 * 60_000;
+const OPENCODE_VERSION_PROBE_TIMEOUT_MS = 3000;
+const openCodeVersionCache = new Map<
+  string,
+  { ts: number; version: ParsedExecutableVersion | null }
+>();
+
+export function clearOpenCodeVersionCache(): void {
+  openCodeVersionCache.clear();
+}
+
+export function parseOpenCodeVersion(output: string): ParsedExecutableVersion | null {
+  const match = output.match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!match) return null;
+  const major = Number.parseInt(match[1]!, 10);
+  const minor = Number.parseInt(match[2]!, 10);
+  const patch = Number.parseInt(match[3] ?? '0', 10);
+  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) return null;
+  return { major, minor, patch };
+}
+
+function compareParsedVersionDesc(a: ParsedExecutableVersion, b: ParsedExecutableVersion): number {
+  if (a.major !== b.major) return b.major - a.major;
+  if (a.minor !== b.minor) return b.minor - a.minor;
+  return b.patch - a.patch;
+}
+
+function collectOpenCodeCandidates(): ExecutableCandidate[] {
+  const candidates: ExecutableCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (file: string, useShell: boolean) => {
+    if (!existsSync(file)) return;
+    const key = process.platform === 'win32' ? file.toLowerCase() : file;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ file, useShell });
+  };
+  const pathEntries = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+    const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
+    for (const dir of pathEntries) {
+      push(join(dir, 'opencode.exe'), false);
+      push(join(dir, 'opencode2.exe'), false);
+    }
+    for (const dir of [
+      join(homedir(), '.opencode', 'bin'),
+      join(localAppData, 'opencode'),
+      join(localAppData, 'Programs', 'opencode'),
+      join(homedir(), '.local', 'bin'),
+      join(homedir(), 'scoop', 'shims'),
+      join(homedir(), '.bun', 'bin'),
+    ]) {
+      push(join(dir, 'opencode.exe'), false);
+      push(join(dir, 'opencode2.exe'), false);
+    }
+    const orca = findOrcaOpenCodeExecutable();
+    if (orca) push(orca, false);
+    for (const dir of pathEntries) {
+      push(join(dir, 'opencode.cmd'), true);
+      push(join(dir, 'opencode2.cmd'), true);
+    }
+    for (const dir of [
+      join(appData, 'npm'),
+      join(localAppData, 'pnpm', 'bin'),
+      join(homedir(), 'scoop', 'shims'),
+    ]) {
+      push(join(dir, 'opencode.cmd'), true);
+      push(join(dir, 'opencode2.cmd'), true);
+    }
+    return candidates;
+  }
+
+  for (const dir of [
+    ...pathEntries,
+    join(homedir(), '.opencode', 'bin'),
+    join(homedir(), '.local', 'bin'),
+    join(homedir(), '.bun', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+  ]) {
+    push(join(dir, 'opencode'), false);
+    push(join(dir, 'opencode2'), false);
+  }
+  const orca = findOrcaOpenCodeExecutable();
+  if (orca) push(orca, false);
+  return candidates;
+}
+
+async function probeOpenCodeVersion(
+  file: string,
+  useShell: boolean,
+): Promise<ParsedExecutableVersion | null> {
+  const cached = openCodeVersionCache.get(file);
+  if (cached && Date.now() - cached.ts < OPENCODE_VERSION_CACHE_TTL_MS) return cached.version;
+  let version: ParsedExecutableVersion | null = null;
+  try {
+    const { stdout, stderr } = await execFileAsync(file, ['--version'], {
+      timeout: OPENCODE_VERSION_PROBE_TIMEOUT_MS,
+      shell: useShell,
+      windowsHide: true,
+      env: process.env,
+      maxBuffer: 64 * 1024,
+    });
+    version = parseOpenCodeVersion(`${stdout ?? ''}\n${stderr ?? ''}`);
+  } catch {
+    version = null;
+  }
+  openCodeVersionCache.set(file, { ts: Date.now(), version });
+  return version;
+}
+
+async function resolveOpenCodeExecutable(options: {
+  allowLegacy: boolean;
+}): Promise<{ file: string; useShell: boolean }> {
+  const candidates = collectOpenCodeCandidates();
+  const probed = await Promise.all(
+    candidates.map(async (candidate) => ({
+      candidate,
+      version: await probeOpenCodeVersion(candidate.file, candidate.useShell),
+    })),
+  );
+  const v2 = probed
+    .filter(
+      (item): item is { candidate: ExecutableCandidate; version: ParsedExecutableVersion } =>
+        item.version !== null && item.version.major >= 2,
+    )
+    .sort((a, b) => compareParsedVersionDesc(a.version, b.version));
+  if (v2.length > 0) return v2[0]!.candidate;
+  if (options.allowLegacy) {
+    if (candidates.length > 0) return candidates[0]!;
+    return { file: 'opencode', useShell: process.platform === 'win32' };
+  }
+  throw new Error(OPENCODE_V2_REQUIRED_MESSAGE);
+}
+
+export async function resolveTerminalAgentExecutable(
+  command: string,
+): Promise<{ file: string; useShell: boolean }> {
+  if (command === 'opencode') return resolveOpenCodeExecutable({ allowLegacy: true });
+  return resolveAgentExecutable(command);
+}
+
 export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
   if (command === 'cursor-agent' && process.platform !== 'win32') {
     const direct = [
@@ -205,27 +361,30 @@ export interface AgentLaunch {
  * without changing behavior for anyone else.
  */
 export async function resolveAgentLaunch(command: string): Promise<AgentLaunch> {
-  const base = resolveAgentExecutable(command);
-  const override = loadLocalAgentOverride(command);
-  if (!override) return { ...base, env: process.env };
-
-  if (typeof override.prepare === 'string' && override.prepare.trim()) {
+  let override = loadLocalAgentOverride(command);
+  if (override && typeof override.prepare === 'string' && override.prepare.trim()) {
     const status = await runPrepareScript(override.prepare.trim());
-    if (status === 'disabled') return { ...base, env: process.env };
+    if (status === 'disabled') override = null;
   }
 
-  const resolved =
-    typeof override.command === 'string' && override.command.trim()
-      ? resolveCommandOverride(override.command.trim())
-      : base;
+  const overrideCommand =
+    override && typeof override.command === 'string' && override.command.trim()
+      ? override.command.trim()
+      : null;
+  const base = overrideCommand
+    ? resolveCommandOverride(overrideCommand)
+    : command === 'opencode'
+      ? await resolveOpenCodeExecutable({ allowLegacy: false })
+      : resolveAgentExecutable(command);
 
+  if (!override || !override.env || typeof override.env !== 'object') {
+    return { ...base, env: process.env };
+  }
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (override.env && typeof override.env === 'object') {
-    for (const [key, value] of Object.entries(override.env)) {
-      if (typeof value === 'string') env[key] = value;
-    }
+  for (const [key, value] of Object.entries(override.env)) {
+    if (typeof value === 'string') env[key] = value;
   }
-  return { ...resolved, env };
+  return { ...base, env };
 }
 
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';

@@ -6,7 +6,7 @@ import {
   detectInstalledAgents,
   fetchAgentModels,
   getAgentDescriptor,
-  resolveAgentExecutable,
+  resolveTerminalAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import {
   sensitivePrompt,
@@ -1289,7 +1289,7 @@ function registerIpcHandlers(): void {
 
   handleIpc(
     'pty:spawn',
-    (
+    async (
       _event,
       opts: {
         id: string;
@@ -1344,7 +1344,7 @@ function registerIpcHandlers(): void {
 
       const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
       if (descriptor && chosenShell.id !== 'wsl') {
-        const { file: executable } = resolveAgentExecutable(descriptor.command);
+        const { file: executable } = await resolveTerminalAgentExecutable(descriptor.command);
         if (isAbsolute(executable)) env.PATH = `${dirname(executable)}${delimiter}${env.PATH ?? ''}`;
       }
       const spawnCols = opts.cols ?? 90;
