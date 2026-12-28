@@ -85,6 +85,11 @@ const COMMAND_NOT_FOUND_PATTERN =
   /command not found|is not recognized as an internal or external command|spawn\s+.+\s+ENOENT|executable file not found|не найден исполняемый файл/i;
 const OPENCODE_SERVICE_PATTERN =
   /(?:opencode[^\n]{0,80}(?:service|сервис))|(?:(?:service|сервис)[^\n]{0,80}opencode)|opencode\s+serve/i;
+const OPENCODE_V1_CONFIG_PATTERN =
+  /V2 permissions are not supported|agents\.[\w.-]+\.permissions|run opencode2/i;
+
+export const OPENCODE_V2_REQUIRED_MESSAGE =
+  'Не удалось запустить OpenCode: нужен OpenCode v2. Установи v2 или укажи путь в ~/.partyvibe/agents.local.json.';
 const NETWORK_PATTERN =
   new RegExp(
     `\\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|EHOSTUNREACH|ENETUNREACH)\\b|fetch failed|failed to fetch|network ?error|networkerror|getaddrinfo|socket hang up|timed out|timeout|нет соединения|сервер недоступен|не удалось связаться|ошибка сети`,
@@ -237,6 +242,9 @@ export function formatUserError(error: unknown, options: FormatUserErrorOptions 
   }
   if (OPENCODE_SERVICE_PATTERN.test(combined)) {
     return 'Не удалось запустить OpenCode: сервис не отвечает. Проверь установку и попробуй ещё раз.';
+  }
+  if (OPENCODE_V1_CONFIG_PATTERN.test(combined)) {
+    return OPENCODE_V2_REQUIRED_MESSAGE;
   }
   if (NETWORK_PATTERN.test(combined)) {
     return failure(action, 'не удалось связаться с сервером. Проверь подключение к сети и попробуй ещё раз.');
