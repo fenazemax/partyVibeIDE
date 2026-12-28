@@ -193,39 +193,102 @@ export function isManagedWorktreePath(targetPath: string, managedRoot?: string):
   return Boolean(rel) && !rel.startsWith('..') && !/^[a-zA-Z]:/.test(rel) && rel !== resolvedTarget;
 }
 
+export const WORKTREE_REMOVE_RETRY_DELAYS_MS = [200, 400, 800, 1200, 1600] as const;
+
+export function isBusyFsError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  return (
+    /^(EBUSY|EPERM|EACCES|ENOTEMPTY)$/i.test(code) ||
+    /EBUSY|EPERM|EACCES|permission denied|resource busy or locked|being used by another process/i.test(
+      msg,
+    )
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function rmDirWithRetries(
+  targetPath: string,
+  retryDelaysMs: readonly number[],
+): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    if (!existsSync(targetPath)) return;
+    try {
+      rmSync(targetPath, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 });
+      if (!existsSync(targetPath)) return;
+    } catch (err) {
+      lastErr = err;
+      if (!isBusyFsError(err)) throw err;
+    }
+    const waitMs = retryDelaysMs[attempt];
+    if (waitMs !== undefined) {
+      await sleep(waitMs);
+    }
+  }
+  if (existsSync(targetPath)) {
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error(`EBUSY: resource busy or locked, rmdir '${targetPath}'`);
+  }
+}
+
 export async function removeWorktree(
   repoPath: string,
   worktreePath: string,
   force = false,
   managedRoot?: string,
+  retryDelaysMs: readonly number[] = WORKTREE_REMOVE_RETRY_DELAYS_MS,
 ): Promise<void> {
   const resolvedTarget = resolve(worktreePath);
   const args = ['worktree', 'remove'];
   if (force) args.push('--force');
   args.push(resolvedTarget);
 
-  const res = await runGit(repoPath, args, true);
-  if (res.code === 0) return;
-
-  const errText = (res.stderr || res.stdout || '').trim();
-  const notWorkingTree =
-    /not a working tree/i.test(errText) ||
-    /does not exist/i.test(errText) ||
-    /no such file or directory/i.test(errText);
-
-  if (notWorkingTree) {
-    await runGit(repoPath, ['worktree', 'prune'], true);
-    if (existsSync(resolvedTarget) && isManagedWorktreePath(resolvedTarget, managedRoot)) {
-      rmSync(resolvedTarget, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  let errText = '';
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    const res = await runGit(repoPath, args, true);
+    if (res.code === 0) {
+      // Ensure no empty root directory remains on Windows after git removes contents.
+      if (existsSync(resolvedTarget) && isManagedWorktreePath(resolvedTarget, managedRoot)) {
+        await rmDirWithRetries(resolvedTarget, retryDelaysMs);
+      }
+      return;
     }
-    return;
+
+    errText = (res.stderr || res.stdout || '').trim();
+    const notWorkingTree =
+      /not a working tree/i.test(errText) ||
+      /does not exist/i.test(errText) ||
+      /no such file or directory/i.test(errText);
+
+    if (notWorkingTree) {
+      if (existsSync(resolvedTarget) && isManagedWorktreePath(resolvedTarget, managedRoot)) {
+        await rmDirWithRetries(resolvedTarget, retryDelaysMs);
+      }
+      await runGit(repoPath, ['worktree', 'prune'], true);
+      return;
+    }
+
+    // Retry transient Windows lock / permission errors before failing or falling back to rmSync.
+    if (isBusyFsError(errText) && attempt < retryDelaysMs.length) {
+      await sleep(retryDelaysMs[attempt]!);
+      continue;
+    }
+    break;
   }
 
   // On Windows, `git worktree remove --force` can fail with permission denied if a
-  // file handle was just released; prune and remove managed dir if force was requested.
+  // file handle was just released; remove the managed dir first, then prune git metadata.
   if (force && isManagedWorktreePath(resolvedTarget, managedRoot)) {
     if (existsSync(resolvedTarget)) {
-      rmSync(resolvedTarget, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+      await rmDirWithRetries(resolvedTarget, retryDelaysMs);
     }
     await runGit(repoPath, ['worktree', 'prune'], true);
     if (!existsSync(resolvedTarget)) return;

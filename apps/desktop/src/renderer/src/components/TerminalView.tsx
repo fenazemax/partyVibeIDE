@@ -439,8 +439,19 @@ function TerminalView({
           {exited && <button type="button" onClick={() => setRestartTick(t => t + 1)}
             className="shrink-0 underline">Перезапустить TUI</button>}
           <button type="button" onClick={() => {
-            if (!useAdeStore.getState().tuiActivity.dirtyWorktrees.includes(localWorktreeId) ||
-                window.confirm('Неотправленный текст в этом TUI будет потерян. Закрыть?')) onClose();
+            if (!useAdeStore.getState().tuiActivity.dirtyWorktrees.includes(localWorktreeId)) {
+              onClose();
+              return;
+            }
+            void useAdeStore.getState().requestConfirm({
+              title: 'Закрыть TUI?',
+              description: 'Неотправленный текст в этом TUI будет потерян.',
+              confirmLabel: 'Закрыть',
+              cancelLabel: 'Отмена',
+              variant: 'danger',
+            }).then((ok) => {
+              if (ok) onClose();
+            });
           }} title="Закрыть TUI" aria-label="Закрыть TUI" className="rounded p-1 hover:bg-current/10">
             <X className="size-3.5" />
           </button>

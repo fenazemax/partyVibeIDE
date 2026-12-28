@@ -67,6 +67,7 @@ import {
 } from '../daemon/spannercg-service';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
+import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 import { AgyAcpSessionManager } from '../daemon/agy-acp-sessions';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
@@ -90,6 +91,7 @@ const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
 let activeWatchedWorktreeId: string | null = null;
+let activeWatchedWorktreePath: string | null = null;
 let pendingNotificationClick: AgentNotificationTarget | null = null;
 let pendingNotificationClickTimer: NodeJS.Timeout | null = null;
 const activeNotifications = new Map<string, Notification>();
@@ -727,29 +729,49 @@ function registerIpcHandlers(): void {
       if (!project) throw new Error('Project not found');
       const targetLower = opts.worktreePath.toLowerCase();
       const wtId = `${opts.projectId}:${targetLower}`;
-      // Release file locks (watchers, agents, PTYs) before removing the worktree on Windows.
-      if (activeWatchedWorktreeId === wtId) {
+
+      // Release all file/dir locks (watchers, agents, Antigravity ACP, TUI, OpenCode, PTYs)
+      // and wait for child process trees to exit before removing the worktree on Windows.
+      if (
+        activeWatchedWorktreeId === wtId ||
+        (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, opts.worktreePath))
+      ) {
         worktreeWatcher.stop();
         activeWatchedWorktreeId = null;
+        activeWatchedWorktreePath = null;
       }
-      agentManager.stop(wtId);
+
+      const cleanupTasks: Promise<unknown>[] = [
+        agentManager.stopAndWait(wtId),
+        agyAcp.releaseWorktree(wtId),
+        tui.stopWorktree(wtId, opts.worktreePath),
+      ];
+
       const native = nativeRuns.get(wtId);
       if (native) {
         openCode.stop(native.chatId);
-        await native.done.catch(() => {});
+        cleanupTasks.push(native.done.catch(() => {}));
       }
+
       for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
-        const cwdLower = cwd.toLowerCase();
-        if (cwdLower === targetLower || cwdLower.startsWith(`${targetLower}\\`) || cwdLower.startsWith(`${targetLower}/`)) {
+        if (isPathInside(cwd, opts.worktreePath)) {
           const term = ptySessions.get(ptyId);
-          if (term) {
-            term.kill();
-            ptySessions.delete(ptyId);
-            unsharePty(ptyId, null);
-          }
+          ptySessions.delete(ptyId);
           ptyCwds.delete(ptyId);
+          unsharePty(ptyId, null);
+          if (term) {
+            cleanupTasks.push(
+              terminatePtyAndWait(term).finally(() => {
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                  mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
+                }
+              }),
+            );
+          }
         }
       }
+
+      await Promise.allSettled(cleanupTasks);
       await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
       return listWorktrees(project.rootPath, project.id, (wtPath) =>
         stateStore.getWorktreeVisibility(wtPath),
@@ -777,8 +799,10 @@ function registerIpcHandlers(): void {
 
       if (!worktreePath) {
         worktreeWatcher.stop();
+        activeWatchedWorktreePath = null;
         return { ok: true };
       }
+      activeWatchedWorktreePath = worktreePath;
       worktreeWatcher.watch(worktreePath, () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('worktree:changed', { worktreePath });
