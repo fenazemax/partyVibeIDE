@@ -4,8 +4,10 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronRight,
+  Code2,
   FileCode2,
   Folder,
+  FolderOpen,
   Lock,
   Maximize2,
   PictureInPicture2,
@@ -23,6 +25,7 @@ import { streamManager } from '../services/streamManager';
 import { useAdeStore, type RightTab } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
+import { BranchHealth } from './BranchHealth';
 import { CodeViewer } from './CodeViewer';
 import { DiffChangesTree } from './DiffChangesTree';
 import { DiffSourceControlPanel } from './DiffSourceControlPanel';
@@ -413,20 +416,48 @@ export function RightPanel({ visible }: { visible: boolean }) {
         </div>
 
         {(rightTab === 'diff' || rightTab === 'files') && hasAnyWorktree && (
-          <button
-            type="button"
-            onClick={() => void refreshDiffAndFiles()}
-            className="rounded p-1.5 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Обновить"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {rightTab === 'files' && activeWorktree && !isSpectator && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void window.partyvibe.openInEditor(activeWorktree.path, 'code')}
+                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="Открыть в VS Code"
+                  aria-label="Открыть в VS Code"
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void window.partyvibe.openPath(activeWorktree.path)}
+                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="Открыть папку в проводнике"
+                  aria-label="Открыть папку в проводнике"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => void refreshDiffAndFiles()}
+              className="rounded p-1.5 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="Обновить"
+              aria-label="Обновить"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
         )}
       </div>
 
       {/* DIFF TAB */}
       {rightTab === 'diff' && (
         <div className="flex min-h-0 flex-1 flex-col">
+          {activeWorktree && !activeRemoteWorktree && (
+            <BranchHealth key={activeWorktree.id} worktree={activeWorktree} />
+          )}
           {!hasAnyWorktree ? (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               Выбери worktree слева для просмотра изменений.
