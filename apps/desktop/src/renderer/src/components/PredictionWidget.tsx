@@ -18,6 +18,7 @@ import type {
 } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { BingoToggleButton } from './BingoWidget';
+import { ChallengeWheelToggleButton } from './ChallengeWheelWidget';
 
 interface PresetDef {
   id: PredictionPresetId;
@@ -218,6 +219,7 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
             <span className="text-[var(--text-muted)]">вайб-коинов</span>
           </div>
           <div className="flex items-center gap-1.5">
+            <ChallengeWheelToggleButton space={space} />
             <BingoToggleButton space={space} />
             <button
               type="button"
@@ -346,7 +348,12 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
   return (
     <PredictionCard
       prediction={prediction}
-      bingoToggle={<BingoToggleButton space={space} />}
+      bingoToggle={
+        <>
+          <ChallengeWheelToggleButton space={space} />
+          <BingoToggleButton space={space} />
+        </>
+      }
       myBalance={myBalance}
       myBet={myBet}
       remainingSec={remainingSec}

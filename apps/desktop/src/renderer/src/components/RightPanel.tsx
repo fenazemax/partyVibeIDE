@@ -31,6 +31,7 @@ import { WorktreeTerminals } from './TerminalView';
 import { PinnedActivity } from './PartyThreads';
 import { PredictionPanel } from './PredictionWidget';
 import { BingoDrawer } from './BingoWidget';
+import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
 import { linkedPeers, overlappingFiles } from '../store/threads';
 
 function FileTreeNode({
@@ -958,6 +959,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
               )}
               <PredictionPanel space={activeSpace} />
               <BingoDrawer space={activeSpace} />
+              <ChallengeWheelDrawer space={activeSpace} />
               <PinnedActivity />
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
                 {activeSpace.chatMessages.length === 0 ? (

@@ -314,6 +314,10 @@ export interface PartyVibeAPI {
     worktreeId: string,
     suggestionId: string,
   ) => Promise<{ ok: boolean }>;
+  partySetPromptSuggestionsPaused: (
+    worktreeId: string,
+    paused: boolean,
+  ) => Promise<{ ok: boolean }>;
   partyVoteQuestionOption: (opts: {
     worktreeId: string;
     requestId: string;
@@ -321,6 +325,16 @@ export interface PartyVibeAPI {
     optionValue: string;
     multiple?: boolean;
   }) => Promise<{ ok: boolean }>;
+  partyChallengeOptIn: (worktreeId: string, enabled: boolean) => Promise<{ ok: boolean }>;
+  partyChallengeSpin: (spaceId: string, worktreeId: string) => Promise<{ ok: boolean }>;
+  partyChallengeRespond: (opts: {
+    spaceId: string;
+    worktreeId: string;
+    challengeId: string;
+    action: 'accept' | 'skip' | 'complete';
+  }) => Promise<{ ok: boolean }>;
+  partyChallengeAddItem: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partyChallengeRemoveItem: (spaceId: string, itemId: string) => Promise<{ ok: boolean }>;
   partyDraft: (target: ThreadTarget, text: string) => Promise<boolean>;
   partyRefreshThreadHistory: (worktreeId: string) => Promise<void>;
   partyStopSharingChat: (worktreeId: string, chatId: string) => Promise<void>;
@@ -600,7 +614,18 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:suggestPrompt', { worktreeId, text }),
   partyDismissPromptSuggestion: (worktreeId, suggestionId) =>
     ipcRenderer.invoke('party:dismissPromptSuggestion', { worktreeId, suggestionId }),
+  partySetPromptSuggestionsPaused: (worktreeId, paused) =>
+    ipcRenderer.invoke('party:setPromptSuggestionsPaused', { worktreeId, paused }),
   partyVoteQuestionOption: (opts) => ipcRenderer.invoke('party:voteQuestionOption', opts),
+  partyChallengeOptIn: (worktreeId, enabled) =>
+    ipcRenderer.invoke('party:challengeOptIn', { worktreeId, enabled }),
+  partyChallengeSpin: (spaceId, worktreeId) =>
+    ipcRenderer.invoke('party:challengeSpin', { spaceId, worktreeId }),
+  partyChallengeRespond: (opts) => ipcRenderer.invoke('party:challengeRespond', opts),
+  partyChallengeAddItem: (spaceId, text) =>
+    ipcRenderer.invoke('party:challengeAddItem', { spaceId, text }),
+  partyChallengeRemoveItem: (spaceId, itemId) =>
+    ipcRenderer.invoke('party:challengeRemoveItem', { spaceId, itemId }),
   partyDraft: (target, text) => ipcRenderer.invoke('party:draft', target, text),
   partyRefreshThreadHistory: (worktreeId) => ipcRenderer.invoke('party:refreshThreadHistory', worktreeId),
   partyStopSharingChat: (worktreeId, chatId) => ipcRenderer.invoke('party:stopSharingChat', worktreeId, chatId),
