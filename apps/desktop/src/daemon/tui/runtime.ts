@@ -5,7 +5,14 @@ const PAGE_SIZE = 50;
 const MAX_PROMPT_BYTES = 16_384;
 const THEMES = ['lucent-orng', 'nord', 'dracula', 'cursor-dark', 'black', 'white'] as const;
 type Theme = typeof THEMES[number];
-type Binding = { account: string; model: string; modelName: string };
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
+export type Effort = typeof EFFORTS[number];
+const DEFAULT_EFFORT: Effort = 'medium';
+type Binding = { account: string; model: string; modelName: string; effort: Effort };
+
+function parseEffort(value: unknown): Effort | undefined {
+  return EFFORTS.find((item) => item === value);
+}
 
 export interface ToolCallRecord {
   callId: string;
@@ -21,6 +28,7 @@ export interface ToolCallRecord {
 export interface AgentTurn {
   account: string;
   model: string;
+  effort: Effort;
   tree: string;
   session: string;
   input: { role: 'user' | 'assistant'; content: string }[];
@@ -104,7 +112,8 @@ export class TuiRuntime {
         CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS bindings (
           session TEXT PRIMARY KEY REFERENCES sessions(id),
-          account TEXT NOT NULL, model TEXT NOT NULL, modelName TEXT NOT NULL
+          account TEXT NOT NULL, model TEXT NOT NULL, modelName TEXT NOT NULL,
+          effort TEXT NOT NULL DEFAULT 'medium'
         ) STRICT;
         CREATE TABLE IF NOT EXISTS run_models (run TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS tool_calls (
@@ -124,6 +133,10 @@ export class TuiRuntime {
         UPDATE messages SET status = 'interrupted', seq = seq + 1 WHERE status = 'streaming';
         UPDATE tool_calls SET status = 'error' WHERE status = 'running';
       `);
+      const bindingCols = this.db.prepare('PRAGMA table_info(bindings)').all();
+      if (!bindingCols.some((col) => col.name === 'effort')) {
+        this.db.exec("ALTER TABLE bindings ADD COLUMN effort TEXT NOT NULL DEFAULT 'medium'");
+      }
       const theme = this.db.prepare("SELECT value FROM preferences WHERE key='theme'").get()?.value;
       this.theme = THEMES.find(item => item === theme) ?? 'lucent-orng';
     } catch (error) {
@@ -170,13 +183,20 @@ export class TuiRuntime {
   }
 
   private binding(session: string): Binding | undefined {
-    const row = this.db.prepare('SELECT account, model, modelName FROM bindings WHERE session = ?').get(session);
-    if (row) return { account: String(row.account), model: String(row.model), modelName: String(row.modelName) };
+    const row = this.db.prepare('SELECT account, model, modelName, effort FROM bindings WHERE session = ?').get(session);
+    if (row) {
+      return {
+        account: String(row.account),
+        model: String(row.model),
+        modelName: String(row.modelName),
+        effort: parseEffort(row.effort) ?? DEFAULT_EFFORT,
+      };
+    }
   }
 
   private bind(session: string, selection: Binding) {
-    this.db.prepare('INSERT OR REPLACE INTO bindings(session, account, model, modelName) VALUES (?, ?, ?, ?)')
-      .run(session, selection.account, selection.model, selection.modelName);
+    this.db.prepare('INSERT OR REPLACE INTO bindings(session, account, model, modelName, effort) VALUES (?, ?, ?, ?, ?)')
+      .run(session, selection.account, selection.model, selection.modelName, selection.effort);
   }
 
   private create(tree: string, selection?: Binding): string {
@@ -286,11 +306,17 @@ export class TuiRuntime {
       }
       if (session !== pane.session) return reject('Session changed');
       if (cmd.type === 'select') {
-        const { account, model, name } = cmd;
+        const { account, model, name, effort: rawEffort } = cmd;
         if (typeof account !== 'string' || !account || typeof model !== 'string' || !model ||
             typeof name !== 'string' || !name) return reject('Choose a model from /models');
+        if (rawEffort !== undefined && !parseEffort(rawEffort)) {
+          return reject('Choose effort: low, medium, high, or xhigh');
+        }
         const previous = this.binding(session);
-        const selection = { account, model, modelName: name };
+        const effort: Effort =
+          parseEffort(rawEffort) ??
+          (previous && previous.account === account ? previous.effort : DEFAULT_EFFORT);
+        const selection: Binding = { account, model, modelName: name, effort };
         // A new account never inherits another registration's context or a local demo transcript.
         if (previous ? previous.account !== account :
           this.db.prepare('SELECT 1 FROM messages WHERE session = ? LIMIT 1').get(session)) {
@@ -299,6 +325,15 @@ export class TuiRuntime {
           if (this.runs.has(session)) return reject('Stop the reply before changing models');
           this.bind(session, selection);
         }
+        return this.snapshot(pane);
+      }
+      if (cmd.type === 'effort') {
+        const effort = parseEffort(cmd.effort);
+        if (!effort) return reject('Choose effort: low, medium, high, or xhigh');
+        const previous = this.binding(session);
+        if (!previous) return reject('Choose a provider first with /provider');
+        if (this.runs.has(session)) return reject('Stop the reply before changing effort');
+        this.bind(session, { ...previous, effort });
         return this.snapshot(pane);
       }
       if (cmd.type === 'older' && typeof cmd.before === 'number' && Number.isSafeInteger(cmd.before) && cmd.before > 0) {
@@ -372,7 +407,7 @@ export class TuiRuntime {
     if (binding) {
       input.push({ role: 'user', content: text });
       void this.respond(active, { session, tree, account: binding.account, model: binding.model,
-        input, signal: active.abort.signal });
+        effort: binding.effort, input, signal: active.abort.signal });
       return;
     }
 

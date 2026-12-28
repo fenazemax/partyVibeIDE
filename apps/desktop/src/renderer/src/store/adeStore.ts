@@ -88,6 +88,7 @@ import {
   resolveFallbackAgent,
   resolveTuiAgent,
   savePersistedWorktreePrefs,
+  syncWorktreeAgentsFromChat,
   updateWorktreePrefs,
   type CenterMode,
   type EffortLevel,
@@ -795,13 +796,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const worktreePrefsById = updateWorktreePrefs(
       state.worktreePrefsById,
       wt.id,
-      (prev) => ({
-        ...prev,
-        centerMode: mode,
-        ...(mode === 'tui' && prev.tuiAgent === 'pty'
-          ? { tuiAgent: resolveTuiAgent(state.agents, state.defaultAgent) }
-          : {}),
-      }),
+      (prev) => {
+        const next: WorktreePrefs = { ...prev, centerMode: mode };
+        if (mode === 'pty' && !prev.ptyAgentExplicit) {
+          next.ptyAgent = prev.chatAgent;
+        }
+        if (mode === 'tui') {
+          if (!prev.tuiAgentExplicit && prev.chatAgent !== 'pty') {
+            next.tuiAgent = prev.chatAgent;
+          } else if (next.tuiAgent === 'pty') {
+            next.tuiAgent = resolveTuiAgent(state.agents, state.defaultAgent);
+          }
+        }
+        return next;
+      },
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
     );
@@ -842,15 +850,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       (prev) => {
         if (prev.centerMode === 'tui') {
           if (selectedAgent === 'pty') return prev;
-          return { ...prev, tuiAgent: selectedAgent };
+          return { ...prev, tuiAgent: selectedAgent, tuiAgentExplicit: true };
         }
         if (prev.centerMode === 'pty') {
-          return { ...prev, ptyAgent: selectedAgent };
+          return { ...prev, ptyAgent: selectedAgent, ptyAgentExplicit: true };
         }
         if (selectedAgent === 'pty') {
-          return { ...prev, centerMode: 'pty', ptyAgent: 'pty' };
+          return { ...prev, centerMode: 'pty', ptyAgent: 'pty', ptyAgentExplicit: true };
         }
-        return { ...prev, chatAgent: selectedAgent };
+        return syncWorktreeAgentsFromChat(prev, selectedAgent);
       },
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
@@ -873,7 +881,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const worktreePrefsById = updateWorktreePrefs(
       state.worktreePrefsById,
       worktreeId,
-      (prev) => (prev.tuiAgent === agent ? prev : { ...prev, tuiAgent: agent }),
+      (prev) => (prev.tuiAgent === agent ? prev : { ...prev, tuiAgent: agent, tuiAgentExplicit: true }),
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
     );
@@ -1887,7 +1895,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       } else if (chat && chat !== 'new') {
         const agent = sessionAgent(session, state.agents);
         if (agent && agent !== prefs.chatAgent) {
-          prefs = { ...prefs, chatAgent: agent };
+          prefs = syncWorktreeAgentsFromChat(prefs, agent);
         }
       }
 
@@ -1963,7 +1971,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const worktreePrefsById = updateWorktreePrefs(
       state.worktreePrefsById,
       wt.id,
-      (prev) => ({ ...prev, centerMode: 'chat', chatAgent: 'opencode' }),
+      (prev) => ({ ...syncWorktreeAgentsFromChat(prev, 'opencode'), centerMode: 'chat' }),
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
     );
@@ -2031,7 +2039,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const worktreePrefsById = updateWorktreePrefs(
           nextState.worktreePrefsById,
           worktreeId,
-          (prev) => ({ ...prev, chatAgent: agent }),
+          (prev) => syncWorktreeAgentsFromChat(prev, agent),
           resolveFallbackAgent(nextState.agents, nextState.defaultAgent),
           nextState.defaultOpenCodeModel,
         );

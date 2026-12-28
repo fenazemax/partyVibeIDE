@@ -35,7 +35,7 @@ interface Pane {
   term?: pty.IPty;
   channel?: TuiChannel;
   input: TuiInput;
-  state?: Pick<Extract<RuntimeEvent, { type: 'state' }>, 'active' | 'account' | 'model' | 'modelName' | 'theme'>;
+  state?: Pick<Extract<RuntimeEvent, { type: 'state' }>, 'active' | 'account' | 'model' | 'modelName' | 'effort' | 'theme'>;
   request?: AbortController;
   cwd: string;
   dirty: boolean;
@@ -127,7 +127,7 @@ export class TuiHost {
         return;
       }
       if (msg.type === 'cli-turn') {
-        const { id, account, model, tree, session, prompt } = msg;
+        const { id, account, model, effort, tree, session, prompt } = msg;
         const controller = new AbortController();
         this.cliControllers.set(id, controller);
         void (async () => {
@@ -144,6 +144,7 @@ export class TuiHost {
           await runCliTurn({
             agentType,
             model,
+            effort,
             cwd: resolvedTree.path,
             prompt,
             sessionId: this.cliSessions.get(sessionKey),
@@ -194,9 +195,9 @@ export class TuiHost {
         }
         if (msg.event.type === 'error') return this.reject(pane, msg.event.message);
         if (msg.event.type === 'state') {
-          const { active, account, model, modelName, theme } = msg.event;
+          const { active, account, model, modelName, effort, theme } = msg.event;
           const isInitial = !pane.state;
-          pane.state = { active, account, model, modelName, theme };
+          pane.state = { active, account, model, modelName, effort, theme };
           if (isInitial && !account && pane.initialAgent && pane.initialAgent !== 'pty') {
             const agentType = pane.initialAgent;
             pane.initialAgent = undefined;
@@ -283,7 +284,7 @@ export class TuiHost {
       void this.accountCommand(pane, this.provider, input);
       return;
     }
-    if (input.type === 'send' || input.type === 'select') {
+    if (input.type === 'send' || input.type === 'select' || input.type === 'effort') {
       try {
         if (checkoutKey(pane.cwd, pane.tree) !== pane.checkout) {
           return this.reject(pane, 'Worktree changed. Reopen this pane.');
@@ -294,13 +295,20 @@ export class TuiHost {
     }
     if (input.type === 'select') {
       try {
-        const { account, model } = input;
+        const { account, model, effort } = input;
         if (typeof account !== 'string' || typeof model !== 'string') throw new AgentError('Invalid model.');
         const agentType = parseCliAgentType(account);
         const name = agentType
           ? resolveCliModelName(agentType, model)
           : this.provider.select(account, model);
-        input = { type: 'select', session: input.session, account, model, name };
+        input = {
+          type: 'select',
+          session: input.session,
+          account,
+          model,
+          name,
+          ...(effort !== undefined ? { effort } : {}),
+        };
       } catch (error) {
         return this.reject(pane, providerMessage(error));
       }

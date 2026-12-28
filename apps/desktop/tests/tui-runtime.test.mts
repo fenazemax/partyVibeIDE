@@ -396,3 +396,74 @@ test('10,002 messages survive restart and page back to the first turn in bounded
   assert.deepEqual(page.messages, []);
   assert.equal(page.more, false);
 });
+
+test('effort persists in bindings, updates in place, migrates legacy bindings table, and passes to agent turns', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'partyvibe-tui-effort-'));
+  const file = join(dir, 'history.sqlite');
+  let runtime: TuiRuntime | undefined;
+  t.after(() => {
+    try { runtime?.close(); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // Seed legacy database without effort column on bindings
+  {
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, tree TEXT NOT NULL, title TEXT, visited INTEGER NOT NULL) STRICT;
+        CREATE TABLE bindings (session TEXT PRIMARY KEY REFERENCES sessions(id), account TEXT NOT NULL, model TEXT NOT NULL, modelName TEXT NOT NULL) STRICT;
+        INSERT INTO sessions(id, tree, title, visited) VALUES ('legacy-sess', 'project:main', 'Legacy', 1);
+        INSERT INTO bindings(session, account, model, modelName) VALUES ('legacy-sess', 'cli:agy', 'default', 'Antigravity');
+      `);
+    } finally {
+      db.close();
+    }
+  }
+
+  const seenEfforts: string[] = [];
+  runtime = new TuiRuntime(file, () => {}, async (turn, delta) => {
+    seenEfforts.push(turn.effort);
+    delta('ok');
+  });
+
+  const c = attach(runtime);
+  assert.equal(c.initial.active, 'legacy-sess');
+  assert.equal(c.initial.effort, 'medium');
+
+  // Update effort in place without creating a new session
+  const highState = state(c.dispatch({ type: 'effort', session: 'legacy-sess', effort: 'high' }));
+  assert.equal(highState.active, 'legacy-sess');
+  assert.equal(highState.effort, 'high');
+
+  // Invalid effort rejected
+  c.reject({ type: 'effort', session: 'legacy-sess', effort: 'ultra' });
+
+  // Send a turn and verify AgentTurn receives effort = 'high'
+  const { assistant } = c.send('legacy-sess', 'ping');
+  await c.waitFor('legacy-sess', assistant, 'complete');
+  assert.deepEqual(seenEfforts, ['high']);
+
+  // Select with explicit effort resets/updates effort
+  const xhighState = state(c.dispatch({
+    type: 'select',
+    session: 'legacy-sess',
+    account: 'cli:agy',
+    model: 'gemini-3-pro',
+    name: 'Antigravity · Gemini 3 Pro',
+    effort: 'xhigh',
+  }));
+  assert.equal(xhighState.active, 'legacy-sess');
+  assert.equal(xhighState.effort, 'xhigh');
+
+  // Local demo session rejects /effort
+  const demo = state(c.dispatch({ type: 'demo' }));
+  c.reject({ type: 'effort', session: demo.active, effort: 'low' });
+
+  // Persists across restart
+  runtime.close();
+  runtime = new TuiRuntime(file);
+  const reopened = attach(runtime, 'client-2');
+  const legacyAfter = reopened.open('legacy-sess');
+  assert.equal(legacyAfter.effort, 'xhigh');
+});

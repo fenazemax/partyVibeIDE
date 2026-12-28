@@ -5,8 +5,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use crate::{
     history::History,
     protocol::{
-        Account, AccountStatus, MAX_BYTES, Model, ProviderCommand, Request, Response, Session,
-        Status,
+        Account, AccountStatus, EFFORTS, Effort, MAX_BYTES, Model, ProviderCommand, Request,
+        Response, Session, Status,
     },
     text::{Draft, clean},
     theme::{THEMES, Theme},
@@ -27,8 +27,10 @@ const COMMANDS: &[Command] = &[
     ("/sessions", "Switch session", "Ctrl+X L"),
     ("/new", "New session", "Ctrl+X N"),
     ("/stop", "Stop reply", "Esc"),
+    ("/provider", "Choose provider & model", ""),
     ("/agents", "Agents & accounts", "Ctrl+X A"),
     ("/models", "Choose a model", "Ctrl+X M"),
+    ("/effort", "Reasoning effort", "Ctrl+X E"),
     ("/usage", "Manage usage", ""),
     ("/themes", "Change theme", "Ctrl+X T"),
     ("/demo", "New local demo", ""),
@@ -52,7 +54,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("Ctrl+X N", "New session"),
     ("Ctrl+X A", "Agents & accounts"),
     ("Ctrl+X M", "Choose a model"),
+    ("Ctrl+X E", "Reasoning effort"),
     ("Ctrl+X T", "Change theme"),
+    ("/provider", "Switch provider/model/effort"),
+    ("/effort", "Set reasoning effort"),
     ("/inspect", "Ask about files"),
     ("", "Approve file reads"),
     ("", "for this turn only."),
@@ -70,6 +75,116 @@ pub enum Panel {
     ConfirmLogout,
     LoadingModels,
     Models,
+    Effort,
+}
+
+#[derive(Clone, Debug)]
+struct PendingProvider {
+    provider: String,
+    model: Option<String>,
+    effort: Option<Effort>,
+    resolved_account: Option<String>,
+}
+
+enum ModelMatchError {
+    NotFound,
+    Ambiguous(Vec<String>),
+}
+
+fn strip_flag_prefix(token: &str) -> &str {
+    token.strip_prefix("--").unwrap_or(token)
+}
+
+fn match_account<'a>(accounts: &'a [Account], query: &str) -> Option<&'a Account> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(a) = accounts.iter().find(|a| a.id.to_ascii_lowercase() == q) {
+        return Some(a);
+    }
+    if let Some(a) = accounts.iter().find(|a| {
+        a.id.strip_prefix("cli:")
+            .is_some_and(|cli| cli.to_ascii_lowercase() == q)
+    }) {
+        return Some(a);
+    }
+    if q == "antigravity" {
+        if let Some(a) = accounts.iter().find(|a| a.id == "cli:agy") {
+            return Some(a);
+        }
+    }
+    if q == "chatgpt" {
+        if let Some(a) = accounts
+            .iter()
+            .find(|a| !a.id.starts_with("cli:") && a.status == AccountStatus::Ready)
+        {
+            return Some(a);
+        }
+        return accounts.iter().find(|a| !a.id.starts_with("cli:"));
+    }
+    if let Some(a) = accounts
+        .iter()
+        .find(|a| a.label.to_ascii_lowercase() == q)
+    {
+        return Some(a);
+    }
+    accounts
+        .iter()
+        .find(|a| a.label.to_ascii_lowercase().starts_with(&q))
+}
+
+fn match_model(models: &[Model], query: &str) -> Result<String, ModelMatchError> {
+    let q = query.trim().to_ascii_lowercase();
+    if let Some(m) = models.iter().find(|m| m.slug.to_ascii_lowercase() == q) {
+        return Ok(m.slug.clone());
+    }
+    if let Some(m) = models.iter().find(|m| m.name.to_ascii_lowercase() == q) {
+        return Ok(m.slug.clone());
+    }
+    let prefix: Vec<&Model> = models
+        .iter()
+        .filter(|m| {
+            m.slug.to_ascii_lowercase().starts_with(&q)
+                || m.name.to_ascii_lowercase().starts_with(&q)
+        })
+        .collect();
+    if prefix.len() == 1 {
+        return Ok(prefix[0].slug.clone());
+    }
+    if prefix.len() > 1 {
+        return Err(ModelMatchError::Ambiguous(
+            prefix.into_iter().take(4).map(|m| m.slug.clone()).collect(),
+        ));
+    }
+    let contains: Vec<&Model> = models
+        .iter()
+        .filter(|m| {
+            m.slug.to_ascii_lowercase().contains(&q) || m.name.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+    if contains.len() == 1 {
+        return Ok(contains[0].slug.clone());
+    }
+    if contains.len() > 1 {
+        return Err(ModelMatchError::Ambiguous(
+            contains
+                .into_iter()
+                .take(4)
+                .map(|m| m.slug.clone())
+                .collect(),
+        ));
+    }
+    Err(ModelMatchError::NotFound)
+}
+
+fn default_model_slug(models: &[Model]) -> String {
+    models
+        .iter()
+        .find(|m| m.slug == "default")
+        .or_else(|| models.first())
+        .map(|m| m.slug.clone())
+        .unwrap_or_else(|| "default".to_string())
 }
 
 struct Input {
@@ -111,6 +226,7 @@ pub struct App {
     pub account: Option<String>,
     pub model: Option<String>,
     pub model_name: Option<String>,
+    pub effort: Effort,
     pub sessions: Vec<Session>,
     pub history: History,
     pub drafts: HashMap<String, Draft>,
@@ -132,6 +248,8 @@ pub struct App {
     // An asynchronous failure can arrive mid-keystroke. Keep it visible
     // while the user edits their next prompt, until Esc or another action.
     keep_notice: bool,
+    provider_reset_effort: bool,
+    pending_provider: Option<PendingProvider>,
     switch: Switch,
     deferred: VecDeque<Input>,
     overflowed: bool,
@@ -307,6 +425,7 @@ impl App {
                 account,
                 model,
                 model_name,
+                effort,
             } => {
                 if active.is_empty() || !sessions.iter().any(|s| s.id == active) {
                     self.fail("Invalid local session state");
@@ -342,6 +461,7 @@ impl App {
                     clean(name.unwrap_or(slug), false)
                 });
                 self.model = model;
+                self.effort = effort.unwrap_or_default();
                 self.active = active;
                 self.sessions = sessions;
                 self.drafts.entry(self.active.clone()).or_default();
@@ -367,13 +487,41 @@ impl App {
             }
             Response::Theme { name } => self.theme = name,
             Response::Accounts { mut accounts } => {
+                for item in &mut accounts {
+                    item.label = clean(&item.label, false);
+                }
+                if let Some(pending) = self.pending_provider.as_mut()
+                    && pending.resolved_account.is_none()
+                {
+                    let query = pending.provider.clone();
+                    match match_account(&accounts, &query) {
+                        None => {
+                            self.pending_provider = None;
+                            self.notify(&format!(
+                                "Unknown provider \"{query}\". Use /provider to choose interactively."
+                            ));
+                        }
+                        Some(account) if account.status != AccountStatus::Ready => {
+                            let msg = if account.id.starts_with("cli:") {
+                                format!("{} is not installed on this machine.", account.label)
+                            } else {
+                                format!("{} is not ready. Use /agents to sign in.", account.label)
+                            };
+                            self.pending_provider = None;
+                            self.notify(&msg);
+                        }
+                        Some(account) => {
+                            let id = account.id.clone();
+                            pending.resolved_account = Some(id.clone());
+                            self.outbox.push(Request::Models { account: id });
+                        }
+                    }
+                    return;
+                }
                 // A late response must not reopen a dismissed picker or move
                 // the account under an outstanding sign-out confirmation.
                 if self.panel != Some(Panel::LoadingAccounts) {
                     return;
-                }
-                for item in &mut accounts {
-                    item.label = clean(&item.label, false);
                 }
                 self.accounts = accounts;
                 self.panel(Panel::Accounts);
@@ -383,13 +531,61 @@ impl App {
                 label,
                 mut models,
             } => {
+                for item in &mut models {
+                    item.name = clean(&item.name, false);
+                }
+                if self
+                    .pending_provider
+                    .as_ref()
+                    .and_then(|p| p.resolved_account.as_deref())
+                    == Some(account.as_str())
+                {
+                    let pending = self.pending_provider.take().unwrap();
+                    let label = clean(&label, false);
+                    let (slug, effort) = match pending.model {
+                        None => (
+                            default_model_slug(&models),
+                            pending.effort.unwrap_or(Effort::Medium),
+                        ),
+                        Some(raw_model) => match match_model(&models, &raw_model) {
+                            Ok(slug) => (slug, pending.effort.unwrap_or(Effort::Medium)),
+                            Err(ModelMatchError::NotFound) if pending.effort.is_none() => {
+                                if let Some(eff) = Effort::parse(&raw_model) {
+                                    (default_model_slug(&models), eff)
+                                } else {
+                                    self.notify(&format!(
+                                        "Unknown model \"{raw_model}\" for {label}. Use /models to list models."
+                                    ));
+                                    return;
+                                }
+                            }
+                            Err(ModelMatchError::NotFound) => {
+                                self.notify(&format!(
+                                    "Unknown model \"{raw_model}\" for {label}. Use /models to list models."
+                                ));
+                                return;
+                            }
+                            Err(ModelMatchError::Ambiguous(candidates)) => {
+                                self.notify(&format!(
+                                    "Ambiguous model \"{raw_model}\" for {label}: {}",
+                                    candidates.join(", ")
+                                ));
+                                return;
+                            }
+                        },
+                    };
+                    self.switch(Request::Select {
+                        session: self.active.clone(),
+                        account,
+                        model: slug,
+                        effort: Some(effort),
+                    });
+                    return;
+                }
                 if self.panel != Some(Panel::Login)
                     && !(self.panel == Some(Panel::LoadingModels) && self.models_account == account)
                 {
                     return;
-                }
-                for item in &mut models {
-                    item.name = clean(&item.name, false);
                 }
                 self.models_account = account;
                 self.models_label = clean(&label, false);
@@ -464,6 +660,8 @@ impl App {
 
     fn fail(&mut self, message: &str) {
         self.pending = None;
+        self.pending_provider = None;
+        self.provider_reset_effort = false;
         // PTY input may still arrive after the queued batch is discarded.
         // Only a requested switch puts the destination of that input in doubt.
         if self.switch == Switch::Pending {
@@ -500,6 +698,7 @@ impl App {
                 .models
                 .iter()
                 .position(|m| Some(&m.slug) == self.model.as_ref()),
+            Panel::Effort => EFFORTS.iter().position(|&e| e == self.effort),
             _ => None,
         }
         .unwrap_or(0);
@@ -511,8 +710,97 @@ impl App {
     }
 
     fn accounts(&mut self) {
+        self.pending_provider = None;
         self.panel(Panel::LoadingAccounts);
         self.outbox.push(Request::Accounts);
+    }
+
+    fn open_effort_picker(&mut self) {
+        if self.account.is_none() || self.model.is_none() {
+            self.notify("Choose a provider first with /provider.");
+            return;
+        }
+        if self.running() || self.pending.is_some() {
+            self.notify("Stop the reply before changing effort.");
+            return;
+        }
+        self.panel(Panel::Effort);
+    }
+
+    fn set_effort(&mut self, effort: Effort) {
+        if self.account.is_none() || self.model.is_none() {
+            self.notify("Choose a provider first with /provider.");
+            return;
+        }
+        if self.running() || self.pending.is_some() {
+            self.notify("Stop the reply before changing effort.");
+            return;
+        }
+        if effort == self.effort {
+            self.notify(&format!("Effort is already {}.", effort.as_str()));
+            return;
+        }
+        self.switch(Request::Effort {
+            session: self.active.clone(),
+            effort,
+        });
+    }
+
+    fn submit_provider_args(&mut self, args: &str) {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        if tokens.is_empty() {
+            self.provider_reset_effort = true;
+            self.accounts();
+            return;
+        }
+        if tokens.len() > 3 {
+            self.notify("Usage: /provider --<provider> [--<model>] [--<effort>]");
+            return;
+        }
+        let cleaned: Vec<&str> = tokens.into_iter().map(strip_flag_prefix).collect();
+        if cleaned.iter().any(|t| t.is_empty()) {
+            self.notify("Usage: /provider --<provider> [--<model>] [--<effort>]");
+            return;
+        }
+        let provider = cleaned[0].to_string();
+        let (model, effort) = match cleaned.as_slice() {
+            [_] => (None, Some(Effort::Medium)),
+            [_, second] => (Some((*second).to_string()), None),
+            [_, second, third] => match Effort::parse(third) {
+                Some(eff) => (Some((*second).to_string()), Some(eff)),
+                None => {
+                    self.notify("Invalid effort. Use low, medium, high, or xhigh.");
+                    return;
+                }
+            },
+            _ => unreachable!(),
+        };
+        self.panel = None;
+        self.provider_reset_effort = false;
+        self.pending_provider = Some(PendingProvider {
+            provider,
+            model,
+            effort,
+            resolved_account: None,
+        });
+        self.notify("Switching provider…");
+        self.outbox.push(Request::Accounts);
+    }
+
+    fn submit_effort_args(&mut self, args: &str) {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        if tokens.is_empty() {
+            self.open_effort_picker();
+            return;
+        }
+        if tokens.len() != 1 {
+            self.notify("Usage: /effort <low|medium|high|xhigh>");
+            return;
+        }
+        match Effort::parse(tokens[0]) {
+            Some(effort) => self.set_effort(effort),
+            None => self.notify("Invalid effort. Use low, medium, high, or xhigh."),
+        }
     }
 
     fn models(&mut self, account: String) {
@@ -550,11 +838,22 @@ impl App {
             "/new" => self.switch(Request::New),
             "/demo" => self.switch(Request::Demo),
             "/themes" => self.panel(Panel::Themes),
-            "/agents" | "/accounts" => self.accounts(),
-            "/models" => match &self.account {
-                Some(account) => self.models(account.clone()),
-                None => self.accounts(),
-            },
+            "/provider" => {
+                self.provider_reset_effort = true;
+                self.accounts();
+            }
+            "/agents" | "/accounts" => {
+                self.provider_reset_effort = false;
+                self.accounts();
+            }
+            "/models" => {
+                self.provider_reset_effort = false;
+                match &self.account {
+                    Some(account) => self.models(account.clone()),
+                    None => self.accounts(),
+                }
+            }
+            "/effort" => self.open_effort_picker(),
             "/usage" => self.outbox.push(Request::Usage),
             "/inspect" if self.model.is_none() => {
                 self.notify("Connect ChatGPT first with /connect.")
@@ -580,6 +879,22 @@ impl App {
             .strip_prefix("/inspect")
             .is_some_and(|s| s.starts_with(char::is_whitespace));
         if text.starts_with('/') && !inspection {
+            if let Some(rest) = text.strip_prefix("/provider")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let args = rest.to_string();
+                self.drafts.get_mut(&self.active).unwrap().clear();
+                self.submit_provider_args(&args);
+                return;
+            }
+            if let Some(rest) = text.strip_prefix("/effort")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let args = rest.to_string();
+                self.drafts.get_mut(&self.active).unwrap().clear();
+                self.submit_effort_args(&args);
+                return;
+            }
             let builtin = match text {
                 "/" => Some("/"),
                 "/connect" | "/accounts" => Some("/agents"),
@@ -672,11 +987,20 @@ impl App {
             },
             Panel::Models => {
                 if let Some(model) = self.models.get(self.selected) {
+                    let effort = std::mem::take(&mut self.provider_reset_effort)
+                        .then_some(Effort::Medium);
                     self.switch(Request::Select {
                         session: self.active.clone(),
                         account: self.models_account.clone(),
                         model: model.slug.clone(),
+                        effort,
                     });
+                }
+            }
+            Panel::Effort => {
+                let effort = EFFORTS[self.selected];
+                if effort != self.effort {
+                    self.set_effort(effort);
                 }
             }
             _ => {}
@@ -691,6 +1015,7 @@ impl App {
             Panel::Themes => THEMES.len(),
             Panel::Accounts => self.accounts.len() + 1,
             Panel::Models => self.models.len(),
+            Panel::Effort => EFFORTS.len(),
             _ => 0,
         }
     }
@@ -811,6 +1136,7 @@ impl App {
                 Char('t' | 'T') => self.command("/themes"),
                 Char('a' | 'A') => self.command("/accounts"),
                 Char('m' | 'M') => self.command("/models"),
+                Char('e' | 'E') => self.command("/effort"),
                 _ => {}
             }
             return;
@@ -825,8 +1151,12 @@ impl App {
                     self.outbox.push(Request::AbortLogin);
                 }
                 if palette && panel != Panel::Commands {
+                    self.provider_reset_effort = false;
                     self.panel(Panel::Commands);
                 } else {
+                    if panel != Panel::ConfirmLogout {
+                        self.provider_reset_effort = false;
+                    }
                     self.panel = (panel == Panel::ConfirmLogout).then_some(Panel::Accounts);
                 }
                 return;
