@@ -105,7 +105,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let (cursor, column) = draft.position(app.editor_width);
     let lines = draft.rows.len().min(h.div_ceil(3).clamp(1, 6) as usize) as u16;
     let split = app.model_name.as_ref().is_some_and(|name| {
-        h >= 9 && name.width() + "  Using ChatGPT plan  /usage".len() > area.width as usize - 3
+        h >= 9
+            && name.width() + 3 + app.effort.as_str().len() + "  Using ChatGPT plan  /usage".len()
+                > area.width as usize - 3
     });
     let context = u16::from(h >= 6) + u16::from(split);
     let pad = u16::from(h >= 15);
@@ -269,17 +271,18 @@ fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
         Some(provider) => format!("{provider} CLI"),
         None => "Using ChatGPT plan".to_string(),
     };
+    let model_effort = format!("{name} · {}", app.effort.as_str());
     let mut plan = vec![plan_label.fg(p.muted), "  /usage".fg(p.secondary)];
     if area.height == 2 {
         frame.render_widget(
-            Span::raw(fit(name, area.width.into()))
+            Span::raw(fit(&model_effort, area.width.into()))
                 .bold()
                 .fg(p.secondary),
             row(area, 0),
         );
         frame.render_widget(Line::from(plan), row(area, 1));
     } else {
-        plan.insert(0, format!("{name}  ").bold().fg(p.secondary));
+        plan.insert(0, format!("{model_effort}  ").bold().fg(p.secondary));
         frame.render_widget(Line::from(plan), area);
     }
 }
@@ -359,7 +362,10 @@ fn footer(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
     } else if app.notice_max > 0 {
         frame.render_widget("PgUp/PgDn  Read notice   Esc close".fg(p.secondary), area);
     } else if app.chord {
-        frame.render_widget("L list N new A acct M model T theme".fg(p.secondary), area);
+        frame.render_widget(
+            "L list N new A acct M model E effort T theme".fg(p.secondary),
+            area,
+        );
     } else if bytes > MAX_BYTES * 9 / 10 {
         frame.render_widget(format!("{bytes}/{MAX_BYTES} bytes").fg(p.warning), area);
     } else if app.panel.is_some() {

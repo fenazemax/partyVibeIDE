@@ -8,7 +8,7 @@ use ratatui::{
 use super::{fit, inset, pair, row};
 use crate::{
     app::{App, HELP, Panel},
-    protocol::AccountStatus,
+    protocol::{AccountStatus, EFFORTS},
     theme::{Palette, THEMES},
 };
 
@@ -72,6 +72,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, panel: Panel, area: Rect, p
                 "↑↓ move   Enter select   Esc back"
             },
         ),
+        Panel::Effort => ("Reasoning effort", "↑↓ move   Enter select   Esc back"),
     };
     if title > 0 {
         let header = inset(row(inner, pad), 1);
@@ -200,6 +201,13 @@ fn entry(app: &App, panel: Panel, i: usize, width: usize, p: Palette) -> (Line<'
             } else {
                 Line::from("No models available.".fg(p.muted))
             }
+        }
+        Panel::Effort => {
+            let effort = EFFORTS[i];
+            if effort == app.effort {
+                right = "current".fg(p.secondary);
+            }
+            Line::from(effort.as_str())
         }
     };
     (left, right.into())

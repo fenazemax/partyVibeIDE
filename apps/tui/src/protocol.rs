@@ -4,6 +4,41 @@ use crate::theme::Theme;
 
 pub const MAX_BYTES: usize = 16_384;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Xhigh,
+}
+
+pub const EFFORTS: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh];
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let token = raw.trim();
+        let value = token.strip_prefix("--").unwrap_or(token);
+        match value.to_ascii_lowercase().as_str() {
+            "low" => Some(Effort::Low),
+            "medium" => Some(Effort::Medium),
+            "high" => Some(Effort::High),
+            "xhigh" => Some(Effort::Xhigh),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Request {
@@ -35,6 +70,12 @@ pub enum Request {
         session: String,
         account: String,
         model: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<Effort>,
+    },
+    Effort {
+        session: String,
+        effort: Effort,
     },
     Usage,
     Commands,
@@ -79,6 +120,8 @@ pub enum Response {
         model: Option<String>,
         #[serde(rename = "modelName")]
         model_name: Option<String>,
+        #[serde(default)]
+        effort: Option<Effort>,
     },
     Theme {
         name: Theme,
