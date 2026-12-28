@@ -211,6 +211,20 @@ function deriveActiveWorktreeView(
   };
 }
 
+export interface ConfirmDialogRequest {
+  title: string;
+  description?: string;
+  path?: string;
+  warning?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  variant?: 'danger' | 'default';
+}
+
+export interface ConfirmDialogState extends ConfirmDialogRequest {
+  resolve: (confirmed: boolean) => void;
+}
+
 interface AdeState {
   projects: ProjectRecord[];
   projectLinks: Record<string, string>;
@@ -292,8 +306,11 @@ interface AdeState {
   remoteFileError: string | null;
 
   toast: string | null;
+  confirmDialog: ConfirmDialogState | null;
 
   setToast: (msg: string | null) => void;
+  requestConfirm: (req: ConfirmDialogRequest) => Promise<boolean>;
+  resolveConfirmDialog: (confirmed: boolean) => void;
   setCenterMode: (mode: CenterMode) => void;
   setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
@@ -523,13 +540,14 @@ async function confirmAction(
   message: string,
   detail?: string,
   confirmLabel?: string,
+  variant: 'danger' | 'default' = 'danger',
 ): Promise<boolean> {
-  if (typeof window !== 'undefined' && typeof window.partyvibe?.confirmDialog === 'function') {
-    return window.partyvibe.confirmDialog({ message, detail, confirmLabel });
-  }
-  return typeof window !== 'undefined' && typeof window.confirm === 'function'
-    ? window.confirm(detail ? `${message}\n${detail}` : message)
-    : false;
+  return useAdeStore.getState().requestConfirm({
+    title: message,
+    description: detail,
+    confirmLabel,
+    variant,
+  });
 }
 
 async function canDiscardFile(state: AdeState): Promise<boolean> {
@@ -724,6 +742,34 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   remoteFileError: null,
 
   toast: null,
+  confirmDialog: null,
+
+  requestConfirm: (req) => {
+    // In headless Node tests (no DOM / ConfirmDialog mounted), fall back to mocked confirmDialog.
+    if (typeof document === 'undefined') {
+      if (typeof window !== 'undefined' && typeof window.partyvibe?.confirmDialog === 'function') {
+        return window.partyvibe.confirmDialog({
+          message: req.title,
+          detail: [req.path, req.description, req.warning].filter(Boolean).join('\n') || undefined,
+          confirmLabel: req.confirmLabel,
+          cancelLabel: req.cancelLabel,
+        });
+      }
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      const prev = get().confirmDialog;
+      if (prev) prev.resolve(false);
+      set({ confirmDialog: { ...req, resolve } });
+    });
+  },
+
+  resolveConfirmDialog: (confirmed) => {
+    const current = get().confirmDialog;
+    if (!current) return;
+    set({ confirmDialog: null });
+    current.resolve(confirmed);
+  },
 
   setToast: (msg) => {
     set({ toast: msg });
@@ -1704,34 +1750,57 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
     const tree = get().worktreesByProject[projectId]?.find((w) => w.path === worktreePath);
-    const warning = tree && get().tuiActivity.dirtyWorktrees.includes(tree.id)
-      ? '\nНеотправленный текст в TUI будет потерян.' : '';
-    const confirmed = await confirmAction(
-      `Удалить worktree?`,
-      `${worktreePath}\nВетка останется в Git.${warning}`,
-      'Удалить',
-    );
+    const hasDirtyTui = Boolean(tree && get().tuiActivity.dirtyWorktrees.includes(tree.id));
+    const confirmed = await get().requestConfirm({
+      title: 'Удалить worktree?',
+      path: worktreePath,
+      description: 'Ветка останется в Git.',
+      warning: hasDirtyTui ? 'Неотправленный текст в TUI будет потерян.' : undefined,
+      confirmLabel: 'Удалить',
+      cancelLabel: 'Отмена',
+      variant: 'danger',
+    });
     if (!confirmed) return;
-    let wts: WorktreeInfo[];
-    try {
-      wts = await window.partyvibe.removeWorktree(projectId, worktreePath, false);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/modified or untracked|not empty|use --force/i.test(msg)) {
-        const forceConfirmed = await confirmAction(
-          'В worktree есть незакоммиченные или неотслеживаемые файлы. Удалить принудительно?',
-          worktreePath,
-          'Удалить принудительно',
-        );
-        if (!forceConfirmed) return;
-        try {
-          wts = await window.partyvibe.removeWorktree(projectId, worktreePath, true);
-        } catch (forceErr) {
-          get().setToast(`Не удалось удалить worktree: ${String(forceErr)}`);
-          return;
+
+    let force = false;
+    let wts: WorktreeInfo[] | null = null;
+    while (!wts) {
+      try {
+        wts = await window.partyvibe.removeWorktree(projectId, worktreePath, force);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!force && /modified or untracked|not empty|use --force/i.test(msg)) {
+          const forceConfirmed = await get().requestConfirm({
+            title: 'Удалить worktree принудительно?',
+            path: worktreePath,
+            description:
+              'В worktree есть незакоммиченные или неотслеживаемые файлы. Они будут удалены без возможности восстановления.',
+            confirmLabel: 'Удалить принудительно',
+            cancelLabel: 'Отмена',
+            variant: 'danger',
+          });
+          if (!forceConfirmed) return;
+          force = true;
+          continue;
         }
-      } else {
-        get().setToast(`Удаление отменено: ${msg}`);
+        if (
+          /EBUSY|EPERM|EACCES|permission denied|resource busy or locked|being used by another process/i.test(
+            msg,
+          )
+        ) {
+          const retryConfirmed = await get().requestConfirm({
+            title: 'Папка worktree занята другим процессом',
+            path: worktreePath,
+            description:
+              'Агенты, TUI и терминалы PartyVibe уже остановлены. Закройте внешние редакторы, терминалы или Проводник, открытые в этой папке, и повторите попытку.',
+            confirmLabel: 'Повторить',
+            cancelLabel: 'Отмена',
+            variant: 'danger',
+          });
+          if (!retryConfirmed) return;
+          continue;
+        }
+        get().setToast(`Не удалось удалить worktree: ${msg}`);
         return;
       }
     }

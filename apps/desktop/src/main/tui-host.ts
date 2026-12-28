@@ -23,6 +23,7 @@ import workerPath from '../daemon/tui/worker?modulePath';
 import { AgentError, type RuntimeEvent } from '../daemon/tui/runtime';
 import { providerMessage, TuiProvider } from './tui-provider';
 import { checkoutKey } from './tui-inspect';
+import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 
 export interface TuiShareCallbacks {
   onSpawn(opts: { id: string; worktreeId: string; agentType?: AgentType; cols: number; rows: number }): void;
@@ -49,6 +50,7 @@ interface Pane {
 export class TuiHost {
   private readonly panes = new Map<string, Pane>();
   private readonly cliControllers = new Map<number, AbortController>();
+  private readonly cliWorktrees = new Map<number, { tree: string; cwd: string }>();
   private readonly cliSessions = new Map<string, string>();
   private worker?: Electron.UtilityProcess;
   private provider?: TuiProvider;
@@ -133,6 +135,7 @@ export class TuiHost {
           if (!agentType) throw new AgentError('Unsupported CLI agent.');
           const pane = Array.from(this.panes.values()).find((p) => p.checkout === tree);
           if (!pane) throw new AgentError('Open the worktree pane to run this agent.');
+          this.cliWorktrees.set(id, { tree: pane.tree, cwd: pane.cwd });
           const resolvedTree = await this.localTree(pane.cwd, pane.tree);
           if (resolvedTree.path !== pane.cwd || resolvedTree.id !== pane.tree) {
             throw new AgentError('Worktree changed.');
@@ -161,10 +164,12 @@ export class TuiHost {
         })().then(
           () => {
             this.cliControllers.delete(id);
+            this.cliWorktrees.delete(id);
             if (worker === this.worker) this.post({ type: 'cli-done', id });
           },
           (error) => {
             this.cliControllers.delete(id);
+            this.cliWorktrees.delete(id);
             if (worker === this.worker) {
               this.post({ type: 'cli-done', id, error: providerMessage(error) });
             }
@@ -175,6 +180,7 @@ export class TuiHost {
       if (msg.type === 'cli-abort') {
         this.cliControllers.get(msg.id)?.abort();
         this.cliControllers.delete(msg.id);
+        this.cliWorktrees.delete(msg.id);
         return;
       }
       if (msg.type === 'withdraw') return provider.withdraw(msg.id);
@@ -513,6 +519,29 @@ export class TuiHost {
     if (pane.dirty || pane.input.pending) this.notify();
   }
 
+  async stopWorktree(worktreeId: string, worktreePath: string): Promise<void> {
+    for (const [id, meta] of [...this.cliWorktrees.entries()]) {
+      if (meta.tree === worktreeId || isPathInside(meta.cwd, worktreePath)) {
+        this.cliControllers.get(id)?.abort();
+        this.cliControllers.delete(id);
+        this.cliWorktrees.delete(id);
+      }
+    }
+    const matching = [...this.panes.entries()].filter(
+      ([, pane]) => pane.tree === worktreeId || isPathInside(pane.cwd, worktreePath),
+    );
+    const waits: Promise<void>[] = [];
+    for (const [id, pane] of matching) {
+      const term = pane.term;
+      pane.term = undefined;
+      this.stop(id, 0);
+      if (term) {
+        waits.push(terminatePtyAndWait(term));
+      }
+    }
+    await Promise.all(waits);
+  }
+
   detachAll(): void {
     for (const id of this.panes.keys()) this.stop(id);
   }
@@ -520,6 +549,7 @@ export class TuiHost {
   close(): void {
     for (const controller of this.cliControllers.values()) controller.abort();
     this.cliControllers.clear();
+    this.cliWorktrees.clear();
     this.detachAll();
     this.provider?.close();
     this.provider = undefined;

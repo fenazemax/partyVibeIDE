@@ -5,6 +5,7 @@ import { AgentWorkspace } from './components/AgentWorkspace';
 import { DesktopUpdate, DesktopUpdateBanner } from './components/DesktopUpdate';
 import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { UserAvatar } from './components/UserAvatar';
@@ -391,6 +392,7 @@ export function App() {
       </div>
 
       {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}
+      <ConfirmDialog />
 
       {streamPiPMode && remoteVideoStream && (
         <FloatingStreamPiP
