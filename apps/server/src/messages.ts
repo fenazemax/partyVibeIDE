@@ -5,6 +5,7 @@ import {
   AgentTypeSchema,
   CollaborationIdSchema,
   PartyThreadSchema,
+  SoundboardSoundIdSchema,
   WorktreeVisibilitySchema,
   type PartyWsClientMsg,
 } from '@partyvibe/shared';
@@ -171,6 +172,100 @@ const clientMessage = z.discriminatedUnion('type', [
     params: payload(32 * KiB).pipe(z.record(z.unknown())),
   }),
   z.object({ type: z.literal('rpc.response'), ...reply, ok: z.boolean(), data: payload(8 * MiB).optional(), error }),
+  z.object({
+    type: z.literal('prediction.create'),
+    spaceId: id,
+    preset: z.enum(['no_errors', 'more_than_5_files', 'under_60s', 'agent_apologizes', 'custom']),
+    question: z.string().max(160).regex(/\S/),
+    optionA: z.string().max(60).regex(/\S/),
+    optionB: z.string().max(60).regex(/\S/),
+    targetWorktreeId: worktreeId.optional(),
+    lockSeconds: z.number().int().min(10).max(120).optional(),
+  }),
+  z.object({
+    type: z.literal('prediction.bet'),
+    spaceId: id,
+    predictionId: id,
+    outcome: z.enum(['A', 'B']),
+    amount: z.number().int().min(1).max(1_000_000),
+  }),
+  z.object({ type: z.literal('prediction.lock'), spaceId: id, predictionId: id }),
+  z.object({
+    type: z.literal('prediction.resolve'),
+    spaceId: id,
+    predictionId: id,
+    winningOutcome: z.enum(['A', 'B']),
+  }),
+  z.object({ type: z.literal('prediction.cancel'), spaceId: id, predictionId: id }),
+  z.object({ type: z.literal('bingo.new'), spaceId: id }),
+  z.object({
+    type: z.literal('bingo.toggle'),
+    spaceId: id,
+    cardId: id,
+    cellIndex: z.number().int().min(0).max(8),
+  }),
+  z.object({
+    type: z.literal('bingo.edit'),
+    spaceId: id,
+    cardId: id,
+    cellIndex: z.number().int().min(0).max(8),
+    text: z.string().max(90).regex(/\S/),
+  }),
+  z.object({
+    type: z.literal('prompt.suggest'),
+    worktreeId,
+    text: z.string().max(1000).regex(/\S/),
+  }),
+  z.object({
+    type: z.literal('prompt.suggest.dismiss'),
+    worktreeId,
+    suggestionId: id,
+  }),
+  z.object({
+    type: z.literal('prompt.suggest.pause'),
+    worktreeId,
+    paused: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('question.vote'),
+    worktreeId,
+    requestId: id,
+    fieldKey: z.string().min(1).max(128),
+    optionValue: z.string().min(1).max(512),
+    multiple: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('challenge.optin'),
+    worktreeId,
+    enabled: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('challenge.spin'),
+    spaceId: id,
+    worktreeId,
+  }),
+  z.object({
+    type: z.literal('challenge.respond'),
+    spaceId: id,
+    worktreeId,
+    challengeId: id,
+    action: z.enum(['accept', 'skip', 'complete']),
+  }),
+  z.object({
+    type: z.literal('challenge.item.add'),
+    spaceId: id,
+    text: z.string().max(120).regex(/\S/),
+  }),
+  z.object({
+    type: z.literal('challenge.item.remove'),
+    spaceId: id,
+    itemId: id,
+  }),
+  z.object({
+    type: z.literal('soundboard.play'),
+    spaceId: id,
+    soundId: SoundboardSoundIdSchema,
+  }),
 ]);
 
 export function parseClientMessage(input: unknown): PartyWsClientMsg | null {

@@ -1,22 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Check,
-  Code2,
   CornerUpLeft,
   Download,
-  Eraser,
   Eye,
   EyeOff,
-  FolderOpen,
+  FolderGit2,
   FolderPlus,
   GitBranch,
   Globe,
   ImagePlus,
   ListOrdered,
   Maximize2,
-  MessageSquarePlus,
   Minimize2,
-  Pencil,
   Play,
   Plus,
   Radio,
@@ -35,6 +31,7 @@ import {
   type PromptDelivery,
 } from '@partyvibe/shared';
 import { chatKey, currentThreadTarget, useAdeStore } from '../store/adeStore';
+import { useBranchHealthStore, useBranchHealthSync } from '../store/branchHealth';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { legacyThread, remoteProjectKey, sensitivePrompt, threadEvents, threadList } from '../store/threads';
 import {
@@ -45,86 +42,21 @@ import {
 } from '../utils/imageAttachments';
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
 import { ComposerSuggestions, useComposerSuggestions } from './ComposerSuggestions';
+import { formatUiError } from '../utils/errors';
 import { OpenCodeControls } from './OpenCodeControls';
-import { BranchHealth } from './BranchHealth';
 import { AgentHud } from './AgentHud';
 import { AgentQuestionDialog } from './AgentQuestionDialog';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
-import { StreamPickerModal } from './StreamPickerModal';
+import { OwnerChallengeBanner } from './ChallengeWheelWidget';
+import { CanvasToolPopover } from './CanvasToolPopover';
+import { ProviderModelPopover } from './ProviderModelPopover';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
-import { UserAvatar } from './UserAvatar';
 
-const CANVAS_COLORS = ['#e85d2a', '#f3f1ea', '#38c172', '#d9a036'];
+const DEFAULT_CANVAS_COLOR = '#e85d2a';
 
-const ACTIVITY_LABELS: Record<string, string> = {
-  chat: 'смотрит чат',
-  diff: 'смотрит Diff',
-  files: 'смотрит файлы',
-  stream: 'смотрит стрим',
-  drawing: 'рисует на холсте',
-};
-
-const DEFAULT_MODELS: Array<{ id: string; label: string }> = [
-  { id: '', label: 'Модель: по умолчанию' },
-];
-
-type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
-const EFFORT_LEVELS: Array<{ id: EffortLevel; short: string }> = [
-  { id: 'low', short: 'Low' },
-  { id: 'medium', short: 'Med' },
-  { id: 'high', short: 'High' },
-  { id: 'xhigh', short: 'XHigh' },
-];
-
-interface ModelFamily {
-  baseId: string;
-  label: string;
-  variants: Partial<Record<EffortLevel, string>>;
-  directId?: string;
-}
-
-function groupModelsIntoFamilies(models: Array<{ id: string; label: string }>): ModelFamily[] {
-  const families: ModelFamily[] = [];
-  const byBase = new Map<string, ModelFamily>();
-  for (const m of models) {
-    if (!m.id) {
-      families.push({ baseId: '', label: m.label, variants: {}, directId: '' });
-      continue;
-    }
-    const idMatch = m.id.match(/^(.+)-(low|medium|high|xhigh)$/i);
-    if (idMatch) {
-      const baseId = idMatch[1]!;
-      const eff = idMatch[2]!.toLowerCase() as EffortLevel;
-      const cleanLabel = m.label.replace(/\s*\((Low|Medium|High|XHigh)\)\s*$/i, '').trim() || baseId;
-      let fam = byBase.get(baseId);
-      if (!fam) {
-        fam = { baseId, label: cleanLabel, variants: {} };
-        byBase.set(baseId, fam);
-        families.push(fam);
-      }
-      fam.variants[eff] = m.id;
-    } else {
-      families.push({ baseId: m.id, label: m.label, variants: {}, directId: m.id });
-    }
-  }
-  return families;
-}
-
-function resolveModelForFamily(fam: ModelFamily, effort: EffortLevel): string {
-  if (fam.directId !== undefined) return fam.directId;
-  if (fam.variants[effort]) return fam.variants[effort]!;
-  return (
-    fam.variants.medium ??
-    fam.variants.high ??
-    fam.variants.low ??
-    fam.variants.xhigh ??
-    fam.baseId
-  );
-}
-
-export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
+export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const state = useAdeStore();
   const {
     activeWorktree,
@@ -138,9 +70,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     setSelectedModel,
     setSelectedEffort,
     centerMode,
-    setCenterMode,
     remoteCenterMode,
-    setRemoteCenterMode,
     setRightTab,
     openFile,
     chatEventsByWorktree,
@@ -163,10 +93,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     canvasStrokesByWorktree,
     canvasCursorsByWorktree,
     canvasPinsByWorktree,
-    sharedPortsByLocalId,
     pendingExecRequests,
-    broadcastingWorktreeId,
-    broadcastingInfo,
     sendPrompt,
     stopAgent,
     removeQueuedPrompt,
@@ -178,24 +105,32 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     addProject,
     createNewProject,
     partySendChat,
+    partySuggestPrompt,
+    partyDismissPromptSuggestion,
+    partyVoteQuestionOption,
+    partyChallengeRespond,
+    promptSuggestionsByWorktree,
+    suggestionsPausedByWorktree,
+    toggleSuggestionsPaused,
+    questionVotesByKey,
     partySendSideComment,
     commitCanvasStroke,
     clearCanvas,
     addCanvasPin,
     deleteCanvasPin,
-    shareLocalPort,
-    unshareLocalPort,
     openFriendTunnel,
     checkoutRemoteSnapshot,
     requestRemoteExec,
     respondRemoteExec,
-    startWindowStream,
-    stopWindowStream,
     watchRemoteStream,
     updateWatcherActivity,
   } = state;
 
   const isSpectator = Boolean(activeRemoteWorktree);
+  useBranchHealthSync(isSpectator ? null : activeWorktree);
+  const branchBehind = useBranchHealthStore((s) =>
+    !isSpectator && activeWorktree ? s.byWorktreeId[activeWorktree.id]?.info?.behind ?? 0 : 0,
+  );
   const isTui = !isSpectator && centerMode === 'tui';
   const chatId = activeWorktree && activeSessionIdByWorktree[activeWorktree.id];
   const session = activeWorktree && sessionsByWorktree[activeWorktree.id]?.find((item) => item.id === chatId);
@@ -265,7 +200,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     || Object.values(draftAttachments).some(items => items.length > 0));
   useUpdateDraft('comment', Boolean(commentText));
   const [drawTool, setDrawTool] = useState<DrawTool>('off');
-  const [drawColor, setDrawColor] = useState(CANVAS_COLORS[0]!);
+  const [drawColor, setDrawColor] = useState(DEFAULT_CANVAS_COLOR);
   const [hideDrawings, setHideDrawings] = useState(false);
   const selectDrawTool = (next: DrawTool) => {
     setDrawTool(next);
@@ -276,9 +211,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
       updateWatcherActivity('drawing');
     }
   };
-  const [showPortForm, setShowPortForm] = useState(false);
-  const [showStreamPicker, setShowStreamPicker] = useState(false);
-  const [portInput, setPortInput] = useState('5173');
   const [selectedScript, setSelectedScript] = useState('');
   const [modelsByAgent, setModelsByAgent] = useState<
     Partial<Record<AgentType, Array<{ id: string; label: string }>>>
@@ -286,7 +218,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const [loadingModels, setLoadingModels] = useState(false);
   const modelsRequest = useRef(0);
   const [modelError, setModelError] = useState('');
-  const [customModelMode, setCustomModelMode] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef<HTMLElement | null>(null);
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
@@ -307,6 +238,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
       return false;
     }
   });
+  const [spectatorComposeMode, setSpectatorComposeMode] = useState<'suggest' | 'chat'>('suggest');
   const [draggingComposer, setDraggingComposer] = useState(false);
 
   const toggleComposerExpanded = () => {
@@ -321,7 +253,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
 
   const startComposerResize = (startY: number) => {
     const workspaceHeight = workspaceRef.current?.getBoundingClientRect().height ?? window.innerHeight;
-    const maxHeight = Math.max(220, Math.floor(workspaceHeight * 0.8));
+    const maxHeight = Math.max(180, Math.floor(workspaceHeight * 0.55));
     const currentH =
       composerBoxRef.current?.getBoundingClientRect().height ?? composerHeight ?? 136;
     const startH = Math.min(maxHeight, Math.max(100, currentH));
@@ -372,7 +304,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
         }
       })
       .catch((err) => {
-        if (request === modelsRequest.current) setModelError(String(err));
+        if (request === modelsRequest.current) setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
       })
       .finally(() => { if (request === modelsRequest.current) setLoadingModels(false); });
   };
@@ -382,7 +314,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     setModelError('');
     setLoadingModels(false);
     if (isTui || !agents.length || selectedAgent === 'pty' || !activeWorktree) return;
-    setCustomModelMode(false);
     if (selectedAgent === 'opencode') setModelsByAgent((prev) => ({ ...prev, opencode: undefined }));
     if (selectedAgent === 'opencode' || !modelsByAgent[selectedAgent]) {
       loadModels(selectedAgent, false);
@@ -412,22 +343,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     void loadPendingOpenCodeQuestions(chatId, activeWorktree.path);
   }, [selectedAgent, chatId, localKey, activeWorktree?.path, loadPendingOpenCodeQuestions, isTui]);
 
-  const availableModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
-  const modelFamilies: ModelFamily[] = selectedAgent === 'opencode'
-    ? availableModels.map(({ id, label }) => ({ baseId: id, directId: id, label, variants: {} }))
-    : groupModelsIntoFamilies(availableModels);
-  const currentFamily =
-    modelFamilies.find(
-      (f) =>
-        f.directId === selectedModel ||
-        f.baseId === selectedModel ||
-        Object.values(f.variants).includes(selectedModel),
-    ) ?? null;
-  const effortIndex = Math.max(
-    0,
-    EFFORT_LEVELS.findIndex((e) => e.id === selectedEffort),
-  );
-
   const currentWorktreeId = activeRemoteWorktree?.id ?? activeWorktree?.id ?? null;
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
   const myPublishedWorktree =
@@ -439,9 +354,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const liveWatchers = activeRemoteWorktree
     ? activeRemoteWorktree.watchers
     : myPublishedWorktree?.watchers ?? [];
-  const isBroadcastingThisWt = Boolean(
-    activeWorktree && broadcastingWorktreeId === activeWorktree.id && broadcastingInfo?.active,
-  );
   const remoteEvents = activeRemoteWorktree ? chatEventsByWorktree[activeRemoteWorktree.id] ?? [] : [];
   const remoteDraft = activeRemoteWorktree ? draftsByWorktree[activeRemoteWorktree.id] : undefined;
   const rows = activeRemoteWorktree ? threadList(activeRemoteWorktree, remoteEvents, remoteDraft) : [];
@@ -459,7 +371,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
   const canvasPins = globalCanvasWorktreeId
     ? canvasPinsByWorktree[globalCanvasWorktreeId] ?? []
     : [];
-  const mySharedPorts = activeWorktree ? sharedPortsByLocalId[activeWorktree.id] ?? [] : [];
   const status = currentWorktreeId
     ? activeRemoteWorktree
       ? activeRemoteWorktree.agentStatus
@@ -472,7 +383,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     status === 'waiting_input';
   const runningElsewhere = isRunning && (activeWorktree ? runningChatByWorktree[activeWorktree.id] !== chatId
     : Boolean(activeRemoteWorktree && threadList(activeRemoteWorktree, remoteEvents)[0]?.id !== threadId));
-  const canShare = party?.connected && myPublishedWorktree?.isOnline && activeWorktree?.visibility === 'party';
   const canSubmit = activeRemoteWorktree
     ? party?.connected
     : Boolean(agents.length && !runningElsewhere && selectedAgent !== 'pty');
@@ -527,7 +437,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
       try {
         prepared.push(await prepareImageAttachment(file));
       } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
+        errors.push(formatUiError(err, { action: 'прикрепить изображение' }));
       }
     }
     setPreparingImages(count => count - 1);
@@ -582,8 +492,6 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     setCommentingAnchor(null);
     setCommentText('');
     setSelectedScript('');
-    setShowPortForm(false);
-    setShowStreamPicker(false);
   }, [currentWorktreeId, party?.activeSpaceId, localKey, threadId]);
 
   useEffect(() => {
@@ -692,7 +600,23 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     const targetKey = draftKey;
     try {
       if (isSpectator) {
-        await partySendChat(text);
+        const remotePaused = Boolean(
+          activeRemoteWorktree &&
+            (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+              activeRemoteWorktree.suggestionsPaused),
+        );
+        const canSuggest = Boolean(
+          activeRemoteWorktree &&
+            activeRemoteWorktree.isOnline &&
+            activeRemoteWorktree.visibility === 'party' &&
+            !remotePaused,
+        );
+        if (spectatorComposeMode === 'suggest' && canSuggest && activeRemoteWorktree) {
+          await partySuggestPrompt(activeRemoteWorktree.id, text);
+          useAdeStore.getState().setToast('Промпт предложен другу');
+        } else {
+          await partySendChat(text);
+        }
       } else {
         await sendPrompt(
           text,
@@ -705,6 +629,18 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
           })),
           deliveryOverride,
         );
+        // Auto-complete accepted Challenge Wheel challenge on next prompt (#59)
+        if (activeWorktree && party?.user && activeSpace?.challengeWheel) {
+          const pubWt = activeSpace.worktrees.find(
+            (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+          );
+          const acceptedCh = pubWt
+            ? activeSpace.challengeWheel.activeByWorktree[pubWt.id]
+            : undefined;
+          if (pubWt && acceptedCh && acceptedCh.status === 'accepted') {
+            void partyChallengeRespond(pubWt.id, acceptedCh.id, 'complete');
+          }
+        }
       }
       setDrafts((prev) => (prev[targetKey] === draft ? { ...prev, [targetKey]: { text: '', audience: '' } } : prev));
       if (!isSpectator && currentAttachments.length > 0) {
@@ -715,7 +651,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
         }));
       }
     } catch (error) {
-      useAdeStore.getState().setToast(String(error));
+      useAdeStore.getState().setToast(formatUiError(error, { action: 'отправить сообщение' }));
     }
   };
 
@@ -887,246 +823,8 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
         </div>
       )}
 
-      {/* Workspace sub-header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2">
-        <div className="flex min-w-0 items-center gap-3">
-          <h2 className="truncate text-[16px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
-            {activeRemoteWorktree ? activeRemoteWorktree.name : activeWorktree!.name}
-          </h2>
-          <span className="flex min-w-0 items-center gap-1.5 font-mono-code text-[13px] text-[var(--text-secondary)]">
-            <GitBranch className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <span className="truncate">{activeRemoteWorktree ? activeRemoteWorktree.branch : activeWorktree!.branch}</span>
-          </span>
-        </div>
-
-        {isSpectator && activeRemoteWorktree && (
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <div
-              role="tablist"
-              aria-label="Режим просмотра worktree"
-              className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-0.5 text-[13px]"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={!showRemoteTerminal}
-                onClick={() => setRemoteCenterMode('chat')}
-                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
-                  !showRemoteTerminal
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                Чат
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={showRemoteTerminal}
-                disabled={!remoteTerminalAvailable}
-                onClick={() => setRemoteCenterMode('pty')}
-                title={
-                  remoteTerminalAvailable
-                    ? 'Смотреть терминал агента владельца (только просмотр)'
-                    : activeRemoteWorktree.isOnline
-                      ? 'Терминал недоступен в режиме «Только Diff»'
-                      : 'Владелец worktree сейчас офлайн'
-                }
-                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
-                  showRemoteTerminal
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                Терминал агента
-              </button>
-            </div>
-            <span className="text-[12px] text-[var(--text-muted)]">
-              Только просмотр · {activeRemoteWorktree.ownerHandle.split('#')[0]}
-            </span>
-          </div>
-        )}
-
-        {!isSpectator && activeWorktree && (
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <select
-              value={selectedAgent}
-              disabled={isRunning || !agents.length}
-              onChange={(e) => setSelectedAgent(e.target.value as AgentType)}
-              aria-label="Выбор агента"
-              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-            >
-              {!agents.length && <option>Поиск агентов…</option>}
-              {agents.map((a) => (
-                <option key={a.type} value={a.type} disabled={isTui && a.type === 'pty'}>
-                  {a.label} {a.available ? '' : '(не найден)'}
-                </option>
-              ))}
-            </select>
-
-            <div
-              role="tablist"
-              className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-0.5 text-[13px]"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={centerMode === 'chat'}
-                onClick={() => setCenterMode('chat')}
-                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
-                  centerMode === 'chat'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                Чат
-              </button>
-              {tuiEnabled && <button
-                type="button"
-                role="tab"
-                aria-selected={isTui}
-                onClick={() => setCenterMode('tui')}
-                title="PartyVibe TUI · Claude, Antigravity, OpenCode, Codex, Kimi"
-                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
-                  isTui
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                TUI
-              </button>}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={centerMode === 'pty'}
-                disabled={!agents.length}
-                onClick={() => setCenterMode('pty')}
-                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
-                  centerMode === 'pty'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                Терминал агента
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1 border-l border-[var(--border-hairline)] pl-3">
-              {isBroadcastingThisWt ? (
-                <button
-                  type="button"
-                  onClick={stopWindowStream}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)]/20 px-2.5 py-1 text-[13px] font-medium text-[var(--accent)] transition-colors duration-150 hover:bg-[var(--accent)]/30"
-                  title={`Остановить стрим (${broadcastingInfo?.title})`}
-                >
-                  <Radio className="h-3.5 w-3.5 animate-pulse" />
-                  <span>Стоп</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setShowStreamPicker(true)}
-                  disabled={!canShare}
-                  className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                  title={canShare ? 'Запустить WebRTC стрим окна' : 'Нужен опубликованный worktree в пати'}
-                >
-                  <Radio className="h-3.5 w-3.5" />
-                  <span>Стрим</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowPortForm((v) => !v)}
-                disabled={!canShare}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 disabled:opacity-40 ${
-                  mySharedPorts.length > 0
-                    ? 'text-[var(--sem-add)] hover:bg-[var(--bg-hover)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-                title={canShare ? 'Расшарить локальный порт dev-сервера в пати' : 'Нужен опубликованный worktree в пати'}
-              >
-                <Globe className="h-3.5 w-3.5" />
-                <span className="tabular">
-                  {mySharedPorts.length > 0
-                    ? mySharedPorts.map((p) => `:${p.port}`).join(', ')
-                    : 'Порт'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void window.partyvibe.openInEditor(activeWorktree.path, 'code')}
-                className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                title="Открыть в VS Code"
-              >
-                <Code2 className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void window.partyvibe.openPath(activeWorktree.path)}
-                className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                title="Открыть папку в проводнике"
-              >
-                <FolderOpen className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {activeWorktree && <BranchHealth key={activeWorktree.id} worktree={activeWorktree} />}
       {activeRemoteWorktree && !showRemoteTerminal && (
         <ThreadPicker wt={activeRemoteWorktree} rows={rows} current={threadId} />
-      )}
-
-      {/* Share local port bar */}
-      {canShare && showPortForm && activeWorktree && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-5 py-2 text-[13px]">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const num = Number.parseInt(portInput, 10);
-              if (num > 0 && num <= 65535) {
-                void shareLocalPort(num);
-              }
-            }}
-            className="flex items-center gap-2"
-          >
-            <span className="text-[var(--text-secondary)]">Расшарить localhost:</span>
-            <input
-              type="number"
-              value={portInput}
-              onChange={(e) => setPortInput(e.target.value)}
-              className="w-20 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono-code text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="rounded bg-[var(--accent)] px-2.5 py-0.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)]"
-            >
-              Расшарить
-            </button>
-          </form>
-
-          {mySharedPorts.length > 0 && (
-            <div className="flex items-center gap-2">
-              {mySharedPorts.map((p) => (
-                <span
-                  key={p.port}
-                  className="inline-flex items-center gap-1.5 font-mono-code text-[12px] text-[var(--sem-add)]"
-                >
-                  :{p.port}
-                  <button
-                    type="button"
-                    onClick={() => void unshareLocalPort(p.port)}
-                    className="text-[var(--text-muted)] hover:text-[var(--sem-del)]"
-                    title="Закрыть порт"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
       )}
 
       {/* Body */}
@@ -1136,131 +834,26 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
       )}
       {!showRemoteTerminal && (isSpectator || centerMode === 'chat') && (
         <>
-          {/* Clean Canvas toolbar (13px discipline) */}
-          <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--border-hairline)] px-4 py-2 text-[13px] whitespace-nowrap text-[var(--text-secondary)]">
-            <div className="flex items-center gap-2">
-              <div
-                role="tablist"
-                className="inline-flex rounded border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-0.5"
-              >
-                <button
-                  type="button"
-                  onClick={() => selectDrawTool('off')}
-                  className={`rounded px-2 py-0.5 ${
-                    drawTool === 'off'
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  Курсор
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectDrawTool('pen')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
-                    drawTool === 'pen'
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Pencil className="h-3 w-3" />
-                  Кисть
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectDrawTool('laser')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
-                    drawTool === 'laser'
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Sparkles className="h-3 w-3" />
-                  Лазер
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectDrawTool('pin')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
-                    drawTool === 'pin'
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'hover:text-[var(--text-primary)]'
-                  }`}
-                  title="Тыкни в любое место чата, чтобы оставить пин-комментарий (как в Figma)"
-                >
-                  <MessageSquarePlus className="h-3 w-3" />
-                  Коммент
-                </button>
-              </div>
-
-              {(drawTool === 'pen' || drawTool === 'laser') && (
-                <div className="flex items-center gap-1.5 pl-1">
-                  {CANVAS_COLORS.map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() => setDrawColor(c)}
-                      style={{ backgroundColor: c }}
-                      className={`h-3.5 w-3.5 rounded-full transition-transform duration-150 ${
-                        drawColor === c ? 'scale-125 ring-2 ring-white/80' : 'opacity-70 hover:opacity-100'
-                      }`}
-                    />
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-3">
-              {/* Google Docs-style Live Watchers Stack */}
-              {liveWatchers.length > 0 && (
-                <div className="flex items-center gap-1.5 border-r border-[var(--border-hairline)] pr-3">
-                  <div className="flex -space-x-1.5">
-                    {liveWatchers.slice(0, 5).map((w) => (
-                      <UserAvatar
-                        key={w.id}
-                        username={w.username}
-                        avatarColor={w.avatarColor}
-                        avatarUrl={w.avatarUrl}
-                        size="xs"
-                        ring
-                        title={`${w.handle} · ${ACTIVITY_LABELS[w.activity] ?? 'смотрит'}`}
-                      />
-                    ))}
-                  </div>
-                  {liveWatchers.length > 5 && (
-                    <span className="tabular text-[11px] text-[var(--text-muted)]">
-                      +{liveWatchers.length - 5}
-                    </span>
-                  )}
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setHideDrawings((v) => !v)}
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                title={hideDrawings ? 'Показать рисунки' : 'Скрыть рисунки'}
-              >
-                {hideDrawings ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                <span>{hideDrawings ? 'Скрыто' : 'Холст'}</span>
-              </button>
-              {canvasStrokes.length > 0 && globalCanvasWorktreeId && (
-                <button
-                  type="button"
-                  onClick={() => clearCanvas(globalCanvasWorktreeId)}
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--sem-del)]"
-                  title="Очистить все рисунки"
-                >
-                  <Eraser className="h-3.5 w-3.5" />
-                  Очистить
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Full-width scrollable ChatUI with full-height Canvas & Figma Pins overlay */}
-          <div className="relative min-h-[120px] flex-1 overflow-y-auto">
-            <div className="relative min-h-full px-6 py-6">
+          {/* Full-width scrollable ChatUI with floating Canvas popover & full-height Canvas overlay */}
+          <div className="relative min-h-[120px] flex-1 overflow-hidden">
+            {activeRemoteWorktree?.visibility !== 'diff_only' && (
+              <CanvasToolPopover
+                drawTool={drawTool}
+                drawColor={drawColor}
+                hideDrawings={hideDrawings}
+                strokesCount={canvasStrokes.length}
+                liveWatchers={liveWatchers}
+                canClear={Boolean(globalCanvasWorktreeId)}
+                onSelectTool={selectDrawTool}
+                onSelectColor={setDrawColor}
+                onToggleHidden={() => setHideDrawings((v) => !v)}
+                onClear={() => {
+                  if (globalCanvasWorktreeId) clearCanvas(globalCanvasWorktreeId);
+                }}
+              />
+            )}
+            <div className="relative h-full overflow-y-auto">
+              <div className="relative min-h-full px-6 py-6">
               <ChatCanvasOverlay
                 globalWorktreeId={globalCanvasWorktreeId}
                 tool={drawTool}
@@ -1344,6 +937,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               <div ref={bottomRef} />
             </div>
             </div>
+            </div>
           </div>
 
           {/* Agent HUD (todo list + background tasks) docked directly above composer */}
@@ -1354,16 +948,146 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
           />
 
           {/* Pending question / permission dialog replaces composer for local user (#23, Orca-style) */}
-          {activeQuestions.length > 0 && (
-            <AgentQuestionDialog
-              questions={activeQuestions}
-              isSpectator={isSpectator}
-              onReply={async (reply) => {
-                if (!chatId) return;
-                await replyAgentQuestion({ chatId, ...reply });
-              }}
-            />
-          )}
+          {activeQuestions.length > 0 && (() => {
+            const ownerPubWt = !isSpectator && activeWorktree && party?.user
+              ? activeSpace?.worktrees.find(
+                  (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+                )
+              : undefined;
+            const voteWtId = isSpectator ? activeRemoteWorktree?.id : ownerPubWt?.id;
+            const qReqId = activeQuestions[0]?.requestId;
+            const qVotes = voteWtId && qReqId ? (questionVotesByKey[`${voteWtId}::${qReqId}`] ?? []) : [];
+            const canVoteHere = Boolean(
+              isSpectator &&
+                activeRemoteWorktree &&
+                activeRemoteWorktree.isOnline &&
+                activeRemoteWorktree.visibility === 'party',
+            );
+            return (
+              <AgentQuestionDialog
+                questions={activeQuestions}
+                isSpectator={isSpectator}
+                votes={qVotes}
+                myUserId={party?.user?.id}
+                onVote={
+                  canVoteHere && activeRemoteWorktree
+                    ? (opts) =>
+                        void partyVoteQuestionOption({
+                          worktreeId: activeRemoteWorktree.id,
+                          ...opts,
+                        })
+                    : undefined
+                }
+                onReply={async (reply) => {
+                  if (!chatId) return;
+                  await replyAgentQuestion({ chatId, ...reply });
+                }}
+              />
+            );
+          })()}
+
+          {/* Active Challenge Wheel banner for owner (#59) */}
+          {!isSpectator && activeQuestions.length === 0 && activeWorktree && activeSpace && party?.user && (() => {
+            const ownerPubWt = activeSpace.worktrees.find(
+              (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+            );
+            if (!ownerPubWt) return null;
+            return <OwnerChallengeBanner space={activeSpace} ownerWorktreeId={ownerPubWt.id} />;
+          })()}
+
+          {/* Incoming Backseat Prompt Suggestions bar for owner (#59) */}
+          {!isSpectator && activeQuestions.length === 0 && activeWorktree && (() => {
+            const ownerPubWt = party?.user
+              ? activeSpace?.worktrees.find(
+                  (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+                )
+              : undefined;
+            if (!ownerPubWt) return null;
+            const incoming = promptSuggestionsByWorktree[ownerPubWt.id] ?? [];
+            const paused =
+              suggestionsPausedByWorktree[ownerPubWt.id] ??
+              Boolean(ownerPubWt.suggestionsPaused);
+            if (incoming.length === 0 && !paused) return null;
+            return (
+              <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-4 py-2">
+                <div className="mx-auto max-w-[70ch] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                    <span className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                      <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>
+                        {paused
+                          ? `Приём идей на паузе${incoming.length > 0 ? ` (${incoming.length})` : ''}`
+                          : `Идеи от друзей (${incoming.length})`}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void toggleSuggestionsPaused(ownerPubWt.id)}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {paused ? 'Возобновить' : 'Пауза'}
+                    </button>
+                  </div>
+                  {!paused && (
+                    <div className="space-y-1">
+                      {incoming.map((sug) => (
+                        <div
+                          key={sug.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="shrink-0 font-medium"
+                              style={{ color: sug.authorColor }}
+                            >
+                              {sug.authorHandle.split('#')[0]}
+                            </span>
+                            <span className="truncate text-[var(--text-primary)]" title={sug.text}>
+                              {sug.text}
+                            </span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPrompt(prompt ? `${prompt}\n${sug.text}` : sug.text);
+                                void partyDismissPromptSuggestion(ownerPubWt.id, sug.id);
+                                inputRef.current?.focus();
+                              }}
+                              className="rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                              title="Вставить в поле ввода"
+                            >
+                              Вставить
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!agents.length || selectedAgent === 'pty'}
+                              onClick={() => {
+                                void partyDismissPromptSuggestion(ownerPubWt.id, sug.id);
+                                void sendPrompt(sug.text, !target || held || sensitive);
+                              }}
+                              className="rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                              title="Сразу отправить агенту"
+                            >
+                              Отправить
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void partyDismissPromptSuggestion(ownerPubWt.id, sug.id)}
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                              title="Отклонить"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Prompt Queue bar above composer (#22) */}
           {!isSpectator && activeQuestions.length === 0 && chatId && (activeQueue.length > 0 || activeQueuePause) && (
@@ -1493,16 +1217,16 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             ref={composerBoxRef}
             style={
               composerExpanded
-                ? { height: '72%' }
+                ? { height: '52%', maxHeight: '52%' }
                 : composerHeight !== null
-                  ? { height: `${composerHeight}px`, maxHeight: '80%' }
-                  : { maxHeight: '80%' }
+                  ? { height: `${Math.max(136, composerHeight)}px`, maxHeight: '55%' }
+                  : { maxHeight: '55%' }
             }
-            className="flex shrink-0 flex-col px-4 py-2.5"
+            className="flex min-h-0 shrink-0 flex-col px-4 py-2.5"
           >
             {modelError && !isSpectator && (
               <div role="alert" className="mb-2 shrink-0 text-xs break-words text-[var(--sem-warn)]">
-                Не удалось загрузить модели. {modelError}
+                {modelError}
               </div>
             )}
             <div
@@ -1525,7 +1249,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 e.preventDefault();
                 void attachImageFiles(images);
               }}
-              className={`mx-auto flex min-h-0 w-full max-w-[70ch] flex-1 flex-col rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
+              className={`mx-auto flex min-h-0 w-full max-w-[70ch] flex-1 flex-col overflow-hidden rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
                 composerDragOver
                   ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/40'
                   : 'border-[var(--border-strong)]'
@@ -1609,7 +1333,21 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 }}
                 placeholder={
                   isSpectator
-                    ? 'Написать в общий пати-чат комнаты (агент друга это не видит)...'
+                    ? (() => {
+                        const remotePaused = Boolean(
+                          activeRemoteWorktree &&
+                            (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+                              activeRemoteWorktree.suggestionsPaused),
+                        );
+                        if (remotePaused) {
+                          return 'Владелец поставил приём промптов на паузу — сообщение уйдёт в пати-чат...';
+                        }
+                        return spectatorComposeMode === 'suggest' &&
+                          activeRemoteWorktree?.isOnline &&
+                          activeRemoteWorktree.visibility === 'party'
+                          ? `Подбросить идею промпта для ${activeRemoteWorktree.ownerHandle.split('#')[0]} (агент не видит, пока друг не примет)...`
+                          : 'Написать в общий пати-чат комнаты (агент друга это не видит)...';
+                      })()
                     : !agents.length ? 'Поиск агентов…'
                     : selectedAgent === 'pty' ? 'Для чата выбери агента или открой терминал'
                     : isRunning && !runningElsewhere
@@ -1620,11 +1358,11 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                         : 'Поставить следующее сообщение в очередь (Enter)...'
                       : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
                 }
-                className="min-h-[42px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
-              <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
                 {!isSpectator && selectedAgent !== 'pty' ? (
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <input
                       ref={imageInputRef}
                       type="file"
@@ -1647,98 +1385,103 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                     >
                       <ImagePlus className="h-4 w-4" />
                     </button>
-                    <div className="flex items-center gap-1">
-                      <select
-                        value={
-                          customModelMode
-                            ? '__custom__'
-                            : currentFamily
-                              ? currentFamily.baseId
-                              : '__custom__'
+
+                    <ProviderModelPopover
+                      agents={agents}
+                      selectedAgent={selectedAgent}
+                      selectedModel={selectedModel}
+                      selectedEffort={selectedEffort}
+                      isRunning={isRunning}
+                      modelsByAgent={modelsByAgent}
+                      loadingModels={loadingModels}
+                      modelError={modelError}
+                      onLoadModels={loadModels}
+                      onCommitSelection={(agent, model, effort) => {
+                        if (agent !== selectedAgent) {
+                          setSelectedAgent(agent);
                         }
-                        onChange={(e) => {
-                          if (e.target.value === '__custom__') {
-                            setCustomModelMode(true);
-                          } else {
-                            setCustomModelMode(false);
-                            const fam = modelFamilies.find((f) => f.baseId === e.target.value);
-                            if (fam) {
-                              setSelectedModel(resolveModelForFamily(fam, selectedEffort));
-                            } else {
-                              setSelectedModel(e.target.value);
-                            }
-                          }
-                        }}
-                        aria-label="Выбор модели"
-                        title={selectedModel || 'По умолчанию'}
-                        className="min-w-0 max-w-[210px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                      >
-                        {modelFamilies.map((f) => (
-                          <option key={f.baseId || 'default'} value={f.baseId}>
-                            {f.label}
-                          </option>
-                        ))}
-                        <option value="__custom__">Своя модель...</option>
-                      </select>
+                        if (effort && effort !== selectedEffort) {
+                          setSelectedEffort(effort);
+                        }
+                        setSelectedModel(model);
+                      }}
+                      onChangeEffort={(effort, resolvedModel) => {
+                        setSelectedEffort(effort);
+                        if (resolvedModel !== undefined) {
+                          setSelectedModel(resolvedModel);
+                        }
+                      }}
+                    />
+
+                    {selectedAgent === 'opencode' && activeWorktree && (
                       <button
                         type="button"
-                        onClick={() => loadModels(selectedAgent, true)}
-                        disabled={loadingModels}
-                        className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                        title="Обновить список моделей у провайдера"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${loadingModels ? 'animate-spin text-[var(--accent)]' : ''}`}
-                        />
-                      </button>
-                    </div>
-
-                    {selectedAgent === 'opencode' && activeWorktree ? (
-                      <button type="button" disabled={isRunning}
+                        disabled={isRunning}
                         title="Начать отдельную сессию в этом worktree. Старая останется в OpenCode."
-                        className="rounded-md px-2 py-1 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                        onClick={() => void createChatSession(activeWorktree)}>
+                        className="rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        onClick={() => void createChatSession(activeWorktree)}
+                      >
                         + Новый чат
                       </button>
-                    ) : <div
-                      className="flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1"
-                      title={`Уровень рассуждения (Effort): ${EFFORT_LEVELS[effortIndex]?.short}`}
-                    >
-                      <span className="text-[11px] text-[var(--text-muted)]">Effort</span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={EFFORT_LEVELS.length - 1}
-                        step={1}
-                        value={effortIndex}
-                        onChange={(e) => {
-                          const next = EFFORT_LEVELS[Number(e.target.value)]?.id ?? 'medium';
-                          setSelectedEffort(next);
-                          if (currentFamily && currentFamily.directId === undefined) {
-                            setSelectedModel(resolveModelForFamily(currentFamily, next));
-                          }
-                        }}
-                        aria-label="Уровень Effort"
-                        className="h-1 w-16 cursor-pointer accent-[var(--accent)]"
-                      />
-                      <span className="w-10 font-mono-code text-[11px] font-medium text-[var(--text-primary)]">
-                        {EFFORT_LEVELS[effortIndex]?.short}
-                      </span>
-                    </div>}
-
-                    {(customModelMode || (!currentFamily && selectedModel !== '')) && (
-                      <input
-                        type="text"
-                        value={selectedModel}
-                        onChange={(e) => setSelectedModel(e.target.value)}
-                        placeholder="model-id"
-                        className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                      />
                     )}
                   </div>
-                ) : (
+                ) : isSpectator ? (() => {
+                  const remotePaused = Boolean(
+                    activeRemoteWorktree &&
+                      (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+                        activeRemoteWorktree.suggestionsPaused),
+                  );
+                  const suggestAvailable = Boolean(
+                    activeRemoteWorktree?.isOnline &&
+                      activeRemoteWorktree.visibility === 'party' &&
+                      !remotePaused,
+                  );
+                  return (
+                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[11.5px]">
+                    <button
+                      type="button"
+                      disabled={!suggestAvailable}
+                      onClick={() => setSpectatorComposeMode('suggest')}
+                      title={
+                        remotePaused
+                          ? 'Приём промптов на паузе'
+                          : activeRemoteWorktree?.visibility !== 'party'
+                            ? 'Недоступно в режиме «Только Diff»'
+                            : !activeRemoteWorktree.isOnline
+                              ? 'Владелец офлайн'
+                              : 'Отправить карточку с идеей промпта владельцу'
+                      }
+                      className={`rounded px-2 py-0.5 font-medium transition-colors disabled:opacity-40 ${
+                        spectatorComposeMode === 'suggest' && suggestAvailable
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Подбросить промпт
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSpectatorComposeMode('chat')}
+                      className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                        spectatorComposeMode === 'chat' || !suggestAvailable
+                          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Пати-чат
+                    </button>
+                  </div>
+                  {remotePaused && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-300">
+                      Приём промптов на паузе
+                    </span>
+                  )}
+                  </div>
+                  );
+                })() : (
                   <span className="text-[13px] text-[var(--text-muted)]">
-                    {isSpectator ? 'Сообщение уйдёт в пати-чат' : 'Enter — отправить'}
+                    Enter — отправить
                   </span>
                 )}
 
@@ -1832,20 +1575,69 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 </div>
               </div>
             </div>
+            {/* Compact context bar under composer (worktree + branch) */}
+            <div className="mx-auto mt-1.5 flex w-full max-w-[70ch] min-w-0 items-center justify-between gap-3 px-1 text-[11.5px] text-[var(--text-muted)]">
+              <div className="flex min-w-0 items-center gap-2">
+                {activeRemoteWorktree && (
+                  <span className="shrink-0 font-medium text-[var(--accent)]">
+                    @{activeRemoteWorktree.ownerHandle.split('#')[0]}
+                  </span>
+                )}
+                <span
+                  className="inline-flex min-w-0 items-center gap-1 text-[var(--text-secondary)]"
+                  title={activeRemoteWorktree ? activeRemoteWorktree.name : activeWorktree?.path}
+                >
+                  <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate">
+                    {activeRemoteWorktree ? activeRemoteWorktree.name : activeWorktree!.name}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const branchName = activeRemoteWorktree
+                      ? activeRemoteWorktree.branch
+                      : activeWorktree!.branch;
+                    void navigator.clipboard.writeText(branchName);
+                    useAdeStore.getState().setToast(`Скопировано: ${branchName}`);
+                  }}
+                  title="Нажми, чтобы скопировать название ветки"
+                  className="inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 font-mono-code text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <GitBranch className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate">
+                    {activeRemoteWorktree ? activeRemoteWorktree.branch : activeWorktree!.branch}
+                  </span>
+                </button>
+                {!isSpectator && branchBehind > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightTab('diff');
+                      onOpenDiff?.();
+                    }}
+                    title={`Ветка отстаёт от базы на ${branchBehind}. Открыть статус в Diff`}
+                    className="inline-flex shrink-0 items-center rounded bg-[var(--sem-warn)]/15 px-1.5 py-0.2 font-mono-code tabular text-[11px] font-medium text-[var(--sem-warn)] transition-colors hover:bg-[var(--sem-warn)]/25"
+                  >
+                    ↓{branchBehind}
+                  </button>
+                )}
+                {activeRemoteWorktree?.visibility === 'diff_only' && (
+                  <span className="shrink-0 rounded bg-[var(--sem-warn)]/12 px-1.5 py-0.2 text-[10.5px] text-[var(--sem-warn)]">
+                    Только Diff
+                  </span>
+                )}
+                {activeRemoteWorktree && !activeRemoteWorktree.isOnline && (
+                  <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.2 text-[10.5px] text-[var(--text-muted)]">
+                    Офлайн
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
           </>
           )}
         </>
-      )}
-
-      {showStreamPicker && (
-        <StreamPickerModal
-          onSelect={(opts) => {
-            setShowStreamPicker(false);
-            void startWindowStream(opts);
-          }}
-          onClose={() => setShowStreamPicker(false)}
-        />
       )}
 
       {previewLightboxSrc && (

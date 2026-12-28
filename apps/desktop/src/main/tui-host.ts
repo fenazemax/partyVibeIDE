@@ -23,6 +23,7 @@ import workerPath from '../daemon/tui/worker?modulePath';
 import { AgentError, type RuntimeEvent } from '../daemon/tui/runtime';
 import { providerMessage, TuiProvider } from './tui-provider';
 import { checkoutKey } from './tui-inspect';
+import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 
 export interface TuiShareCallbacks {
   onSpawn(opts: { id: string; worktreeId: string; agentType?: AgentType; cols: number; rows: number }): void;
@@ -34,7 +35,7 @@ interface Pane {
   term?: pty.IPty;
   channel?: TuiChannel;
   input: TuiInput;
-  state?: Pick<Extract<RuntimeEvent, { type: 'state' }>, 'active' | 'account' | 'model' | 'modelName' | 'theme'>;
+  state?: Pick<Extract<RuntimeEvent, { type: 'state' }>, 'active' | 'account' | 'model' | 'modelName' | 'effort' | 'theme'>;
   request?: AbortController;
   cwd: string;
   dirty: boolean;
@@ -49,6 +50,7 @@ interface Pane {
 export class TuiHost {
   private readonly panes = new Map<string, Pane>();
   private readonly cliControllers = new Map<number, AbortController>();
+  private readonly cliWorktrees = new Map<number, { tree: string; cwd: string }>();
   private readonly cliSessions = new Map<string, string>();
   private worker?: Electron.UtilityProcess;
   private provider?: TuiProvider;
@@ -125,7 +127,7 @@ export class TuiHost {
         return;
       }
       if (msg.type === 'cli-turn') {
-        const { id, account, model, tree, session, prompt } = msg;
+        const { id, account, model, effort, tree, session, prompt } = msg;
         const controller = new AbortController();
         this.cliControllers.set(id, controller);
         void (async () => {
@@ -133,6 +135,7 @@ export class TuiHost {
           if (!agentType) throw new AgentError('Unsupported CLI agent.');
           const pane = Array.from(this.panes.values()).find((p) => p.checkout === tree);
           if (!pane) throw new AgentError('Open the worktree pane to run this agent.');
+          this.cliWorktrees.set(id, { tree: pane.tree, cwd: pane.cwd });
           const resolvedTree = await this.localTree(pane.cwd, pane.tree);
           if (resolvedTree.path !== pane.cwd || resolvedTree.id !== pane.tree) {
             throw new AgentError('Worktree changed.');
@@ -141,6 +144,7 @@ export class TuiHost {
           await runCliTurn({
             agentType,
             model,
+            effort,
             cwd: resolvedTree.path,
             prompt,
             sessionId: this.cliSessions.get(sessionKey),
@@ -161,10 +165,12 @@ export class TuiHost {
         })().then(
           () => {
             this.cliControllers.delete(id);
+            this.cliWorktrees.delete(id);
             if (worker === this.worker) this.post({ type: 'cli-done', id });
           },
           (error) => {
             this.cliControllers.delete(id);
+            this.cliWorktrees.delete(id);
             if (worker === this.worker) {
               this.post({ type: 'cli-done', id, error: providerMessage(error) });
             }
@@ -175,6 +181,7 @@ export class TuiHost {
       if (msg.type === 'cli-abort') {
         this.cliControllers.get(msg.id)?.abort();
         this.cliControllers.delete(msg.id);
+        this.cliWorktrees.delete(msg.id);
         return;
       }
       if (msg.type === 'withdraw') return provider.withdraw(msg.id);
@@ -188,9 +195,9 @@ export class TuiHost {
         }
         if (msg.event.type === 'error') return this.reject(pane, msg.event.message);
         if (msg.event.type === 'state') {
-          const { active, account, model, modelName, theme } = msg.event;
+          const { active, account, model, modelName, effort, theme } = msg.event;
           const isInitial = !pane.state;
-          pane.state = { active, account, model, modelName, theme };
+          pane.state = { active, account, model, modelName, effort, theme };
           if (isInitial && !account && pane.initialAgent && pane.initialAgent !== 'pty') {
             const agentType = pane.initialAgent;
             pane.initialAgent = undefined;
@@ -277,7 +284,7 @@ export class TuiHost {
       void this.accountCommand(pane, this.provider, input);
       return;
     }
-    if (input.type === 'send' || input.type === 'select') {
+    if (input.type === 'send' || input.type === 'select' || input.type === 'effort') {
       try {
         if (checkoutKey(pane.cwd, pane.tree) !== pane.checkout) {
           return this.reject(pane, 'Worktree changed. Reopen this pane.');
@@ -288,13 +295,20 @@ export class TuiHost {
     }
     if (input.type === 'select') {
       try {
-        const { account, model } = input;
+        const { account, model, effort } = input;
         if (typeof account !== 'string' || typeof model !== 'string') throw new AgentError('Invalid model.');
         const agentType = parseCliAgentType(account);
         const name = agentType
           ? resolveCliModelName(agentType, model)
           : this.provider.select(account, model);
-        input = { type: 'select', session: input.session, account, model, name };
+        input = {
+          type: 'select',
+          session: input.session,
+          account,
+          model,
+          name,
+          ...(effort !== undefined ? { effort } : {}),
+        };
       } catch (error) {
         return this.reject(pane, providerMessage(error));
       }
@@ -513,6 +527,29 @@ export class TuiHost {
     if (pane.dirty || pane.input.pending) this.notify();
   }
 
+  async stopWorktree(worktreeId: string, worktreePath: string): Promise<void> {
+    for (const [id, meta] of [...this.cliWorktrees.entries()]) {
+      if (meta.tree === worktreeId || isPathInside(meta.cwd, worktreePath)) {
+        this.cliControllers.get(id)?.abort();
+        this.cliControllers.delete(id);
+        this.cliWorktrees.delete(id);
+      }
+    }
+    const matching = [...this.panes.entries()].filter(
+      ([, pane]) => pane.tree === worktreeId || isPathInside(pane.cwd, worktreePath),
+    );
+    const waits: Promise<void>[] = [];
+    for (const [id, pane] of matching) {
+      const term = pane.term;
+      pane.term = undefined;
+      this.stop(id, 0);
+      if (term) {
+        waits.push(terminatePtyAndWait(term));
+      }
+    }
+    await Promise.all(waits);
+  }
+
   detachAll(): void {
     for (const id of this.panes.keys()) this.stop(id);
   }
@@ -520,6 +557,7 @@ export class TuiHost {
   close(): void {
     for (const controller of this.cliControllers.values()) controller.abort();
     this.cliControllers.clear();
+    this.cliWorktrees.clear();
     this.detachAll();
     this.provider?.close();
     this.provider = undefined;

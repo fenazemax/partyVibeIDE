@@ -6,6 +6,8 @@ import {
 } from '../themes';
 import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
+  SOUNDBOARD_SPACE_COOLDOWN_MS,
+  SOUNDBOARD_USER_COOLDOWN_MS,
   type AgentBackgroundTask,
   type AgentEvent,
   type AgentNotificationPayload,
@@ -23,15 +25,21 @@ import {
   type FileTreeEntry,
   type PartySessionSnapshot,
   type PartyWsServerMsg,
+  type PredictionOutcomeKey,
+  type PredictionPresetId,
   type ProjectRecord,
   type PromptDelivery,
   type PromptImageAttachment,
+  type PromptSuggestion,
+  type QuestionOptionVote,
   type RelayRestart,
   type RemoteExecRequest,
   type RemoteTerminalSnapshot,
   type RemoteWorktree,
   type SharedPort,
   type SideComment,
+  type SoundboardPlayEvent,
+  type SoundboardSoundId,
   type SpannerCgStatus,
   type StreamInfo,
   type StreamQuality,
@@ -60,6 +68,14 @@ import {
   playVoiceJoin,
   playVoiceLeave,
 } from '../services/notificationSounds';
+import {
+  loadSoundboardSettings,
+  playSoundboardSound,
+  resolveAgentAutoSound,
+  saveSoundboardSettings,
+  shouldPlayIncomingSoundboard,
+  type SoundboardSettings,
+} from '../services/soundboard';
 import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
 import {
   buildAgentDoneNotification,
@@ -70,6 +86,7 @@ import {
   type NotificationVisibility,
 } from '../utils/agentNotifications';
 import { diffVoiceRoster, voiceRosterIds } from '../utils/voiceRoster';
+import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
 import type { ThreadTarget } from '../../../preload/collaboration';
 import type { TuiActivity } from '../../../preload/tui';
 import { remoteProjectKey, sameRun, sensitivePrompt, type LiveDraft, type ThreadRef } from './threads';
@@ -83,6 +100,7 @@ import {
   resolveFallbackAgent,
   resolveTuiAgent,
   savePersistedWorktreePrefs,
+  syncWorktreeAgentsFromChat,
   updateWorktreePrefs,
   type CenterMode,
   type EffortLevel,
@@ -207,6 +225,20 @@ function deriveActiveWorktreeView(
   };
 }
 
+export interface ConfirmDialogRequest {
+  title: string;
+  description?: string;
+  path?: string;
+  warning?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  variant?: 'danger' | 'default';
+}
+
+export interface ConfirmDialogState extends ConfirmDialogRequest {
+  resolve: (confirmed: boolean) => void;
+}
+
 interface AdeState {
   projects: ProjectRecord[];
   projectLinks: Record<string, string>;
@@ -288,8 +320,11 @@ interface AdeState {
   remoteFileError: string | null;
 
   toast: string | null;
+  confirmDialog: ConfirmDialogState | null;
 
   setToast: (msg: string | null) => void;
+  requestConfirm: (req: ConfirmDialogRequest) => Promise<boolean>;
+  resolveConfirmDialog: (confirmed: boolean) => void;
   setCenterMode: (mode: CenterMode) => void;
   setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
@@ -307,6 +342,7 @@ interface AdeState {
 
   loadInitial: () => Promise<void>;
   refreshAgents: () => Promise<void>;
+  refreshAgentUsage: () => Promise<void>;
   addProject: () => Promise<void>;
   createNewProject: (name: string) => Promise<void>;
   removeProject: (projectId: string) => Promise<void>;
@@ -342,6 +378,64 @@ interface AdeState {
   partyDeleteSpace: (spaceId: string) => Promise<void>;
   partyLeaveSpace: (spaceId: string) => Promise<void>;
   partySendChat: (text: string) => Promise<void>;
+  dismissedPredictionId: string | null;
+  dismissPredictionPill: (predictionId: string) => void;
+  partyCreatePrediction: (opts: {
+    preset: PredictionPresetId;
+    question: string;
+    optionA: string;
+    optionB: string;
+    targetWorktreeId?: string;
+    lockSeconds?: number;
+  }) => Promise<void>;
+  partyBetPrediction: (
+    predictionId: string,
+    outcome: PredictionOutcomeKey,
+    amount: number,
+  ) => Promise<void>;
+  partyLockPrediction: (predictionId: string) => Promise<void>;
+  partyResolvePrediction: (
+    predictionId: string,
+    winningOutcome: PredictionOutcomeKey,
+  ) => Promise<void>;
+  partyCancelPrediction: (predictionId: string) => Promise<void>;
+  bingoOpen: boolean;
+  setBingoOpen: (open: boolean) => void;
+  challengeWheelOpen: boolean;
+  setChallengeWheelOpen: (open: boolean) => void;
+  soundboardOpen: boolean;
+  setSoundboardOpen: (open: boolean) => void;
+  soundboardSettings: SoundboardSettings;
+  soundboardLastEvent: SoundboardPlayEvent | null;
+  soundboardCooldownUntil: number;
+  soundboardSpaceCooldownUntil: number;
+  updateSoundboardSettings: (patch: Partial<SoundboardSettings>) => void;
+  partyPlaySoundboard: (soundId: SoundboardSoundId) => void;
+  partyBingoNew: () => Promise<void>;
+  partyBingoToggle: (cardId: string, cellIndex: number) => Promise<void>;
+  partyBingoEdit: (cardId: string, cellIndex: number, text: string) => Promise<void>;
+  promptSuggestionsByWorktree: Record<string, PromptSuggestion[]>;
+  suggestionsPausedByWorktree: Record<string, boolean>;
+  questionVotesByKey: Record<string, QuestionOptionVote[]>;
+  toggleSuggestionsPaused: (worktreeId: string) => Promise<void>;
+  partySuggestPrompt: (worktreeId: string, text: string) => Promise<void>;
+  partyDismissPromptSuggestion: (worktreeId: string, suggestionId: string) => Promise<void>;
+  partyVoteQuestionOption: (opts: {
+    worktreeId: string;
+    requestId: string;
+    fieldKey: string;
+    optionValue: string;
+    multiple?: boolean;
+  }) => Promise<void>;
+  partyChallengeOptIn: (worktreeId: string, enabled: boolean) => Promise<void>;
+  partyChallengeSpin: (worktreeId: string) => Promise<void>;
+  partyChallengeRespond: (
+    worktreeId: string,
+    challengeId: string,
+    action: 'accept' | 'skip' | 'complete',
+  ) => Promise<void>;
+  partyChallengeAddItem: (text: string) => Promise<void>;
+  partyChallengeRemoveItem: (itemId: string) => Promise<void>;
   partySendSideComment: (
     anchorType: 'message' | 'diff_line',
     anchorId: string,
@@ -468,13 +562,14 @@ async function confirmAction(
   message: string,
   detail?: string,
   confirmLabel?: string,
+  variant: 'danger' | 'default' = 'danger',
 ): Promise<boolean> {
-  if (typeof window !== 'undefined' && typeof window.partyvibe?.confirmDialog === 'function') {
-    return window.partyvibe.confirmDialog({ message, detail, confirmLabel });
-  }
-  return typeof window !== 'undefined' && typeof window.confirm === 'function'
-    ? window.confirm(detail ? `${message}\n${detail}` : message)
-    : false;
+  return useAdeStore.getState().requestConfirm({
+    title: message,
+    description: detail,
+    confirmLabel,
+    variant,
+  });
 }
 
 async function canDiscardFile(state: AdeState): Promise<boolean> {
@@ -574,6 +669,8 @@ function cancelDraftExpiry(id: string) {
   draftExpiry.delete(id);
 }
 
+let usagePollInFlight = false;
+
 export const useAdeStore = create<AdeState>((set, get) => ({
   projects: [],
   projectLinks: loadProjectLinks(),
@@ -667,6 +764,34 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   remoteFileError: null,
 
   toast: null,
+  confirmDialog: null,
+
+  requestConfirm: (req) => {
+    // In headless Node tests (no DOM / ConfirmDialog mounted), fall back to mocked confirmDialog.
+    if (typeof document === 'undefined') {
+      if (typeof window !== 'undefined' && typeof window.partyvibe?.confirmDialog === 'function') {
+        return window.partyvibe.confirmDialog({
+          message: req.title,
+          detail: [req.path, req.description, req.warning].filter(Boolean).join('\n') || undefined,
+          confirmLabel: req.confirmLabel,
+          cancelLabel: req.cancelLabel,
+        });
+      }
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      const prev = get().confirmDialog;
+      if (prev) prev.resolve(false);
+      set({ confirmDialog: { ...req, resolve } });
+    });
+  },
+
+  resolveConfirmDialog: (confirmed) => {
+    const current = get().confirmDialog;
+    if (!current) return;
+    set({ confirmDialog: null });
+    current.resolve(confirmed);
+  },
 
   setToast: (msg) => {
     set({ toast: msg });
@@ -691,13 +816,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const worktreePrefsById = updateWorktreePrefs(
       state.worktreePrefsById,
       wt.id,
-      (prev) => ({
-        ...prev,
-        centerMode: mode,
-        ...(mode === 'tui' && prev.tuiAgent === 'pty'
-          ? { tuiAgent: resolveTuiAgent(state.agents, state.defaultAgent) }
-          : {}),
-      }),
+      (prev) => {
+        const next: WorktreePrefs = { ...prev, centerMode: mode };
+        if (mode === 'pty' && !prev.ptyAgentExplicit) {
+          next.ptyAgent = prev.chatAgent;
+        }
+        if (mode === 'tui') {
+          if (!prev.tuiAgentExplicit && prev.chatAgent !== 'pty') {
+            next.tuiAgent = prev.chatAgent;
+          } else if (next.tuiAgent === 'pty') {
+            next.tuiAgent = resolveTuiAgent(state.agents, state.defaultAgent);
+          }
+        }
+        return next;
+      },
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
     );
@@ -738,15 +870,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       (prev) => {
         if (prev.centerMode === 'tui') {
           if (selectedAgent === 'pty') return prev;
-          return { ...prev, tuiAgent: selectedAgent };
+          return { ...prev, tuiAgent: selectedAgent, tuiAgentExplicit: true };
         }
         if (prev.centerMode === 'pty') {
-          return { ...prev, ptyAgent: selectedAgent };
+          return { ...prev, ptyAgent: selectedAgent, ptyAgentExplicit: true };
         }
         if (selectedAgent === 'pty') {
-          return { ...prev, centerMode: 'pty', ptyAgent: 'pty' };
+          return { ...prev, centerMode: 'pty', ptyAgent: 'pty', ptyAgentExplicit: true };
         }
-        return { ...prev, chatAgent: selectedAgent };
+        return syncWorktreeAgentsFromChat(prev, selectedAgent);
       },
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
@@ -769,7 +901,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const worktreePrefsById = updateWorktreePrefs(
       state.worktreePrefsById,
       worktreeId,
-      (prev) => (prev.tuiAgent === agent ? prev : { ...prev, tuiAgent: agent }),
+      (prev) => (prev.tuiAgent === agent ? prev : { ...prev, tuiAgent: agent, tuiAgentExplicit: true }),
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
     );
@@ -1248,6 +1380,136 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
+    if (msg.type === 'prediction.state') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.state.spaceId ? { ...sp, predictionState: msg.state } : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'bingo.state') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.spaceId ? { ...sp, bingoCard: msg.card } : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'prompt.suggestions') {
+      set((s) => ({
+        promptSuggestionsByWorktree: {
+          ...s.promptSuggestionsByWorktree,
+          [msg.worktreeId]: msg.suggestions,
+        },
+      }));
+      return;
+    }
+
+    if (msg.type === 'prompt.suggestions.paused') {
+      set((s) => {
+        const nextPaused = {
+          ...s.suggestionsPausedByWorktree,
+          [msg.worktreeId]: msg.paused,
+        };
+        if (!s.party) return { suggestionsPausedByWorktree: nextPaused };
+        return {
+          suggestionsPausedByWorktree: nextPaused,
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) => ({
+              ...sp,
+              worktrees: sp.worktrees.map((w) =>
+                w.id === msg.worktreeId ? { ...w, suggestionsPaused: msg.paused } : w,
+              ),
+            })),
+          },
+          activeRemoteWorktree:
+            s.activeRemoteWorktree?.id === msg.worktreeId
+              ? { ...s.activeRemoteWorktree, suggestionsPaused: msg.paused }
+              : s.activeRemoteWorktree,
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'challenge.state') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.state.spaceId ? { ...sp, challengeWheel: msg.state } : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'question.votes') {
+      const key = `${msg.worktreeId}::${msg.requestId}`;
+      set((s) => ({
+        questionVotesByKey: {
+          ...s.questionVotesByKey,
+          [key]: msg.votes,
+        },
+      }));
+      return;
+    }
+
+    if (msg.type === 'soundboard.played') {
+      const current = get();
+      const event = msg.event;
+      const isMe = current.party?.user?.id === event.senderId;
+      const shouldPlay = shouldPlayIncomingSoundboard({
+        settings: current.soundboardSettings,
+        voiceDeafened: current.voiceDeafened,
+        voiceSpaceId: current.voiceSpaceId,
+        activeSpaceId: current.party?.activeSpaceId ?? null,
+        eventSpaceId: event.spaceId,
+      });
+      if (shouldPlay) {
+        playSoundboardSound(event.soundId, current.soundboardSettings.volume);
+      }
+      set((s) => ({
+        soundboardLastEvent: event,
+        soundboardSpaceCooldownUntil: Math.max(
+          s.soundboardSpaceCooldownUntil,
+          event.playedAt + SOUNDBOARD_SPACE_COOLDOWN_MS,
+        ),
+        ...(isMe
+          ? {
+              soundboardCooldownUntil: Math.max(
+                s.soundboardCooldownUntil,
+                event.playedAt + SOUNDBOARD_USER_COOLDOWN_MS,
+              ),
+            }
+          : {}),
+      }));
+      setTimeout(() => {
+        if (get().soundboardLastEvent === event) {
+          set({ soundboardLastEvent: null });
+        }
+      }, 2500);
+      return;
+    }
+
     if (msg.type === 'voice.peers') {
       const current = get();
       const previous = voiceRosterBaseline.get(msg.spaceId);
@@ -1313,7 +1575,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       if (get().party) return;
       get().setPartySnapshot(snapshot);
       if (snapshot.connected && relayRestart && relayRestart.expiresAt > Date.now()) set({ relayRestart });
-    }).catch((err) => get().setToast(String(err)));
+    }).catch((err) => get().setToast(formatUiError(err, { action: 'загрузить состояние Пати' })));
     void window.partyvibe.getAgentsUsage().then((agentUsage) => set({ agentUsage })).catch(() => {});
     void window.partyvibe.detectAgents().then((agents) => {
       const state = get();
@@ -1385,7 +1647,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       } else {
         set({ agents: fallbackAgents, defaultAgent: 'pty', selectedAgent: 'pty', selectedModel: '' });
       }
-      get().setToast(String(err));
+      get().setToast(formatUiError(err, { action: 'загрузить агентов' }));
     });
     const projects = await window.partyvibe.listProjects();
     set({ projects });
@@ -1417,6 +1679,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       window.partyvibe.getAgentsUsage(true),
     ]);
     set({ agents, agentUsage });
+  },
+
+  refreshAgentUsage: async () => {
+    if (usagePollInFlight) return;
+    usagePollInFlight = true;
+    try {
+      const agentUsage = await window.partyvibe.getAgentsUsage(true);
+      set({ agentUsage });
+    } catch {
+      // Background polling failures are silent; user can still refresh manually.
+    } finally {
+      usagePollInFlight = false;
+    }
   },
 
   addProject: async () => {
@@ -1502,7 +1777,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
     const next = await window.partyvibe.syncSpannerCg(proj.rootPath);
     get().setSpannerStatus(proj.rootPath, next);
-    if (next.lastMessage) get().setToast(next.lastMessage);
+    if (next.lastMessage) get().setToast(sanitizeUiErrorText(next.lastMessage, { action: 'синхронизировать SpannerCG' }));
   },
 
   refreshWorktrees: async (projectId) => {
@@ -1529,9 +1804,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         get().setToast(`Создан worktree "${created.name}" (${created.branch})`);
       }
     } catch (err: unknown) {
-      get().setToast(
-        `Не удалось создать worktree: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      get().setToast(formatUiError(err, { action: 'создать worktree' }));
     }
   },
 
@@ -1541,34 +1814,61 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
     const tree = get().worktreesByProject[projectId]?.find((w) => w.path === worktreePath);
-    const warning = tree && get().tuiActivity.dirtyWorktrees.includes(tree.id)
-      ? '\nНеотправленный текст в TUI будет потерян.' : '';
-    const confirmed = await confirmAction(
-      `Удалить worktree?`,
-      `${worktreePath}\nВетка останется в Git.${warning}`,
-      'Удалить',
-    );
+    const hasDirtyTui = Boolean(tree && get().tuiActivity.dirtyWorktrees.includes(tree.id));
+    const confirmed = await get().requestConfirm({
+      title: 'Удалить worktree?',
+      path: worktreePath,
+      description: 'Ветка останется в Git.',
+      warning: hasDirtyTui ? 'Неотправленный текст в TUI будет потерян.' : undefined,
+      confirmLabel: 'Удалить',
+      cancelLabel: 'Отмена',
+      variant: 'danger',
+    });
     if (!confirmed) return;
-    let wts: WorktreeInfo[];
-    try {
-      wts = await window.partyvibe.removeWorktree(projectId, worktreePath, false);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/modified or untracked|not empty|use --force/i.test(msg)) {
-        const forceConfirmed = await confirmAction(
-          'В worktree есть незакоммиченные или неотслеживаемые файлы. Удалить принудительно?',
-          worktreePath,
-          'Удалить принудительно',
-        );
-        if (!forceConfirmed) return;
-        try {
-          wts = await window.partyvibe.removeWorktree(projectId, worktreePath, true);
-        } catch (forceErr) {
-          get().setToast(`Не удалось удалить worktree: ${String(forceErr)}`);
-          return;
+    let force = false;
+    let wts: WorktreeInfo[] | null = null;
+    while (!wts) {
+      try {
+        wts = await window.partyvibe.removeWorktree(projectId, worktreePath, force);
+      } catch (err) {
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const formatted = formatUiError(err, { action: 'удалить worktree', context: 'worktree-remove' });
+        const needsForce =
+          /modified or untracked|not empty|use --force|несохранённ|неотслеживаем/i.test(rawMessage) ||
+          /несохранённ|неотслеживаем/i.test(formatted);
+        if (!force && needsForce) {
+          const forceConfirmed = await get().requestConfirm({
+            title: 'Удалить worktree принудительно?',
+            path: worktreePath,
+            description:
+              'В worktree есть незакоммиченные или неотслеживаемые файлы. Они будут удалены без возможности восстановления.',
+            confirmLabel: 'Удалить принудительно',
+            cancelLabel: 'Отмена',
+            variant: 'danger',
+          });
+          if (!forceConfirmed) return;
+          force = true;
+          continue;
         }
-      } else {
-        get().setToast(`Удаление отменено: ${msg}`);
+        if (
+          /EBUSY|EPERM|EACCES|permission denied|resource busy or locked|being used by another process|используется другим процессом/i.test(
+            rawMessage,
+          ) ||
+          /используется другим процессом/i.test(formatted)
+        ) {
+          const retryConfirmed = await get().requestConfirm({
+            title: 'Папка worktree занята другим процессом',
+            path: worktreePath,
+            description:
+              'Агенты, TUI и терминалы PartyVibe уже остановлены. Закройте внешние редакторы, терминалы или Проводник, открытые в этой папке, и повторите попытку.',
+            confirmLabel: 'Повторить',
+            cancelLabel: 'Отмена',
+            variant: 'danger',
+          });
+          if (!retryConfirmed) return;
+          continue;
+        }
+        get().setToast(formatted);
         return;
       }
     }
@@ -1652,7 +1952,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       } else if (chat && chat !== 'new') {
         const agent = sessionAgent(session, state.agents);
         if (agent && agent !== prefs.chatAgent) {
-          prefs = { ...prefs, chatAgent: agent };
+          prefs = syncWorktreeAgentsFromChat(prefs, agent);
         }
       }
 
@@ -1728,7 +2028,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const worktreePrefsById = updateWorktreePrefs(
       state.worktreePrefsById,
       wt.id,
-      (prev) => ({ ...prev, centerMode: 'chat', chatAgent: 'opencode' }),
+      (prev) => ({ ...syncWorktreeAgentsFromChat(prev, 'opencode'), centerMode: 'chat' }),
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
     );
@@ -1765,7 +2065,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const sessions = get().sessionsByWorktree[worktreeId];
     if (!sessions?.some((session) => session.id === sessionId) || sessions.length < 2) return;
     const active = get().activeWorktree?.id === worktreeId && get().activeSessionIdByWorktree[worktreeId] === sessionId;
-    void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(String(err)));
+    void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(formatUiError(err, { action: 'удалить сессию OpenCode', subject: 'OpenCode' })));
     void window.partyvibe.clearAgentSession?.(sessionId)?.catch?.(() => {});
     set((s) => {
       const remaining = (s.sessionsByWorktree[worktreeId] ?? []).filter((x) => x.id !== sessionId);
@@ -1796,7 +2096,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const worktreePrefsById = updateWorktreePrefs(
           nextState.worktreePrefsById,
           worktreeId,
-          (prev) => ({ ...prev, chatAgent: agent }),
+          (prev) => syncWorktreeAgentsFromChat(prev, agent),
           resolveFallbackAgent(nextState.agents, nextState.defaultAgent),
           nextState.defaultOpenCodeModel,
         );
@@ -1851,7 +2151,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     try {
       await window.partyvibe.partyLogin(serverUrl, username, password);
     } catch (err: unknown) {
-      get().setToast(`Ошибка входа: ${err instanceof Error ? err.message : String(err)}`);
+      get().setToast(formatUiError(err, { action: 'войти' }));
     }
   },
 
@@ -1860,7 +2160,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyUpdateProfile(patch);
       get().setToast('Профиль обновлён');
     } catch (err: unknown) {
-      get().setToast(`Ошибка профиля: ${err instanceof Error ? err.message : String(err)}`);
+      get().setToast(formatUiError(err, { action: 'обновить профиль' }));
     }
   },
 
@@ -1892,7 +2192,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partySendFriendRequest(handle);
       get().setToast(`Заявка отправлена: ${handle}`);
     } catch (err: unknown) {
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'отправить запрос в друзья' }));
     }
   },
 
@@ -1901,7 +2201,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyRespondFriendRequest(requestId, action);
       get().setToast(action === 'accept' ? 'Друг добавлен' : 'Заявка отклонена');
     } catch (err: unknown) {
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'ответить на заявку в друзья' }));
     }
   },
 
@@ -1910,7 +2210,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyCreateSpace(name);
       get().setToast(`Пространство "${name}" создано`);
     } catch (err: unknown) {
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'создать пространство' }));
     }
   },
 
@@ -1919,7 +2219,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyJoinSpace(inviteCode);
       get().setToast(`Присоединился по коду ${inviteCode.toUpperCase()}`);
     } catch (err: unknown) {
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'войти в пространство' }));
     }
   },
 
@@ -1928,7 +2228,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyInviteFriend(spaceId, friendUserId);
       get().setToast('Друг добавлен в пространство');
     } catch (err: unknown) {
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'пригласить друга' }));
     }
   },
 
@@ -1937,7 +2237,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyDeleteSpace(spaceId);
       get().setToast('Пространство удалено');
     } catch (err: unknown) {
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'удалить пространство' }));
     }
   },
 
@@ -1946,9 +2246,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyLeaveSpace(spaceId);
       get().setToast('Вы вышли из пространства');
     } catch (err: unknown) {
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'покинуть пространство' }));
     }
   },
+
+  dismissedPredictionId: null,
+  dismissPredictionPill: (predictionId) => set({ dismissedPredictionId: predictionId }),
 
   partySendChat: async (text) => {
     if (!get().party?.connected) throw new Error('Пати недоступна. Дождись подключения.');
@@ -1961,6 +2264,248 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     await window.partyvibe.partySendChat(spaceId, text);
   },
 
+  partyCreatePrediction: async (opts) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyPredictionCreate({ spaceId, ...opts });
+      set({ dismissedPredictionId: null });
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'создать предсказание' }));
+    }
+  },
+
+  partyBetPrediction: async (predictionId, outcome, amount) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyPredictionBet({ spaceId, predictionId, outcome, amount });
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'сделать ставку' }));
+    }
+  },
+
+  partyLockPrediction: async (predictionId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyPredictionLock(spaceId, predictionId);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'закрыть предсказание' }));
+    }
+  },
+
+  partyResolvePrediction: async (predictionId, winningOutcome) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyPredictionResolve(spaceId, predictionId, winningOutcome);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'завершить предсказание' }));
+    }
+  },
+
+  partyCancelPrediction: async (predictionId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyPredictionCancel(spaceId, predictionId);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'отменить предсказание' }));
+    }
+  },
+
+  bingoOpen: false,
+  setBingoOpen: (bingoOpen) =>
+    set((s) => ({ bingoOpen, challengeWheelOpen: bingoOpen ? false : s.challengeWheelOpen })),
+  challengeWheelOpen: false,
+  setChallengeWheelOpen: (challengeWheelOpen) =>
+    set((s) => ({ challengeWheelOpen, bingoOpen: challengeWheelOpen ? false : s.bingoOpen })),
+  soundboardOpen: false,
+  setSoundboardOpen: (soundboardOpen) => set({ soundboardOpen }),
+  soundboardSettings: loadSoundboardSettings(),
+  soundboardLastEvent: null,
+  soundboardCooldownUntil: 0,
+  soundboardSpaceCooldownUntil: 0,
+  updateSoundboardSettings: (patch) => {
+    const next: SoundboardSettings = {
+      ...get().soundboardSettings,
+      ...patch,
+      ...(patch.volume !== undefined
+        ? { volume: Math.max(0, Math.min(100, Math.round(patch.volume))) }
+        : {}),
+    };
+    saveSoundboardSettings(next);
+    set({ soundboardSettings: next });
+  },
+  partyPlaySoundboard: (soundId) => {
+    const state = get();
+    const spaceId = state.voiceSpaceId ?? state.party?.activeSpaceId;
+    if (!spaceId || !state.party?.connected) {
+      state.setToast('Подключись к пати-комнате, чтобы использовать Soundboard');
+      return;
+    }
+    const now = Date.now();
+    if (now < state.soundboardCooldownUntil) return;
+    if (now < state.soundboardSpaceCooldownUntil) return;
+    set({
+      soundboardCooldownUntil: now + SOUNDBOARD_USER_COOLDOWN_MS,
+      soundboardSpaceCooldownUntil: now + SOUNDBOARD_SPACE_COOLDOWN_MS,
+    });
+    window.partyvibe.partySoundboardPlay(spaceId, soundId);
+  },
+
+  partyBingoNew: async () => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyBingoNew(spaceId);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'создать бинго' }));
+    }
+  },
+
+  partyBingoToggle: async (cardId, cellIndex) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyBingoToggle(spaceId, cardId, cellIndex);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'отметить клетку бинго' }));
+    }
+  },
+
+  partyBingoEdit: async (cardId, cellIndex, text) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyBingoEdit(spaceId, cardId, cellIndex, text);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'изменить бинго' }));
+    }
+  },
+
+  promptSuggestionsByWorktree: {},
+  suggestionsPausedByWorktree: {},
+  questionVotesByKey: {},
+
+  toggleSuggestionsPaused: async (worktreeId) => {
+    const s = get();
+    const fromParty = s.party?.spaces
+      .flatMap((sp) => sp.worktrees)
+      .find((w) => w.id === worktreeId)?.suggestionsPaused;
+    const currentPaused =
+      s.suggestionsPausedByWorktree[worktreeId] ?? Boolean(fromParty);
+    const nextPaused = !currentPaused;
+    set((st) => ({
+      suggestionsPausedByWorktree: {
+        ...st.suggestionsPausedByWorktree,
+        [worktreeId]: nextPaused,
+      },
+    }));
+    if (!s.party?.connected) return;
+    try {
+      await window.partyvibe.partySetPromptSuggestionsPaused(worktreeId, nextPaused);
+    } catch (err) {
+      set((st) => ({
+        suggestionsPausedByWorktree: {
+          ...st.suggestionsPausedByWorktree,
+          [worktreeId]: currentPaused,
+        },
+      }));
+      get().setToast(formatUiError(err, { action: 'изменить настройку предложений' }));
+    }
+  },
+
+  partySuggestPrompt: async (worktreeId, text) => {
+    if (!get().party?.connected) {
+      throw new Error('Пати недоступна. Дождись подключения.');
+    }
+    await window.partyvibe.partySuggestPrompt(worktreeId, text);
+  },
+
+  partyDismissPromptSuggestion: async (worktreeId, suggestionId) => {
+    if (!get().party?.connected) return;
+    try {
+      await window.partyvibe.partyDismissPromptSuggestion(worktreeId, suggestionId);
+    } catch {
+      // ignore
+    }
+  },
+
+  partyVoteQuestionOption: async (opts) => {
+    if (!get().party?.connected) return;
+    try {
+      await window.partyvibe.partyVoteQuestionOption(opts);
+    } catch {
+      // ignore
+    }
+  },
+
+  partyChallengeOptIn: async (worktreeId, enabled) => {
+    if (!get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyChallengeOptIn(worktreeId, enabled);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'включить испытания' }));
+    }
+  },
+
+  partyChallengeSpin: async (worktreeId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyChallengeSpin(spaceId, worktreeId);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'запустить колесо челленджей' }));
+    }
+  },
+
+  partyChallengeRespond: async (worktreeId, challengeId, action) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyChallengeRespond({ spaceId, worktreeId, challengeId, action });
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'ответить на челлендж' }));
+    }
+  },
+
+  partyChallengeAddItem: async (text) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyChallengeAddItem(spaceId, text);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'добавить пункт челленджа' }));
+    }
+  },
+
+  partyChallengeRemoveItem: async (itemId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyChallengeRemoveItem(spaceId, itemId);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'удалить пункт челленджа' }));
+    }
+  },
+
   partySendSideComment: async (anchorType, anchorId, text, emoji) => {
     const remote = get().activeRemoteWorktree;
     if (!remote) return false;
@@ -1968,7 +2513,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partySendSideComment({ worktreeId: remote.id, anchorType, anchorId, text, emoji });
       return true;
     } catch (err) {
-      get().setToast(String(err));
+      get().setToast(formatUiError(err, { action: 'отправить комментарий' }));
       return false;
     }
   },
@@ -2046,7 +2591,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const wt = get().activeWorktree;
     if (!wt || !Number.isFinite(port) || port < 1 || port > 65535) return;
     const ports = await window.partyvibe.partySharePort(wt.id, port, label).catch((err) => {
-      get().setToast(String(err));
+      get().setToast(formatUiError(err, { action: 'расшарить порт' }));
       return null;
     });
     if (!ports) return;
@@ -2075,7 +2620,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.navigateBrowser(localUrl);
       get().setToast(`Туннель к ${remote.ownerHandle} :${port} открыт (${localUrl})`);
     } catch (err: unknown) {
-      get().setToast(`Ошибка туннеля: ${err instanceof Error ? err.message : String(err)}`);
+      get().setToast(formatUiError(err, { action: 'открыть туннель' }));
     }
   },
 
@@ -2094,7 +2639,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         `Снапшот забран (${res.fileCount} файлов${res.truncated ? ', обрезан по лимиту' : ''})`,
       );
     } catch (err: unknown) {
-      get().setToast(`Ошибка снапшота: ${err instanceof Error ? err.message : String(err)}`);
+      get().setToast(formatUiError(err, { action: 'забрать worktree друга' }));
     }
   },
 
@@ -2131,9 +2676,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       get().setToast('Подключён к голосовому каналу (WebRTC)');
     } catch (err: unknown) {
       if (request !== voiceRequest) return;
-      get().setToast(
-        `Нет доступа к микрофону: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      get().setToast(formatUiError(err, { action: 'подключиться к голосовому каналу' }));
     }
   },
 
@@ -2237,7 +2780,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       get().setToast(`Стрим запущен: ${opts.title}`);
     } catch (err: unknown) {
       if (request !== streamRequest) return;
-      get().setToast(`Ошибка захвата окна: ${err instanceof Error ? err.message : String(err)}`);
+      get().setToast(formatUiError(err, { action: 'запустить стрим' }));
     }
   },
 
@@ -2319,7 +2862,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           }
         } catch (err: unknown) {
           if (request !== refreshRequest || get().activeRemoteWorktree?.id !== remote.id) return;
-          set({ remoteFileError: err instanceof Error ? err.message : String(err) });
+          set({ remoteFileError: formatUiError(err, { action: 'загрузить список файлов друга' }) });
         }
       }
       await diff;
@@ -2369,7 +2912,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         if (request !== diffRequest || get().activeRemoteWorktree?.id !== remote.id) return;
         set({
           fileDiffDetail: null,
-          remoteDiffError: err instanceof Error ? err.message : String(err),
+          remoteDiffError: formatUiError(err, { action: 'загрузить изменения друга' }),
         });
       }
       return;
@@ -2385,7 +2928,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const detail = await window.partyvibe.getFileDiff(wt.path, file.path, file.status);
       if (request === diffRequest) set({ fileDiffDetail: detail });
     } catch (err) {
-      if (request === diffRequest) set({ fileDiffDetail: null, remoteDiffError: String(err) });
+      if (request === diffRequest) set({ fileDiffDetail: null, remoteDiffError: formatUiError(err, { action: 'загрузить изменения файла' }) });
     }
   },
 
@@ -2405,7 +2948,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         set({
           openFileContent: '',
           openFileBinary: false,
-          remoteFileError: err instanceof Error ? err.message : String(err),
+          remoteFileError: formatUiError(err, { action: 'прочитать файл друга' }),
         });
       }
       return;
@@ -2414,7 +2957,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const wt = get().activeWorktree;
     if (!wt) return;
     const res = await window.partyvibe.readFile(wt.path, relPath).catch((err) => {
-      if (request === fileRequest) get().setToast(String(err));
+      if (request === fileRequest) get().setToast(formatUiError(err, { action: 'прочитать файл' }));
       return null;
     });
     if (!res || request !== fileRequest) return;
@@ -2438,7 +2981,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     try {
       await window.partyvibe.writeFile(activeWorktree.path, openFilePath, openFileContent);
     } catch (err) {
-      get().setToast(`Не удалось сохранить: ${String(err)}`);
+      get().setToast(formatUiError(err, { action: 'сохранить файл' }));
       return;
     }
     if (get().activeWorktree?.id !== activeWorktree.id || get().openFilePath !== openFilePath ||
@@ -2451,7 +2994,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   pushAgentEvent: (worktreeId, event, chatId, source) => {
     let shouldDrainChatId: string | null = null;
     let notificationToShow: AgentNotificationPayload | null = null;
-    let soundToPlay: 'done' | 'question' | null = null;
+    let soundToPlay: 'done' | 'error' | 'question' | null = null;
     const notificationsToClose: string[] = [];
     set((state) => {
       // Local replies stay with the chat that sent the prompt, even if the user
@@ -2484,7 +3027,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
                 context: notificationContext(state),
               });
             }
-            soundToPlay = 'done';
+            soundToPlay = event.state === 'error' ? 'error' : 'done';
           }
         } else if (runKey && event.state !== 'waiting_input') {
           stoppedAgentRuns.delete(runKey);
@@ -2672,8 +3215,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     for (const id of notificationsToClose) closeSystemNotification(id);
     if (notificationToShow) showSystemNotification(notificationToShow);
-    if (soundToPlay === 'done') playAgentDone();
-    else if (soundToPlay === 'question') playAgentQuestion();
+    if (soundToPlay) {
+      const sbSettings = get().soundboardSettings;
+      const autoSound = resolveAgentAutoSound(soundToPlay, sbSettings);
+      if (autoSound) {
+        if (!sbSettings.muted && sbSettings.volume > 0) {
+          playSoundboardSound(autoSound, sbSettings.volume);
+        }
+      } else if (soundToPlay === 'question') {
+        playAgentQuestion();
+      } else {
+        playAgentDone();
+      }
+    }
 
     if (shouldDrainChatId) {
       const targetChatId = shouldDrainChatId;
@@ -2971,7 +3525,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         },
         queuePausedByChat: { ...s.queuePausedByChat, [chatId]: 'error' },
       }));
-      get().setToast(err instanceof Error ? err.message : String(err));
+      get().setToast(formatUiError(err, { action: 'отправить сообщение агенту' }));
     }
   },
 

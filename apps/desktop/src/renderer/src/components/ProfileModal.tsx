@@ -4,6 +4,7 @@ import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
 import { APP_THEMES } from '../themes';
+import { sanitizeUiErrorText } from '../utils/errors';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { FriendsSection } from './FriendsSection';
 import { UserAvatar } from './UserAvatar';
@@ -59,7 +60,7 @@ function UpdateStatus() {
   const canCheck = phase === 'idle' || phase === 'error' || phase === 'available' || phase === 'manual';
   const message = phase === 'disabled' ? 'В этой сборке обновления устанавливаются вручную.'
     : checking || phase === 'checking' ? 'Проверяю обновления…'
-    : phase === 'error' ? update?.message
+    : phase === 'error' ? sanitizeUiErrorText(update?.message, { action: 'проверить обновления' })
     : phase === 'manual' ? `Версия ${update?.version} · Установка вручную, без цифровой подписи.`
     : update?.version ? `Версия ${update.version} · см. Update в верхней панели.`
     : result;
@@ -108,6 +109,8 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     setVscodeDiffTree,
     themeId,
     setThemeId,
+    soundboardSettings,
+    updateSoundboardSettings,
     setToast,
   } = useAdeStore();
   const user = party?.user;
@@ -447,6 +450,87 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
                 </span>
               </span>
             </label>
+          </div>
+
+          <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              Soundboard и авто-звуки агента
+            </div>
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 transition-colors hover:border-[var(--border-strong)]">
+              <input
+                type="checkbox"
+                checked={soundboardSettings.hearOutsideVoice}
+                onChange={(e) => updateSoundboardSettings({ hearOutsideVoice: e.target.checked })}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span className="space-y-0.5">
+                <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                  Слышать Soundboard вне голосового канала
+                </span>
+                <span className="block text-[11.5px] leading-snug text-[var(--text-muted)]">
+                  По умолчанию звуки комнаты слышны только участникам активного войса.
+                </span>
+              </span>
+            </label>
+
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
+              <label className="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={soundboardSettings.autoSoundsEnabled}
+                  onChange={(e) =>
+                    updateSoundboardSettings({ autoSoundsEnabled: e.target.checked })
+                  }
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span className="space-y-0.5">
+                  <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                    Авто-звуки на события агента (локально)
+                  </span>
+                  <span className="block text-[11.5px] leading-snug text-[var(--text-muted)]">
+                    Заменяют стандартные звуки уведомлений агента на тематические (без дублирования).
+                  </span>
+                </span>
+              </label>
+
+              {soundboardSettings.autoSoundsEnabled && (
+                <div className="mt-2.5 space-y-1.5 border-t border-[var(--border-hairline)] pt-2 pl-6 text-[12.5px] text-[var(--text-secondary)]">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={soundboardSettings.autoSoundDone}
+                      onChange={(e) =>
+                        updateSoundboardSettings({ autoSoundDone: e.target.checked })
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>Завершение хода → 🎉 Fanfare</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={soundboardSettings.autoSoundError}
+                      onChange={(e) =>
+                        updateSoundboardSettings({ autoSoundError: e.target.checked })
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>Ошибка агента → 🎺 Sad Trombone</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={soundboardSettings.autoSoundQuestion}
+                      onChange={(e) =>
+                        updateSoundboardSettings({ autoSoundQuestion: e.target.checked })
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>Вопрос / запрос разрешения → 🔔 Ping</span>
+                  </label>
+                </div>
+              )}
+            </div>
           </div>
 
           <UpdateStatus />

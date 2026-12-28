@@ -3,6 +3,7 @@ import { Check, Download, RefreshCw, X } from 'lucide-react';
 import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import { useUpdateDrafts } from '../store/updateDrafts';
+import { sanitizeUiErrorText } from '../utils/errors';
 
 function restartBlockers(store = useAdeStore.getState(), drafts = useUpdateDrafts.getState()) {
   const reasons: string[] = [];
@@ -133,6 +134,9 @@ export function DesktopUpdateBanner() {
   };
 
   const blockedInBanner = update.phase === 'ready' && Boolean(update.message);
+  const updateMessage = update.message
+    ? sanitizeUiErrorText(update.message, { action: 'обновить приложение' })
+    : '';
 
   return (
     <div
@@ -161,8 +165,8 @@ export function DesktopUpdateBanner() {
           <span className="ml-2 tabular text-[var(--text-secondary)]">
             ({update.currentVersion} → {update.version})
           </span>
-          {(update.phase === 'error' || blockedInBanner) && update.message && (
-            <span className="ml-2 text-[var(--sem-warn)]">· {update.message}</span>
+          {(update.phase === 'error' || blockedInBanner) && updateMessage && (
+            <span className="ml-2 text-[var(--sem-warn)]">· {updateMessage}</span>
           )}
         </div>
       </div>

@@ -5,9 +5,12 @@ import { AgentWorkspace } from './components/AgentWorkspace';
 import { DesktopUpdate, DesktopUpdateBanner } from './components/DesktopUpdate';
 import { RightPanel } from './components/RightPanel';
 import { ProfileModal } from './components/ProfileModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
+import { SoundboardFloatingPill, SoundboardPopover } from './components/SoundboardPopover';
 import { UserAvatar } from './components/UserAvatar';
+import { WorkspaceHeaderControls } from './components/WorkspaceHeaderControls';
 import { voiceManager } from './services/voiceManager';
 import { unlockNotificationSounds } from './services/notificationSounds';
 import { useAdeStore } from './store/adeStore';
@@ -41,6 +44,8 @@ export function App() {
     party,
     relayRestart,
     pinnedThread,
+    soundboardOpen,
+    setSoundboardOpen,
     spannerByProjectRoot,
     remoteVideoStream,
     watchingStreamTitle,
@@ -69,6 +74,15 @@ export function App() {
   useEffect(() => {
     applyThemeToDocument(themeId);
   }, [themeId]);
+
+  // Background Usage polling every 300s (runs even when Usage popover is closed).
+  const refreshAgentUsage = useAdeStore((s) => s.refreshAgentUsage);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void refreshAgentUsage();
+    }, 300_000);
+    return () => window.clearInterval(id);
+  }, [refreshAgentUsage]);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -178,6 +192,16 @@ export function App() {
     window.addEventListener('pointerdown', unlockSounds, { capture: true, once: true });
     window.addEventListener('keydown', unlockSounds, { capture: true, once: true });
 
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b') {
+        const st = useAdeStore.getState();
+        if (!st.party?.connected || (!st.voiceSpaceId && !st.party.activeSpaceId)) return;
+        e.preventDefault();
+        st.setSoundboardOpen(!st.soundboardOpen);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+
     return () => {
       offAgent();
       offTui();
@@ -191,6 +215,7 @@ export function App() {
       offNotification?.();
       window.removeEventListener('pointerdown', unlockSounds, { capture: true });
       window.removeEventListener('keydown', unlockSounds, { capture: true });
+      window.removeEventListener('keydown', onGlobalKeyDown);
     };
   }, [
     loadInitial,
@@ -214,7 +239,7 @@ export function App() {
   return (
     <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header
-        className={`app-drag flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] ${
+        className={`app-drag flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] ${
           platform === 'darwin' ? 'pl-20 pr-4' : 'pl-4'
         }`}
         style={
@@ -226,10 +251,10 @@ export function App() {
             : undefined
         }
       >
-        <div className="flex min-w-0 items-center gap-3 pr-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 pr-1">
           <button type="button" aria-label="Панель проектов и пати" aria-expanded={sidebar}
             title="Панель проектов и пати" onClick={() => setSidebar(!sidebar)}
-            className="app-no-drag rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+            className="app-no-drag shrink-0 rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
             <PanelLeft size={17} />
           </button>
           <svg
@@ -244,33 +269,37 @@ export function App() {
             <rect x="11" y="2" width="7" height="7" rx="1.5" fill="#f3f1ea" />
             <rect x="11" y="11" width="7" height="7" rx="1.5" fill="#f3f1ea" fillOpacity="0.35" />
           </svg>
-          <span className="text-[17px] font-bold tracking-[-0.03em] text-[var(--text-primary)]">
+          <span className="shrink-0 text-[16px] font-bold tracking-[-0.03em] text-[var(--text-primary)]">
             PartyVibe
           </span>
           {activeProject && (
-            <span className="truncate text-[13px] text-[var(--text-muted)]">/ {activeProject.name}</span>
+            <span className="hidden min-w-0 truncate text-[13px] text-[var(--text-muted)] md:inline">
+              / {activeProject.name}
+            </span>
           )}
           {activeRemoteWorktree && (
-            <span className="truncate text-[13px] text-[var(--accent)]">
+            <span className="hidden min-w-0 truncate text-[13px] text-[var(--accent)] md:inline">
               / {activeRemoteWorktree.ownerHandle} · {activeRemoteWorktree.projectName}
             </span>
           )}
         </div>
 
-        <div className="app-no-drag flex shrink-0 items-center gap-3 text-[13px]">
+        <WorkspaceHeaderControls tuiEnabled={tuiEnabled} />
+
+        <div className="app-no-drag flex min-w-0 flex-1 items-center justify-end gap-2 text-[13px]">
           {activeSpanner && (
             <button
               type="button"
               onClick={() => void syncActiveSpannerCg()}
               disabled={activeSpanner.syncState === 'syncing'}
-              className="inline-flex items-center gap-2 rounded-md px-2.5 py-1 text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+              className="inline-flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
               title={activeSpanner.lastMessage}
             >
               {activeSpanner.syncState === 'syncing' ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
               ) : (
                 <Network
-                  className={`h-3.5 w-3.5 ${
+                  className={`h-3.5 w-3.5 shrink-0 ${
                     activeSpanner.syncState === 'synced'
                       ? 'text-[var(--sem-add)]'
                       : activeSpanner.syncState === 'error'
@@ -279,7 +308,7 @@ export function App() {
                   }`}
                 />
               )}
-              <span className="max-w-[16vw] truncate">
+              <span className="hidden max-w-[12vw] truncate xl:inline">
                 SpannerCG{activeSpanner.repoId ? ` · ${activeSpanner.repoId}` : ''}
               </span>
             </button>
@@ -354,7 +383,7 @@ export function App() {
               : 'bg-transparent hover:bg-[var(--accent)]/60'
           }`}
         />
-        <AgentWorkspace tuiEnabled={tuiEnabled} />
+        <AgentWorkspace onOpenDiff={() => setPanel(true)} />
         <div
           role="separator"
           inert={!panel}
@@ -377,6 +406,9 @@ export function App() {
       </div>
 
       {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}
+      <ConfirmDialog />
+      <SoundboardPopover open={soundboardOpen} onClose={() => setSoundboardOpen(false)} />
+      <SoundboardFloatingPill />
 
       {streamPiPMode && remoteVideoStream && (
         <FloatingStreamPiP

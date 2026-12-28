@@ -2,15 +2,16 @@ import { useCallback, useEffect, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 import type { DiffFileSummary, GitCommitSummary, WorktreeInfo } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { formatUiError } from '../utils/errors';
 import { CommitGraph } from './CommitGraph';
 import { DiffChangesTree } from './DiffChangesTree';
 
-function formatCommitError(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  return (
-    raw
-      .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
-      .trim() || 'Не удалось создать коммит'
+function formatCommitError(error: unknown, action = 'создать коммит'): string {
+  return formatUiError(
+    error,
+    action === 'создать коммит'
+      ? { action, context: 'git-commit' }
+      : { action },
   );
 }
 
@@ -45,7 +46,7 @@ export function DiffSourceControlPanel({
       const items = await window.partyvibe.gitLog(worktreePath);
       setCommits(items);
     } catch (error) {
-      setGraphError(formatCommitError(error));
+      setGraphError(formatCommitError(error, 'загрузить историю коммитов'));
     } finally {
       setGraphLoading(false);
     }

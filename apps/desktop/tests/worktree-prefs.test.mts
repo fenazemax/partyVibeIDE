@@ -331,3 +331,140 @@ test('adeStore keeps mode, agents, model, effort and spectator view isolated per
     }
   }
 });
+
+test('issue #67: ChatUI provider syncs to PTY and TUI until explicitly overridden, including v1 persisted prefs', async () => {
+  const { map, storage } = createMemoryStorage();
+  const prevWindow = (globalThis as unknown as Record<string, unknown>).window;
+  const prevLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+
+  (globalThis as unknown as Record<string, unknown>).localStorage = storage;
+  (globalThis as unknown as Record<string, unknown>).window = {
+    confirm: () => true,
+    partyvibe: {
+      partyWatchWorktree: async () => undefined,
+      watchWorktree: async () => undefined,
+      getDiffSummary: async () => [],
+      getFileTree: async () => [],
+      partyRemoteDiffSummary: async () => [],
+      partyRemoteFileTree: async () => [],
+      removeWorktree: async () => [],
+      partyPublishWorktrees: async () => undefined,
+      confirmDialog: async () => true,
+    },
+  };
+
+  try {
+    // createDefaultWorktreePrefs initializes ptyAgent and tuiAgent from chatAgent
+    const fromChat = createDefaultWorktreePrefs('agy', { chatAgent: 'opencode' });
+    assert.equal(fromChat.chatAgent, 'opencode');
+    assert.equal(fromChat.ptyAgent, 'opencode');
+    assert.equal(fromChat.tuiAgent, 'opencode');
+
+    // Legacy v1 persisted entry without explicit flags
+    map.set(
+      WORKTREE_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        byWorktree: {
+          'wt-legacy': {
+            centerMode: 'chat',
+            chatAgent: 'opencode',
+            tuiAgent: 'agy',
+            ptyAgent: 'agy',
+            modelByAgent: {},
+            effort: 'medium',
+          },
+        },
+        lastAgent: 'agy',
+      }),
+    );
+    const loaded = loadPersistedWorktreePrefs();
+    assert.equal(loaded.byWorktree['wt-legacy']?.ptyAgentExplicit, undefined);
+    assert.equal(loaded.byWorktree['wt-legacy']?.tuiAgentExplicit, undefined);
+
+    const { useAdeStore } = await import('../src/renderer/src/store/adeStore.ts');
+    const wtFresh: WorktreeInfo = {
+      id: 'wt-fresh',
+      projectId: 'proj-1',
+      name: 'fresh',
+      path: '/repo/fresh',
+      branch: 'feat/fresh',
+      isMain: false,
+      visibility: 'private',
+    };
+    const wtLegacy: WorktreeInfo = {
+      id: 'wt-legacy',
+      projectId: 'proj-1',
+      name: 'legacy',
+      path: '/repo/legacy',
+      branch: 'feat/legacy',
+      isMain: false,
+      visibility: 'private',
+    };
+
+    useAdeStore.setState({
+      agents: SAMPLE_AGENTS,
+      worktreesByProject: { 'proj-1': [wtFresh, wtLegacy] },
+      activeWorktree: null,
+      activeRemoteWorktree: null,
+      worktreePrefsById: loaded.byWorktree,
+      defaultAgent: 'agy',
+      defaultOpenCodeModel: '',
+      selectedAgent: 'agy',
+      selectedModel: '',
+      selectedEffort: 'medium',
+      centerMode: 'chat',
+      remoteCenterMode: 'chat',
+      sessionsByWorktree: {},
+      activeSessionIdByWorktree: {},
+    });
+
+    // 1. Fresh worktree: selecting OpenCode in ChatUI syncs PTY and TUI
+    await useAdeStore.getState().selectWorktree(wtFresh);
+    useAdeStore.getState().setSelectedAgent('opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.ptyAgent, 'opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.tuiAgent, 'opencode');
+
+    useAdeStore.getState().setCenterMode('pty');
+    assert.equal(useAdeStore.getState().selectedAgent, 'opencode');
+    useAdeStore.getState().setCenterMode('tui');
+    assert.equal(useAdeStore.getState().selectedAgent, 'opencode');
+
+    // Initial TUI report of the same agent ('opencode') must NOT lock tuiAgentExplicit
+    useAdeStore.getState().setWorktreeTuiAgent('wt-fresh', 'opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.tuiAgentExplicit, undefined);
+
+    // Changing ChatUI to claude still propagates to TUI & PTY
+    useAdeStore.getState().setCenterMode('chat');
+    useAdeStore.getState().setSelectedAgent('claude');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.ptyAgent, 'claude');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.tuiAgent, 'claude');
+
+    // Explicitly switching inside TUI locks tuiAgentExplicit
+    useAdeStore.getState().setWorktreeTuiAgent('wt-fresh', 'codex');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.tuiAgentExplicit, true);
+    useAdeStore.getState().setSelectedAgent('opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.tuiAgent, 'codex');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-fresh']?.ptyAgent, 'opencode');
+
+    // 2. Existing v1 worktree with stale agy in ptyAgent/tuiAgent picks up chatAgent (opencode) on mode switch
+    await useAdeStore.getState().selectWorktree(wtLegacy);
+    assert.equal(useAdeStore.getState().selectedAgent, 'opencode');
+    useAdeStore.getState().setCenterMode('pty');
+    assert.equal(useAdeStore.getState().selectedAgent, 'opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-legacy']?.ptyAgent, 'opencode');
+    useAdeStore.getState().setCenterMode('tui');
+    assert.equal(useAdeStore.getState().selectedAgent, 'opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-legacy']?.tuiAgent, 'opencode');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).window;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).localStorage;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
+  }
+});

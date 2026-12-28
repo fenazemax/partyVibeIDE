@@ -3,7 +3,9 @@ use ratatui::{Terminal, backend::TestBackend};
 
 use super::{
     app::{App, Panel},
-    protocol::{MAX_BYTES, Message, Request, Response, Role, Session, Status},
+    protocol::{
+        Account, AccountStatus, MAX_BYTES, Message, Model, Request, Response, Role, Session, Status,
+    },
     text::{Draft, Rows},
     theme::Theme,
     ui, write_requests,
@@ -40,6 +42,7 @@ fn state(active: &str, messages: Vec<Message>) -> Response {
         account: None,
         model: None,
         model_name: None,
+        effort: None,
     }
 }
 
@@ -1172,6 +1175,7 @@ fn structured_tool_events_and_scroll_pinning_during_streaming() {
         account: Some("cli:claude".into()),
         model: Some("default".into()),
         model_name: Some("Claude".into()),
+        effort: None,
     });
 
     app.receive(Response::Tool {
@@ -1261,6 +1265,7 @@ fn tool_calls_collapse_by_default_and_toggle_with_ctrl_o() {
         account: Some("cli:claude".into()),
         model: Some("default".into()),
         model_name: Some("Claude".into()),
+        effort: None,
     });
 
     // Collapsed by default: compact summary with error count and exact hint
@@ -1304,6 +1309,7 @@ fn cli_provider_commands_palette_forwarding_and_binding() {
         account: Some("cli:agy".into()),
         model: Some("default".into()),
         model_name: Some("Antigravity".into()),
+        effort: None,
     });
     // Switching to CLI account requests provider commands
     let reqs = wire(&mut app);
@@ -1361,6 +1367,7 @@ fn cli_provider_commands_palette_forwarding_and_binding() {
         account: Some("cli:agy".into()),
         model: Some("default".into()),
         model_name: Some("Antigravity".into()),
+        effort: None,
     });
     app.input(Event::Paste("/custom-skill arg1".into()));
     key(&mut app, KeyCode::Enter);
@@ -1370,5 +1377,221 @@ fn cli_provider_commands_palette_forwarding_and_binding() {
             .iter()
             .any(|r| r.contains(r#""type":"send""#) && r.contains(r#""text":"/custom-skill arg1""#)),
         "{forwarded:?}"
+    );
+}
+
+fn cli_accounts() -> Response {
+    Response::Accounts {
+        accounts: vec![
+            Account {
+                id: "cli:agy".into(),
+                label: "Antigravity (agy)".into(),
+                status: AccountStatus::Ready,
+            },
+            Account {
+                id: "cli:claude".into(),
+                label: "Claude Code (claude)".into(),
+                status: AccountStatus::Ready,
+            },
+            Account {
+                id: "cli:codex".into(),
+                label: "Codex (codex)".into(),
+                status: AccountStatus::Disabled,
+            },
+            Account {
+                id: "work".into(),
+                label: "Day job".into(),
+                status: AccountStatus::Ready,
+            },
+        ],
+    }
+}
+
+fn claude_models() -> Response {
+    Response::Models {
+        account: "cli:claude".into(),
+        label: "Claude Code".into(),
+        models: vec![
+            Model {
+                slug: "default".into(),
+                name: "Claude Code (default)".into(),
+            },
+            Model {
+                slug: "claude-sonnet-4-5".into(),
+                name: "Claude Sonnet 4.5".into(),
+            },
+            Model {
+                slug: "claude-opus-4-1".into(),
+                name: "Claude Opus 4.1".into(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn provider_command_supports_flags_shorthands_fuzzy_models_and_errors() {
+    let mut app = app();
+
+    // Full 3-arg form with -- prefixes
+    enter(&mut app, "/provider --claude --sonnet --high");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(cli_accounts());
+    assert_eq!(wire(&mut app), [r#"{"type":"models","account":"cli:claude"}"#]);
+    app.receive(claude_models());
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"claude-sonnet-4-5","effort":"high"}"#]
+    );
+    app.receive(state("a", vec![]));
+
+    // 1-arg form defaults model to default and effort to medium
+    enter(&mut app, "/provider --claude");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(cli_accounts());
+    assert_eq!(wire(&mut app), [r#"{"type":"models","account":"cli:claude"}"#]);
+    app.receive(claude_models());
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"default","effort":"medium"}"#]
+    );
+    app.receive(state("a", vec![]));
+
+    // 2-arg shorthand: /provider --claude --xhigh resolves default model + xhigh effort
+    enter(&mut app, "/provider --claude --xhigh");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(cli_accounts());
+    assert_eq!(wire(&mut app), [r#"{"type":"models","account":"cli:claude"}"#]);
+    app.receive(claude_models());
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"default","effort":"xhigh"}"#]
+    );
+    app.receive(state("a", vec![]));
+
+    // Plain positional args without -- and chatgpt alias
+    enter(&mut app, "/provider chatgpt beta low");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(cli_accounts());
+    assert_eq!(wire(&mut app), [r#"{"type":"models","account":"work"}"#]);
+    app.receive(models());
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"select","session":"a","account":"work","model":"beta","effort":"low"}"#]
+    );
+    app.receive(state("a", vec![]));
+
+    // Disabled CLI provider produces clear notice
+    enter(&mut app, "/provider --codex");
+    let _ = wire(&mut app);
+    app.receive(cli_accounts());
+    assert!(app.notice.contains("not installed"), "{}", app.notice);
+    assert!(wire(&mut app).is_empty());
+
+    // Invalid effort fails before sending any request
+    enter(&mut app, "/provider --claude --sonnet --turbo");
+    assert!(app.notice.contains("Invalid effort"), "{}", app.notice);
+    assert!(wire(&mut app).is_empty());
+
+    // Unknown model produces clear notice
+    enter(&mut app, "/provider --claude --nonexistent");
+    let _ = wire(&mut app);
+    app.receive(cli_accounts());
+    let _ = wire(&mut app);
+    app.receive(claude_models());
+    assert!(app.notice.contains("Unknown model"), "{}", app.notice);
+    assert!(wire(&mut app).is_empty());
+}
+
+#[test]
+fn provider_without_args_opens_interactive_flow_and_resets_effort_to_medium() {
+    let mut app = app();
+    app.receive(bound("a"));
+
+    enter(&mut app, "/provider");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    app.receive(cli_accounts());
+    assert!(app.panel == Some(Panel::Accounts));
+    key(&mut app, KeyCode::Home); // cli:agy (index 0)
+    key(&mut app, KeyCode::Down); // cli:claude (index 1)
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(wire(&mut app), [r#"{"type":"models","account":"cli:claude"}"#]);
+    app.receive(claude_models());
+    assert!(app.panel == Some(Panel::Models));
+    key(&mut app, KeyCode::Down); // claude-sonnet-4-5
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"claude-sonnet-4-5","effort":"medium"}"#]
+    );
+}
+
+#[test]
+fn effort_command_picker_shortcut_and_status_line() {
+    let mut app = app();
+
+    // Local demo rejects /effort with notice
+    enter(&mut app, "/effort high");
+    assert!(app.notice.contains("/provider"), "{}", app.notice);
+    assert!(wire(&mut app).is_empty());
+
+    // Bind to a provider and verify default effort in binding status line
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:agy".into()),
+        model: Some("default".into()),
+        model_name: Some("Antigravity".into()),
+        effort: Some(crate::protocol::Effort::High),
+    });
+    let _ = wire(&mut app);
+    let view = screen(&mut app, 70, 18);
+    assert!(view.contains("Antigravity · high"), "{view}");
+
+    // Direct /effort with -- prefix
+    enter(&mut app, "/effort --xhigh");
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"effort","session":"a","effort":"xhigh"}"#]
+    );
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:agy".into()),
+        model: Some("default".into()),
+        model_name: Some("Antigravity".into()),
+        effort: Some(crate::protocol::Effort::Xhigh),
+    });
+
+    // Ctrl+X E opens effort picker focused on current effort (xhigh = index 3)
+    ctrl(&mut app, 'x');
+    key(&mut app, KeyCode::Char('e'));
+    assert!(app.panel == Some(Panel::Effort));
+    assert_eq!(app.selected, 3);
+    let picker_view = screen(&mut app, 70, 18);
+    assert!(picker_view.contains("Reasoning effort"), "{picker_view}");
+    assert!(picker_view.contains("xhigh"), "{picker_view}");
+    key(&mut app, KeyCode::Home); // low = index 0
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"effort","session":"a","effort":"low"}"#]
     );
 }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { redactAssignments, sensitivePrompt, StreamRedactor } from './stream-redaction.js';
 export { sensitivePrompt };
+export * from './user-facing-error.js';
 
 export const AgentTypeSchema = z.enum([
   'claude',
@@ -487,6 +488,7 @@ export interface RemoteWorktree {
   sharedPorts: SharedPort[];
   whitelistedScripts: string[];
   streamInfo?: StreamInfo | null;
+  suggestionsPaused?: boolean;
   watchers: WorktreeWatcher[];
   lastSeenAt: number;
 }
@@ -521,6 +523,163 @@ export interface VoiceParticipant {
   muted: boolean;
 }
 
+export type PredictionPresetId =
+  | 'no_errors'
+  | 'more_than_5_files'
+  | 'under_60s'
+  | 'agent_apologizes'
+  | 'custom';
+
+export type PredictionOutcomeKey = 'A' | 'B';
+export type PredictionStatus = 'open' | 'locked' | 'resolved' | 'cancelled';
+
+export interface PredictionBet {
+  userId: string;
+  handle: string;
+  avatarColor: string;
+  outcome: PredictionOutcomeKey;
+  amount: number;
+  placedAt: number;
+}
+
+export interface PredictionPayout {
+  userId: string;
+  handle: string;
+  outcome: PredictionOutcomeKey;
+  staked: number;
+  payout: number;
+  net: number;
+}
+
+export interface PartyPrediction {
+  id: string;
+  spaceId: string;
+  preset: PredictionPresetId;
+  question: string;
+  optionA: string;
+  optionB: string;
+  targetWorktreeId?: string;
+  targetWorktreeName?: string;
+  targetOwnerId?: string;
+  creatorId: string;
+  creatorHandle: string;
+  status: PredictionStatus;
+  createdAt: number;
+  lockAt: number;
+  lockedAt?: number;
+  resolvedAt?: number;
+  bets: PredictionBet[];
+  poolA: number;
+  poolB: number;
+  suggestedOutcome?: PredictionOutcomeKey;
+  suggestedReason?: string;
+  winningOutcome?: PredictionOutcomeKey;
+  payouts?: PredictionPayout[];
+  refunded?: boolean;
+}
+
+export interface SpacePredictionState {
+  spaceId: string;
+  prediction: PartyPrediction | null;
+  balances: Record<string, number>;
+  defaultBalance: number;
+  bailoutAmount: number;
+}
+
+export type BingoAutoDetector =
+  | 'agent_error'
+  | 'agent_apology'
+  | 'diff_over_5'
+  | 'diff_over_10'
+  | 'diff_more_deletions'
+  | 'long_turn_60s';
+
+export interface PartyBingoCell {
+  index: number;
+  text: string;
+  detector?: BingoAutoDetector;
+  checkedBy?: {
+    userId: string;
+    handle: string;
+    avatarColor: string;
+    checkedAt: number;
+  };
+  hinted?: boolean;
+  hintReason?: string;
+}
+
+export interface PartyBingoCard {
+  id: string;
+  spaceId: string;
+  createdAt: number;
+  createdByHandle: string;
+  cells: PartyBingoCell[];
+  completedLines: number[][];
+  fullHouse: boolean;
+  lastBingoAt?: number;
+}
+
+export interface PromptSuggestion {
+  id: string;
+  worktreeId: string;
+  authorId: string;
+  authorHandle: string;
+  authorColor: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface QuestionOptionVote {
+  userId: string;
+  handle: string;
+  avatarColor: string;
+  fieldKey: string;
+  optionValue: string;
+  votedAt: number;
+}
+
+export type ChallengeStatus = 'pending' | 'accepted';
+
+export interface PartyChallengeItem {
+  id: string;
+  text: string;
+  custom?: boolean;
+}
+
+export interface ActiveWorktreeChallenge {
+  id: string;
+  spinId: string;
+  spaceId: string;
+  worktreeId: string;
+  worktreeName: string;
+  ownerId: string;
+  challengeId: string;
+  text: string;
+  winnerIndex: number;
+  triggeredById: string;
+  triggeredByHandle: string;
+  status: ChallengeStatus;
+  spunAt: number;
+  acceptedAt?: number;
+}
+
+export interface SpaceChallengeWheelState {
+  spaceId: string;
+  items: PartyChallengeItem[];
+  enabledWorktreeIds: string[];
+  cooldownUntilByWorktree: Record<string, number>;
+  activeByWorktree: Record<string, ActiveWorktreeChallenge>;
+  lastSpin?: {
+    spinId: string;
+    worktreeId: string;
+    worktreeName: string;
+    winnerIndex: number;
+    text: string;
+    triggeredByHandle: string;
+    spunAt: number;
+  };
+}
+
 export interface PartySpace {
   id: string;
   name: string;
@@ -530,6 +689,9 @@ export interface PartySpace {
   worktrees: RemoteWorktree[];
   chatMessages: PartyChatMessage[];
   voiceParticipants?: VoiceParticipant[];
+  predictionState?: SpacePredictionState;
+  bingoCard?: PartyBingoCard | null;
+  challengeWheel?: SpaceChallengeWheelState;
 }
 
 export interface PartySessionSnapshot {
@@ -690,7 +852,86 @@ export type PartyWsClientMsg =
       ok: boolean;
       data?: unknown;
       error?: string;
-    };
+    }
+  | {
+      type: 'prediction.create';
+      spaceId: string;
+      preset: PredictionPresetId;
+      question: string;
+      optionA: string;
+      optionB: string;
+      targetWorktreeId?: string;
+      lockSeconds?: number;
+    }
+  | {
+      type: 'prediction.bet';
+      spaceId: string;
+      predictionId: string;
+      outcome: PredictionOutcomeKey;
+      amount: number;
+    }
+  | { type: 'prediction.lock'; spaceId: string; predictionId: string }
+  | {
+      type: 'prediction.resolve';
+      spaceId: string;
+      predictionId: string;
+      winningOutcome: PredictionOutcomeKey;
+    }
+  | { type: 'prediction.cancel'; spaceId: string; predictionId: string }
+  | { type: 'bingo.new'; spaceId: string }
+  | { type: 'bingo.toggle'; spaceId: string; cardId: string; cellIndex: number }
+  | { type: 'bingo.edit'; spaceId: string; cardId: string; cellIndex: number; text: string }
+  | { type: 'prompt.suggest'; worktreeId: string; text: string }
+  | { type: 'prompt.suggest.dismiss'; worktreeId: string; suggestionId: string }
+  | { type: 'prompt.suggest.pause'; worktreeId: string; paused: boolean }
+  | {
+      type: 'question.vote';
+      worktreeId: string;
+      requestId: string;
+      fieldKey: string;
+      optionValue: string;
+      multiple?: boolean;
+    }
+  | { type: 'challenge.optin'; worktreeId: string; enabled: boolean }
+  | { type: 'challenge.spin'; spaceId: string; worktreeId: string }
+  | {
+      type: 'challenge.respond';
+      spaceId: string;
+      worktreeId: string;
+      challengeId: string;
+      action: 'accept' | 'skip' | 'complete';
+    }
+  | { type: 'challenge.item.add'; spaceId: string; text: string }
+  | { type: 'challenge.item.remove'; spaceId: string; itemId: string }
+  | { type: 'soundboard.play'; spaceId: string; soundId: SoundboardSoundId };
+
+export const SOUNDBOARD_SOUND_IDS = [
+  'drumroll',
+  'sad_trombone',
+  'airhorn',
+  'vine_boom',
+  'rimshot',
+  'fanfare',
+  'bruh',
+  'applause',
+  'ping',
+  'shutdown',
+] as const;
+
+export const SoundboardSoundIdSchema = z.enum(SOUNDBOARD_SOUND_IDS);
+export type SoundboardSoundId = z.infer<typeof SoundboardSoundIdSchema>;
+
+export const SOUNDBOARD_USER_COOLDOWN_MS = 3_000;
+export const SOUNDBOARD_SPACE_COOLDOWN_MS = 1_500;
+
+export interface SoundboardPlayEvent {
+  spaceId: string;
+  soundId: SoundboardSoundId;
+  senderId: string;
+  senderHandle: string;
+  avatarColor: string;
+  playedAt: number;
+}
 
 export type PartyWsServerMsg =
   | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
@@ -812,6 +1053,18 @@ export type PartyWsServerMsg =
       data?: unknown;
       error?: string;
     }
+  | { type: 'prediction.state'; state: SpacePredictionState }
+  | { type: 'bingo.state'; spaceId: string; card: PartyBingoCard | null }
+  | { type: 'prompt.suggestions'; worktreeId: string; suggestions: PromptSuggestion[] }
+  | { type: 'prompt.suggestions.paused'; worktreeId: string; paused: boolean }
+  | {
+      type: 'question.votes';
+      worktreeId: string;
+      requestId: string;
+      votes: QuestionOptionVote[];
+    }
+  | { type: 'challenge.state'; state: SpaceChallengeWheelState }
+  | { type: 'soundboard.played'; event: SoundboardPlayEvent }
   | { type: 'error'; message: string };
 
 export const WsMessageSchema = z.object({

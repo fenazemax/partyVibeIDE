@@ -8,6 +8,7 @@ import {
   parseAgentOutputLine,
   REGISTERED_AGENTS,
   resolveAgentLaunch,
+  type AgentEffort,
 } from '@partyvibe/agent-adapters';
 import { redactSecrets, type AgentType } from '@partyvibe/shared';
 import { AgentError, type ToolCallRecord } from './runtime';
@@ -85,6 +86,7 @@ function killProcessTree(pid: number | undefined): void {
 export async function runCliTurn(opts: {
   agentType: AgentType;
   model: string;
+  effort?: AgentEffort;
   cwd: string;
   prompt: string;
   sessionId?: string;
@@ -100,7 +102,7 @@ export async function runCliTurn(opts: {
   const launch = await resolveAgentLaunch(descriptor.command);
   if (opts.signal.aborted) throw new AgentError('Cancelled.');
   const modelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
-  const args = descriptor.buildPromptArgs(opts.prompt, modelArg, undefined, undefined, opts.sessionId);
+  const args = descriptor.buildPromptArgs(opts.prompt, modelArg, opts.effort, undefined, opts.sessionId);
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,

@@ -9,6 +9,8 @@ export interface WorktreePrefs {
   chatAgent: AgentType;
   tuiAgent: AgentType;
   ptyAgent: AgentType;
+  tuiAgentExplicit?: boolean;
+  ptyAgentExplicit?: boolean;
   modelByAgent: Partial<Record<AgentType, string>>;
   effort: EffortLevel;
 }
@@ -89,9 +91,10 @@ export function createDefaultWorktreePrefs(
 ): WorktreePrefs {
   const chatAgent = opts?.chatAgent ?? fallbackAgent;
   const tuiAgent =
-    opts?.tuiFallbackAgent ??
-    (fallbackAgent !== 'pty' ? fallbackAgent : chatAgent !== 'pty' ? chatAgent : 'agy');
-  const ptyAgent = fallbackAgent;
+    chatAgent !== 'pty'
+      ? chatAgent
+      : opts?.tuiFallbackAgent ?? (fallbackAgent !== 'pty' ? fallbackAgent : 'agy');
+  const ptyAgent = chatAgent;
   const centerMode = opts?.centerMode ?? (chatAgent === 'pty' ? 'pty' : 'chat');
   const modelByAgent: Partial<Record<AgentType, string>> = {};
   if (opts?.fallbackOpenCodeModel) {
@@ -104,6 +107,31 @@ export function createDefaultWorktreePrefs(
     ptyAgent,
     modelByAgent,
     effort: 'medium',
+  };
+}
+
+export function syncWorktreeAgentsFromChat(
+  prefs: WorktreePrefs,
+  chatAgent: AgentType,
+): WorktreePrefs {
+  const nextPtyAgent = prefs.ptyAgentExplicit ? prefs.ptyAgent : chatAgent;
+  const nextTuiAgent = prefs.tuiAgentExplicit
+    ? prefs.tuiAgent
+    : chatAgent !== 'pty'
+      ? chatAgent
+      : prefs.tuiAgent;
+  if (
+    prefs.chatAgent === chatAgent &&
+    prefs.ptyAgent === nextPtyAgent &&
+    prefs.tuiAgent === nextTuiAgent
+  ) {
+    return prefs;
+  }
+  return {
+    ...prefs,
+    chatAgent,
+    ptyAgent: nextPtyAgent,
+    tuiAgent: nextTuiAgent,
   };
 }
 
@@ -150,6 +178,8 @@ export function updateWorktreePrefs(
     next.chatAgent === base.chatAgent &&
     next.tuiAgent === base.tuiAgent &&
     next.ptyAgent === base.ptyAgent &&
+    next.tuiAgentExplicit === base.tuiAgentExplicit &&
+    next.ptyAgentExplicit === base.ptyAgentExplicit &&
     next.effort === base.effort &&
     next.modelByAgent === base.modelByAgent
   ) {
@@ -186,10 +216,10 @@ export function reconcileWorktreePrefsWithAgents(
   const tuiAgent =
     prefs.tuiAgent !== 'pty' && isAvailable(prefs.tuiAgent)
       ? prefs.tuiAgent
-      : resolveTuiAgent(agents, fallbackAgent);
+      : resolveTuiAgent(agents, chatAgent !== 'pty' ? chatAgent : fallbackAgent);
   const ptyAgent = isAvailable(prefs.ptyAgent)
     ? prefs.ptyAgent
-    : resolveFallbackAgent(agents, fallbackAgent);
+    : resolveFallbackAgent(agents, chatAgent);
   if (chatAgent === prefs.chatAgent && tuiAgent === prefs.tuiAgent && ptyAgent === prefs.ptyAgent) {
     return prefs;
   }
@@ -206,7 +236,7 @@ function sanitizeWorktreePrefs(raw: unknown, fallbackAgent: AgentType): Worktree
     : chatAgent !== 'pty'
       ? chatAgent
       : 'agy';
-  const ptyAgent = isAgentType(obj.ptyAgent) ? obj.ptyAgent : fallbackAgent;
+  const ptyAgent = isAgentType(obj.ptyAgent) ? obj.ptyAgent : chatAgent;
   const effort = isEffortLevel(obj.effort) ? obj.effort : 'medium';
   const modelByAgent: Partial<Record<AgentType, string>> = {};
   if (obj.modelByAgent && typeof obj.modelByAgent === 'object' && !Array.isArray(obj.modelByAgent)) {
@@ -216,7 +246,16 @@ function sanitizeWorktreePrefs(raw: unknown, fallbackAgent: AgentType): Worktree
       }
     }
   }
-  return { centerMode, chatAgent, tuiAgent, ptyAgent, modelByAgent, effort };
+  return {
+    centerMode,
+    chatAgent,
+    tuiAgent,
+    ptyAgent,
+    ...(obj.tuiAgentExplicit === true ? { tuiAgentExplicit: true } : {}),
+    ...(obj.ptyAgentExplicit === true ? { ptyAgentExplicit: true } : {}),
+    modelByAgent,
+    effort,
+  };
 }
 
 export function loadPersistedWorktreePrefs(): PersistedWorktreePrefs {

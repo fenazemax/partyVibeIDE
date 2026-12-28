@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, shell } from 'electron';
 import { autoUpdater, NsisUpdater, Provider, type ProgressInfo, type UpdateInfo } from 'electron-updater';
 import type { ProviderRuntimeOptions } from 'electron-updater/out/providers/Provider';
 import { execFile, spawn, type SpawnOptions } from 'node:child_process';
@@ -7,6 +7,7 @@ import { statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { DesktopUpdates, type GitHubUpdateDriver, type UpdateDriver } from './desktop-update';
+import { handleIpc } from './ipc';
 import {
   desktopUpdateSource,
   downloadGitHubRelease,
@@ -281,7 +282,7 @@ export function registerDesktopUpdates(
     if (win && !win.isDestroyed()) win.webContents.send('desktop-update:state', state);
   });
   for (const action of ['get', 'check', 'download', 'install', 'updateNow', 'openRelease'] as const) {
-    ipcMain.handle(`desktop-update:${action}`, (event, arg?: unknown) => {
+    handleIpc(`desktop-update:${action}`, (event, arg?: unknown) => {
       const win = window();
       if (!win || win.isDestroyed() || event.sender !== win.webContents ||
           event.senderFrame !== win.webContents.mainFrame) throw new Error('Untrusted update request');
@@ -295,7 +296,7 @@ export function registerDesktopUpdates(
       return updates[action]();
     });
   }
-  ipcMain.handle('desktop-update:openLog', async (event) => {
+  handleIpc('desktop-update:openLog', async (event) => {
     const win = window();
     if (!win || win.isDestroyed() || event.sender !== win.webContents ||
         event.senderFrame !== win.webContents.mainFrame) throw new Error('Untrusted update request');

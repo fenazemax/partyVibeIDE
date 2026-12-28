@@ -4,8 +4,10 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronRight,
+  Code2,
   FileCode2,
   Folder,
+  FolderOpen,
   Lock,
   Maximize2,
   PictureInPicture2,
@@ -23,13 +25,18 @@ import { streamManager } from '../services/streamManager';
 import { useAdeStore, type RightTab } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
+import { BranchHealth } from './BranchHealth';
 import { CodeViewer } from './CodeViewer';
 import { DiffChangesTree } from './DiffChangesTree';
 import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
 import { WorktreeTerminals } from './TerminalView';
 import { PinnedActivity } from './PartyThreads';
+import { PredictionPanel } from './PredictionWidget';
+import { BingoDrawer } from './BingoWidget';
+import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
 import { linkedPeers, overlappingFiles } from '../store/threads';
+import { formatUiError } from '../utils/errors';
 
 function FileTreeNode({
   entry,
@@ -332,6 +339,11 @@ export function RightPanel({ visible }: { visible: boolean }) {
       setRightTab('diff');
     }
   }, [rightTab, hasLiveStream, setRightTab]);
+  const activePrediction = activeSpace?.predictionState?.prediction ?? null;
+  const hasActivePrediction = Boolean(
+    activePrediction &&
+      (activePrediction.status === 'open' || activePrediction.status === 'locked'),
+  );
   const tabs: { id: RightTab; label: string; count?: number; pulse?: boolean }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
@@ -342,7 +354,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
       id: 'party',
       label: 'Пати',
       count: activeSpace?.chatMessages.length,
-      pulse: activeSpaceLiveStreams.length > 0,
+      pulse: activeSpaceLiveStreams.length > 0 || hasActivePrediction,
     },
   ];
 
@@ -405,20 +417,48 @@ export function RightPanel({ visible }: { visible: boolean }) {
         </div>
 
         {(rightTab === 'diff' || rightTab === 'files') && hasAnyWorktree && (
-          <button
-            type="button"
-            onClick={() => void refreshDiffAndFiles()}
-            className="rounded p-1.5 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Обновить"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {rightTab === 'files' && activeWorktree && !isSpectator && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void window.partyvibe.openInEditor(activeWorktree.path, 'code')}
+                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="Открыть в VS Code"
+                  aria-label="Открыть в VS Code"
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void window.partyvibe.openPath(activeWorktree.path)}
+                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="Открыть папку в проводнике"
+                  aria-label="Открыть папку в проводнике"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => void refreshDiffAndFiles()}
+              className="rounded p-1.5 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="Обновить"
+              aria-label="Обновить"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
         )}
       </div>
 
       {/* DIFF TAB */}
       {rightTab === 'diff' && (
         <div className="flex min-h-0 flex-1 flex-col">
+          {activeWorktree && !activeRemoteWorktree && (
+            <BranchHealth key={activeWorktree.id} worktree={activeWorktree} />
+          )}
           {!hasAnyWorktree ? (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               Выбери worktree слева для просмотра изменений.
@@ -949,6 +989,9 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   })}
                 </div>
               )}
+              <PredictionPanel space={activeSpace} />
+              <BingoDrawer space={activeSpace} />
+              <ChallengeWheelDrawer space={activeSpace} />
               <PinnedActivity />
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
                 {activeSpace.chatMessages.length === 0 ? (
@@ -984,7 +1027,9 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   if (!chatInput.trim() || !party?.connected) return;
                   void partySendChat(chatInput)
                     .then(() => setChatDrafts((prev) => prev[room] === chatInput ? { ...prev, [room]: '' } : prev))
-                    .catch((err) => useAdeStore.getState().setToast(String(err)));
+                    .catch((err) => useAdeStore.getState().setToast(
+                      formatUiError(err, { action: 'отправить сообщение в Пати' }),
+                    ));
                 }}
                 className="flex gap-2 border-t border-[var(--border-hairline)] p-3"
               >

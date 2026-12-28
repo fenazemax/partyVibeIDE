@@ -22,12 +22,16 @@ import type {
   IceServerConfig,
   PartySessionSnapshot,
   PartyWsServerMsg,
+  PredictionOutcomeKey,
+  PredictionPresetId,
   ProjectRecord,
   PromptDelivery,
   PromptImageAttachment,
   RelayRestart,
+  RendererErrorReport,
   SharedPort,
   ShellOption,
+  SoundboardSoundId,
   SpannerCgStatus,
   StreamInfo,
   WatcherActivity,
@@ -135,6 +139,7 @@ export interface PartyVibeAPI {
     confirmLabel?: string;
     cancelLabel?: string;
   }) => Promise<boolean>;
+  reportRendererError: (report: RendererErrorReport) => void;
 
   // Agents
   detectAgents: () => Promise<DetectedAgent[]>;
@@ -277,6 +282,62 @@ export interface PartyVibeAPI {
     payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null,
   ) => Promise<{ ok: boolean }>;
   partySendChat: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partyPredictionCreate: (opts: {
+    spaceId: string;
+    preset: PredictionPresetId;
+    question: string;
+    optionA: string;
+    optionB: string;
+    targetWorktreeId?: string;
+    lockSeconds?: number;
+  }) => Promise<{ ok: boolean }>;
+  partyPredictionBet: (opts: {
+    spaceId: string;
+    predictionId: string;
+    outcome: PredictionOutcomeKey;
+    amount: number;
+  }) => Promise<{ ok: boolean }>;
+  partyPredictionLock: (spaceId: string, predictionId: string) => Promise<{ ok: boolean }>;
+  partyPredictionResolve: (
+    spaceId: string,
+    predictionId: string,
+    winningOutcome: PredictionOutcomeKey,
+  ) => Promise<{ ok: boolean }>;
+  partyPredictionCancel: (spaceId: string, predictionId: string) => Promise<{ ok: boolean }>;
+  partyBingoNew: (spaceId: string) => Promise<{ ok: boolean }>;
+  partyBingoToggle: (spaceId: string, cardId: string, cellIndex: number) => Promise<{ ok: boolean }>;
+  partyBingoEdit: (
+    spaceId: string,
+    cardId: string,
+    cellIndex: number,
+    text: string,
+  ) => Promise<{ ok: boolean }>;
+  partySuggestPrompt: (worktreeId: string, text: string) => Promise<{ ok: boolean }>;
+  partyDismissPromptSuggestion: (
+    worktreeId: string,
+    suggestionId: string,
+  ) => Promise<{ ok: boolean }>;
+  partySetPromptSuggestionsPaused: (
+    worktreeId: string,
+    paused: boolean,
+  ) => Promise<{ ok: boolean }>;
+  partyVoteQuestionOption: (opts: {
+    worktreeId: string;
+    requestId: string;
+    fieldKey: string;
+    optionValue: string;
+    multiple?: boolean;
+  }) => Promise<{ ok: boolean }>;
+  partyChallengeOptIn: (worktreeId: string, enabled: boolean) => Promise<{ ok: boolean }>;
+  partyChallengeSpin: (spaceId: string, worktreeId: string) => Promise<{ ok: boolean }>;
+  partyChallengeRespond: (opts: {
+    spaceId: string;
+    worktreeId: string;
+    challengeId: string;
+    action: 'accept' | 'skip' | 'complete';
+  }) => Promise<{ ok: boolean }>;
+  partyChallengeAddItem: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partyChallengeRemoveItem: (spaceId: string, itemId: string) => Promise<{ ok: boolean }>;
   partyDraft: (target: ThreadTarget, text: string) => Promise<boolean>;
   partyRefreshThreadHistory: (worktreeId: string) => Promise<void>;
   partyStopSharingChat: (worktreeId: string, chatId: string) => Promise<void>;
@@ -323,6 +384,7 @@ export interface PartyVibeAPI {
   partyVoiceJoin: (spaceId: string, muted?: boolean) => void;
   partyVoiceLeave: (spaceId: string) => void;
   partyVoiceMute: (spaceId: string, muted: boolean) => void;
+  partySoundboardPlay: (spaceId: string, soundId: SoundboardSoundId) => void;
   partyVoiceSignal: (opts: {
     spaceId: string;
     targetUserId: string;
@@ -419,6 +481,7 @@ const api: PartyVibeAPI = {
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   confirmDialog: (opts) => ipcRenderer.invoke('dialog:confirm', opts),
+  reportRendererError: (report) => ipcRenderer.send('errors:log', report),
 
   detectAgents: () => ipcRenderer.invoke('agents:detect'),
   getAgentsUsage: (forceRefresh) => ipcRenderer.invoke('agents:usage', forceRefresh),
@@ -539,6 +602,35 @@ const api: PartyVibeAPI = {
   partyPublishWorktrees: () => ipcRenderer.invoke('party:publishWorktrees'),
   partyWatchWorktree: (worktreeId) => ipcRenderer.invoke('party:watchWorktree', worktreeId),
   partySendChat: (spaceId, text) => ipcRenderer.invoke('party:sendChat', { spaceId, text }),
+  partyPredictionCreate: (opts) => ipcRenderer.invoke('party:predictionCreate', opts),
+  partyPredictionBet: (opts) => ipcRenderer.invoke('party:predictionBet', opts),
+  partyPredictionLock: (spaceId, predictionId) =>
+    ipcRenderer.invoke('party:predictionLock', { spaceId, predictionId }),
+  partyPredictionResolve: (spaceId, predictionId, winningOutcome) =>
+    ipcRenderer.invoke('party:predictionResolve', { spaceId, predictionId, winningOutcome }),
+  partyPredictionCancel: (spaceId, predictionId) =>
+    ipcRenderer.invoke('party:predictionCancel', { spaceId, predictionId }),
+  partyBingoNew: (spaceId) => ipcRenderer.invoke('party:bingoNew', { spaceId }),
+  partyBingoToggle: (spaceId, cardId, cellIndex) =>
+    ipcRenderer.invoke('party:bingoToggle', { spaceId, cardId, cellIndex }),
+  partyBingoEdit: (spaceId, cardId, cellIndex, text) =>
+    ipcRenderer.invoke('party:bingoEdit', { spaceId, cardId, cellIndex, text }),
+  partySuggestPrompt: (worktreeId, text) =>
+    ipcRenderer.invoke('party:suggestPrompt', { worktreeId, text }),
+  partyDismissPromptSuggestion: (worktreeId, suggestionId) =>
+    ipcRenderer.invoke('party:dismissPromptSuggestion', { worktreeId, suggestionId }),
+  partySetPromptSuggestionsPaused: (worktreeId, paused) =>
+    ipcRenderer.invoke('party:setPromptSuggestionsPaused', { worktreeId, paused }),
+  partyVoteQuestionOption: (opts) => ipcRenderer.invoke('party:voteQuestionOption', opts),
+  partyChallengeOptIn: (worktreeId, enabled) =>
+    ipcRenderer.invoke('party:challengeOptIn', { worktreeId, enabled }),
+  partyChallengeSpin: (spaceId, worktreeId) =>
+    ipcRenderer.invoke('party:challengeSpin', { spaceId, worktreeId }),
+  partyChallengeRespond: (opts) => ipcRenderer.invoke('party:challengeRespond', opts),
+  partyChallengeAddItem: (spaceId, text) =>
+    ipcRenderer.invoke('party:challengeAddItem', { spaceId, text }),
+  partyChallengeRemoveItem: (spaceId, itemId) =>
+    ipcRenderer.invoke('party:challengeRemoveItem', { spaceId, itemId }),
   partyDraft: (target, text) => ipcRenderer.invoke('party:draft', target, text),
   partyRefreshThreadHistory: (worktreeId) => ipcRenderer.invoke('party:refreshThreadHistory', worktreeId),
   partyStopSharingChat: (worktreeId, chatId) => ipcRenderer.invoke('party:stopSharingChat', worktreeId, chatId),
@@ -573,6 +665,8 @@ const api: PartyVibeAPI = {
   partyVoiceJoin: (spaceId, muted) => ipcRenderer.send('party:voiceJoin', { spaceId, muted }),
   partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
   partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),
+  partySoundboardPlay: (spaceId, soundId) =>
+    ipcRenderer.send('party:soundboardPlay', { spaceId, soundId }),
   partyVoiceSignal: (opts) => ipcRenderer.send('party:voiceSignal', opts),
   desktopListSources: () => ipcRenderer.invoke('desktop:listSources'),
   partyStreamStatus: (localWorktreeId, streamInfo) =>

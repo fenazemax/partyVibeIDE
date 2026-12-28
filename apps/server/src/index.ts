@@ -18,6 +18,10 @@ import type { AgentType, RemoteTerminalSnapshot } from '@partyvibe/shared';
 import { cachedThreads, PartyServerStore, verifyToken } from './store.js';
 import { parseClientMessage } from './messages.js';
 import { listenForUpdates, RestartWindow } from './restart.js';
+import { PredictionManager } from './predictions.js';
+import { BingoManager } from './bingo.js';
+import { BackseatManager } from './backseat.js';
+import { SoundboardRateLimiter } from './soundboard.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -35,6 +39,7 @@ const watchersByWorktree = new Map<string, Set<string>>();
 const canvasStrokesByWorktree = new Map<string, CanvasStroke[]>();
 const canvasPinsByWorktree = new Map<string, CanvasPin[]>();
 const voiceBySpace = new Map<string, Map<string, VoiceParticipant>>();
+const soundboardLimiter = new SoundboardRateLimiter();
 const streamByWorktree = new Map<string, StreamInfo>();
 interface RemoteTerminalState extends RemoteTerminalSnapshot {
   spaceId: string;
@@ -66,6 +71,13 @@ function pruneLiveState(): void {
         !store.getSpaceById(wt.spaceId)?.memberIds.includes(request.requester) ||
         !wt.whitelistedScripts?.includes(request.script)) activeExec.delete(id);
   }
+  backseat.pruneTrackedWorktrees((id) => {
+    const wt = store.getWorktreeById(id);
+    return {
+      published: Boolean(wt && store.isPublished(id)),
+      party: Boolean(wt && wt.visibility === 'party'),
+    };
+  });
 }
 const routes = new Map<string, {
   type: 'rpc.response' | 'tunnel.http.res';
@@ -90,6 +102,64 @@ function hasSharedCanvas(): boolean {
   return false;
 }
 
+const predictions = new PredictionManager({
+  onStateChange: (spaceId, state) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    const enriched = predictions.getState(spaceId, space.memberIds);
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'prediction.state', state: enriched });
+    }
+  },
+  onSummaryChat: (spaceId, actorUserId, text) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    const chatMsg = store.addPartyChatMessage(spaceId, actorUserId, text);
+    if (!chatMsg) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+    }
+  },
+});
+
+const backseat = new BackseatManager({
+  onChallengeStateChange: (spaceId, state) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'challenge.state', state });
+    }
+  },
+  onSummaryChat: (spaceId, actorUserId, text) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    const chatMsg = store.addPartyChatMessage(spaceId, actorUserId, text);
+    if (!chatMsg) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+    }
+  },
+});
+
+const bingo = new BingoManager({
+  onStateChange: (spaceId, card) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'bingo.state', spaceId, card });
+    }
+  },
+  onSummaryChat: (spaceId, actorUserId, text) => {
+    const space = store.getSpaceById(spaceId);
+    if (!space) return;
+    const chatMsg = store.addPartyChatMessage(spaceId, actorUserId, text);
+    if (!chatMsg) return;
+    for (const memberId of space.memberIds) {
+      sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+    }
+  },
+});
+
 const restart = new RestartWindow<WebSocket>(
   () => Array.from(socketsByUser.values()).flatMap((set) => [...set]),
   (notice) => {
@@ -98,6 +168,7 @@ const restart = new RestartWindow<WebSocket>(
   },
   () => shuttingDown || routes.size > 0 || voiceBySpace.size > 0 || streamByWorktree.size > 0 ||
     pendingWrites > 0 || activeExec.size > 0 || store.hasActiveAgent() || hasSharedCanvas() ||
+    predictions.hasActivePrediction() || bingo.hasActiveCard() || backseat.hasActiveChallenge() ||
     Array.from(draftingUntil.values()).some((until) => until > Date.now()) ||
     Array.from(terminalByWorktree).some(([id, terminal]) => terminal.active && watchersByWorktree.has(id)) ||
     Array.from(socketsByUser.values()).some((set) => [...set].some((ws) => ws.readyState !== 1 || ws.bufferedAmount > 0)),
@@ -191,6 +262,15 @@ function broadcastStateToUsers(userIds: Iterable<string>): void {
     if (snapshot) {
       for (const sp of snapshot.spaces) {
         sp.voiceParticipants = Array.from(voiceBySpace.get(sp.id)?.values() ?? []);
+        sp.predictionState = predictions.getState(
+          sp.id,
+          sp.members.map((m) => m.id),
+        );
+        sp.bingoCard = bingo.getCard(sp.id);
+        sp.challengeWheel = backseat.getWheelState(sp.id);
+        for (const wt of sp.worktrees) {
+          wt.suggestionsPaused = backseat.isSuggestionsPaused(wt.id);
+        }
       }
       sendToUser(uid, { type: 'state.sync', snapshot });
     }
@@ -497,7 +577,15 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     if (msg.type === 'party.chat' || msg.type === 'side.comment' || msg.type === 'agent.event' ||
         (msg.type === 'agent.draft' && msg.text) || msg.type === 'exec.request' ||
         msg.type === 'rpc.request' || msg.type === 'tunnel.http.req' || msg.type === 'voice.join' ||
-        msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add') {
+        msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add' ||
+        msg.type === 'prediction.create' || msg.type === 'prediction.bet' ||
+        msg.type === 'prediction.lock' || msg.type === 'prediction.resolve' || msg.type === 'prediction.cancel' ||
+        msg.type === 'bingo.new' || msg.type === 'bingo.toggle' || msg.type === 'bingo.edit' ||
+        msg.type === 'prompt.suggest' || msg.type === 'prompt.suggest.dismiss' || msg.type === 'prompt.suggest.pause' ||
+        msg.type === 'question.vote' ||
+        msg.type === 'challenge.optin' || msg.type === 'challenge.spin' || msg.type === 'challenge.respond' ||
+        msg.type === 'challenge.item.add' || msg.type === 'challenge.item.remove' ||
+        msg.type === 'soundboard.play') {
       restart.cancel();
     }
 
@@ -600,6 +688,11 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         const after = cachedThreads(wt.cachedEvents);
         sync = event.type === 'status' || before.length !== after.length ||
           before.some((t, i) => t.id !== after[i]?.id || t.agentType !== after[i]?.agentType);
+        predictions.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
+        bingo.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
+        if (event.type === 'question_resolved') {
+          backseat.clearQuestionVotes(wt.id, event.requestId);
+        }
       }
       for (const memberId of space.memberIds) {
         if (memberId !== userId) sendToUser(memberId, outgoing);
@@ -623,6 +716,8 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           diffSummary: msg.diffSummary,
         });
       }
+      predictions.observeDiffUpdate(wt.spaceId, wt.id, msg.diffSummary);
+      bingo.observeDiffUpdate(wt.spaceId, msg.diffSummary);
       return;
     }
 
@@ -712,6 +807,361 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!space) return;
       for (const memberId of space.memberIds) {
         sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.create') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      let target:
+        | {
+            worktreeId: string;
+            worktreeName: string;
+            ownerId: string;
+            visibility: 'party' | 'diff_only' | 'private';
+            initialDiffCount: number;
+          }
+        | undefined;
+      if (msg.targetWorktreeId) {
+        const wt = store.getWorktreeById(msg.targetWorktreeId);
+        if (!wt || wt.spaceId !== space.id || wt.visibility === 'private') {
+          socket.send(JSON.stringify({ type: 'error', message: 'Целевой worktree недоступен в этом пространстве.' }));
+          return;
+        }
+        target = {
+          worktreeId: wt.id,
+          worktreeName: wt.name,
+          ownerId: wt.ownerId,
+          visibility: wt.visibility,
+          initialDiffCount: wt.diffSummary.filter((f) => !f.isSecret).length,
+        };
+      }
+      const res = predictions.create({
+        spaceId: space.id,
+        creator: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+        preset: msg.preset,
+        question: msg.question,
+        optionA: msg.optionA,
+        optionB: msg.optionB,
+        target,
+        lockSeconds: msg.lockSeconds,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.bet') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const res = predictions.bet({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actor: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+        outcome: msg.outcome,
+        amount: msg.amount,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.lock') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = predictions.lock({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actorUserId: userId,
+        spaceOwnerId: space.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.resolve') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = predictions.resolve({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actorUserId: userId,
+        spaceOwnerId: space.ownerId,
+        winningOutcome: msg.winningOutcome,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prediction.cancel') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = predictions.cancel({
+        spaceId: space.id,
+        predictionId: msg.predictionId,
+        actorUserId: userId,
+        spaceOwnerId: space.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'bingo.new') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const res = bingo.createNew(space.id, `${author.username}#${author.tag}`);
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'bingo.toggle') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const res = bingo.toggleCell({
+        spaceId: space.id,
+        cardId: msg.cardId,
+        cellIndex: msg.cellIndex,
+        actor: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'bingo.edit') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = bingo.editCell({
+        spaceId: space.id,
+        cardId: msg.cardId,
+        cellIndex: msg.cellIndex,
+        text: msg.text,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'prompt.suggest') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      const author = store.getUserById(userId);
+      if (!wt || !author) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      if (wt.ownerId === userId) return;
+      const res = backseat.suggest({
+        worktreeId: wt.id,
+        visibility: wt.visibility,
+        author: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+        text: msg.text,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+        return;
+      }
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, {
+          type: 'prompt.suggestions',
+          worktreeId: wt.id,
+          suggestions: res.data,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'prompt.suggest.dismiss') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.dismiss({
+        worktreeId: wt.id,
+        suggestionId: msg.suggestionId,
+        actorUserId: userId,
+        worktreeOwnerId: wt.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+        return;
+      }
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, {
+          type: 'prompt.suggestions',
+          worktreeId: wt.id,
+          suggestions: res.data,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'prompt.suggest.pause') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.setSuggestionsPaused({
+        worktreeId: wt.id,
+        paused: msg.paused,
+        actorUserId: userId,
+        worktreeOwnerId: wt.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+        return;
+      }
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, {
+          type: 'prompt.suggestions.paused',
+          worktreeId: wt.id,
+          paused: res.data,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'question.vote') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      const author = store.getUserById(userId);
+      if (!wt || !author) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.vote({
+        worktreeId: wt.id,
+        visibility: wt.visibility,
+        requestId: msg.requestId,
+        fieldKey: msg.fieldKey,
+        optionValue: msg.optionValue,
+        multiple: msg.multiple,
+        actor: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+        return;
+      }
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, {
+          type: 'question.votes',
+          worktreeId: wt.id,
+          requestId: msg.requestId,
+          votes: res.data,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'challenge.optin') {
+      const wt = store.getWorktreeById(msg.worktreeId);
+      if (!wt) return;
+      const space = store.getSpaceById(wt.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.setChallengeOptIn({
+        spaceId: space.id,
+        worktreeId: wt.id,
+        visibility: wt.visibility,
+        enabled: msg.enabled,
+        actorUserId: userId,
+        worktreeOwnerId: wt.ownerId,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'challenge.spin') {
+      const space = store.getSpaceById(msg.spaceId);
+      const wt = store.getWorktreeById(msg.worktreeId);
+      const author = store.getUserById(userId);
+      if (!space || !wt || !author || !space.memberIds.includes(userId) || wt.spaceId !== space.id) return;
+      const res = backseat.spinChallenge({
+        spaceId: space.id,
+        worktreeId: wt.id,
+        worktreeName: wt.name,
+        worktreeOwnerId: wt.ownerId,
+        visibility: wt.visibility,
+        actor: {
+          id: userId,
+          handle: `${author.username}#${author.tag}`,
+          avatarColor: author.avatarColor,
+        },
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'challenge.respond') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const res = backseat.respondChallenge({
+        spaceId: space.id,
+        worktreeId: msg.worktreeId,
+        challengeId: msg.challengeId,
+        action: msg.action,
+        actorUserId: userId,
+        actorHandle: `${author.username}#${author.tag}`,
+      });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'challenge.item.add') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.addChallengeItem({ spaceId: space.id, text: msg.text });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
+      }
+      return;
+    }
+
+    if (msg.type === 'challenge.item.remove') {
+      const space = store.getSpaceById(msg.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const res = backseat.removeChallengeItem({ spaceId: space.id, itemId: msg.itemId });
+      if (!res.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error }));
       }
       return;
     }
@@ -1002,6 +1452,30 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       return;
     }
 
+    if (msg.type === 'soundboard.play') {
+      const space = store.getSpaceById(msg.spaceId);
+      const author = store.getUserById(userId);
+      if (!space || !author || !space.memberIds.includes(userId)) return;
+      const now = Date.now();
+      const rate = soundboardLimiter.tryConsume(space.id, userId, now);
+      if (!rate.ok) {
+        socket.send(JSON.stringify({ type: 'error', message: rate.error }));
+        return;
+      }
+      const event = {
+        spaceId: space.id,
+        soundId: msg.soundId,
+        senderId: author.id,
+        senderHandle: `${author.username}#${author.tag}`,
+        avatarColor: author.avatarColor,
+        playedAt: now,
+      };
+      for (const memberId of space.memberIds) {
+        sendToUser(memberId, { type: 'soundboard.played', event });
+      }
+      return;
+    }
+
     if (msg.type === 'stream.status') {
       const wt = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
       if (!wt || wt.visibility !== 'party' || store.publisher(wt.id) !== socket) return;
@@ -1185,6 +1659,7 @@ function shutdown(signal: NodeJS.Signals | 'approved-update'): void {
   if (shuttingDown) return;
   shuttingDown = true;
   if (releaseWatchTimer) clearInterval(releaseWatchTimer);
+  predictions.dispose();
   restart.cancel();
   closeUpdateSocket?.();
   app.log.info({ signal }, 'Draining relay');

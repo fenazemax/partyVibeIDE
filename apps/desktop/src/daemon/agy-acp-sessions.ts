@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { terminateChildAndWait } from './process-utils';
 import type { AgentBackgroundTask, AgentEvent, AgentTodoItem, PromptDelivery } from '@partyvibe/shared';
 import {
   DEFAULT_IMAGE_ONLY_PROMPT,
@@ -323,6 +324,43 @@ export class AgyAcpSessionManager {
       });
     }
     return true;
+  }
+
+  /**
+   * Release any ACP session/process locks before deleting a worktree.
+   * Cancels and removes the target worktree's session; if no other worktree
+   * has an active ACP turn, terminates the shared ACP process so Windows
+   * directory handles are released (it will respawn lazily on the next prompt).
+   */
+  async releaseWorktree(worktreeId: string): Promise<void> {
+    const active = this.activeByWorktree.get(worktreeId);
+    if (active) {
+      if (active.sessionId) {
+        this.sendJson({
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId: active.sessionId },
+        });
+        this.activeBySession.delete(active.sessionId);
+      }
+      this.activeByWorktree.delete(worktreeId);
+      for (const [reqId, perm] of [...this.pendingPermissions.entries()]) {
+        if (perm.chatId === active.chatId) {
+          this.pendingPermissions.delete(reqId);
+        }
+      }
+    }
+
+    if (this.activeByWorktree.size === 0 && this.proc) {
+      const proc = this.proc;
+      this.proc = null;
+      this.initialized = null;
+      for (const rpc of this.pendingRpcs.values()) {
+        rpc.reject(new Error('Antigravity ACP restarted for worktree cleanup'));
+      }
+      this.pendingRpcs.clear();
+      await terminateChildAndWait(proc);
+    }
   }
 
   stopAll(): void {

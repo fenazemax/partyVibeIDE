@@ -21,6 +21,7 @@ import {
   type PromptDelivery,
   type PromptImageAttachment,
   type ShellOption,
+  type SoundboardSoundId,
   type StreamInfo,
   type WatcherActivity,
   type WorktreeSnapshot,
@@ -67,10 +68,13 @@ import {
 } from '../daemon/spannercg-service';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
+import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 import { AgyAcpSessionManager } from '../daemon/agy-acp-sessions';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
+import { logRendererErrorReport } from './error-log';
+import { handleIpc } from './ipc';
 import { TuiHost } from './tui-host';
 
 const requestedPort = Number(process.env.PARTYVIBE_CDP_PORT);
@@ -90,6 +94,7 @@ const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
 let activeWatchedWorktreeId: string | null = null;
+let activeWatchedWorktreePath: string | null = null;
 let pendingNotificationClick: AgentNotificationTarget | null = null;
 let pendingNotificationClickTimer: NodeJS.Timeout | null = null;
 const activeNotifications = new Map<string, Notification>();
@@ -600,7 +605,7 @@ async function localWorktree(cwd: string, worktreeId?: string) {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('system:info', () => ({
+  handleIpc('system:info', () => ({
     platform: process.platform,
     arch: process.arch,
     electron: process.versions.electron,
@@ -610,18 +615,18 @@ function registerIpcHandlers(): void {
     tuiEnabled,
   }));
 
-  ipcMain.handle('clipboard:readText', () => clipboard.readText());
-  ipcMain.handle('clipboard:writeText', (_e, text: string) => {
+  handleIpc('clipboard:readText', () => clipboard.readText());
+  handleIpc('clipboard:writeText', (_e, text: string) => {
     clipboard.writeText(typeof text === 'string' ? text : '');
     return { ok: true };
   });
-  ipcMain.handle('notifications:show', (_e, payload: AgentNotificationPayload) =>
+  handleIpc('notifications:show', (_e, payload: AgentNotificationPayload) =>
     showAgentNotification(payload));
-  ipcMain.handle('notifications:close', (_e, id: string) => {
+  handleIpc('notifications:close', (_e, id: string) => {
     if (typeof id === 'string') closeAgentNotification(id);
     return { ok: true };
   });
-  ipcMain.handle('notifications:takePendingClick', () => {
+  handleIpc('notifications:takePendingClick', () => {
     const target = pendingNotificationClick;
     pendingNotificationClick = null;
     if (pendingNotificationClickTimer) {
@@ -632,7 +637,7 @@ function registerIpcHandlers(): void {
   });
 
   // --- Projects & Worktrees ---
-  ipcMain.handle('projects:list', () => stateStore.getState().projects);
+  handleIpc('projects:list', () => stateStore.getState().projects);
 
   async function registerFolderAsProject(folderPath: string) {
     const { rootPath, remoteUrl, autoInitializedGit } = await ensureGitRepo(folderPath);
@@ -656,7 +661,7 @@ function registerIpcHandlers(): void {
     return { project, projects, spannerCreated: spanner.created };
   }
 
-  ipcMain.handle('projects:pickAndAdd', async () => {
+  handleIpc('projects:pickAndAdd', async () => {
     if (!mainWindow) return null;
     const picked = await dialog.showOpenDialog(mainWindow, {
       title: 'Выберите папку проекта',
@@ -666,7 +671,7 @@ function registerIpcHandlers(): void {
     return registerFolderAsProject(picked.filePaths[0]!);
   });
 
-  ipcMain.handle('projects:createNew', async (_e, name: string) => {
+  handleIpc('projects:createNew', async (_e, name: string) => {
     if (!mainWindow) return null;
     const picked = await dialog.showOpenDialog(mainWindow, {
       title: 'Выберите родительскую папку для нового проекта',
@@ -684,11 +689,11 @@ function registerIpcHandlers(): void {
     return registerFolderAsProject(targetDir);
   });
 
-  ipcMain.handle('spannercg:status', async (_e, projectRoot: string) => {
+  handleIpc('spannercg:status', async (_e, projectRoot: string) => {
     return getSpannerCgStatus(projectRoot);
   });
 
-  ipcMain.handle('spannercg:sync', async (_e, projectRoot: string) => {
+  handleIpc('spannercg:sync', async (_e, projectRoot: string) => {
     const status = await syncProjectSpannerCg(projectRoot);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('spannercg:status', { projectRoot, status });
@@ -696,11 +701,11 @@ function registerIpcHandlers(): void {
     return status;
   });
 
-  ipcMain.handle('projects:remove', (_e, projectId: string) => {
+  handleIpc('projects:remove', (_e, projectId: string) => {
     return stateStore.removeProject(projectId);
   });
 
-  ipcMain.handle('worktrees:list', async (_e, projectId: string) => {
+  handleIpc('worktrees:list', async (_e, projectId: string) => {
     const project = stateStore.getState().projects.find((p) => p.id === projectId);
     if (!project) return [];
     return listWorktrees(project.rootPath, project.id, (wtPath) =>
@@ -708,7 +713,7 @@ function registerIpcHandlers(): void {
     );
   });
 
-  ipcMain.handle(
+  handleIpc(
     'worktrees:create',
     async (_e, opts: { projectId: string; name: string }) => {
       const project = stateStore.getState().projects.find((p) => p.id === opts.projectId);
@@ -720,36 +725,56 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handleIpc(
     'worktrees:remove',
     async (_e, opts: { projectId: string; worktreePath: string; force?: boolean }) => {
       const project = stateStore.getState().projects.find((p) => p.id === opts.projectId);
       if (!project) throw new Error('Project not found');
       const targetLower = opts.worktreePath.toLowerCase();
       const wtId = `${opts.projectId}:${targetLower}`;
-      // Release file locks (watchers, agents, PTYs) before removing the worktree on Windows.
-      if (activeWatchedWorktreeId === wtId) {
+
+      // Release all file/dir locks (watchers, agents, Antigravity ACP, TUI, OpenCode, PTYs)
+      // and wait for child process trees to exit before removing the worktree on Windows.
+      if (
+        activeWatchedWorktreeId === wtId ||
+        (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, opts.worktreePath))
+      ) {
         worktreeWatcher.stop();
         activeWatchedWorktreeId = null;
+        activeWatchedWorktreePath = null;
       }
-      agentManager.stop(wtId);
+
+      const cleanupTasks: Promise<unknown>[] = [
+        agentManager.stopAndWait(wtId),
+        agyAcp.releaseWorktree(wtId),
+        tui.stopWorktree(wtId, opts.worktreePath),
+      ];
+
       const native = nativeRuns.get(wtId);
       if (native) {
         openCode.stop(native.chatId);
-        await native.done.catch(() => {});
+        cleanupTasks.push(native.done.catch(() => {}));
       }
+
       for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
-        const cwdLower = cwd.toLowerCase();
-        if (cwdLower === targetLower || cwdLower.startsWith(`${targetLower}\\`) || cwdLower.startsWith(`${targetLower}/`)) {
+        if (isPathInside(cwd, opts.worktreePath)) {
           const term = ptySessions.get(ptyId);
-          if (term) {
-            term.kill();
-            ptySessions.delete(ptyId);
-            unsharePty(ptyId, null);
-          }
+          ptySessions.delete(ptyId);
           ptyCwds.delete(ptyId);
+          unsharePty(ptyId, null);
+          if (term) {
+            cleanupTasks.push(
+              terminatePtyAndWait(term).finally(() => {
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                  mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
+                }
+              }),
+            );
+          }
         }
       }
+
+      await Promise.allSettled(cleanupTasks);
       await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
       return listWorktrees(project.rootPath, project.id, (wtPath) =>
         stateStore.getWorktreeVisibility(wtPath),
@@ -757,7 +782,7 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handleIpc(
     'worktrees:setVisibility',
     (_e, opts: { worktreePath: string; visibility: WorktreeVisibility }) => {
       if (opts.visibility !== 'party') partyClient?.revokeSharing(opts.worktreePath);
@@ -767,7 +792,7 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handleIpc(
     'worktrees:watch',
     (_e, payload: string | { worktreePath: string | null; worktreeId?: string | null } | null) => {
       const worktreePath =
@@ -777,8 +802,10 @@ function registerIpcHandlers(): void {
 
       if (!worktreePath) {
         worktreeWatcher.stop();
+        activeWatchedWorktreePath = null;
         return { ok: true };
       }
+      activeWatchedWorktreePath = worktreePath;
       worktreeWatcher.watch(worktreePath, () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('worktree:changed', { worktreePath });
@@ -795,18 +822,18 @@ function registerIpcHandlers(): void {
   );
 
   // --- Git Diff & Files ---
-  ipcMain.handle('git:branchHealth', async (_e, cwd: string, base?: string, fetchRemote?: boolean) => {
+  handleIpc('git:branchHealth', async (_e, cwd: string, base?: string, fetchRemote?: boolean) => {
     const tree = await localWorktree(cwd);
     return branchHealth(tree.path, base, fetchRemote === true);
   });
-  ipcMain.handle('git:diffSummary', async (_e, worktreePath: string) => {
+  handleIpc('git:diffSummary', async (_e, worktreePath: string) => {
     return getDiffSummary(worktreePath);
   });
-  ipcMain.handle('git:log', async (_e, cwd: string) => {
+  handleIpc('git:log', async (_e, cwd: string) => {
     const tree = await localWorktree(cwd);
     return getGitLog(tree.path);
   });
-  ipcMain.handle(
+  handleIpc(
     'git:commit',
     async (_e, opts: { cwd: string; message: string; stageAll?: boolean }) => {
       const tree = await localWorktree(opts.cwd);
@@ -814,7 +841,7 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handleIpc(
     'git:fileDiff',
     async (
       _e,
@@ -824,15 +851,15 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle('fs:tree', (_e, worktreePath: string) => {
+  handleIpc('fs:tree', (_e, worktreePath: string) => {
     return listFileTree(worktreePath);
   });
 
-  ipcMain.handle('fs:read', (_e, opts: { worktreePath: string; relPath: string }) => {
+  handleIpc('fs:read', (_e, opts: { worktreePath: string; relPath: string }) => {
     return readWorktreeFile(opts.worktreePath, opts.relPath);
   });
 
-  ipcMain.handle(
+  handleIpc(
     'fs:write',
     (_e, opts: { worktreePath: string; relPath: string; content: string }) => {
       writeWorktreeFile(opts.worktreePath, opts.relPath, opts.content);
@@ -841,7 +868,7 @@ function registerIpcHandlers(): void {
   );
 
   // --- External Editor / Explorer ---
-  ipcMain.handle(
+  handleIpc(
     'shell:openInEditor',
     (_e, opts: { path: string; editor?: 'code' | 'cursor' }) => {
       const cmd = opts.editor ?? stateStore.getState().preferredEditor;
@@ -852,12 +879,12 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle('shell:openPath', async (_e, targetPath: string) => {
+  handleIpc('shell:openPath', async (_e, targetPath: string) => {
     await shell.openPath(targetPath);
     return { ok: true };
   });
 
-  ipcMain.handle('shell:openExternal', async (_e, url: string) => {
+  handleIpc('shell:openExternal', async (_e, url: string) => {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -871,7 +898,7 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
 
-  ipcMain.handle(
+  handleIpc(
     'dialog:confirm',
     async (
       _e,
@@ -896,8 +923,8 @@ function registerIpcHandlers(): void {
   );
 
   // --- Agents ---
-  ipcMain.handle('agents:detect', async () => detectInstalledAgents());
-  ipcMain.handle('agents:usage', async (_e, forceRefresh?: boolean) => {
+  handleIpc('agents:detect', async () => detectInstalledAgents());
+  handleIpc('agents:usage', async (_e, forceRefresh?: boolean) => {
     const [base, openCode] = await Promise.all([
       getAgentsUsage(Boolean(forceRefresh)),
       fetchOpenCodeGoUsage(Boolean(forceRefresh)),
@@ -922,25 +949,25 @@ function registerIpcHandlers(): void {
       };
     });
   });
-  ipcMain.handle('usage:openCodeLogin', async () => {
+  handleIpc('usage:openCodeLogin', async () => {
     await openOpenCodeLoginWindow(mainWindow);
     return { ok: true };
   });
-  ipcMain.handle('usage:openCodeDisconnect', async () => {
+  handleIpc('usage:openCodeDisconnect', async () => {
     await disconnectOpenCode();
     return { ok: true };
   });
-  ipcMain.handle(
+  handleIpc(
     'agents:models',
     async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) =>
       opts.agentType === 'opencode' && opts.cwd
         ? openCode.models(opts.cwd)
         : fetchAgentModels(opts.agentType, opts.forceRefresh),
   );
-  ipcMain.handle('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
-  ipcMain.handle('opencode:commands', async (_e, cwd: string) =>
+  handleIpc('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
+  handleIpc('opencode:commands', async (_e, cwd: string) =>
     openCode.commands((await localWorktree(cwd)).path));
-  ipcMain.handle(
+  handleIpc(
     'composer:commands',
     async (_e, opts: { agentType: AgentType; cwd: string }) => {
       if (!opts || !['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor'].includes(opts.agentType)) {
@@ -955,36 +982,36 @@ function registerIpcHandlers(): void {
       });
     },
   );
-  ipcMain.handle('composer:files', async (_e, cwd: string) => {
+  handleIpc('composer:files', async (_e, cwd: string) => {
     const tree = await localWorktree(cwd);
     return listWorktreeMentions(tree.path);
   });
-  ipcMain.handle('opencode:sessions', async (_e, cwd: string, archived: boolean, search: string) =>
+  handleIpc('opencode:sessions', async (_e, cwd: string, archived: boolean, search: string) =>
     openCode.sessions((await localWorktree(cwd)).path, archived, search));
-  ipcMain.handle('opencode:manage', async (_e, cwd: string, input: OpenCodeSessionAction) => {
+  handleIpc('opencode:manage', async (_e, cwd: string, input: OpenCodeSessionAction) => {
     const tree = await localWorktree(cwd);
     if (nativeRuns.has(tree.id)) throw new Error('Сначала дождись ответа OpenCode');
     return openCode.manage(tree.path, input);
   });
-  ipcMain.handle('opencode:new', (_e, id: string) => openCode.reset(id));
-  ipcMain.handle(
+  handleIpc('opencode:new', (_e, id: string) => openCode.reset(id));
+  handleIpc(
     'opencode:inboxUpdate',
     async (_e, opts: { chatId: string; inboxId: string; delivery: PromptDelivery }) => {
       await openCode.updateInboxDelivery(opts.chatId, opts.inboxId, opts.delivery);
       return { ok: true };
     },
   );
-  ipcMain.handle(
+  handleIpc(
     'opencode:inboxCancel',
     async (_e, opts: { chatId: string; inboxId: string }) => {
       await openCode.cancelInboxItem(opts.chatId, opts.inboxId);
       return { ok: true };
     },
   );
-  ipcMain.handle('opencode:pending', (_e, opts: { chatId: string; cwd: string }) =>
+  handleIpc('opencode:pending', (_e, opts: { chatId: string; cwd: string }) =>
     openCode.listPending(opts.chatId, opts.cwd),
   );
-  ipcMain.handle(
+  handleIpc(
     'agents:replyQuestion',
     async (
       _e,
@@ -1018,9 +1045,9 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
-  ipcMain.handle('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
-  ipcMain.handle('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
-  ipcMain.handle(
+  handleIpc('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
+  handleIpc('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
+  handleIpc(
     'window:setTheme',
     (_e, opts: { themeId?: string; backgroundColor?: string; symbolColor?: string }) => {
       if (typeof opts?.themeId === 'string') {
@@ -1047,12 +1074,12 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
-  ipcMain.handle('agents:clearSession', (_e, chatId: string) => {
+  handleIpc('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);
     return { ok: true };
   });
 
-  ipcMain.handle(
+  handleIpc(
     'agents:runPrompt',
     async (
       _e,
@@ -1162,7 +1189,7 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle('agents:stop', async (_e, worktreeId: string) => {
+  handleIpc('agents:stop', async (_e, worktreeId: string) => {
     const run = nativeRuns.get(worktreeId);
     if (run) {
       openCode.stop(run.chatId);
@@ -1237,13 +1264,18 @@ function registerIpcHandlers(): void {
     mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
     event.senderFrame === mainWindow.webContents.mainFrame;
 
-  ipcMain.handle('pty:shells', () => detectAvailableShells());
-  ipcMain.handle('tui:spawn', (event, opts) => {
+  ipcMain.on('errors:log', (event, payload) => {
+    if (!fromDesktop(event)) return;
+    logRendererErrorReport(payload);
+  });
+
+  handleIpc('pty:shells', () => detectAvailableShells());
+  handleIpc('tui:spawn', (event, opts) => {
     if (!tuiEnabled) throw new Error('TUI disabled');
     if (!fromDesktop(event)) throw new Error('Untrusted TUI request');
     return tui.spawn(opts);
   });
-  ipcMain.handle('tui:selectAgent', (event, id: string, agentType: AgentType) => {
+  handleIpc('tui:selectAgent', (event, id: string, agentType: AgentType) => {
     if (!tuiEnabled) throw new Error('TUI disabled');
     if (!fromDesktop(event) || typeof id !== 'string') throw new Error('Untrusted TUI request');
     tui.selectAgent(id, agentType);
@@ -1254,7 +1286,7 @@ function registerIpcHandlers(): void {
     if (typeof content === 'string') tui.input(id, content, true);
   });
 
-  ipcMain.handle(
+  handleIpc(
     'pty:spawn',
     (
       _event,
@@ -1425,7 +1457,7 @@ function registerIpcHandlers(): void {
   });
 
   // --- Embedded Browser (WebContentsView + CDP) ---
-  ipcMain.handle(
+  handleIpc(
     'browser:setBounds',
     (_e, rect: { x: number; y: number; width: number; height: number; visible: boolean }) => {
       browserManager?.setBounds(rect);
@@ -1433,34 +1465,34 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle('browser:navigate', async (_e, url: string) => {
+  handleIpc('browser:navigate', async (_e, url: string) => {
     await browserManager?.navigate(url);
     return browserManager?.getState();
   });
 
-  ipcMain.handle('browser:back', () => browserManager?.goBack());
-  ipcMain.handle('browser:forward', () => browserManager?.goForward());
-  ipcMain.handle('browser:reload', () => browserManager?.reload());
-  ipcMain.handle('browser:devtools', () => browserManager?.toggleDevTools());
-  ipcMain.handle('browser:getState', () => browserManager?.getState());
+  handleIpc('browser:back', () => browserManager?.goBack());
+  handleIpc('browser:forward', () => browserManager?.goForward());
+  handleIpc('browser:reload', () => browserManager?.reload());
+  handleIpc('browser:devtools', () => browserManager?.toggleDevTools());
+  handleIpc('browser:getState', () => browserManager?.getState());
 
   // --- Party Online v0.2 ---
   // A vote may have started before the renderer subscribed to party:event.
-  ipcMain.handle('party:getSnapshot', () => ({
+  handleIpc('party:getSnapshot', () => ({
     ...partyClient.getSnapshot(), relayRestart: partyClient.getRelayRestart(),
   }));
-  ipcMain.handle('party:voteRestart', (_e, requestId: string, agree: boolean) => {
+  handleIpc('party:voteRestart', (_e, requestId: string, agree: boolean) => {
     // A private run can block consent without announcing it to the party.
     if (agree && (nativeRuns.size || agentManager.hasActiveRun() || tui.busy)) return false;
     return partyClient.voteRestart(requestId, agree);
   });
-  ipcMain.handle('party:getIceServers', () => partyClient.getIceServers());
-  ipcMain.handle(
+  handleIpc('party:getIceServers', () => partyClient.getIceServers());
+  handleIpc(
     'party:login',
     (_e, opts: { serverUrl: string; username: string; password?: string }) =>
       partyClient.login(opts.serverUrl, opts.username, opts.password),
   );
-  ipcMain.handle(
+  handleIpc(
     'party:updateProfile',
     (
       _e,
@@ -1473,32 +1505,32 @@ function registerIpcHandlers(): void {
       },
     ) => partyClient.updateProfile(patch),
   );
-  ipcMain.handle('party:logout', () => {
+  handleIpc('party:logout', () => {
     tunnelProxy.closeAll();
     return partyClient.logout();
   });
-  ipcMain.handle('party:setActiveSpace', (_e, spaceId: string | null) =>
+  handleIpc('party:setActiveSpace', (_e, spaceId: string | null) =>
     partyClient.setActiveSpace(spaceId),
   );
-  ipcMain.handle('party:sendFriendRequest', (_e, handle: string) =>
+  handleIpc('party:sendFriendRequest', (_e, handle: string) =>
     partyClient.sendFriendRequest(handle),
   );
-  ipcMain.handle(
+  handleIpc(
     'party:respondFriendRequest',
     (_e, opts: { requestId: string; action: 'accept' | 'decline' }) =>
       partyClient.respondFriendRequest(opts.requestId, opts.action),
   );
-  ipcMain.handle('party:createSpace', (_e, name: string) => partyClient.createSpace(name));
-  ipcMain.handle('party:joinSpace', (_e, inviteCode: string) => partyClient.joinSpace(inviteCode));
-  ipcMain.handle(
+  handleIpc('party:createSpace', (_e, name: string) => partyClient.createSpace(name));
+  handleIpc('party:joinSpace', (_e, inviteCode: string) => partyClient.joinSpace(inviteCode));
+  handleIpc(
     'party:inviteFriend',
     (_e, opts: { spaceId: string; friendUserId: string }) =>
       partyClient.inviteFriendToSpace(opts.spaceId, opts.friendUserId),
   );
-  ipcMain.handle('party:deleteSpace', (_e, spaceId: string) => partyClient.deleteSpace(spaceId));
-  ipcMain.handle('party:leaveSpace', (_e, spaceId: string) => partyClient.leaveSpace(spaceId));
-  ipcMain.handle('party:publishWorktrees', () => partyClient.publishAllLocalWorktrees());
-  ipcMain.handle(
+  handleIpc('party:deleteSpace', (_e, spaceId: string) => partyClient.deleteSpace(spaceId));
+  handleIpc('party:leaveSpace', (_e, spaceId: string) => partyClient.leaveSpace(spaceId));
+  handleIpc('party:publishWorktrees', () => partyClient.publishAllLocalWorktrees());
+  handleIpc(
     'party:watchWorktree',
     (_e, payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null) => {
       if (typeof payload === 'string' || payload === null) {
@@ -1509,17 +1541,173 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
-  ipcMain.handle('party:draft', (_e, target: ThreadTarget, text: string) =>
+  handleIpc('party:draft', (_e, target: ThreadTarget, text: string) =>
     partyClient.sendDraft(target, text));
-  ipcMain.handle('party:refreshThreadHistory', (_e, worktreeId: string) =>
+  handleIpc('party:refreshThreadHistory', (_e, worktreeId: string) =>
     partyClient.refreshThreadHistory(worktreeId));
-  ipcMain.handle('party:stopSharingChat', (_e, worktreeId: string, chatId: string) =>
+  handleIpc('party:stopSharingChat', (_e, worktreeId: string, chatId: string) =>
     partyClient.endAgentRun(worktreeId, chatId));
-  ipcMain.handle('party:sendChat', (_e, opts: { spaceId: string; text: string }) => {
+  handleIpc('party:sendChat', (_e, opts: { spaceId: string; text: string }) => {
     partyClient.sendPartyChat(opts.spaceId, opts.text);
     return { ok: true };
   });
-  ipcMain.handle(
+  handleIpc(
+    'party:predictionCreate',
+    (
+      _e,
+      opts: {
+        spaceId: string;
+        preset: 'no_errors' | 'more_than_5_files' | 'under_60s' | 'agent_apologizes' | 'custom';
+        question: string;
+        optionA: string;
+        optionB: string;
+        targetWorktreeId?: string;
+        lockSeconds?: number;
+      },
+    ) => {
+      partyClient.createPrediction(opts);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:predictionBet',
+    (
+      _e,
+      opts: { spaceId: string; predictionId: string; outcome: 'A' | 'B'; amount: number },
+    ) => {
+      partyClient.placePredictionBet(opts);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:predictionLock',
+    (_e, opts: { spaceId: string; predictionId: string }) => {
+      partyClient.lockPrediction(opts.spaceId, opts.predictionId);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:predictionResolve',
+    (
+      _e,
+      opts: { spaceId: string; predictionId: string; winningOutcome: 'A' | 'B' },
+    ) => {
+      partyClient.resolvePrediction(opts.spaceId, opts.predictionId, opts.winningOutcome);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:predictionCancel',
+    (_e, opts: { spaceId: string; predictionId: string }) => {
+      partyClient.cancelPrediction(opts.spaceId, opts.predictionId);
+      return { ok: true };
+    },
+  );
+  handleIpc('party:bingoNew', (_e, opts: { spaceId: string }) => {
+    partyClient.newBingoCard(opts.spaceId);
+    return { ok: true };
+  });
+  handleIpc(
+    'party:bingoToggle',
+    (_e, opts: { spaceId: string; cardId: string; cellIndex: number }) => {
+      partyClient.toggleBingoCell(opts.spaceId, opts.cardId, opts.cellIndex);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:bingoEdit',
+    (_e, opts: { spaceId: string; cardId: string; cellIndex: number; text: string }) => {
+      partyClient.editBingoCell(opts.spaceId, opts.cardId, opts.cellIndex, opts.text);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:suggestPrompt',
+    (_e, opts: { worktreeId: string; text: string }) => {
+      partyClient.suggestPrompt(opts.worktreeId, opts.text);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:dismissPromptSuggestion',
+    (_e, opts: { worktreeId: string; suggestionId: string }) => {
+      partyClient.dismissPromptSuggestion(opts.worktreeId, opts.suggestionId);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:setPromptSuggestionsPaused',
+    (_e, opts: { worktreeId: string; paused: boolean }) => {
+      partyClient.setPromptSuggestionsPaused(opts.worktreeId, opts.paused);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:voteQuestionOption',
+    (
+      _e,
+      opts: {
+        worktreeId: string;
+        requestId: string;
+        fieldKey: string;
+        optionValue: string;
+        multiple?: boolean;
+      },
+    ) => {
+      partyClient.voteQuestionOption(opts);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:challengeOptIn',
+    (_e, opts: { worktreeId: string; enabled: boolean }) => {
+      partyClient.setChallengeOptIn(opts.worktreeId, opts.enabled);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:challengeSpin',
+    (_e, opts: { spaceId: string; worktreeId: string }) => {
+      partyClient.spinChallengeWheel(opts.spaceId, opts.worktreeId);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:challengeRespond',
+    (
+      _e,
+      opts: {
+        spaceId: string;
+        worktreeId: string;
+        challengeId: string;
+        action: 'accept' | 'skip' | 'complete';
+      },
+    ) => {
+      partyClient.respondChallenge(opts.spaceId, opts.worktreeId, opts.challengeId, opts.action);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:challengeAddItem',
+    (_e, opts: { spaceId: string; text: string }) => {
+      partyClient.addChallengeItem(opts.spaceId, opts.text);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:challengeRemoveItem',
+    (_e, opts: { spaceId: string; itemId: string }) => {
+      partyClient.removeChallengeItem(opts.spaceId, opts.itemId);
+      return { ok: true };
+    },
+  );
+  ipcMain.on(
+    'party:soundboardPlay',
+    (_e, opts: { spaceId: string; soundId: SoundboardSoundId }) => {
+      partyClient.playSoundboard(opts.spaceId, opts.soundId);
+    },
+  );
+  handleIpc(
     'party:sendSideComment',
     (
       _e,
@@ -1541,15 +1729,15 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
-  ipcMain.handle('party:remoteFileTree', (_e, targetWorktreeId: string) =>
+  handleIpc('party:remoteFileTree', (_e, targetWorktreeId: string) =>
     partyClient.callRpc(targetWorktreeId, 'fs.tree', {}),
   );
-  ipcMain.handle(
+  handleIpc(
     'party:remoteReadFile',
     (_e, opts: { targetWorktreeId: string; relPath: string }) =>
       partyClient.callRpc(opts.targetWorktreeId, 'fs.read', { relPath: opts.relPath }),
   );
-  ipcMain.handle(
+  handleIpc(
     'party:remoteFileDiff',
     (_e, opts: { targetWorktreeId: string; relPath: string; status: DiffFileStatus }) =>
       partyClient.callRpc(opts.targetWorktreeId, 'git.fileDiff', {
@@ -1559,22 +1747,22 @@ function registerIpcHandlers(): void {
   );
 
   // --- Party v0.3: Canvas, Tunnels, Snapshot Checkout, Remote Exec ---
-  ipcMain.handle('party:getSharedPorts', (_e, localWorktreeId: string) =>
+  handleIpc('party:getSharedPorts', (_e, localWorktreeId: string) =>
     partyClient.getSharedPorts(localWorktreeId),
   );
-  ipcMain.handle(
+  handleIpc(
     'party:sharePort',
     (_e, opts: { localWorktreeId: string; port: number; label?: string }) => {
       desktopUpdates.assertCanStartWork();
       return partyClient.sharePort(opts.localWorktreeId, opts.port, opts.label);
     },
   );
-  ipcMain.handle(
+  handleIpc(
     'party:unsharePort',
     (_e, opts: { localWorktreeId: string; port: number }) =>
       partyClient.unsharePort(opts.localWorktreeId, opts.port),
   );
-  ipcMain.handle(
+  handleIpc(
     'party:openTunnel',
     async (_e, opts: { targetWorktreeId: string; port: number }) => {
       desktopUpdates.assertCanStartWork();
@@ -1586,7 +1774,7 @@ function registerIpcHandlers(): void {
       return { localUrl };
     },
   );
-  ipcMain.handle('party:checkoutRemoteSnapshot', async (_e, targetWorktreeId: string) => {
+  handleIpc('party:checkoutRemoteSnapshot', async (_e, targetWorktreeId: string) => {
     const snapshot = await partyClient.callRpc<WorktreeSnapshot>(
       targetWorktreeId,
       'git.exportSnapshot',
@@ -1635,7 +1823,7 @@ function registerIpcHandlers(): void {
       partyClient.sendCanvasPinDelete(opts.worktreeId, opts.pinId);
     },
   );
-  ipcMain.handle(
+  handleIpc(
     'party:requestExec',
     (_e, opts: { targetWorktreeId: string; scriptName: string }) => {
       desktopUpdates.assertCanStartWork();
@@ -1643,7 +1831,7 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
-  ipcMain.handle(
+  handleIpc(
     'party:respondExec',
     (_e, opts: { execId: string; approved: boolean }) => {
       if (opts.approved) desktopUpdates.assertCanStartWork();
@@ -1677,7 +1865,7 @@ function registerIpcHandlers(): void {
   );
 
   // --- Party v0.5: Desktop Capturer & WebRTC Window Stream ---
-  ipcMain.handle('desktop:listSources', async (): Promise<DesktopCaptureSource[]> => {
+  handleIpc('desktop:listSources', async (): Promise<DesktopCaptureSource[]> => {
     const sources = await desktopCapturer.getSources({
       types: ['window', 'screen'],
       thumbnailSize: { width: 320, height: 180 },

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { WorktreeInfo } from '@partyvibe/shared';
 import type { OpenCodeSessionAction } from '../../../preload/collaboration';
 import { useAdeStore } from '../store/adeStore';
+import { formatUiError } from '../utils/errors';
 
 interface ControlsProps {
   worktree: WorktreeInfo;
@@ -60,7 +61,12 @@ function SessionBrowser({ worktree, busy, close }: Pick<ControlsProps, 'worktree
     const timer = setTimeout(() => {
       void window.partyvibe.openCodeSessions(worktree.path, archived, search.trim()).then(
         (items) => { if (live) setRows(items); },
-        (err) => { if (live) { setError(String(err)); setRows([]); } },
+        (err) => {
+          if (live) {
+            setError(formatUiError(err, { action: 'загрузить сессии OpenCode', subject: 'OpenCode' }));
+            setRows([]);
+          }
+        },
       );
     }, search ? 200 : 0);
     return () => { live = false; clearTimeout(timer); };
@@ -91,7 +97,10 @@ function SessionBrowser({ worktree, busy, close }: Pick<ControlsProps, 'worktree
       state.attachOpenCodeChat(worktree, chatId, action === 'fork' ? `Копия · ${row.title}` : row.title);
       close();
     } catch (err) {
-      setError(String(err));
+      setError(formatUiError(err, {
+        action: 'выполнить действие с сессией OpenCode',
+        subject: 'OpenCode',
+      }));
     } finally {
       setPending(false);
     }

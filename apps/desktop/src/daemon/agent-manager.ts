@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { terminateChildAndWait } from './process-utils';
 import {
   buildPromptWithConversationContext,
   extractAgentSessionId,
@@ -388,11 +389,22 @@ export class AgentSessionManager {
     if (this.preparing.delete(worktreeId)) return true;
     const proc = this.activeProcs.get(worktreeId);
     if (proc) {
-      proc.kill();
       this.activeProcs.delete(worktreeId);
+      void terminateChildAndWait(proc);
       return true;
     }
     return false;
+  }
+
+  async stopAndWait(worktreeId: string): Promise<boolean> {
+    const wasPreparing = this.preparing.delete(worktreeId);
+    const proc = this.activeProcs.get(worktreeId);
+    if (proc) {
+      this.activeProcs.delete(worktreeId);
+      await terminateChildAndWait(proc);
+      return true;
+    }
+    return wasPreparing;
   }
 
   stopAll(): void {

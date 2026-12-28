@@ -15,10 +15,13 @@ import {
   type PartySessionSnapshot,
   type PartyWsClientMsg,
   type PartyWsServerMsg,
+  type PredictionOutcomeKey,
+  type PredictionPresetId,
   type PublishedWorktreePayload,
   type RemoteExecRequest,
   type RpcMethod,
   type SharedPort,
+  type SoundboardSoundId,
   type StreamInfo,
   type WatcherActivity,
 } from '@partyvibe/shared';
@@ -499,6 +502,20 @@ export class PartyNetworkClient {
           const worktree = space.worktrees.find((w) => w.id === msg.worktreeId);
           if (worktree) worktree.diffSummary = msg.diffSummary;
         }
+      } else if (msg.type === 'prediction.state') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.state.spaceId);
+        if (space) space.predictionState = msg.state;
+      } else if (msg.type === 'bingo.state') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.spaceId);
+        if (space) space.bingoCard = msg.card;
+      } else if (msg.type === 'challenge.state') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.state.spaceId);
+        if (space) space.challengeWheel = msg.state;
+      } else if (msg.type === 'prompt.suggestions.paused') {
+        for (const space of this.snapshot.spaces) {
+          const wt = space.worktrees.find((w) => w.id === msg.worktreeId);
+          if (wt) wt.suggestionsPaused = msg.paused;
+        }
       }
       this.onServerMessage(msg);
     });
@@ -851,6 +868,10 @@ export class PartyNetworkClient {
     this.sendWs({ type: 'voice.signal', spaceId, targetUserId, signalType, payload });
   }
 
+  playSoundboard(spaceId: string, soundId: SoundboardSoundId): void {
+    this.sendWs({ type: 'soundboard.play', spaceId, soundId });
+  }
+
   requestRemoteExec(targetWorktreeId: string, scriptName: string): void {
     this.sendWs({ type: 'exec.request', targetWorktreeId, scriptName });
   }
@@ -1036,6 +1057,187 @@ export class PartyNetworkClient {
     }
     if (!this.snapshot.connected || !this.sendWs({ type: 'party.chat', spaceId, text })) {
       throw new Error('Сообщение не отправлено: нет связи с пати');
+    }
+  }
+
+  createPrediction(opts: {
+    spaceId: string;
+    preset: PredictionPresetId;
+    question: string;
+    optionA: string;
+    optionB: string;
+    targetWorktreeId?: string;
+    lockSeconds?: number;
+  }): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.create', ...opts })) {
+      throw new Error('Ставка не создана: нет связи с пати');
+    }
+  }
+
+  placePredictionBet(opts: {
+    spaceId: string;
+    predictionId: string;
+    outcome: PredictionOutcomeKey;
+    amount: number;
+  }): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.bet', ...opts })) {
+      throw new Error('Ставка не принята: нет связи с пати');
+    }
+  }
+
+  lockPrediction(spaceId: string, predictionId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.lock', spaceId, predictionId })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  resolvePrediction(
+    spaceId: string,
+    predictionId: string,
+    winningOutcome: PredictionOutcomeKey,
+  ): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (
+      !this.snapshot.connected ||
+      !this.sendWs({ type: 'prediction.resolve', spaceId, predictionId, winningOutcome })
+    ) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  cancelPrediction(spaceId: string, predictionId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prediction.cancel', spaceId, predictionId })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  newBingoCard(spaceId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'bingo.new', spaceId })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  toggleBingoCell(spaceId: string, cardId: string, cellIndex: number): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'bingo.toggle', spaceId, cardId, cellIndex })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  editBingoCell(spaceId: string, cardId: string, cellIndex: number, text: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'bingo.edit', spaceId, cardId, cellIndex, text })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  suggestPrompt(worktreeId: string, text: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prompt.suggest', worktreeId, text })) {
+      throw new Error('Предложение не отправлено: нет связи с пати');
+    }
+  }
+
+  dismissPromptSuggestion(worktreeId: string, suggestionId: string): void {
+    if (this.submissionsPaused()) return;
+    if (!this.snapshot.connected) return;
+    this.sendWs({ type: 'prompt.suggest.dismiss', worktreeId, suggestionId });
+  }
+
+  setPromptSuggestionsPaused(worktreeId: string, paused: boolean): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'prompt.suggest.pause', worktreeId, paused })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  voteQuestionOption(opts: {
+    worktreeId: string;
+    requestId: string;
+    fieldKey: string;
+    optionValue: string;
+    multiple?: boolean;
+  }): void {
+    if (this.submissionsPaused()) return;
+    if (!this.snapshot.connected) return;
+    this.sendWs({ type: 'question.vote', ...opts });
+  }
+
+  setChallengeOptIn(worktreeId: string, enabled: boolean): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'challenge.optin', worktreeId, enabled })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  spinChallengeWheel(spaceId: string, worktreeId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'challenge.spin', spaceId, worktreeId })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  respondChallenge(
+    spaceId: string,
+    worktreeId: string,
+    challengeId: string,
+    action: 'accept' | 'skip' | 'complete',
+  ): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (
+      !this.snapshot.connected ||
+      !this.sendWs({ type: 'challenge.respond', spaceId, worktreeId, challengeId, action })
+    ) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  addChallengeItem(spaceId: string, text: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'challenge.item.add', spaceId, text })) {
+      throw new Error('Нет связи с пати');
+    }
+  }
+
+  removeChallengeItem(spaceId: string, itemId: string): void {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    if (!this.snapshot.connected || !this.sendWs({ type: 'challenge.item.remove', spaceId, itemId })) {
+      throw new Error('Нет связи с пати');
     }
   }
 
