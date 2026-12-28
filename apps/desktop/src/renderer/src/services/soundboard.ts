@@ -4,25 +4,32 @@ export interface SoundboardSoundMeta {
   id: SoundboardSoundId;
   emoji: string;
   label: string;
+  file: string;
 }
 
 export const SOUNDBOARD_SOUNDS: readonly SoundboardSoundMeta[] = [
-  { id: 'drumroll', emoji: '🥁', label: 'Drumroll' },
-  { id: 'sad_trombone', emoji: '🎺', label: 'Sad Trombone' },
-  { id: 'airhorn', emoji: '📢', label: 'Airhorn' },
-  { id: 'vine_boom', emoji: '💥', label: 'Vine Boom' },
-  { id: 'rimshot', emoji: '🪘', label: 'Rimshot' },
-  { id: 'fanfare', emoji: '🎉', label: 'Fanfare' },
-  { id: 'bruh', emoji: '😐', label: 'Bruh' },
-  { id: 'applause', emoji: '👏', label: 'Applause' },
-  { id: 'ping', emoji: '🔔', label: 'Ping' },
-  { id: 'shutdown', emoji: '🪟', label: 'Shutdown' },
+  { id: 'drumroll', emoji: '🥁', label: 'Drumroll', file: 'sounds/soundboard/drumroll.mp3' },
+  { id: 'sad_trombone', emoji: '🎺', label: 'Sad Trombone', file: 'sounds/soundboard/sad_trombone.mp3' },
+  { id: 'airhorn', emoji: '📢', label: 'Airhorn', file: 'sounds/soundboard/airhorn.mp3' },
+  { id: 'vine_boom', emoji: '💥', label: 'Vine Boom', file: 'sounds/soundboard/vine_boom.mp3' },
+  { id: 'rimshot', emoji: '🪘', label: 'Rimshot', file: 'sounds/soundboard/rimshot.mp3' },
+  { id: 'fanfare', emoji: '🎉', label: 'Fanfare', file: 'sounds/soundboard/fanfare.mp3' },
+  { id: 'bruh', emoji: '😐', label: 'Bruh', file: 'sounds/soundboard/bruh.mp3' },
+  { id: 'applause', emoji: '👏', label: 'Applause', file: 'sounds/soundboard/applause.mp3' },
+  { id: 'ping', emoji: '🔔', label: 'Ping', file: 'sounds/soundboard/ping.mp3' },
+  { id: 'shutdown', emoji: '🪟', label: 'Shutdown', file: 'sounds/soundboard/shutdown.mp3' },
 ] as const;
 
 export const SOUNDBOARD_SOUND_BY_ID: Record<SoundboardSoundId, SoundboardSoundMeta> =
   Object.fromEntries(SOUNDBOARD_SOUNDS.map((s) => [s.id, s])) as Record<
     SoundboardSoundId,
     SoundboardSoundMeta
+  >;
+
+export const SOUNDBOARD_SOUND_FILES: Record<SoundboardSoundId, string> =
+  Object.fromEntries(SOUNDBOARD_SOUNDS.map((s) => [s.id, s.file])) as Record<
+    SoundboardSoundId,
+    string
   >;
 
 export const SOUNDBOARD_SETTINGS_STORAGE_KEY = 'partyvibe:soundboard:v1';
@@ -129,73 +136,92 @@ export function resolveAgentAutoSound(
   return null;
 }
 
-interface ActiveVoiceInstance {
-  gain: GainNode;
-  stop: () => void;
-  ended: boolean;
-}
-
-let audioCtx: AudioContext | null = null;
-let masterGain: GainNode | null = null;
-let noiseBuffer: AudioBuffer | null = null;
-const activeInstances: ActiveVoiceInstance[] = [];
-
-function getAudioEngine(): { ctx: AudioContext; master: GainNode } | null {
-  if (typeof window === 'undefined') return null;
-  const Ctor =
-    window.AudioContext ??
-    (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctor) return null;
-  if (!audioCtx || audioCtx.state === 'closed') {
+export function getSoundboardAssetUrl(soundId: SoundboardSoundId): string {
+  const rel = SOUNDBOARD_SOUND_FILES[soundId];
+  if (typeof document !== 'undefined' && document.baseURI) {
     try {
-      audioCtx = new Ctor();
-      masterGain = audioCtx.createGain();
-      masterGain.connect(audioCtx.destination);
-      noiseBuffer = null;
+      return new URL(rel, document.baseURI).toString();
     } catch {
-      return null;
+      // fall through
     }
   }
-  if (audioCtx.state === 'suspended') {
-    void audioCtx.resume().catch(() => {});
-  }
-  return masterGain ? { ctx: audioCtx, master: masterGain } : null;
+  return `./${rel}`;
 }
 
-function getNoiseBuffer(ctx: AudioContext): AudioBuffer {
-  if (noiseBuffer && noiseBuffer.sampleRate === ctx.sampleRate) return noiseBuffer;
-  const len = Math.floor(ctx.sampleRate * 1.5);
-  const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < len; i++) {
-    data[i] = Math.random() * 2 - 1;
-  }
-  noiseBuffer = buffer;
-  return buffer;
+interface ActiveAudioInstance {
+  audio: HTMLAudioElement;
+  ended: boolean;
+  fadeTimer?: ReturnType<typeof setInterval>;
 }
 
-function fadeOutAndStop(inst: ActiveVoiceInstance, ctx: AudioContext): void {
+const preloadedTemplates = new Map<SoundboardSoundId, HTMLAudioElement>();
+const activeInstances: ActiveAudioInstance[] = [];
+let preloadedAll = false;
+
+export function preloadSoundboardSounds(): void {
+  if (preloadedAll || typeof Audio === 'undefined') return;
+  preloadedAll = true;
+  for (const meta of SOUNDBOARD_SOUNDS) {
+    try {
+      const el = new Audio(getSoundboardAssetUrl(meta.id));
+      el.preload = 'auto';
+      preloadedTemplates.set(meta.id, el);
+    } catch {
+      // ignore environments where Audio construction fails
+    }
+  }
+}
+
+function stopAudioInstance(inst: ActiveAudioInstance, smoothFade: boolean): void {
   if (inst.ended) return;
   inst.ended = true;
-  try {
-    const now = ctx.currentTime;
-    inst.gain.gain.cancelScheduledValues(now);
-    inst.gain.gain.setValueAtTime(Math.max(0.0001, inst.gain.gain.value), now);
-    inst.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
-    setTimeout(() => {
-      try {
-        inst.stop();
-        inst.gain.disconnect();
-      } catch {
-        // ignore already stopped
-      }
-    }, 55);
-  } catch {
+  if (inst.fadeTimer !== undefined) {
+    clearInterval(inst.fadeTimer);
+    inst.fadeTimer = undefined;
+  }
+  const idx = activeInstances.indexOf(inst);
+  if (idx >= 0) activeInstances.splice(idx, 1);
+
+  const finalize = () => {
     try {
-      inst.stop();
+      inst.audio.pause();
+      inst.audio.currentTime = 0;
     } catch {
-      // ignore
+      // ignore already stopped
     }
+  };
+
+  if (!smoothFade) {
+    finalize();
+    return;
+  }
+
+  try {
+    const startVol = inst.audio.volume;
+    if (startVol <= 0.02) {
+      finalize();
+      return;
+    }
+    let step = 0;
+    const steps = 4;
+    inst.fadeTimer = setInterval(() => {
+      step += 1;
+      if (step >= steps) {
+        if (inst.fadeTimer !== undefined) {
+          clearInterval(inst.fadeTimer);
+          inst.fadeTimer = undefined;
+        }
+        finalize();
+      } else {
+        try {
+          inst.audio.volume = Math.max(0, startVol * (1 - step / steps));
+        } catch {
+          // ignore
+        }
+      }
+    }, 12);
+  } catch {
+    finalize();
   }
 }
 
@@ -205,219 +231,50 @@ export function playSoundboardSound(
 ): void {
   const vol = clampVolume(volumePercent);
   if (vol <= 0) return;
-  const engine = getAudioEngine();
-  if (!engine) return;
-  const { ctx, master } = engine;
+  if (typeof Audio === 'undefined') return;
+  if (!SOUNDBOARD_SOUND_FILES[soundId]) return;
 
-  master.gain.setValueAtTime((vol / 100) * 0.65, ctx.currentTime);
+  if (!preloadedAll) {
+    preloadSoundboardSounds();
+  }
 
   // Enforce max polyphony: smoothly fade out oldest overlapping sound(s).
   while (activeInstances.length >= SOUNDBOARD_MAX_POLYPHONY) {
     const oldest = activeInstances.shift();
-    if (oldest) fadeOutAndStop(oldest, ctx);
+    if (oldest) stopAudioInstance(oldest, true);
   }
 
-  const instGain = ctx.createGain();
-  instGain.gain.setValueAtTime(1, ctx.currentTime);
-  instGain.connect(master);
+  let audio: HTMLAudioElement;
+  try {
+    const template = preloadedTemplates.get(soundId);
+    audio =
+      template && typeof template.cloneNode === 'function'
+        ? (template.cloneNode(true) as HTMLAudioElement)
+        : new Audio(getSoundboardAssetUrl(soundId));
+  } catch {
+    return;
+  }
 
-  const stopCallbacks: Array<() => void> = [];
-  const registerNode = (node: AudioScheduledSourceNode) => {
-    stopCallbacks.push(() => {
-      try {
-        node.stop();
-      } catch {
-        // already stopped
-      }
-    });
-  };
+  const inst: ActiveAudioInstance = { audio, ended: false };
+  activeInstances.push(inst);
 
-  const now = ctx.currentTime + 0.01;
-  let duration = 0.8;
-
-  const tone = (
-    type: OscillatorType,
-    freqStart: number,
-    startOffset: number,
-    len: number,
-    peakGain: number,
-    freqEnd?: number,
-    filterHz?: number,
-  ) => {
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = type;
-    const t0 = now + startOffset;
-    const t1 = t0 + len;
-    osc.frequency.setValueAtTime(freqStart, t0);
-    if (freqEnd !== undefined) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t1);
-    }
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.linearRampToValueAtTime(peakGain, t0 + Math.min(0.015, len * 0.2));
-    g.gain.exponentialRampToValueAtTime(0.0001, t1);
-    if (filterHz) {
-      const f = ctx.createBiquadFilter();
-      f.type = 'lowpass';
-      f.frequency.setValueAtTime(filterHz, t0);
-      osc.connect(f);
-      f.connect(g);
-    } else {
-      osc.connect(g);
-    }
-    g.connect(instGain);
-    osc.start(t0);
-    osc.stop(t1 + 0.02);
-    registerNode(osc);
-    duration = Math.max(duration, startOffset + len + 0.05);
-  };
-
-  const noiseHit = (
-    startOffset: number,
-    len: number,
-    peakGain: number,
-    filterType: BiquadFilterType,
-    freq: number,
-    q = 1.2,
-  ) => {
-    const src = ctx.createBufferSource();
-    src.buffer = getNoiseBuffer(ctx);
-    const filter = ctx.createBiquadFilter();
-    filter.type = filterType;
-    filter.frequency.setValueAtTime(freq, now + startOffset);
-    filter.Q.setValueAtTime(q, now + startOffset);
-    const g = ctx.createGain();
-    const t0 = now + startOffset;
-    const t1 = t0 + len;
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.linearRampToValueAtTime(peakGain, t0 + Math.min(0.01, len * 0.25));
-    g.gain.exponentialRampToValueAtTime(0.0001, t1);
-    src.connect(filter);
-    filter.connect(g);
-    g.connect(instGain);
-    src.start(t0);
-    src.stop(t1 + 0.02);
-    registerNode(src);
-    duration = Math.max(duration, startOffset + len + 0.05);
+  const cleanup = () => {
+    if (inst.ended) return;
+    inst.ended = true;
+    const idx = activeInstances.indexOf(inst);
+    if (idx >= 0) activeInstances.splice(idx, 1);
   };
 
   try {
-    switch (soundId) {
-      case 'drumroll': {
-        for (let i = 0; i < 14; i++) {
-          const t = i * 0.065;
-          const amp = 0.08 + (i / 14) * 0.22;
-          noiseHit(t, 0.055, amp, 'bandpass', 1400 + i * 40, 1.5);
-          tone('triangle', 165, t, 0.045, amp * 0.5, 110);
-        }
-        noiseHit(0.95, 0.45, 0.34, 'highpass', 3200, 0.7);
-        tone('sine', 120, 0.95, 0.22, 0.35, 55);
-        break;
-      }
-      case 'sad_trombone': {
-        const notes: Array<[number, number, number]> = [
-          [293.66, 0.0, 0.26],
-          [277.18, 0.29, 0.26],
-          [261.63, 0.58, 0.26],
-          [246.94, 0.87, 0.55],
-        ];
-        for (let i = 0; i < notes.length; i++) {
-          const [f, st, len] = notes[i]!;
-          tone('sawtooth', f, st, len, 0.22, i === 3 ? f * 0.92 : f * 0.98, 950);
-          tone('triangle', f * 0.5, st, len, 0.14, i === 3 ? f * 0.46 : f * 0.49);
-        }
-        break;
-      }
-      case 'airhorn': {
-        const blasts: Array<[number, number]> = [
-          [0.0, 0.14],
-          [0.18, 0.14],
-          [0.36, 0.52],
-        ];
-        for (const [st, len] of blasts) {
-          tone('sawtooth', 440, st, len, 0.18, 444, 2400);
-          tone('sawtooth', 446, st, len, 0.16, 442, 2400);
-          tone('sawtooth', 554.37, st, len, 0.14, 550, 2200);
-        }
-        break;
-      }
-      case 'vine_boom': {
-        tone('sine', 130, 0.0, 0.65, 0.55, 32);
-        tone('triangle', 95, 0.0, 0.35, 0.3, 28);
-        noiseHit(0.0, 0.12, 0.38, 'lowpass', 340, 0.9);
-        break;
-      }
-      case 'rimshot': {
-        tone('sine', 180, 0.0, 0.11, 0.35, 95);
-        noiseHit(0.0, 0.06, 0.2, 'bandpass', 1200, 1.5);
-        tone('sine', 135, 0.14, 0.14, 0.38, 72);
-        noiseHit(0.32, 0.42, 0.3, 'highpass', 4200, 0.8);
-        break;
-      }
-      case 'fanfare': {
-        tone('triangle', 523.25, 0.0, 0.12, 0.24);
-        tone('triangle', 659.25, 0.11, 0.12, 0.24);
-        tone('triangle', 783.99, 0.22, 0.14, 0.25);
-        tone('sawtooth', 1046.5, 0.34, 0.48, 0.18, 1046.5, 2800);
-        tone('triangle', 523.25, 0.34, 0.48, 0.18);
-        tone('triangle', 783.99, 0.34, 0.48, 0.15);
-        break;
-      }
-      case 'bruh': {
-        tone('sawtooth', 185, 0.0, 0.36, 0.28, 92, 520);
-        tone('triangle', 120, 0.02, 0.38, 0.24, 68, 420);
-        break;
-      }
-      case 'applause': {
-        for (let i = 0; i < 16; i++) {
-          const t = i * 0.055 + (i % 3) * 0.012;
-          const amp = 0.12 + Math.sin((i / 16) * Math.PI) * 0.18;
-          noiseHit(t, 0.08, amp, 'bandpass', 1100 + (i % 4) * 350, 1.8);
-        }
-        break;
-      }
-      case 'ping': {
-        tone('sine', 880, 0.0, 0.36, 0.22);
-        tone('sine', 1318.5, 0.01, 0.32, 0.12);
-        break;
-      }
-      case 'shutdown': {
-        const notes: Array<[number, number, number]> = [
-          [830.61, 0.0, 0.22],
-          [622.25, 0.2, 0.22],
-          [415.3, 0.4, 0.24],
-          [466.16, 0.62, 0.5],
-        ];
-        for (const [f, st, len] of notes) {
-          tone('sine', f, st, len, 0.22);
-          tone('triangle', f * 0.5, st, len, 0.1);
-        }
-        break;
-      }
+    audio.volume = Math.max(0, Math.min(1, (vol / 100) * 0.85));
+    audio.currentTime = 0;
+    audio.addEventListener?.('ended', cleanup, { once: true });
+    audio.addEventListener?.('error', cleanup, { once: true });
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      void playPromise.catch(() => cleanup());
     }
   } catch {
-    // ignore audio scheduling failures
+    cleanup();
   }
-
-  const inst: ActiveVoiceInstance = {
-    gain: instGain,
-    ended: false,
-    stop: () => {
-      for (const fn of stopCallbacks) fn();
-    },
-  };
-  activeInstances.push(inst);
-
-  setTimeout(() => {
-    const idx = activeInstances.indexOf(inst);
-    if (idx !== -1) activeInstances.splice(idx, 1);
-    if (!inst.ended) {
-      inst.ended = true;
-      try {
-        instGain.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-  }, Math.ceil(duration * 1000) + 120);
 }
