@@ -12,6 +12,7 @@ import {
   type ComposerSuggestionItem,
   type ComposerTrigger,
 } from '../utils/composerSuggestions';
+import { formatUiError } from '../utils/errors';
 
 export interface UseComposerSuggestionsOptions {
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -95,7 +96,11 @@ export function useComposerSuggestions({
         if (live) setCommandCache({ key: slashKey, items });
       },
       (err) => {
-        if (live) setCommandCache({ key: slashKey, items: [], error: String(err) });
+        if (live) setCommandCache({
+          key: slashKey,
+          items: [],
+          error: formatUiError(err, { action: 'загрузить команды' }),
+        });
       },
     );
     return () => {
@@ -112,7 +117,11 @@ export function useComposerSuggestions({
         if (live) setMentionCache({ path: worktreePath, items });
       },
       (err) => {
-        if (live) setMentionCache({ path: worktreePath, items: [], error: String(err) });
+        if (live) setMentionCache({
+          path: worktreePath,
+          items: [],
+          error: formatUiError(err, { action: 'загрузить файлы' }),
+        });
       },
     );
     return () => {
