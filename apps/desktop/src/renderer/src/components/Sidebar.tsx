@@ -36,6 +36,16 @@ import { FriendsSection } from './FriendsSection';
 import { UsageSection, getMaxUsagePercent } from './UsageSection';
 import { UserAvatar } from './UserAvatar';
 import { FriendThreads } from './PartyThreads';
+import {
+  expandActiveProjects,
+  friendProjectGroupKey,
+  isProjectCollapsed,
+  loadCollapsedProjects,
+  saveCollapsedProjects,
+  setProjectCollapsed,
+  type CollapsedProjectsState,
+  type ProjectCollapseGroup,
+} from '../utils/sidebarCollapse';
 
 const VISIBILITY_CYCLE: WorktreeVisibility[] = ['party', 'diff_only', 'private'];
 
@@ -167,6 +177,25 @@ export function Sidebar() {
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
+  const [collapsedProjects, setCollapsedProjects] = useState<CollapsedProjectsState>(() =>
+    loadCollapsedProjects(),
+  );
+  const setProjectCollapsedState = useCallback(
+    (group: ProjectCollapseGroup, key: string, collapsed?: boolean) => {
+      setCollapsedProjects((prev) => {
+        const next = setProjectCollapsed(
+          prev,
+          group,
+          key,
+          collapsed ?? !isProjectCollapsed(prev, group, key),
+        );
+        if (next === prev) return prev;
+        saveCollapsedProjects(next);
+        return next;
+      });
+    },
+    [],
+  );
   const [openSpaceMenuId, setOpenSpaceMenuId] = useState<string | null>(null);
   const [showPartyNewProjInput, setShowPartyNewProjInput] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
@@ -198,11 +227,39 @@ export function Sidebar() {
   }, [showAudioSettings, voiceSpaceId]);
 
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+  const activeLocalProjectId = activeWorktree?.projectId ?? null;
+  useEffect(() => {
+    if (!activeLocalProjectId) return;
+    setCollapsedProjects((prev) => {
+      const next = expandActiveProjects(prev, { localProjectId: activeLocalProjectId });
+      if (next === prev) return prev;
+      saveCollapsedProjects(next);
+      return next;
+    });
+  }, [activeWorktree?.id, activeLocalProjectId]);
+
+  const activeFriendProjectKey = activeRemoteWorktree
+    ? friendProjectGroupKey(
+        activeRemoteWorktree.ownerId,
+        activeRemoteWorktree.projectKey,
+        activeRemoteWorktree.projectName,
+      )
+    : null;
+  useEffect(() => {
+    if (!activeFriendProjectKey) return;
+    setCollapsedProjects((prev) => {
+      const next = expandActiveProjects(prev, { friendProjectKey: activeFriendProjectKey });
+      if (next === prev) return prev;
+      saveCollapsedProjects(next);
+      return next;
+    });
+  }, [activeRemoteWorktree?.id, activeFriendProjectKey]);
+
   const friendWorktrees =
     activeSpace?.worktrees.filter((w) => w.ownerId !== party?.user?.id) ?? [];
   const friendProjectsMap = new Map<string, RemoteWorktree[]>();
   for (const rwt of friendWorktrees) {
-    const key = JSON.stringify([rwt.ownerId, rwt.projectKey ?? rwt.projectName]);
+    const key = friendProjectGroupKey(rwt.ownerId, rwt.projectKey, rwt.projectName);
     const list = friendProjectsMap.get(key) ?? [];
     list.push(rwt);
     friendProjectsMap.set(key, list);
@@ -328,21 +385,34 @@ export function Sidebar() {
               <div className="divide-y divide-[var(--border-hairline)]">
                 {projects.map((proj) => {
                   const wts = worktreesByProject[proj.id] ?? [];
+                  const collapsed = isProjectCollapsed(collapsedProjects, 'local', proj.id);
                   return (
                     <div key={proj.id} className="px-2 py-2.5">
                       <div className="group flex items-center justify-between gap-1 px-2 pb-1.5">
-                        <div className="flex min-w-0 items-center gap-2">
+                        <button
+                          type="button"
+                          aria-expanded={!collapsed}
+                          title={collapsed ? 'Развернуть проект' : 'Свернуть проект'}
+                          onClick={() => setProjectCollapsedState('local', proj.id)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 rounded py-0.5 text-left hover:text-[var(--accent)]"
+                        >
+                          {collapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                          )}
                           <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                           <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
                             {proj.name}
                           </span>
-                        </div>
+                        </button>
                         <div className="flex items-center gap-0.5 opacity-70 transition-opacity duration-150 group-hover:opacity-100">
                           <button
                             type="button"
-                            onClick={() =>
-                              setCreatingForProject(creatingForProject === proj.id ? null : proj.id)
-                            }
+                            onClick={() => {
+                              if (collapsed) setProjectCollapsedState('local', proj.id, false);
+                              setCreatingForProject(creatingForProject === proj.id ? null : proj.id);
+                            }}
                             className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                             title="Новый worktree"
                           >
@@ -359,32 +429,34 @@ export function Sidebar() {
                         </div>
                       </div>
 
-                      {creatingForProject === proj.id && (
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void handleCreateWorktree(proj.id);
-                          }}
-                          className="mb-2 flex gap-1.5 px-2"
-                        >
-                          <input
-                            type="text"
-                            value={newWtName}
-                            onChange={(e) => setNewWtName(e.target.value)}
-                            placeholder="feat-auth"
-                            autoFocus
-                            className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                          />
-                          <button
-                            type="submit"
-                            className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
-                          >
-                            ОК
-                          </button>
-                        </form>
-                      )}
+                      {!collapsed && (
+                        <>
+                          {creatingForProject === proj.id && (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleCreateWorktree(proj.id);
+                              }}
+                              className="mb-2 flex gap-1.5 px-2"
+                            >
+                              <input
+                                type="text"
+                                value={newWtName}
+                                onChange={(e) => setNewWtName(e.target.value)}
+                                placeholder="feat-auth"
+                                autoFocus
+                                className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                              >
+                                ОК
+                              </button>
+                            </form>
+                          )}
 
-                      <div className="space-y-2">
+                          <div className="space-y-2">
                         {linkedPeers(party, projectLinks, proj.id).map((peer) => (
                           <div key={peer.id} className="rounded-md bg-[var(--bg-rail)] px-1 py-1">
                             <button type="button" onClick={() => void selectRemoteWorktree(peer)}
@@ -532,7 +604,9 @@ export function Sidebar() {
                             </div>
                           );
                         })}
-                      </div>
+                          </div>
+                        </>
+                      )}
                     </div>
                   );
                 })}
@@ -929,13 +1003,28 @@ export function Sidebar() {
                                       <div className="space-y-1.5">
                                         {projects.map((proj) => {
                                           const wts = worktreesByProject[proj.id] ?? [];
+                                          const collapsed = isProjectCollapsed(collapsedProjects, 'own', proj.id);
                                           return (
                                             <div key={proj.id} className="space-y-0.5">
                                               <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--text-primary)]">
-                                                <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-                                                <span className="truncate">{proj.name}</span>
+                                                <button
+                                                  type="button"
+                                                  aria-expanded={!collapsed}
+                                                  title={collapsed ? 'Развернуть проект' : 'Свернуть проект'}
+                                                  onClick={() => setProjectCollapsedState('own', proj.id)}
+                                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-[var(--accent)]"
+                                                >
+                                                  {collapsed ? (
+                                                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                                  ) : (
+                                                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                                  )}
+                                                  <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                                                  <span className="truncate">{proj.name}</span>
+                                                </button>
                                               </div>
-                                              <div className="space-y-0.5 pl-1">
+                                              {!collapsed && (
+                                                <div className="space-y-0.5 pl-1">
                                                 {wts.map((wt) => {
                                                   const isActiveWt = activeWorktree?.id === wt.id;
                                                   const status = agentStatusByWorktree[wt.id] ?? 'idle';
@@ -997,7 +1086,8 @@ export function Sidebar() {
                                                     </div>
                                                   );
                                                 })}
-                                              </div>
+                                                </div>
+                                              )}
                                             </div>
                                           );
                                         })}
@@ -1016,13 +1106,29 @@ export function Sidebar() {
                                       </div>
                                     ) : (
                                       <div className="space-y-2">
-                                        {friendProjectGroups.map(([key, wts]) => (
-                                          <div key={key} className="space-y-0.5">
-                                            <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--text-primary)]">
-                                              <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--sem-add)]" />
-                                              <span className="truncate">{wts[0]?.projectName || 'Без проекта'}</span>
-                                            </div>
-                                            <div className="space-y-0.5 pl-1">
+                                        {friendProjectGroups.map(([key, wts]) => {
+                                          const collapsed = isProjectCollapsed(collapsedProjects, 'friend', key);
+                                          return (
+                                            <div key={key} className="space-y-0.5">
+                                              <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--text-primary)]">
+                                                <button
+                                                  type="button"
+                                                  aria-expanded={!collapsed}
+                                                  title={collapsed ? 'Развернуть проект' : 'Свернуть проект'}
+                                                  onClick={() => setProjectCollapsedState('friend', key)}
+                                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-[var(--accent)]"
+                                                >
+                                                  {collapsed ? (
+                                                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                                  ) : (
+                                                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                                  )}
+                                                  <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--sem-add)]" />
+                                                  <span className="truncate">{wts[0]?.projectName || 'Без проекта'}</span>
+                                                </button>
+                                              </div>
+                                              {!collapsed && (
+                                                <div className="space-y-0.5 pl-1">
                                               {wts.map((rwt) => {
                                                 const active = activeRemoteWorktree?.id === rwt.id;
                                                 return (
@@ -1108,9 +1214,11 @@ export function Sidebar() {
                                                   </div>
                                                 );
                                               })}
+                                                </div>
+                                              )}
                                             </div>
-                                          </div>
-                                        ))}
+                                          );
+                                        })}
                                       </div>
                                     )}
                                   </div>
