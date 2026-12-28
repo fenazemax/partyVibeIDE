@@ -9,6 +9,8 @@ import {
 } from '@opencode/client';
 import { Service } from '@opencode/client/service';
 import {
+  buildPromptWithAttachments,
+  DEFAULT_ATTACHMENT_ONLY_PROMPT,
   DEFAULT_IMAGE_ONLY_PROMPT,
   extractBackgroundTaskFromToolCall,
   extractTodoItemsFromToolInput,
@@ -23,12 +25,13 @@ import {
   type AgentQuestionOption,
   type AgentStatus,
   type PromptDelivery,
+  type UserMessageFileAttachment,
 } from '@partyvibe/shared';
 import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
-import type { SavedAttachment } from './attachments';
+import { splitSavedAttachmentsForEvent, type SavedAttachment } from './attachments';
 import type { LocalStateStore } from './store';
 
 const REQUEST_TIMEOUT = 20_000;
@@ -288,6 +291,7 @@ type PendingInboxEntry = {
   text: string;
   delivery: PromptDelivery;
   previewAttachments: string[];
+  fileAttachments: UserMessageFileAttachment[];
 };
 
 type Run = {
@@ -335,23 +339,32 @@ export class OpenCodeSessions {
     if (!isDeepStrictEqual(run.share, share)) {
       throw new Error('Видимость сообщения отличается от текущего ответа OpenCode. Дождись его завершения или останови его и отправь сообщение заново.');
     }
-    const files = attachments?.length
-      ? attachments.map((att) => ({
-          uri: att.dataUrl,
-          source: { type: 'inline' as const },
-          name: att.name,
-        }))
-      : undefined;
-    const promptText = text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : text);
+    const inlineFiles = attachments
+      ?.filter((att) => att.kind === 'image' && Boolean(att.dataUrl))
+      .map((att) => ({
+        uri: att.dataUrl!,
+        source: { type: 'inline' as const },
+        name: att.name,
+      }));
+    const files = inlineFiles && inlineFiles.length > 0 ? inlineFiles : undefined;
+    const nonImagePaths = attachments
+      ?.filter((att) => att.kind === 'file')
+      .map((att) => att.filePath) ?? [];
+    const promptText =
+      nonImagePaths.length > 0
+        ? buildPromptWithAttachments(text, nonImagePaths)
+        : text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : attachments?.length ? DEFAULT_ATTACHMENT_ONLY_PROMPT : text);
     const res = await run.client.session.prompt(
       { sessionID: run.sessionID, text: promptText, ...(files ? { files } : {}), delivery },
       { signal: AbortSignal.any([run.controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) },
     );
     const inboxId = res.id;
+    const { imagePreviews, fileAttachments } = splitSavedAttachmentsForEvent(attachments);
     run.pendingInbox.set(inboxId, {
       text,
       delivery,
-      previewAttachments: attachments?.map((a) => a.previewDataUrl) ?? [],
+      previewAttachments: imagePreviews,
+      fileAttachments,
     });
     return { inboxId, delivery };
   }
@@ -741,15 +754,22 @@ export class OpenCodeSessions {
           watch(STREAM_IDLE_TIMEOUT);
           // V2 accepts commands with a 204, not an inbox message. Acknowledge
           // only after success, using the typed command, never its expansion.
-          const files = attachments?.length
-            ? attachments.map((att) => ({
-                uri: att.dataUrl,
-                source: { type: 'inline' as const },
-                name: att.name,
-              }))
-            : undefined;
-          const promptText = text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : text);
-          const message = command && !files
+          const inlineFiles = attachments
+            ?.filter((att) => att.kind === 'image' && Boolean(att.dataUrl))
+            .map((att) => ({
+              uri: att.dataUrl!,
+              source: { type: 'inline' as const },
+              name: att.name,
+            }));
+          const files = inlineFiles && inlineFiles.length > 0 ? inlineFiles : undefined;
+          const nonImagePaths = attachments
+            ?.filter((att) => att.kind === 'file')
+            .map((att) => att.filePath) ?? [];
+          const promptText =
+            nonImagePaths.length > 0
+              ? buildPromptWithAttachments(text, nonImagePaths)
+              : text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : attachments?.length ? DEFAULT_ATTACHMENT_ONLY_PROMPT : text);
+          const message = command && !files && nonImagePaths.length === 0
             ? await client.session.command({ sessionID, ...command }, request())
             : await client.session.prompt(
                 { sessionID, text: promptText, ...(files ? { files } : {}) },
@@ -757,13 +777,14 @@ export class OpenCodeSessions {
               );
           signal.throwIfAborted();
           executing = true;
-          const previewAttachments = attachments?.map((att) => att.previewDataUrl) ?? [];
+          const { imagePreviews, fileAttachments } = splitSavedAttachmentsForEvent(attachments);
           emit({
             type: 'user_message',
             id: message?.id ?? crypto.randomUUID(),
             ts: message?.time.created ?? Date.now(),
             text,
-            ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
+            ...(imagePreviews.length > 0 ? { attachments: imagePreviews } : {}),
+            ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
           });
           continue;
         }
@@ -959,6 +980,7 @@ export class OpenCodeSessions {
                 text: entry.text,
                 delivery: entry.delivery,
                 ...(entry.previewAttachments.length > 0 ? { attachments: entry.previewAttachments } : {}),
+                ...(entry.fileAttachments.length > 0 ? { fileAttachments: entry.fileAttachments } : {}),
               });
             }
             this.options.onInboxEvent?.(chatId, {

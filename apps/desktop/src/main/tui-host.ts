@@ -1,10 +1,19 @@
 /// <reference types="electron-vite/node" />
-import { app, clipboard, shell, utilityProcess, type BrowserWindow } from 'electron';
-import { mkdirSync } from 'node:fs';
+import { app, clipboard, dialog, shell, utilityProcess, type BrowserWindow } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as pty from 'node-pty';
-import type { AgentType, WorktreeInfo } from '@partyvibe/shared';
+import {
+  ALLOWED_IMAGE_MIME_TYPES,
+  MAX_PROMPT_ATTACHMENTS,
+  MAX_TOTAL_ATTACHMENTS_BYTES,
+  type AgentType,
+  type WorktreeInfo,
+} from '@partyvibe/shared';
 import type { TuiActivity, TuiLaunch } from '../preload/tui';
+import { saveLocalFileAttachment, type SavedAttachment } from '../daemon/attachments';
+import type { ResolvedChatGptAttachment } from '../daemon/tui/chatgpt';
 import { TuiChannel } from '../daemon/tui/channel';
 import {
   cliAccountId,
@@ -20,7 +29,7 @@ import { getAgentsUsage } from '../daemon/agent-usage-service';
 import { TuiInput } from '../daemon/tui/input';
 import type { RuntimeRequest, RuntimeResponse } from '../daemon/tui/worker';
 import workerPath from '../daemon/tui/worker?modulePath';
-import { AgentError, type RuntimeEvent } from '../daemon/tui/runtime';
+import { AgentError, type RuntimeEvent, type TuiAttachmentMeta } from '../daemon/tui/runtime';
 import { providerMessage, TuiProvider } from './tui-provider';
 import { checkoutKey } from './tui-inspect';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
@@ -52,6 +61,7 @@ export class TuiHost {
   private readonly cliControllers = new Map<number, AbortController>();
   private readonly cliWorktrees = new Map<number, { tree: string; cwd: string }>();
   private readonly cliSessions = new Map<string, string>();
+  private readonly attachmentsById = new Map<string, SavedAttachment>();
   private worker?: Electron.UtilityProcess;
   private provider?: TuiProvider;
   private running = false;
@@ -113,6 +123,21 @@ export class TuiHost {
         const answer = (result: { value: string } | { error: string }) => {
           if (worker === this.worker) this.post({ type: 'answer', id, ...result });
         };
+        if (call.kind === 'attachment') {
+          try {
+            const pane = Array.from(this.panes.values()).find(
+              (p) =>
+                p.checkout === call.tree &&
+                p.state?.active === call.session &&
+                p.state.account === call.account,
+            );
+            if (!pane) throw new AgentError('Open the original session to read attached files.');
+            answer({ value: this.resolveAttachmentForChatGpt(call.id) });
+          } catch (error) {
+            answer({ error: providerMessage(error) });
+          }
+          return;
+        }
         void provider.consult(id, call, async () => {
           if (call.kind !== 'inspect') throw new AgentError('No worktree selected.');
           const pane = Array.from(this.panes.values()).find(p => p.checkout === call.tree &&
@@ -127,7 +152,7 @@ export class TuiHost {
         return;
       }
       if (msg.type === 'cli-turn') {
-        const { id, account, model, effort, tree, session, prompt } = msg;
+        const { id, account, model, effort, tree, session, prompt, attachments } = msg;
         const controller = new AbortController();
         this.cliControllers.set(id, controller);
         void (async () => {
@@ -140,6 +165,14 @@ export class TuiHost {
           if (resolvedTree.path !== pane.cwd || resolvedTree.id !== pane.tree) {
             throw new AgentError('Worktree changed.');
           }
+          const attachmentPaths: string[] = [];
+          for (const att of attachments ?? []) {
+            const saved = this.attachmentsById.get(att.id);
+            if (!saved) {
+              throw new AgentError(`Вложение «${att.name}» недоступно — прикрепите файл заново.`);
+            }
+            attachmentPaths.push(saved.filePath);
+          }
           const sessionKey = `${session}:${agentType}`;
           await runCliTurn({
             agentType,
@@ -147,6 +180,7 @@ export class TuiHost {
             effort,
             cwd: resolvedTree.path,
             prompt,
+            ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
             sessionId: this.cliSessions.get(sessionKey),
             signal: controller.signal,
             onSessionId: (sid) => this.cliSessions.set(sessionKey, sid),
@@ -275,6 +309,15 @@ export class TuiHost {
       }
       return;
     }
+    if (input.type === 'attach') {
+      const rawPath = typeof input.path === 'string' ? input.path.trim() : '';
+      if (rawPath) {
+        this.attachFiles(client, [rawPath]);
+      } else {
+        void this.pickAttachments(client);
+      }
+      return;
+    }
     if (input.type === 'abortlogin') {
       pane.request?.abort();
       return;
@@ -325,6 +368,35 @@ export class TuiHost {
         }
       } catch (error) {
         return this.reject(pane, providerMessage(error));
+      }
+      if (Array.isArray(input.attachments) && input.attachments.length > 0) {
+        if (input.attachments.length > MAX_PROMPT_ATTACHMENTS) {
+          return this.reject(pane, `Максимум ${MAX_PROMPT_ATTACHMENTS} вложений за одно сообщение.`);
+        }
+        const validated: TuiAttachmentMeta[] = [];
+        let totalBytes = 0;
+        for (const item of input.attachments) {
+          const attId =
+            item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'string'
+              ? String((item as Record<string, unknown>).id)
+              : '';
+          const saved = attId ? this.attachmentsById.get(attId) : undefined;
+          if (!saved) {
+            return this.reject(pane, 'Одно из вложений больше недоступно — прикрепите файл заново.');
+          }
+          totalBytes += saved.sizeBytes;
+          if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+            const maxTotalMb = Math.round(MAX_TOTAL_ATTACHMENTS_BYTES / (1024 * 1024));
+            return this.reject(pane, `Суммарный размер вложений превышает ${maxTotalMb} МБ.`);
+          }
+          validated.push({
+            id: saved.id,
+            name: saved.name,
+            size: saved.sizeBytes,
+            mime: saved.mimeType,
+          });
+        }
+        input = { ...input, attachments: validated };
       }
       this.submissions++;
       this.notify();
@@ -402,6 +474,146 @@ export class TuiHost {
       if (!signal.aborted) this.reject(pane, providerMessage(error));
     } finally {
       if (pane.request === request) pane.request = undefined;
+    }
+  }
+
+  private resolveAttachmentForChatGpt(id: string): string {
+    const saved = this.attachmentsById.get(id);
+    if (!saved) {
+      throw new AgentError('Вложение недоступно — прикрепите файл заново.');
+    }
+    const buf = readFileSync(saved.filePath);
+    if ((ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(saved.mimeType)) {
+      const payload: ResolvedChatGptAttachment = {
+        kind: 'image',
+        name: saved.name,
+        mime: saved.mimeType,
+        dataUrl: `data:${saved.mimeType};base64,${buf.toString('base64')}`,
+      };
+      return JSON.stringify(payload);
+    }
+    if (saved.mimeType === 'application/pdf' || saved.name.toLowerCase().endsWith('.pdf')) {
+      const payload: ResolvedChatGptAttachment = {
+        kind: 'pdf',
+        name: saved.name,
+        mime: 'application/pdf',
+        dataUrl: `data:application/pdf;base64,${buf.toString('base64')}`,
+      };
+      return JSON.stringify(payload);
+    }
+    // Check for UTF-8 text/code file (reject binary files with NUL bytes)
+    const MAX_CHATGPT_TEXT_BYTES = 256 * 1024;
+    if (buf.includes(0)) {
+      throw new AgentError(
+        `ChatGPT TUI не поддерживает бинарный файл «${saved.name}». Поддерживаются изображения, PDF и текстовые/кодовые файлы (или используй CLI-агента).`,
+      );
+    }
+    if (buf.length > MAX_CHATGPT_TEXT_BYTES) {
+      throw new AgentError(
+        `Текстовый файл «${saved.name}» слишком большой для ChatGPT TUI (максимум 256 КБ). Используй CLI-агента для больших файлов.`,
+      );
+    }
+    let text: string;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch {
+      throw new AgentError(
+        `ChatGPT TUI не поддерживает бинарный файл «${saved.name}». Поддерживаются изображения, PDF и текстовые/кодовые файлы (или используй CLI-агента).`,
+      );
+    }
+    const payload: ResolvedChatGptAttachment = {
+      kind: 'text',
+      name: saved.name,
+      mime: saved.mimeType,
+      text,
+    };
+    return JSON.stringify(payload);
+  }
+
+  async pickAttachments(id: string): Promise<{ ok: boolean; error?: string }> {
+    const pane = this.panes.get(id);
+    if (!pane) return { ok: false, error: 'TUI сессия не найдена' };
+    const win = this.window();
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: 'Прикрепить файлы в TUI',
+      defaultPath: pane.cwd,
+      properties: ['openFile', 'multiSelections'],
+    };
+    const res = win
+      ? await dialog.showOpenDialog(win, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || res.filePaths.length === 0) return { ok: true };
+    return this.attachFiles(id, res.filePaths);
+  }
+
+  attachFiles(id: string, paths: string[]): { ok: boolean; error?: string } {
+    const pane = this.panes.get(id);
+    if (!pane) return { ok: false, error: 'TUI сессия не найдена' };
+    const attached: TuiAttachmentMeta[] = [];
+    const errors: string[] = [];
+    for (const rawPath of paths.slice(0, MAX_PROMPT_ATTACHMENTS)) {
+      try {
+        const saved = saveLocalFileAttachment(
+          app.getPath('userData'),
+          `tui-${pane.tree}`,
+          rawPath,
+          pane.cwd,
+        );
+        this.attachmentsById.set(saved.id, saved);
+        attached.push({
+          id: saved.id,
+          name: saved.name,
+          size: saved.sizeBytes,
+          mime: saved.mimeType,
+        });
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (attached.length > 0) {
+      pane.channel?.send({ type: 'attached', attachments: attached });
+    }
+    if (errors.length > 0) {
+      pane.channel?.send({ type: 'error', message: errors[0]! });
+      return { ok: attached.length > 0, error: errors[0] };
+    }
+    return { ok: true };
+  }
+
+  attachClipboardImage(id: string): boolean {
+    const pane = this.panes.get(id);
+    if (!pane) return false;
+    const img = clipboard.readImage();
+    if (img.isEmpty()) return false;
+    const png = img.toPNG();
+    if (png.length === 0) return false;
+    try {
+      const targetDir = join(app.getPath('userData'), 'attachments', `tui-${pane.tree.replace(/[^a-zA-Z0-9_-]+/g, '_')}`);
+      mkdirSync(targetDir, { recursive: true });
+      const attId = randomUUID();
+      const name = `clipboard-${Date.now().toString(36)}.png`;
+      const filePath = join(targetDir, `${Date.now()}-${attId.slice(0, 8)}-${name}`);
+      writeFileSync(filePath, png);
+      const saved: SavedAttachment = {
+        id: attId,
+        kind: 'image',
+        name,
+        mimeType: 'image/png',
+        sizeBytes: png.length,
+        filePath,
+      };
+      this.attachmentsById.set(saved.id, saved);
+      pane.channel?.send({
+        type: 'attached',
+        attachments: [{ id: saved.id, name: saved.name, size: saved.sizeBytes, mime: saved.mimeType }],
+      });
+      return true;
+    } catch (error) {
+      pane.channel?.send({
+        type: 'error',
+        message: error instanceof Error ? error.message : 'Не удалось прикрепить изображение из буфера',
+      });
+      return true;
     }
   }
 

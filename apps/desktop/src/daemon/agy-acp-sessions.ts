@@ -11,7 +11,7 @@ import {
   summarizeToolInput,
   type AgentEffort,
 } from '@partyvibe/agent-adapters';
-import type { SavedAttachment } from './attachments';
+import { splitSavedAttachmentsForEvent, type SavedAttachment } from './attachments';
 import type { LocalStateStore } from './store';
 
 function makeId(): string {
@@ -555,7 +555,7 @@ export class AgyAcpSessionManager {
     }
 
     const messageId = `msg-${makeId()}`;
-    const previewAttachments = (opts.attachments ?? []).map((a) => a.previewDataUrl);
+    const { imagePreviews: previewAttachments, fileAttachments } = splitSavedAttachmentsForEvent(opts.attachments);
     opts.emit({
       id: makeId(),
       ts: Date.now(),
@@ -563,6 +563,7 @@ export class AgyAcpSessionManager {
       text: opts.prompt,
       ...(opts.delivery ? { delivery: opts.delivery } : {}),
       ...(previewAttachments.length > 0 ? { attachments: previewAttachments } : {}),
+      ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
     });
     opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'thinking' });
 
@@ -642,22 +643,40 @@ export class AgyAcpSessionManager {
       this.activeBySession.set(sessionId, active);
 
       const promptBlocks: Array<Record<string, unknown>> = [];
-      const cleanText = opts.prompt.trim() || (opts.attachments?.length ? DEFAULT_IMAGE_ONLY_PROMPT : '');
+      const hasOnlyImages = Boolean(opts.attachments?.length && opts.attachments.every((a) => a.kind === 'image'));
+      const cleanText =
+        opts.prompt.trim() ||
+        (opts.attachments?.length
+          ? hasOnlyImages
+            ? DEFAULT_IMAGE_ONLY_PROMPT
+            : 'Посмотри прикреплённые файлы.'
+          : '');
       if (cleanText) {
         promptBlocks.push({ type: 'text', text: cleanText });
       }
+      const nonImageFiles: SavedAttachment[] = [];
       for (const att of opts.attachments ?? []) {
-        try {
-          const buf = await readFile(att.filePath);
-          promptBlocks.push({
-            type: 'image',
-            data: buf.toString('base64'),
-            mimeType: att.mimeType,
-          });
-        } catch {
-          // If reading fails, append the path as text fallback
-          promptBlocks.push({ type: 'text', text: `Attached image: ${att.filePath}` });
+        if (att.kind === 'image') {
+          try {
+            const buf = await readFile(att.filePath);
+            promptBlocks.push({
+              type: 'image',
+              data: buf.toString('base64'),
+              mimeType: att.mimeType,
+            });
+          } catch {
+            promptBlocks.push({ type: 'text', text: `Attached image: ${att.filePath}` });
+          }
+        } else {
+          nonImageFiles.push(att);
         }
+      }
+      if (nonImageFiles.length > 0) {
+        const list = nonImageFiles.map((f) => `- ${f.filePath}`).join('\n');
+        promptBlocks.push({
+          type: 'text',
+          text: `Attached files (inspect them with your file reading tool):\n${list}`,
+        });
       }
 
       try {

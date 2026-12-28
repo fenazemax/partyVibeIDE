@@ -714,9 +714,14 @@ export class PartyNetworkClient {
         this.agentStatus.set(localId, event.state);
         if (event.state === 'idle' || event.state === 'error') this.sharedRuns.delete(localId);
       }
+      let redactedEvent = redactor.redact(event);
+      if (redactedEvent.type === 'user_message' && redactedEvent.fileAttachments) {
+        const { fileAttachments: _stripFiles, ...rest } = redactedEvent;
+        redactedEvent = rest;
+      }
       this.sendWs({
         type: 'agent.event', spaceId: target.spaceId, localWorktreeId: localId,
-        event: { ...redactor.redact(event), thread: target.thread, runId },
+        event: { ...redactedEvent, thread: target.thread, runId },
       });
     };
     this.sharedRuns.set(localId, { chatId, publish });

@@ -390,18 +390,39 @@ export async function resolveAgentLaunch(command: string): Promise<AgentLaunch> 
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
 
 export const DEFAULT_IMAGE_ONLY_PROMPT = 'Посмотри прикреплённые изображения.';
+export const DEFAULT_ATTACHMENT_ONLY_PROMPT = 'Посмотри прикреплённые файлы.';
+
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+
+export function isImageFilePath(filePath: string): boolean {
+  return IMAGE_FILE_EXT_RE.test(filePath.trim());
+}
+
+export function defaultPromptForAttachments(attachmentPaths?: string[]): string {
+  if (!attachmentPaths || attachmentPaths.length === 0) return '';
+  return attachmentPaths.every(isImageFilePath)
+    ? DEFAULT_IMAGE_ONLY_PROMPT
+    : DEFAULT_ATTACHMENT_ONLY_PROMPT;
+}
 
 /**
- * Formats prompt text with saved image file paths for CLI agents that do not
- * have a dedicated `--image` / `--file` flag in print mode (agy, claude, kimi).
+ * Formats prompt text with saved attachment file paths for CLI agents that do not
+ * have a dedicated `--image` / `--file` flag in print mode (agy, claude, kimi, cursor,
+ * and non-image files for codex).
  */
-export function buildPromptWithImagePaths(prompt: string, imagePaths?: string[]): string {
+export function buildPromptWithAttachments(prompt: string, attachmentPaths?: string[]): string {
   const cleanPrompt = prompt.trim();
-  if (!imagePaths || imagePaths.length === 0) return cleanPrompt;
-  const header = cleanPrompt || DEFAULT_IMAGE_ONLY_PROMPT;
-  const list = imagePaths.map((p) => `- ${p}`).join('\n');
-  return `${header}\n\nAttached image files (inspect them with your file/image reading tool):\n${list}`;
+  if (!attachmentPaths || attachmentPaths.length === 0) return cleanPrompt;
+  const allImages = attachmentPaths.every(isImageFilePath);
+  const header = cleanPrompt || (allImages ? DEFAULT_IMAGE_ONLY_PROMPT : DEFAULT_ATTACHMENT_ONLY_PROMPT);
+  const list = attachmentPaths.map((p) => `- ${p}`).join('\n');
+  const label = allImages
+    ? 'Attached image files (inspect them with your file/image reading tool):'
+    : 'Attached files (inspect them with your file reading tool):';
+  return `${header}\n\n${label}\n${list}`;
 }
+
+export const buildPromptWithImagePaths = buildPromptWithAttachments;
 
 function uniqueImageDirs(imagePaths?: string[]): string[] {
   if (!imagePaths || imagePaths.length === 0) return [];
@@ -644,15 +665,23 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
       { id: 'o3', label: 'o3' },
       { id: 'o4-mini', label: 'o4-mini' },
     ],
-    buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
-      'exec',
-      ...(sessionId ? ['resume'] : []),
-      '--json',
-      ...(model ? ['--model', model] : []),
-      ...(imagePaths ?? []).flatMap((p) => ['--image', p]),
-      ...(sessionId ? [sessionId] : []),
-      prompt.trim() || (imagePaths?.length ? DEFAULT_IMAGE_ONLY_PROMPT : ''),
-    ],
+    buildPromptArgs: (prompt, model, _effort, attachmentPaths, sessionId) => {
+      const images = (attachmentPaths ?? []).filter(isImageFilePath);
+      const files = (attachmentPaths ?? []).filter((p) => !isImageFilePath(p));
+      const finalPrompt =
+        files.length > 0
+          ? buildPromptWithAttachments(prompt, files)
+          : prompt.trim() || (images.length ? DEFAULT_IMAGE_ONLY_PROMPT : '');
+      return [
+        'exec',
+        ...(sessionId ? ['resume'] : []),
+        '--json',
+        ...(model ? ['--model', model] : []),
+        ...images.flatMap((p) => ['--image', p]),
+        ...(sessionId ? [sessionId] : []),
+        finalPrompt,
+      ];
+    },
   },
   {
     type: 'opencode',
@@ -663,14 +692,14 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     models: [
       { id: '', label: 'По умолчанию' },
     ],
-    buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
+    buildPromptArgs: (prompt, model, _effort, attachmentPaths, sessionId) => [
       'run',
       '--format',
       'json',
       ...(sessionId ? ['--session', sessionId] : []),
       ...(model ? ['--model', model] : []),
-      ...(imagePaths ?? []).flatMap((p) => ['--file', p]),
-      prompt.trim() || (imagePaths?.length ? DEFAULT_IMAGE_ONLY_PROMPT : ''),
+      ...(attachmentPaths ?? []).flatMap((p) => ['--file', p]),
+      prompt.trim() || defaultPromptForAttachments(attachmentPaths),
     ],
   },
   {

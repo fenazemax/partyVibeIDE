@@ -28,6 +28,7 @@ import {
   type PredictionOutcomeKey,
   type PredictionPresetId,
   type ProjectRecord,
+  type PromptAttachment,
   type PromptDelivery,
   type PromptImageAttachment,
   type PromptSuggestion,
@@ -485,7 +486,7 @@ interface AdeState {
   sendPrompt: (
     prompt: string,
     privateTurn?: boolean,
-    attachments?: PromptImageAttachment[],
+    attachments?: PromptAttachment[],
     deliveryOverride?: PromptDelivery,
   ) => Promise<void>;
   stopAgent: () => Promise<void>;
@@ -3187,12 +3188,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const chatEventsBySession = { ...state.chatEventsBySession, [key]: finalList };
       let sessionsByWorktree = state.sessionsByWorktree;
       if (event.type === 'user_message') {
+        const imageCount = event.attachments?.length ?? 0;
+        const fileCount = event.fileAttachments?.length ?? 0;
+        const totalAtts = imageCount + fileCount;
         const autoTitle =
           event.text.trim().slice(0, 44) ||
-          (event.attachments?.length
-            ? event.attachments.length === 1
-              ? 'Изображение'
-              : `Изображения (${event.attachments.length})`
+          (totalAtts > 0
+            ? fileCount === 1 && imageCount === 0
+              ? event.fileAttachments![0]!.name.slice(0, 44)
+              : imageCount > 0 && fileCount === 0
+                ? imageCount === 1
+                  ? 'Изображение'
+                  : `Изображения (${imageCount})`
+                : `Файлы (${totalAtts})`
             : 'Новая сессия');
         sessionsByWorktree = {
           ...sessionsByWorktree,

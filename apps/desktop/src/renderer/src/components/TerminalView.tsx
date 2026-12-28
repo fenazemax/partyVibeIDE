@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ClipboardPaste, Copy, RotateCw, Terminal as TerminalIcon, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ClipboardPaste, Copy, Paperclip, RotateCw, Terminal as TerminalIcon, Trash2, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
@@ -197,6 +197,7 @@ function TerminalView({
   const palette = TUI_THEMES[appearance?.theme ?? 'lucent-orng'];
   const [exited, setExited] = useState(false);
   const [restartTick, setRestartTick] = useState(0);
+  const [tuiDragOver, setTuiDragOver] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
@@ -424,7 +425,43 @@ function TerminalView({
   return (
     <div aria-label={tui ? 'PartyVibe TUI' : undefined}
       style={tui ? { backgroundColor: palette.background, color: palette.foreground } : undefined}
-      className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      onDragOver={tui ? (e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          setTuiDragOver(true);
+        }
+      } : undefined}
+      onDragLeave={tui ? (e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setTuiDragOver(false);
+        }
+      } : undefined}
+      onDrop={tui ? (e) => {
+        setTuiDragOver(false);
+        const files = e.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+        e.preventDefault();
+        const id = sessionIdRef.current;
+        if (!id) return;
+        const paths: string[] = [];
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          if (!f) continue;
+          const p = window.partyvibe.getPathForFile?.(f);
+          if (p) paths.push(p);
+        }
+        if (paths.length > 0) {
+          void window.partyvibe.attachTuiFiles(id, paths).then((res) => {
+            if (!res.ok && res.error) {
+              useAdeStore.getState().setToast(res.error);
+            }
+            termRef.current?.focus();
+          });
+        }
+      } : undefined}
+      className={`flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)] ${
+        tui && tuiDragOver ? 'ring-2 ring-inset ring-[var(--accent)]' : ''
+      }`}>
       {tui ? (
         <div className="flex items-center gap-2 border-b border-current/15 px-3 py-1.5 text-[13px]">
           <TerminalIcon className="size-3.5 shrink-0" style={{ color: palette.cursor }} />
@@ -437,6 +474,26 @@ function TerminalView({
                   ? `${appearance.model} · ${shareWithParty ? 'read-only стрим в пати (если worktree открыт)' : 'приватный режим'}`
                   : 'Выбери агента в шапке или /agents'}
           </span>
+          {!exited && (
+            <button
+              type="button"
+              onClick={() => {
+                const id = sessionIdRef.current;
+                if (!id) return;
+                void window.partyvibe.pickTuiAttachments(id).then((res) => {
+                  if (!res.ok && res.error) {
+                    useAdeStore.getState().setToast(res.error);
+                  }
+                  termRef.current?.focus();
+                });
+              }}
+              title="Прикрепить файлы в TUI (или /attach / перетащите сюда)"
+              aria-label="Прикрепить файлы в TUI"
+              className="rounded p-1 hover:bg-current/10"
+            >
+              <Paperclip className="size-3.5" />
+            </button>
+          )}
           {exited && <button type="button" onClick={() => setRestartTick(t => t + 1)}
             className="shrink-0 underline">Перезапустить TUI</button>}
           <button type="button" onClick={() => {
@@ -517,7 +574,13 @@ function TerminalView({
           event.preventDefault();
           event.stopPropagation();
           const id = sessionIdRef.current;
-          if (id) window.partyvibe.pasteTui(id, event.clipboardData.getData('text/plain'));
+          if (!id) return;
+          const plainText = event.clipboardData.getData('text/plain');
+          if (plainText) {
+            window.partyvibe.pasteTui(id, plainText);
+          } else {
+            window.partyvibe.pasteTui(id);
+          }
         } : undefined}
         onContextMenu={(e) => {
           e.preventDefault();

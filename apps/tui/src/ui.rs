@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::App,
     history,
-    protocol::{MAX_BYTES, Role, Status, ToolStatus},
+    protocol::{MAX_BYTES, Role, Status, ToolStatus, format_size},
     text::Rows,
     theme::Palette,
 };
@@ -110,8 +110,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 > area.width as usize - 3
     });
     let context = u16::from(h >= 6) + u16::from(split);
+    let has_attachments = !app.active_attachments().is_empty();
+    let att_rows = u16::from(has_attachments && h >= 7);
     let pad = u16::from(h >= 15);
-    let height = lines + context + pad * 2;
+    let height = lines + att_rows + context + pad * 2;
     let free = h - top - height - 1;
     let body = Rect::new(area.x, top, area.width, free);
     let y = if welcome {
@@ -138,7 +140,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         },
         Style::new().bg(p.primary),
     );
-    let editor = Rect::new(area.x + 2, y + pad, area.width - 3, lines);
+    if att_rows > 0 {
+        let att_area = Rect::new(area.x + 2, y + pad, area.width - 3, 1);
+        let chips: String = app
+            .active_attachments()
+            .iter()
+            .enumerate()
+            .map(|(idx, att)| format!("[{}: {} ({})]", idx + 1, att.name, format_size(att.size)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = format!("📎 {chips} · /detach");
+        frame.render_widget(
+            Span::raw(fit(&line, att_area.width as usize)).fg(p.secondary),
+            att_area,
+        );
+    }
+    let editor = Rect::new(area.x + 2, y + pad + att_rows, area.width - 3, lines);
     let draft = &app.drafts[&app.active];
     let selection = draft.selection();
     let start = (cursor + 1).saturating_sub(lines as usize);

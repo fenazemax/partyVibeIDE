@@ -5,14 +5,19 @@ import {
   Download,
   Eye,
   EyeOff,
+  File as FileIcon,
+  FileArchive,
+  FileCode,
+  FileSpreadsheet,
+  FileText,
   FolderGit2,
   FolderPlus,
   GitBranch,
   Globe,
-  ImagePlus,
   ListOrdered,
   Maximize2,
   Minimize2,
+  Paperclip,
   Play,
   Plus,
   Radio,
@@ -26,8 +31,10 @@ import {
 } from 'lucide-react';
 import {
   AGENT_DRAFT_TEXT_LIMIT,
-  MAX_IMAGE_ATTACHMENTS,
+  MAX_PROMPT_ATTACHMENTS,
+  MAX_TOTAL_ATTACHMENTS_BYTES,
   type AgentType,
+  type PromptAttachment,
   type PromptDelivery,
 } from '@partyvibe/shared';
 import { chatKey, currentThreadTarget, useAdeStore } from '../store/adeStore';
@@ -35,10 +42,14 @@ import { useBranchHealthStore, useBranchHealthSync } from '../store/branchHealth
 import { useUpdateDraft } from '../store/updateDrafts';
 import { legacyThread, remoteProjectKey, sensitivePrompt, threadEvents, threadList } from '../store/threads';
 import {
-  extractImagesFromClipboard,
-  extractImagesFromFileList,
-  prepareImageAttachment,
-  type ComposerImageAttachment,
+  extractFilesFromClipboard,
+  extractFilesFromFileList,
+  formatFileSize,
+  getFileCategory,
+  isComposerFileAttachment,
+  prepareAttachment,
+  type ComposerAttachment,
+  type FileCategory,
 } from '../utils/imageAttachments';
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
 import { ComposerSuggestions, useComposerSuggestions } from './ComposerSuggestions';
@@ -167,10 +178,10 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
       void window.partyvibe.openExternal(href);
     }
   };
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [drafts, setDrafts] = useState<Record<string, { text: string; audience: string }>>({});
   const [draftAttachments, setDraftAttachments] = useState<
-    Record<string, ComposerImageAttachment[]>
+    Record<string, ComposerAttachment[]>
   >({});
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [previewLightboxSrc, setPreviewLightboxSrc] = useState<string | null>(null);
@@ -405,12 +416,12 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const activeQueue = !isSpectator && chatId ? promptQueueByChat[chatId] ?? [] : [];
   const activeQueuePause = !isSpectator && chatId ? queuePausedByChat[chatId] : undefined;
 
-  const attachImageFiles = async (files: File[]) => {
+  const attachFiles = async (files: File[]) => {
     if (files.length === 0) return;
     if (isSpectator) {
       useAdeStore
         .getState()
-        .setToast('Отправка картинок в общий пати-чат пока не поддерживается');
+        .setToast('Прикрепление файлов в общий пати-чат не поддерживается');
       return;
     }
     if (!agents.length || selectedAgent === 'pty') {
@@ -421,30 +432,38 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     }
     const targetKey = draftKey;
     const existing = draftAttachments[targetKey] ?? [];
-    const remainingSlots = MAX_IMAGE_ATTACHMENTS - existing.length;
+    const remainingSlots = MAX_PROMPT_ATTACHMENTS - existing.length;
     if (remainingSlots <= 0) {
       useAdeStore
         .getState()
-        .setToast(`Максимум ${MAX_IMAGE_ATTACHMENTS} изображений за одно сообщение`);
+        .setToast(`Максимум ${MAX_PROMPT_ATTACHMENTS} вложений за одно сообщение`);
       return;
     }
     const batch = files.slice(0, remainingSlots);
     const overflow = files.length > remainingSlots;
-    const prepared: ComposerImageAttachment[] = [];
+    const prepared: ComposerAttachment[] = [];
     const errors: string[] = [];
+    let runningTotalBytes = existing.reduce((sum, item) => sum + item.sizeBytes, 0);
     setPreparingImages(count => count + 1);
     for (const file of batch) {
       try {
-        prepared.push(await prepareImageAttachment(file));
+        const next = await prepareAttachment(file);
+        if (runningTotalBytes + next.sizeBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+          const maxTotalMb = Math.round(MAX_TOTAL_ATTACHMENTS_BYTES / (1024 * 1024));
+          errors.push(`Суммарный размер вложений превышает ${maxTotalMb} МБ`);
+          continue;
+        }
+        runningTotalBytes += next.sizeBytes;
+        prepared.push(next);
       } catch (err) {
-        errors.push(formatUiError(err, { action: 'прикрепить изображение' }));
+        errors.push(formatUiError(err, { action: 'прикрепить файл' }));
       }
     }
     setPreparingImages(count => count - 1);
     if (prepared.length > 0) {
       setDraftAttachments((prev) => ({
         ...prev,
-        [targetKey]: [...(prev[targetKey] ?? []), ...prepared].slice(0, MAX_IMAGE_ATTACHMENTS),
+        [targetKey]: [...(prev[targetKey] ?? []), ...prepared].slice(0, MAX_PROMPT_ATTACHMENTS),
       }));
     }
     if (errors.length > 0) {
@@ -452,15 +471,15 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     } else if (overflow) {
       useAdeStore
         .getState()
-        .setToast(`Добавлено только ${remainingSlots} из ${files.length} (лимит ${MAX_IMAGE_ATTACHMENTS})`);
+        .setToast(`Добавлено только ${remainingSlots} из ${files.length} (лимит ${MAX_PROMPT_ATTACHMENTS})`);
     }
   };
 
   const handleChatPaste = (e: React.ClipboardEvent) => {
     const target = e.target as HTMLElement | null;
     if (centerMode !== 'chat' || target?.closest('.xterm')) return;
-    const images = extractImagesFromClipboard(e.clipboardData);
-    if (images.length === 0) return;
+    const pastedFiles = extractFilesFromClipboard(e.clipboardData);
+    if (pastedFiles.length === 0) return;
     const isInputTarget =
       target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT' || target?.isContentEditable;
     const hasPlainText = Boolean(e.clipboardData?.getData('text/plain'));
@@ -469,16 +488,16 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
         e.preventDefault();
         useAdeStore
           .getState()
-          .setToast('Отправка картинок в общий пати-чат пока не поддерживается');
+          .setToast('Прикрепление файлов в общий пати-чат не поддерживается');
       }
       return;
     }
-    // Preserve text paste when clipboard has both text and image in an input field;
-    // prevent default for pure image pastes or pastes outside the textarea.
+    // Preserve text paste when clipboard has both text and file in an input field;
+    // prevent default for pure file/image pastes or pastes outside the textarea.
     if (!hasPlainText || !isInputTarget) {
       e.preventDefault();
     }
-    void attachImageFiles(images);
+    void attachFiles(pastedFiles);
   };
 
   const removeAttachment = (id: string) => {
@@ -618,15 +637,28 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
           await partySendChat(text);
         }
       } else {
+        const payloadAttachments: PromptAttachment[] = currentAttachments.map((att) =>
+          isComposerFileAttachment(att)
+            ? {
+                kind: 'file',
+                name: att.name,
+                mimeType: att.mimeType,
+                sizeBytes: att.sizeBytes,
+                dataUrl: att.dataUrl,
+              }
+            : {
+                kind: 'image',
+                name: att.name,
+                mimeType: att.mimeType,
+                dataUrl: att.dataUrl,
+                previewDataUrl: att.previewDataUrl,
+                sizeBytes: att.sizeBytes,
+              },
+        );
         await sendPrompt(
           text,
           !target || held || sensitive,
-          currentAttachments.map(({ name, mimeType, dataUrl, previewDataUrl }) => ({
-            name,
-            mimeType,
-            dataUrl,
-            previewDataUrl,
-          })),
+          payloadAttachments,
           deliveryOverride,
         );
         // Auto-complete accepted Challenge Wheel challenge on next prompt (#59)
@@ -1245,10 +1277,10 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
               }}
               onDrop={(e) => {
                 setComposerDragOver(false);
-                const images = extractImagesFromFileList(e.dataTransfer.files);
-                if (images.length === 0) return;
+                const droppedFiles = extractFilesFromFileList(e.dataTransfer.files);
+                if (droppedFiles.length === 0) return;
                 e.preventDefault();
-                void attachImageFiles(images);
+                void attachFiles(droppedFiles);
               }}
               className={`mx-auto flex min-h-0 w-full max-w-[70ch] flex-1 flex-col overflow-hidden rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition-colors duration-150 focus-within:border-[var(--accent)] ${
                 composerDragOver
@@ -1287,34 +1319,75 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
               )}
               {!isSpectator && attachments.length > 0 && (
                 <div className="mb-2 flex flex-wrap items-center gap-2">
-                  {attachments.map((att) => (
-                    <div
-                      key={att.id}
-                      className="group/att relative h-16 w-16 overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setPreviewLightboxSrc(att.dataUrl)}
-                        className="h-full w-full cursor-zoom-in"
-                        title={`${att.name} — нажмите, чтобы увеличить`}
+                  {attachments.map((att) => {
+                    if (isComposerFileAttachment(att)) {
+                      const category: FileCategory = getFileCategory(att.name, att.mimeType);
+                      const Icon =
+                        category === 'code'
+                          ? FileCode
+                          : category === 'pdf' || category === 'doc'
+                            ? FileText
+                            : category === 'archive'
+                              ? FileArchive
+                              : category === 'data'
+                                ? FileSpreadsheet
+                                : FileIcon;
+                      return (
+                        <div
+                          key={att.id}
+                          title={`${att.name} (${formatFileSize(att.sizeBytes)})`}
+                          className="group/att relative flex max-w-[220px] items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] py-1.5 pr-7 pl-2.5"
+                        >
+                          <Icon className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                          <div className="min-w-0">
+                            <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                              {att.name}
+                            </div>
+                            <div className="text-[10.5px] tabular text-[var(--text-muted)]">
+                              {formatFileSize(att.sizeBytes)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => removeAttachment(att.id)}
+                            aria-label={`Удалить вложение ${att.name}`}
+                            title="Удалить файл"
+                            className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--sem-del)] hover:text-white"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        key={att.id}
+                        className="group/att relative h-16 w-16 overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
                       >
-                        <img
-                          src={att.previewDataUrl ?? att.dataUrl}
-                          alt={att.name}
-                          className="h-full w-full object-cover"
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => removeAttachment(att.id)}
-                        aria-label={`Удалить вложение ${att.name}`}
-                        title="Удалить изображение"
-                        className="absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white opacity-90 transition-opacity hover:bg-[var(--sem-del)] hover:opacity-100"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
+                        <button
+                          type="button"
+                          onClick={() => setPreviewLightboxSrc(att.dataUrl)}
+                          className="h-full w-full cursor-zoom-in"
+                          title={`${att.name} — нажмите, чтобы увеличить`}
+                        >
+                          <img
+                            src={att.previewDataUrl ?? att.dataUrl}
+                            alt={att.name}
+                            className="h-full w-full object-cover"
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeAttachment(att.id)}
+                          aria-label={`Удалить вложение ${att.name}`}
+                          title="Удалить изображение"
+                          className="absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white opacity-90 transition-opacity hover:bg-[var(--sem-del)] hover:opacity-100"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
               <ComposerSuggestions state={suggestions} agentType={selectedCliAgent} />
@@ -1365,26 +1438,25 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 {!isSpectator && selectedAgent !== 'pty' ? (
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <input
-                      ref={imageInputRef}
+                      ref={fileInputRef}
                       type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
                       multiple
                       onChange={(e) => {
-                        const files = extractImagesFromFileList(e.target.files);
+                        const files = extractFilesFromFileList(e.target.files);
                         e.target.value = '';
-                        void attachImageFiles(files);
+                        void attachFiles(files);
                       }}
                       className="hidden"
                     />
                     <button
                       type="button"
-                      onClick={() => imageInputRef.current?.click()}
-                      disabled={!agents.length || attachments.length >= MAX_IMAGE_ATTACHMENTS}
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={!agents.length || attachments.length >= MAX_PROMPT_ATTACHMENTS}
                       className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                      title="Прикрепить изображение (или вставьте через Ctrl+V)"
-                      aria-label="Прикрепить изображение"
+                      title="Прикрепить файл или изображение (или перетащите / вставьте через Ctrl+V)"
+                      aria-label="Прикрепить файл или изображение"
                     >
-                      <ImagePlus className="h-4 w-4" />
+                      <Paperclip className="h-4 w-4" />
                     </button>
 
                     <ProviderModelPopover
