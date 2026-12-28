@@ -21,6 +21,7 @@ import {
   type RemoteExecRequest,
   type RpcMethod,
   type SharedPort,
+  type SoundboardSoundId,
   type StreamInfo,
   type WatcherActivity,
 } from '@partyvibe/shared';
@@ -865,6 +866,10 @@ export class PartyNetworkClient {
     payload: unknown,
   ): void {
     this.sendWs({ type: 'voice.signal', spaceId, targetUserId, signalType, payload });
+  }
+
+  playSoundboard(spaceId: string, soundId: SoundboardSoundId): void {
+    this.sendWs({ type: 'soundboard.play', spaceId, soundId });
   }
 
   requestRemoteExec(targetWorktreeId: string, scriptName: string): void {

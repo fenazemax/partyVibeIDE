@@ -902,7 +902,36 @@ export type PartyWsClientMsg =
       action: 'accept' | 'skip' | 'complete';
     }
   | { type: 'challenge.item.add'; spaceId: string; text: string }
-  | { type: 'challenge.item.remove'; spaceId: string; itemId: string };
+  | { type: 'challenge.item.remove'; spaceId: string; itemId: string }
+  | { type: 'soundboard.play'; spaceId: string; soundId: SoundboardSoundId };
+
+export const SOUNDBOARD_SOUND_IDS = [
+  'drumroll',
+  'sad_trombone',
+  'airhorn',
+  'vine_boom',
+  'rimshot',
+  'fanfare',
+  'bruh',
+  'applause',
+  'ping',
+  'shutdown',
+] as const;
+
+export const SoundboardSoundIdSchema = z.enum(SOUNDBOARD_SOUND_IDS);
+export type SoundboardSoundId = z.infer<typeof SoundboardSoundIdSchema>;
+
+export const SOUNDBOARD_USER_COOLDOWN_MS = 3_000;
+export const SOUNDBOARD_SPACE_COOLDOWN_MS = 1_500;
+
+export interface SoundboardPlayEvent {
+  spaceId: string;
+  soundId: SoundboardSoundId;
+  senderId: string;
+  senderHandle: string;
+  avatarColor: string;
+  playedAt: number;
+}
 
 export type PartyWsServerMsg =
   | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
@@ -1035,6 +1064,7 @@ export type PartyWsServerMsg =
       votes: QuestionOptionVote[];
     }
   | { type: 'challenge.state'; state: SpaceChallengeWheelState }
+  | { type: 'soundboard.played'; event: SoundboardPlayEvent }
   | { type: 'error'; message: string };
 
 export const WsMessageSchema = z.object({

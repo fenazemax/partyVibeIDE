@@ -17,6 +17,7 @@ import {
   Mic,
   MicOff,
   MoreHorizontal,
+  Music,
   PhoneOff,
   Plus,
   Radio,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-react';
 import type { RemoteWorktree, WorktreeVisibility } from '@partyvibe/shared';
 import { voiceManager } from '../services/voiceManager';
+import { SOUNDBOARD_SOUND_BY_ID } from '../services/soundboard';
 import { useAdeStore } from '../store/adeStore';
 import { linkedPeers } from '../store/threads';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
@@ -115,6 +117,10 @@ export function Sidebar() {
     toggleVoicePeerLocalMute,
     setStreamVolume,
     toggleStreamMute,
+    soundboardOpen,
+    setSoundboardOpen,
+    soundboardSettings,
+    soundboardLastEvent,
     setToast,
   } = useAdeStore();
 
@@ -1295,6 +1301,21 @@ export function Sidebar() {
                       <span className="tabular text-[13px] text-[var(--text-muted)]">
                         {(voicePeersBySpace[activeSpace.id] ?? []).length}
                       </span>
+                      {soundboardSettings.hearOutsideVoice && voiceSpaceId !== activeSpace.id && (
+                        <button
+                          type="button"
+                          data-soundboard-trigger="true"
+                          onClick={() => setSoundboardOpen(!soundboardOpen)}
+                          className={`rounded p-1 transition-colors duration-150 ${
+                            soundboardOpen
+                              ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                          title="Soundboard (Ctrl+Shift+B)"
+                        >
+                          <Music className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setShowAudioSettings((v) => !v)}
@@ -1420,6 +1441,21 @@ export function Sidebar() {
                               >
                                 {displayName}
                               </span>
+                              {soundboardLastEvent &&
+                                soundboardLastEvent.spaceId === activeSpace.id &&
+                                soundboardLastEvent.senderId === vp.userId && (
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)]"
+                                    title={SOUNDBOARD_SOUND_BY_ID[soundboardLastEvent.soundId]?.label}
+                                  >
+                                    <span aria-hidden="true">
+                                      {SOUNDBOARD_SOUND_BY_ID[soundboardLastEvent.soundId]?.emoji}
+                                    </span>
+                                    <span className="max-w-[70px] truncate">
+                                      {SOUNDBOARD_SOUND_BY_ID[soundboardLastEvent.soundId]?.label}
+                                    </span>
+                                  </span>
+                                )}
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1">
@@ -1478,6 +1514,26 @@ export function Sidebar() {
                         В голосе
                       </span>
                       <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          data-soundboard-trigger="true"
+                          onClick={() => setSoundboardOpen(!soundboardOpen)}
+                          className={`rounded p-1.5 transition-colors duration-150 ${
+                            soundboardOpen
+                              ? 'bg-[var(--accent)]/20 text-[var(--accent)]'
+                              : soundboardSettings.muted
+                                ? 'text-[var(--text-muted)] opacity-60 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                          title={
+                            soundboardSettings.muted
+                              ? 'Soundboard (звук выключен · Ctrl+Shift+B)'
+                              : 'Soundboard (Ctrl+Shift+B)'
+                          }
+                          aria-label="Открыть Soundboard"
+                        >
+                          <Music className="h-3.5 w-3.5" />
+                        </button>
                         <button
                           type="button"
                           onClick={toggleVoiceMute}

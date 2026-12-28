@@ -31,6 +31,7 @@ import type {
   RendererErrorReport,
   SharedPort,
   ShellOption,
+  SoundboardSoundId,
   SpannerCgStatus,
   StreamInfo,
   WatcherActivity,
@@ -383,6 +384,7 @@ export interface PartyVibeAPI {
   partyVoiceJoin: (spaceId: string, muted?: boolean) => void;
   partyVoiceLeave: (spaceId: string) => void;
   partyVoiceMute: (spaceId: string, muted: boolean) => void;
+  partySoundboardPlay: (spaceId: string, soundId: SoundboardSoundId) => void;
   partyVoiceSignal: (opts: {
     spaceId: string;
     targetUserId: string;
@@ -663,6 +665,8 @@ const api: PartyVibeAPI = {
   partyVoiceJoin: (spaceId, muted) => ipcRenderer.send('party:voiceJoin', { spaceId, muted }),
   partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
   partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),
+  partySoundboardPlay: (spaceId, soundId) =>
+    ipcRenderer.send('party:soundboardPlay', { spaceId, soundId }),
   partyVoiceSignal: (opts) => ipcRenderer.send('party:voiceSignal', opts),
   desktopListSources: () => ipcRenderer.invoke('desktop:listSources'),
   partyStreamStatus: (localWorktreeId, streamInfo) =>

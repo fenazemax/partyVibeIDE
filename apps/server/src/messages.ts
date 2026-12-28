@@ -5,6 +5,7 @@ import {
   AgentTypeSchema,
   CollaborationIdSchema,
   PartyThreadSchema,
+  SoundboardSoundIdSchema,
   WorktreeVisibilitySchema,
   type PartyWsClientMsg,
 } from '@partyvibe/shared';
@@ -259,6 +260,11 @@ const clientMessage = z.discriminatedUnion('type', [
     type: z.literal('challenge.item.remove'),
     spaceId: id,
     itemId: id,
+  }),
+  z.object({
+    type: z.literal('soundboard.play'),
+    spaceId: id,
+    soundId: SoundboardSoundIdSchema,
   }),
 ]);
 
