@@ -312,18 +312,21 @@ export interface ProjectRecord {
   rootPath: string;
   remoteUrl: string | null;
   autoInitializedGit: boolean;
-  spannerCgRepoId?: string | null;
   addedAt: number;
 }
 
-export interface SpannerCgStatus {
-  hasProjectConfig: boolean;
-  repoId: string | null;
+export type CodeGraphSyncState =
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'needs_init'
+  | 'missing_cli'
+  | 'error';
+
+export interface CodeGraphStatus {
+  initialized: boolean;
   cliInstalled: boolean;
-  machineConfigured: boolean;
-  backend: 'cloud' | 'omni' | null;
-  endpoint: string | null;
-  syncState: 'idle' | 'syncing' | 'synced' | 'needs_setup' | 'error';
+  syncState: CodeGraphSyncState;
   lastMessage?: string;
 }
 

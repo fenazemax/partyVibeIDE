@@ -68,10 +68,10 @@ import {
   removeWorktree,
 } from '../daemon/git-service';
 import {
-  ensureProjectSpannerCgConfig,
-  getSpannerCgStatus,
-  syncProjectSpannerCg,
-} from '../daemon/spannercg-service';
+  ensureProjectCodeGraphIgnore,
+  getCodeGraphStatus,
+  initOrSyncProjectCodeGraph,
+} from '../daemon/codegraph-service';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { LocalStateStore } from '../daemon/store';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
@@ -645,26 +645,33 @@ function registerIpcHandlers(): void {
   // --- Projects & Worktrees ---
   handleIpc('projects:list', () => stateStore.getState().projects);
 
+  function emitCodeGraphStatus(projectRoot: string, status: Awaited<ReturnType<typeof getCodeGraphStatus>>) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('codegraph:status', { projectRoot, status });
+    }
+  }
+
   async function registerFolderAsProject(folderPath: string) {
     const { rootPath, remoteUrl, autoInitializedGit } = await ensureGitRepo(folderPath);
-    const spanner = ensureProjectSpannerCgConfig(rootPath, remoteUrl);
+    try {
+      ensureProjectCodeGraphIgnore(rootPath);
+    } catch {
+      // Non-fatal if .gitignore cannot be updated
+    }
     const project: ProjectRecord = {
       id: `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       name: basename(rootPath),
       rootPath,
       remoteUrl,
       autoInitializedGit,
-      spannerCgRepoId: spanner.repoId,
       addedAt: Date.now(),
     };
     const projects = stateStore.upsertProject(project);
-    // Non-blocking background sync if machine SpannerCG config exists
-    void syncProjectSpannerCg(rootPath).then((st) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('spannercg:status', { projectRoot: rootPath, status: st });
-      }
-    });
-    return { project, projects, spannerCreated: spanner.created };
+    // Non-blocking background CodeGraph init/sync so project creation/opening is never blocked
+    void initOrSyncProjectCodeGraph(rootPath)
+      .then((st) => emitCodeGraphStatus(rootPath, st))
+      .catch(() => {});
+    return { project, projects };
   }
 
   handleIpc('projects:pickAndAdd', async () => {
@@ -695,15 +702,13 @@ function registerIpcHandlers(): void {
     return registerFolderAsProject(targetDir);
   });
 
-  handleIpc('spannercg:status', async (_e, projectRoot: string) => {
-    return getSpannerCgStatus(projectRoot);
+  handleIpc('codegraph:status', async (_e, projectRoot: string) => {
+    return getCodeGraphStatus(projectRoot);
   });
 
-  handleIpc('spannercg:sync', async (_e, projectRoot: string) => {
-    const status = await syncProjectSpannerCg(projectRoot);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('spannercg:status', { projectRoot, status });
-    }
+  handleIpc('codegraph:sync', async (_e, projectRoot: string) => {
+    const status = await initOrSyncProjectCodeGraph(projectRoot);
+    emitCodeGraphStatus(projectRoot, status);
     return status;
   });
 
@@ -1817,18 +1822,24 @@ function registerIpcHandlers(): void {
     );
     const folderPath = materializeWorktreeSnapshot(snapshot);
     const { rootPath, remoteUrl, autoInitializedGit } = await ensureGitRepo(folderPath);
-    const spanner = ensureProjectSpannerCgConfig(rootPath, remoteUrl);
+    try {
+      ensureProjectCodeGraphIgnore(rootPath);
+    } catch {
+      // Non-fatal
+    }
     const project: ProjectRecord = {
       id: `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       name: `${snapshot.ownerHandle.split('#')[0]}-${snapshot.projectName}`,
       rootPath,
       remoteUrl,
       autoInitializedGit,
-      spannerCgRepoId: spanner.repoId,
       addedAt: Date.now(),
     };
     stateStore.setWorktreeVisibility(rootPath, 'private');
     const projects = stateStore.upsertProject(project);
+    void initOrSyncProjectCodeGraph(rootPath)
+      .then((st) => emitCodeGraphStatus(rootPath, st))
+      .catch(() => {});
     return { project, projects, fileCount: snapshot.files.length, truncated: snapshot.truncated };
   });
   ipcMain.on(

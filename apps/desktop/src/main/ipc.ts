@@ -14,8 +14,8 @@ const CHANNEL_ERROR_OPTIONS: Record<string, FormatUserErrorOptions> = {
   'projects:createNew': { action: 'создать проект' },
   'projects:remove': { action: 'удалить проект' },
   'projects:list': { action: 'загрузить список проектов' },
-  'spannercg:status': { action: 'проверить SpannerCG' },
-  'spannercg:sync': { action: 'синхронизировать SpannerCG' },
+  'codegraph:status': { action: 'проверить CodeGraph' },
+  'codegraph:sync': { action: 'синхронизировать CodeGraph' },
   'git:commit': { action: 'создать коммит', context: 'git-commit' },
   'git:branchHealth': { action: 'проверить состояние ветки' },
   'git:diffSummary': { action: 'загрузить изменения' },
@@ -101,7 +101,7 @@ function channelErrorOptions(channel: string): FormatUserErrorOptions {
   if (channel.startsWith('notifications:')) return { action: 'показать уведомление' };
   if (channel.startsWith('clipboard:')) return { action: 'работать с буфером обмена' };
   if (channel.startsWith('settings:')) return { action: 'изменить настройки' };
-  if (channel.startsWith('spannercg:')) return { action: 'выполнить действие SpannerCG' };
+  if (channel.startsWith('codegraph:')) return { action: 'выполнить действие CodeGraph' };
   if (channel.startsWith('composer:')) return { action: 'загрузить подсказки' };
   if (channel.startsWith('tui:')) return { action: 'выполнить действие TUI' };
   if (channel.startsWith('pty:')) return { action: 'выполнить действие терминала' };

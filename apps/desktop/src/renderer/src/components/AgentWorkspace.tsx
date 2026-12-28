@@ -537,7 +537,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
               Открой проект для работы с агентом
             </h1>
             <p className="text-[14px] leading-relaxed text-[var(--text-secondary)]">
-              Каждый проект получает собственный Git и конфигурацию SpannerCG автоматически.
+              Каждый проект получает собственный Git и локальный CodeGraph автоматически.
               Создавай отдельные worktree под задачи или переключись во вкладку «Пати» слева.
             </p>
           </div>

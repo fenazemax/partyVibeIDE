@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Network, PanelLeft, PanelRight, RefreshCw, X } from 'lucide-react';
+import { PanelLeft, PanelRight, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
 import { DesktopUpdate, DesktopUpdateToast } from './components/DesktopUpdate';
@@ -35,10 +35,9 @@ export function App() {
     pushAgentEvent,
     handleOpenCodeInbox,
     refreshDiffAndFiles,
-    setSpannerStatus,
+    setCodeGraphStatus,
     setPartySnapshot,
     handlePartyEvent,
-    syncActiveSpannerCg,
     activeWorktree,
     activeRemoteWorktree,
     projects,
@@ -47,7 +46,6 @@ export function App() {
     pinnedThread,
     soundboardOpen,
     setSoundboardOpen,
-    spannerByProjectRoot,
     remoteVideoStream,
     watchingStreamTitle,
     streamPiPMode,
@@ -171,8 +169,8 @@ export function App() {
     const offWatch = window.partyvibe.onWorktreeChanged(() => {
       void refreshDiffAndFiles();
     });
-    const offSpanner = window.partyvibe.onSpannerCgStatus(({ projectRoot, status }) => {
-      setSpannerStatus(projectRoot, status);
+    const offCodeGraph = window.partyvibe.onCodeGraphStatus(({ projectRoot, status }) => {
+      setCodeGraphStatus(projectRoot, status);
     });
     const offPartySnap = window.partyvibe.onPartySnapshot((snap) => {
       setPartySnapshot(snap);
@@ -209,7 +207,7 @@ export function App() {
       offTuiNotice();
       offInbox?.();
       offWatch();
-      offSpanner();
+      offCodeGraph();
       offPartySnap();
       offPartyEv();
       offSpeaking();
@@ -223,7 +221,7 @@ export function App() {
     pushAgentEvent,
     handleOpenCodeInbox,
     refreshDiffAndFiles,
-    setSpannerStatus,
+    setCodeGraphStatus,
     setPartySnapshot,
     handlePartyEvent,
     setVoiceSpeakingUserIds,
@@ -232,9 +230,6 @@ export function App() {
 
   const activeProject = activeWorktree
     ? projects.find((p) => p.id === activeWorktree.projectId) ?? null
-    : null;
-  const activeSpanner = activeProject
-    ? spannerByProjectRoot[activeProject.rootPath] ?? null
     : null;
 
   return (
@@ -289,33 +284,6 @@ export function App() {
         <WorkspaceHeaderControls tuiEnabled={tuiEnabled} />
 
         <div className="app-no-drag flex min-w-0 flex-1 items-center justify-end gap-2 text-[13px]">
-          {activeSpanner && (
-            <button
-              type="button"
-              onClick={() => void syncActiveSpannerCg()}
-              disabled={activeSpanner.syncState === 'syncing'}
-              className="inline-flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-              title={activeSpanner.lastMessage}
-            >
-              {activeSpanner.syncState === 'syncing' ? (
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-              ) : (
-                <Network
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    activeSpanner.syncState === 'synced'
-                      ? 'text-[var(--sem-add)]'
-                      : activeSpanner.syncState === 'error'
-                        ? 'text-[var(--sem-del)]'
-                        : 'text-[var(--text-muted)]'
-                  }`}
-                />
-              )}
-              <span className="hidden max-w-[12vw] truncate xl:inline">
-                SpannerCG{activeSpanner.repoId ? ` · ${activeSpanner.repoId}` : ''}
-              </span>
-            </button>
-          )}
-
           <DesktopUpdate onDialogChange={setUpdateOpen} />
 
           {party?.user && (

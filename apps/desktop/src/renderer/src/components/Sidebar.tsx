@@ -18,9 +18,11 @@ import {
   MicOff,
   MoreHorizontal,
   Music,
+  Network,
   PhoneOff,
   Plus,
   Radio,
+  RefreshCw,
   Settings2,
   Trash2,
   Users,
@@ -73,6 +75,7 @@ export function Sidebar() {
   const {
     projects,
     projectLinks,
+    codeGraphByProjectRoot,
     worktreesByProject,
     activeWorktree,
     activeRemoteWorktree,
@@ -92,6 +95,7 @@ export function Sidebar() {
     addProject,
     createNewProject,
     removeProject,
+    syncProjectCodeGraph,
     createWorktree,
     removeWorktree,
     selectWorktree,
@@ -337,7 +341,7 @@ export function Sidebar() {
               type="button"
               onClick={() => setShowNewProjInput((v) => !v)}
               className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              title="Создать новый проект (git init + SpannerCG)"
+              title="Создать новый проект (git init + CodeGraph)"
             >
               <Plus className="h-4 w-4" />
             </button>
@@ -384,7 +388,7 @@ export function Sidebar() {
           <div className="min-h-0 flex-1 overflow-y-auto py-2">
             {projects.length === 0 ? (
               <div className="px-4 py-6 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-                Открой существующую папку или создай новый проект. Git и SpannerCG подключатся
+                Открой существующую папку или создай новый проект. Git и CodeGraph подключатся
                 автоматически.
               </div>
             ) : (
@@ -392,6 +396,11 @@ export function Sidebar() {
                 {projects.map((proj) => {
                   const wts = worktreesByProject[proj.id] ?? [];
                   const collapsed = isProjectCollapsed(collapsedProjects, 'local', proj.id);
+                  const cg = codeGraphByProjectRoot[proj.rootPath];
+                  const cgSyncing = cg?.syncState === 'syncing';
+                  const cgTitle = cg?.lastMessage
+                    ? `CodeGraph: ${cg.lastMessage}`
+                    : 'Синхронизировать CodeGraph';
                   return (
                     <div key={proj.id} className="px-2 py-2.5">
                       <div className="group flex items-center justify-between gap-1 px-2 pb-1.5">
@@ -413,6 +422,28 @@ export function Sidebar() {
                           </span>
                         </button>
                         <div className="flex items-center gap-0.5 opacity-70 transition-opacity duration-150 group-hover:opacity-100">
+                          <button
+                            type="button"
+                            disabled={cgSyncing}
+                            onClick={() => void syncProjectCodeGraph(proj.rootPath)}
+                            className="rounded p-1 transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                            title={cgTitle}
+                            aria-label={`CodeGraph для ${proj.name}`}
+                          >
+                            {cgSyncing ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                            ) : (
+                              <Network
+                                className={`h-3.5 w-3.5 ${
+                                  cg?.syncState === 'synced'
+                                    ? 'text-[var(--sem-add)]'
+                                    : cg?.syncState === 'error'
+                                      ? 'text-[var(--sem-del)]'
+                                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                }`}
+                              />
+                            )}
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
