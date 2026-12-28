@@ -6,6 +6,7 @@ import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvib
 import { useAdeStore } from '../store/adeStore';
 import { parseTuiAccountAgent } from '../store/worktreePrefs';
 import { getThemeById } from '../themes';
+import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
 import { classifyTerminalKeyEvent } from '../utils/terminalInput';
 import type { TuiAppearance } from '../../../preload/tui';
 import {
@@ -342,7 +343,7 @@ function TerminalView({
     const offExit = window.partyvibe.onPtyExit(({ id, exitCode, message }) => {
       if (id === sessionId) {
         setExited(true);
-        setStatus(message ?? `Завершён (${exitCode})`);
+        setStatus(message ? sanitizeUiErrorText(message, { action: 'запустить терминал' }) : `Завершён (${exitCode})`);
       }
     });
     const onInput = term.onData((data) => {
@@ -382,7 +383,7 @@ function TerminalView({
     }).catch((err: unknown) => {
       if (active) {
         setExited(true);
-        setStatus(`Ошибка: ${String(err)}`);
+        setStatus(formatUiError(err, { action: 'запустить терминал' }));
       }
     });
 

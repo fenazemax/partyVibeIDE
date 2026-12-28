@@ -28,6 +28,7 @@ import type {
   PromptDelivery,
   PromptImageAttachment,
   RelayRestart,
+  RendererErrorReport,
   SharedPort,
   ShellOption,
   SpannerCgStatus,
@@ -137,6 +138,7 @@ export interface PartyVibeAPI {
     confirmLabel?: string;
     cancelLabel?: string;
   }) => Promise<boolean>;
+  reportRendererError: (report: RendererErrorReport) => void;
 
   // Agents
   detectAgents: () => Promise<DetectedAgent[]>;
@@ -477,6 +479,7 @@ const api: PartyVibeAPI = {
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   confirmDialog: (opts) => ipcRenderer.invoke('dialog:confirm', opts),
+  reportRendererError: (report) => ipcRenderer.send('errors:log', report),
 
   detectAgents: () => ipcRenderer.invoke('agents:detect'),
   getAgentsUsage: (forceRefresh) => ipcRenderer.invoke('agents:usage', forceRefresh),

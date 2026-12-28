@@ -4,6 +4,7 @@ import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
 import { APP_THEMES } from '../themes';
+import { sanitizeUiErrorText } from '../utils/errors';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { FriendsSection } from './FriendsSection';
 import { UserAvatar } from './UserAvatar';
@@ -59,7 +60,7 @@ function UpdateStatus() {
   const canCheck = phase === 'idle' || phase === 'error' || phase === 'available' || phase === 'manual';
   const message = phase === 'disabled' ? 'В этой сборке обновления устанавливаются вручную.'
     : checking || phase === 'checking' ? 'Проверяю обновления…'
-    : phase === 'error' ? update?.message
+    : phase === 'error' ? sanitizeUiErrorText(update?.message, { action: 'проверить обновления' })
     : phase === 'manual' ? `Версия ${update?.version} · Установка вручную, без цифровой подписи.`
     : update?.version ? `Версия ${update.version} · см. Update в верхней панели.`
     : result;

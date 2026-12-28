@@ -42,6 +42,7 @@ import {
 } from '../utils/imageAttachments';
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
 import { ComposerSuggestions, useComposerSuggestions } from './ComposerSuggestions';
+import { formatUiError } from '../utils/errors';
 import { OpenCodeControls } from './OpenCodeControls';
 import { AgentHud } from './AgentHud';
 import { AgentQuestionDialog } from './AgentQuestionDialog';
@@ -303,7 +304,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
         }
       })
       .catch((err) => {
-        if (request === modelsRequest.current) setModelError(String(err));
+        if (request === modelsRequest.current) setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
       })
       .finally(() => { if (request === modelsRequest.current) setLoadingModels(false); });
   };
@@ -436,7 +437,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
       try {
         prepared.push(await prepareImageAttachment(file));
       } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
+        errors.push(formatUiError(err, { action: 'прикрепить изображение' }));
       }
     }
     setPreparingImages(count => count - 1);
@@ -650,7 +651,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
         }));
       }
     } catch (error) {
-      useAdeStore.getState().setToast(String(error));
+      useAdeStore.getState().setToast(formatUiError(error, { action: 'отправить сообщение' }));
     }
   };
 
@@ -1225,7 +1226,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
           >
             {modelError && !isSpectator && (
               <div role="alert" className="mb-2 shrink-0 text-xs break-words text-[var(--sem-warn)]">
-                Не удалось загрузить модели. {modelError}
+                {modelError}
               </div>
             )}
             <div

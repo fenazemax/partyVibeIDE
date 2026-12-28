@@ -36,6 +36,7 @@ import { PredictionPanel } from './PredictionWidget';
 import { BingoDrawer } from './BingoWidget';
 import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
 import { linkedPeers, overlappingFiles } from '../store/threads';
+import { formatUiError } from '../utils/errors';
 
 function FileTreeNode({
   entry,
@@ -1026,7 +1027,9 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   if (!chatInput.trim() || !party?.connected) return;
                   void partySendChat(chatInput)
                     .then(() => setChatDrafts((prev) => prev[room] === chatInput ? { ...prev, [room]: '' } : prev))
-                    .catch((err) => useAdeStore.getState().setToast(String(err)));
+                    .catch((err) => useAdeStore.getState().setToast(
+                      formatUiError(err, { action: 'отправить сообщение в Пати' }),
+                    ));
                 }}
                 className="flex gap-2 border-t border-[var(--border-hairline)] p-3"
               >
