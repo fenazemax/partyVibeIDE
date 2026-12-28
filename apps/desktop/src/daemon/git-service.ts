@@ -489,7 +489,7 @@ const SNAPSHOT_IGNORED = new Set([
   'build',
   '.next',
   '.turbo',
-  '.spannercg',
+  '.codegraph',
   'coverage',
 ]);
 

@@ -32,7 +32,7 @@ Every participant keeps **their own local git worktrees** and **their own local 
 | **Interactive Chat Canvas** | Draw directly over ChatUI with scroll-anchored strokes, ephemeral laser pointer, live friend cursors, and **Figma-style spatial pin comments** anywhere on the chat (with 1-click delete) |
 | **Run & Preview Friend's Code** | Live HTTP tunnel to a friend's `localhost` dev server inside the embedded Chromium (`WebContentsView`), 1-click **"Grab Snapshot"** to run locally, and whitelisted `npm run` scripts with owner approval |
 | **WebRTC Window Stream & Voice** | Stream any native window (Godot, games, desktop apps, browsers) P2P via WebRTC (`720p 30fps` / `1080p 60fps` + audio) into a tab, fullscreen, or draggable **PiP mini-window**, plus built-in **WebRTC Mesh Voice Chat** |
-| **SpannerCG Integration** | Automatic `spannercg.json` onboarding and 1-click code-graph sync when creating or adding any project |
+| **Local CodeGraph** | Automatic local `.codegraph/` initialization and 1-click code-graph sync when creating or opening any project (no Docker or GCP required) |
 | **Privacy by Default** | The owner’s client blocks files such as `.env`, `*.pem`, `*.key`, and `id_rsa` and redacts recognized token patterns in shared file contents, diffs, and agent output. |
 
 ---
@@ -170,7 +170,6 @@ partyVibeIDE/
 │   ├── shared/               # Shared TypeScript types, Zod schemas, secret redaction
 │   └── agent-adapters/       # CLI agent detection & NDJSON output normalization
 ├── docker-compose.yml        # 1-command relay server deployment
-└── spannercg.json            # SpannerCG code graph config
 ```
 
 ## License

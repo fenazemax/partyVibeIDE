@@ -14,11 +14,10 @@
     "dist:win": "pnpm build && pnpm --filter @partyvibe/desktop exec electron-builder --win",
     "dist:mac": "pnpm build && pnpm --filter @partyvibe/desktop exec electron-builder --mac",
     "clean": "turbo run clean",
-    "spannercg:census": "npx -y @google-cloud/spannercg census --yes",
-    "spannercg:index": "npx -y @google-cloud/spannercg index --store-source",
-    "spannercg:sync": "npx -y @google-cloud/spannercg sync",
-    "spannercg:status": "npx -y @google-cloud/spannercg status",
-    "spannercg:dashboard": "npx -y @google-cloud/spannercg status --dashboard"
+    "codegraph:init": "codegraph init -y",
+    "codegraph:index": "codegraph index",
+    "codegraph:sync": "codegraph sync",
+    "codegraph:status": "codegraph status"
   },
   "devDependencies": {
     "turbo": "^2.5.0",

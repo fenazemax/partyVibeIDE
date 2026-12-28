@@ -10,6 +10,7 @@ import type {
   AgentUsageSummary,
   BrowserState,
   CanvasStroke,
+  CodeGraphStatus,
   ComposerCommandOption,
   DesktopCaptureSource,
   DetectedAgent,
@@ -33,7 +34,6 @@ import type {
   SharedPort,
   ShellOption,
   SoundboardSoundId,
-  SpannerCgStatus,
   StreamInfo,
   WatcherActivity,
   WorktreeInfo,
@@ -78,18 +78,16 @@ export interface PartyVibeAPI {
   pickAndAddProject: () => Promise<{
     project: ProjectRecord;
     projects: ProjectRecord[];
-    spannerCreated: boolean;
   } | null>;
   createNewProject: (name: string) => Promise<{
     project: ProjectRecord;
     projects: ProjectRecord[];
-    spannerCreated: boolean;
   } | null>;
   removeProject: (projectId: string) => Promise<ProjectRecord[]>;
-  getSpannerCgStatus: (projectRoot: string) => Promise<SpannerCgStatus>;
-  syncSpannerCg: (projectRoot: string) => Promise<SpannerCgStatus>;
-  onSpannerCgStatus: (
-    cb: (payload: { projectRoot: string; status: SpannerCgStatus }) => void,
+  getCodeGraphStatus: (projectRoot: string) => Promise<CodeGraphStatus>;
+  syncCodeGraph: (projectRoot: string) => Promise<CodeGraphStatus>;
+  onCodeGraphStatus: (
+    cb: (payload: { projectRoot: string; status: CodeGraphStatus }) => void,
   ) => () => void;
   listWorktrees: (projectId: string) => Promise<WorktreeInfo[]>;
   createWorktree: (projectId: string, name: string) => Promise<WorktreeInfo[]>;
@@ -444,15 +442,15 @@ const api: PartyVibeAPI = {
   pickAndAddProject: () => ipcRenderer.invoke('projects:pickAndAdd'),
   createNewProject: (name) => ipcRenderer.invoke('projects:createNew', name),
   removeProject: (projectId) => ipcRenderer.invoke('projects:remove', projectId),
-  getSpannerCgStatus: (projectRoot) => ipcRenderer.invoke('spannercg:status', projectRoot),
-  syncSpannerCg: (projectRoot) => ipcRenderer.invoke('spannercg:sync', projectRoot),
-  onSpannerCgStatus: (cb) => {
+  getCodeGraphStatus: (projectRoot) => ipcRenderer.invoke('codegraph:status', projectRoot),
+  syncCodeGraph: (projectRoot) => ipcRenderer.invoke('codegraph:sync', projectRoot),
+  onCodeGraphStatus: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
-      payload: { projectRoot: string; status: SpannerCgStatus },
+      payload: { projectRoot: string; status: CodeGraphStatus },
     ) => cb(payload);
-    ipcRenderer.on('spannercg:status', listener);
-    return () => ipcRenderer.removeListener('spannercg:status', listener);
+    ipcRenderer.on('codegraph:status', listener);
+    return () => ipcRenderer.removeListener('codegraph:status', listener);
   },
   listWorktrees: (projectId) => ipcRenderer.invoke('worktrees:list', projectId),
   createWorktree: (projectId, name) =>
