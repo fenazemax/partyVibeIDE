@@ -53,7 +53,7 @@ export function CanvasToolPopover({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
 
   const updatePos = useCallback(() => {
     const el = triggerRef.current;
@@ -61,7 +61,7 @@ export function CanvasToolPopover({
     const rect = el.getBoundingClientRect();
     setPos({
       top: rect.bottom + 6,
-      right: Math.max(8, window.innerWidth - rect.right),
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 232)),
     });
   }, []);
 
@@ -114,15 +114,15 @@ export function CanvasToolPopover({
 
   const activeToolIcon =
     drawTool === 'pen' ? (
-      <Pencil className="h-3.5 w-3.5" style={{ color: drawColor }} />
+      <Pencil className="h-4 w-4" style={{ color: drawColor }} />
     ) : drawTool === 'laser' ? (
-      <Sparkles className="h-3.5 w-3.5" style={{ color: drawColor }} />
+      <Sparkles className="h-4 w-4" style={{ color: drawColor }} />
     ) : drawTool === 'pin' ? (
-      <MessageSquarePlus className="h-3.5 w-3.5 text-[var(--accent)]" />
+      <MessageSquarePlus className="h-4 w-4 text-[var(--accent)]" />
     ) : hideDrawings ? (
-      <EyeOff className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+      <EyeOff className="h-4 w-4 text-[var(--text-muted)]" />
     ) : (
-      <Pencil className="h-3.5 w-3.5" />
+      <Pencil className="h-4 w-4 text-[var(--accent)]" />
     );
 
   const activeToolLabel =
@@ -144,38 +144,13 @@ export function CanvasToolPopover({
   };
 
   return (
-    <div className="pointer-events-none absolute top-3 right-4 z-20 flex items-center gap-2">
-      <div className="pointer-events-auto flex items-center gap-2">
-        <PredictionMiniPill />
-
-        {liveWatchers.length > 0 && (
-          <div className="flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-rail)]/90 px-2 py-1 shadow-sm backdrop-blur-sm">
-            <div className="flex -space-x-1.5">
-              {liveWatchers.slice(0, 5).map((w) => (
-                <UserAvatar
-                  key={w.id}
-                  username={w.username}
-                  avatarColor={w.avatarColor}
-                  avatarUrl={w.avatarUrl}
-                  size="xs"
-                  ring
-                  title={`${w.handle} · ${ACTIVITY_LABELS[w.activity] ?? 'смотрит'}`}
-                />
-              ))}
-            </div>
-            {liveWatchers.length > 5 && (
-              <span className="tabular text-[11px] text-[var(--text-muted)]">
-                +{liveWatchers.length - 5}
-              </span>
-            )}
-          </div>
-        )}
-
+    <>
+      <div className="pointer-events-none absolute top-3 left-4 z-20 flex items-center">
         <div
-          className={`inline-flex items-center overflow-hidden rounded-full border shadow-sm backdrop-blur-sm transition-colors duration-150 ${
+          className={`pointer-events-auto inline-flex items-center overflow-hidden rounded-lg border-[1.5px] border-[var(--accent)] backdrop-blur-sm transition-colors duration-150 ${
             drawTool !== 'off'
-              ? 'border-[var(--accent)]/60 bg-[var(--bg-elevated)]/95 text-[var(--text-primary)]'
-              : 'border-[var(--border-hairline)] bg-[var(--bg-rail)]/90 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+              ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] shadow-md'
+              : 'bg-[var(--bg-rail)]/90 text-[var(--text-primary)] shadow-sm hover:bg-[var(--accent-soft)]'
           }`}
         >
           <button
@@ -186,7 +161,9 @@ export function CanvasToolPopover({
             aria-label="Инструменты холста"
             title={`Инструменты холста (${activeToolLabel})`}
             onClick={() => setOpen((v) => !v)}
-            className="inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px] font-medium"
+            className={`inline-flex h-8 items-center justify-center text-[12px] font-medium ${
+              drawTool !== 'off' ? 'gap-1.5 px-2.5' : 'w-8'
+            }`}
           >
             {activeToolIcon}
             {drawTool !== 'off' && <span>{activeToolLabel}</span>}
@@ -198,10 +175,39 @@ export function CanvasToolPopover({
               onClick={() => onSelectTool('off')}
               title="Вернуться к курсору (Esc)"
               aria-label="Вернуться к курсору"
-              className="inline-flex h-7 items-center justify-center border-l border-[var(--border-hairline)] px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-8 items-center justify-center border-l border-[var(--accent)]/40 px-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
+          )}
+        </div>
+      </div>
+
+      <div className="pointer-events-none absolute top-3 right-4 z-20 flex items-center gap-2">
+        <div className="pointer-events-auto flex items-center gap-2">
+          <PredictionMiniPill />
+
+          {liveWatchers.length > 0 && (
+            <div className="flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-rail)]/90 px-2 py-1 shadow-sm backdrop-blur-sm">
+              <div className="flex -space-x-1.5">
+                {liveWatchers.slice(0, 5).map((w) => (
+                  <UserAvatar
+                    key={w.id}
+                    username={w.username}
+                    avatarColor={w.avatarColor}
+                    avatarUrl={w.avatarUrl}
+                    size="xs"
+                    ring
+                    title={`${w.handle} · ${ACTIVITY_LABELS[w.activity] ?? 'смотрит'}`}
+                  />
+                ))}
+              </div>
+              {liveWatchers.length > 5 && (
+                <span className="tabular text-[11px] text-[var(--text-muted)]">
+                  +{liveWatchers.length - 5}
+                </span>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -213,7 +219,7 @@ export function CanvasToolPopover({
             ref={popoverRef}
             role="dialog"
             aria-label="Инструменты холста"
-            style={{ top: pos.top, right: pos.right, width: 224 }}
+            style={{ top: pos.top, left: pos.left, width: 224 }}
             className="fixed z-50 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-2.5 text-[12.5px] text-[var(--text-primary)] shadow-2xl"
           >
             <div className="mb-2 grid grid-cols-2 gap-1">
@@ -321,6 +327,6 @@ export function CanvasToolPopover({
           </div>,
           document.body,
         )}
-    </div>
+    </>
   );
 }

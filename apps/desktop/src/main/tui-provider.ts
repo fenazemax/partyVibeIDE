@@ -175,6 +175,7 @@ export class TuiProvider {
         this.ready(call.account);
         return token;
       }
+      if (call.kind !== 'inspect') throw new AgentError('Unsupported request.');
       checkInspection(call);
       const root = await worktree();
       signal.throwIfAborted();

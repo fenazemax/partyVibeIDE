@@ -1,15 +1,30 @@
 import {
   ALLOWED_IMAGE_MIME_TYPES,
+  MAX_FILE_ATTACHMENT_BYTES,
   MAX_IMAGE_DATA_URL_BYTES,
   MAX_IMAGE_FILE_BYTES,
   MAX_PARTY_ATTACHMENT_LENGTH,
   type AllowedImageMimeType,
+  type PromptFileAttachment,
   type PromptImageAttachment,
 } from '@partyvibe/shared';
 
 export interface ComposerImageAttachment extends PromptImageAttachment {
   id: string;
+  kind?: 'image';
   sizeBytes: number;
+}
+
+export interface ComposerFileAttachment extends PromptFileAttachment {
+  id: string;
+}
+
+export type ComposerAttachment = ComposerImageAttachment | ComposerFileAttachment;
+
+export function isComposerFileAttachment(
+  att: ComposerAttachment,
+): att is ComposerFileAttachment {
+  return att.kind === 'file';
 }
 
 export interface ClipboardItemLike {
@@ -34,7 +49,13 @@ export type ImageValidationResult =
   | { ok: true; mimeType: AllowedImageMimeType }
   | { ok: false; error: string };
 
-const EXT_TO_MIME: Record<string, AllowedImageMimeType> = {
+export type FileValidationResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
+export type FileCategory = 'code' | 'pdf' | 'archive' | 'data' | 'doc' | 'file';
+
+const EXT_TO_IMAGE_MIME: Record<string, AllowedImageMimeType> = {
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -42,12 +63,44 @@ const EXT_TO_MIME: Record<string, AllowedImageMimeType> = {
   gif: 'image/gif',
 };
 
+const CODE_EXTS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rs', 'go', 'java', 'kt', 'swift',
+  'c', 'h', 'cpp', 'hpp', 'cs', 'rb', 'php', 'sh', 'bash', 'zsh', 'ps1', 'sql',
+  'html', 'htm', 'css', 'scss', 'less', 'vue', 'svelte', 'dockerfile', 'makefile',
+]);
+const DATA_EXTS = new Set(['json', 'csv', 'tsv', 'xml', 'yaml', 'yml', 'toml', 'ini', 'env', 'xlsx', 'xls']);
+const ARCHIVE_EXTS = new Set(['zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar']);
+const DOC_EXTS = new Set(['md', 'markdown', 'txt', 'log', 'rtf', 'doc', 'docx', 'odt', 'ppt', 'pptx']);
+
+export function getFileCategory(name: string, mimeType?: string): FileCategory {
+  const lowerMime = (mimeType ?? '').toLowerCase();
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  if (ext === 'pdf' || lowerMime === 'application/pdf') return 'pdf';
+  if (ARCHIVE_EXTS.has(ext) || lowerMime.includes('zip') || lowerMime.includes('archive')) return 'archive';
+  if (CODE_EXTS.has(ext) || lowerMime.startsWith('text/x-')) return 'code';
+  if (DATA_EXTS.has(ext) || lowerMime === 'application/json' || lowerMime === 'text/csv') return 'data';
+  if (DOC_EXTS.has(ext) || lowerMime.startsWith('text/')) return 'doc';
+  return 'file';
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 Б';
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
 export function inferImageMimeType(file: ImageFileLike): string {
   if (file.type && file.type.startsWith('image/')) {
     return file.type.toLowerCase();
   }
   const ext = file.name?.split('.').pop()?.toLowerCase() ?? '';
-  return EXT_TO_MIME[ext] ?? file.type ?? '';
+  return EXT_TO_IMAGE_MIME[ext] ?? file.type ?? '';
+}
+
+export function isSupportedImageFile(file: ImageFileLike): boolean {
+  const mime = inferImageMimeType(file);
+  return (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(mime);
 }
 
 export function validateImageFile(file: ImageFileLike): ImageValidationResult {
@@ -68,12 +121,34 @@ export function validateImageFile(file: ImageFileLike): ImageValidationResult {
   return { ok: true, mimeType: mime as AllowedImageMimeType };
 }
 
+export function validateGeneralFile(file: ImageFileLike): FileValidationResult {
+  const label = file.name?.trim() || 'файл';
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return { ok: false, error: `Файл «${label}» пустой` };
+  }
+  if (file.size > MAX_FILE_ATTACHMENT_BYTES) {
+    const maxMb = Math.round(MAX_FILE_ATTACHMENT_BYTES / (1024 * 1024));
+    return { ok: false, error: `Файл «${label}» слишком большой (максимум ${maxMb} МБ)` };
+  }
+  return { ok: true };
+}
+
 /**
  * Extracts image File objects from a ClipboardEvent's DataTransfer.
- * Inspects `items` first (screenshots / browser copies) and falls back to `files`
- * (OS file manager copies) without duplicating entries.
  */
 export function extractImagesFromClipboard(
+  clipboardData: ClipboardDataLike | null | undefined,
+): File[] {
+  return extractFilesFromClipboard(clipboardData).filter((f) =>
+    inferImageMimeType(f).startsWith('image/'),
+  );
+}
+
+/**
+ * Extracts all File objects (images and arbitrary files) from a ClipboardEvent's DataTransfer.
+ * Inspects `items` first and falls back to `files` without duplicating entries.
+ */
+export function extractFilesFromClipboard(
   clipboardData: ClipboardDataLike | null | undefined,
 ): File[] {
   if (!clipboardData) return [];
@@ -83,16 +158,11 @@ export function extractImagesFromClipboard(
 
   const pushUnique = (file: File | null | undefined, fromFilesFallback: boolean) => {
     if (!file) return;
-    const mime = inferImageMimeType(file);
-    if (!mime.startsWith('image/')) return;
+    const mime = inferImageMimeType(file) || file.type || 'application/octet-stream';
     const nameKey = (file.name || '').trim().toLowerCase();
-    // Omit lastModified: Chromium/Electron assigns a fresh timestamp on each
-    // item.getAsFile() vs clipboardData.files access, which caused duplicate pastes.
     const key = `${nameKey}:${file.size}:${mime}`;
     const sizeMimeKey = `${file.size}:${mime}`;
     if (seen.has(key)) return;
-    // Also skip duplicate screenshot entries in clipboardData.files when items already
-    // yielded an identical size+mime image (e.g. empty name vs 'image.png').
     if (fromFilesFallback && seenSizeMime.has(sizeMimeKey)) return;
     seen.add(key);
     seenSizeMime.add(sizeMimeKey);
@@ -103,7 +173,6 @@ export function extractImagesFromClipboard(
     for (let i = 0; i < clipboardData.items.length; i++) {
       const item = clipboardData.items[i];
       if (!item || item.kind !== 'file') continue;
-      if (item.type && !item.type.startsWith('image/')) continue;
       pushUnique(item.getAsFile(), false);
     }
   }
@@ -125,6 +194,16 @@ export function extractImagesFromFileList(files: ArrayLike<File> | null | undefi
     if (f && inferImageMimeType(f).startsWith('image/')) {
       out.push(f);
     }
+  }
+  return out;
+}
+
+export function extractFilesFromFileList(files: ArrayLike<File> | null | undefined): File[] {
+  if (!files) return [];
+  const out: File[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (f) out.push(f);
   }
   return out;
 }
@@ -208,6 +287,7 @@ export async function prepareImageAttachment(file: File): Promise<ComposerImageA
       }
       return {
         id: crypto.randomUUID(),
+        kind: 'image',
         name,
         mimeType: 'image/gif',
         dataUrl: rawDataUrl,
@@ -244,6 +324,7 @@ export async function prepareImageAttachment(file: File): Promise<ComposerImageA
 
     return {
       id: crypto.randomUUID(),
+      kind: 'image',
       name,
       mimeType: main.mimeType,
       dataUrl: main.dataUrl,
@@ -253,4 +334,27 @@ export async function prepareImageAttachment(file: File): Promise<ComposerImageA
   } finally {
     bitmap.close();
   }
+}
+
+export async function prepareFileAttachment(file: File): Promise<ComposerFileAttachment> {
+  const check = validateGeneralFile(file);
+  if (!check.ok) throw new Error(check.error);
+  const dataUrl = await readFileAsDataUrl(file);
+  const name = file.name?.trim() || `file-${Date.now().toString(36)}`;
+  const mimeType = file.type?.trim() || 'application/octet-stream';
+  return {
+    id: crypto.randomUUID(),
+    kind: 'file',
+    name,
+    mimeType,
+    sizeBytes: file.size,
+    dataUrl,
+  };
+}
+
+export async function prepareAttachment(file: File): Promise<ComposerAttachment> {
+  if (isSupportedImageFile(file)) {
+    return prepareImageAttachment(file);
+  }
+  return prepareFileAttachment(file);
 }

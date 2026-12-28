@@ -99,6 +99,7 @@ export async function runCliTurn(opts: {
   effort?: AgentEffort;
   cwd: string;
   prompt: string;
+  attachmentPaths?: string[];
   sessionId?: string;
   signal: AbortSignal;
   onSessionId: (sid: string) => void;
@@ -122,7 +123,13 @@ export async function runCliTurn(opts: {
   }
   if (opts.signal.aborted) throw new AgentError('Cancelled.');
   const modelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
-  const args = descriptor.buildPromptArgs(opts.prompt, modelArg, opts.effort, undefined, opts.sessionId);
+  const args = descriptor.buildPromptArgs(
+    opts.prompt,
+    modelArg,
+    opts.effort,
+    opts.attachmentPaths?.length ? opts.attachmentPaths : undefined,
+    opts.sessionId,
+  );
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,

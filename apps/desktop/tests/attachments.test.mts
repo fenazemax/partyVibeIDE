@@ -1,27 +1,39 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
 import {
+  DEFAULT_ATTACHMENT_ONLY_PROMPT,
   DEFAULT_IMAGE_ONLY_PROMPT,
   getAgentDescriptor,
 } from '@partyvibe/agent-adapters';
 import {
+  MAX_FILE_ATTACHMENT_BYTES,
   MAX_IMAGE_ATTACHMENTS,
   MAX_IMAGE_FILE_BYTES,
   MAX_PARTY_ATTACHMENT_LENGTH,
+  MAX_PROMPT_ATTACHMENTS,
   redactAgentEvent,
   type AgentEvent,
 } from '@partyvibe/shared';
 import { AgentSessionManager } from '../src/daemon/agent-manager.ts';
-import { validateAndSaveAttachments } from '../src/daemon/attachments.ts';
+import {
+  isPathInsideAttachmentsDir,
+  saveLocalFileAttachment,
+  validateAndSaveAttachments,
+} from '../src/daemon/attachments.ts';
 import { historyEvents, OpenCodeSessions } from '../src/daemon/opencode-sessions.ts';
 import type { LocalStateStore } from '../src/daemon/store.ts';
+import { chatGptAgent } from '../src/daemon/tui/chatgpt.ts';
+import { TuiRuntime, type RuntimeEvent } from '../src/daemon/tui/runtime.ts';
 import {
+  extractFilesFromClipboard,
   extractImagesFromClipboard,
+  formatFileSize,
+  validateGeneralFile,
   validateImageFile,
 } from '../src/renderer/src/utils/imageAttachments.ts';
 
@@ -284,8 +296,11 @@ test('OpenCodeSessions sends inline image files on prompt and restores them in h
     (e) => events.push(e),
     [
       {
+        id: 'att-shot',
+        kind: 'image',
         name: 'shot.png',
         mimeType: 'image/png',
+        sizeBytes: 68,
         filePath: '/tmp/shot.png',
         dataUrl: TINY_PNG_DATA_URL,
         previewDataUrl: TINY_PNG_DATA_URL,
@@ -393,4 +408,212 @@ test('AgentSessionManager passes saved attachment path to CLI args and emits pre
   const parsedArgs = JSON.parse(assistantOutput) as string[];
   assert.ok(parsedArgs.includes('--image'), `expected --image in args: ${assistantOutput}`);
   assert.equal(parsedArgs[parsedArgs.indexOf('--image') + 1], saved[0]!.filePath);
+});
+
+test('extractFilesFromClipboard and validateGeneralFile support arbitrary files and enforce limits', () => {
+  const img = makeFakeFile('shot.png', 'image/png', 1024);
+  const pdf = makeFakeFile('spec.pdf', 'application/pdf', 2048);
+  const code = makeFakeFile('app.ts', 'text/typescript', 512);
+  const extracted = extractFilesFromClipboard({
+    items: [
+      { kind: 'file', type: 'image/png', getAsFile: () => img },
+      { kind: 'file', type: 'application/pdf', getAsFile: () => pdf },
+    ],
+    files: [img, code],
+  });
+  assert.deepEqual(extracted, [img, pdf, code]);
+
+  assert.deepEqual(validateGeneralFile({ name: 'spec.pdf', type: 'application/pdf', size: 100 }), {
+    ok: true,
+  });
+  assert.equal(validateGeneralFile({ name: 'empty.txt', type: 'text/plain', size: 0 }).ok, false);
+  assert.equal(
+    validateGeneralFile({
+      name: 'huge.zip',
+      type: 'application/zip',
+      size: MAX_FILE_ATTACHMENT_BYTES + 1,
+    }).ok,
+    false,
+  );
+  assert.equal(formatFileSize(512), '512 Б');
+  assert.equal(formatFileSize(2048), '2.0 КБ');
+  assert.equal(formatFileSize(2 * 1024 * 1024), '2.0 МБ');
+});
+
+test('validateAndSaveAttachments and saveLocalFileAttachment handle arbitrary files and enforce security', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'partyvibe-file-att-'));
+  const worktree = mkdtempSync(join(tmpdir(), 'partyvibe-wt-'));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(worktree, { recursive: true, force: true });
+  });
+
+  const textDataUrl = `data:text/plain;base64,${Buffer.from('hello world', 'utf8').toString('base64')}`;
+  const saved = validateAndSaveAttachments(dir, 'chat-files', [
+    { kind: 'image', name: 'pic.png', mimeType: 'image/png', dataUrl: TINY_PNG_DATA_URL },
+    { kind: 'file', name: '../notes/spec.md', mimeType: 'text/markdown', sizeBytes: 11, dataUrl: textDataUrl },
+  ]);
+
+  assert.equal(saved.length, 2);
+  assert.equal(saved[0]!.kind, 'image');
+  assert.equal(saved[1]!.kind, 'file');
+  assert.equal(saved[1]!.name, 'spec.md');
+  assert.equal(readFileSync(saved[1]!.filePath, 'utf8'), 'hello world');
+  assert.equal(isPathInsideAttachmentsDir(dir, saved[1]!.filePath), true);
+  assert.equal(isPathInsideAttachmentsDir(dir, join(worktree, 'outside.txt')), false);
+
+  // Local file attachment (relative to worktree)
+  writeFileSync(join(worktree, 'README.md'), '# Hello');
+  const localSaved = saveLocalFileAttachment(dir, 'tui-wt1', 'README.md', worktree);
+  assert.equal(localSaved.kind, 'file');
+  assert.equal(localSaved.name, 'README.md');
+  assert.equal(readFileSync(localSaved.filePath, 'utf8'), '# Hello');
+
+  // Reject directory and empty file
+  mkdirSync(join(worktree, 'subdir'));
+  assert.throws(() => saveLocalFileAttachment(dir, 'tui-wt1', 'subdir', worktree), /папку/);
+  writeFileSync(join(worktree, 'empty.txt'), '');
+  assert.throws(() => saveLocalFileAttachment(dir, 'tui-wt1', 'empty.txt', worktree), /пустой/);
+
+  // Reject > MAX_PROMPT_ATTACHMENTS combined
+  const tooMany = Array.from({ length: MAX_PROMPT_ATTACHMENTS + 1 }, (_, i) => ({
+    kind: 'file' as const,
+    name: `f${i}.txt`,
+    mimeType: 'text/plain',
+    sizeBytes: 11,
+    dataUrl: textDataUrl,
+  }));
+  assert.throws(() => validateAndSaveAttachments(dir, 'chat-files', tooMany), /Максимум/);
+});
+
+test('agent descriptors route non-image files correctly per CLI provider', () => {
+  const img = join(tmpdir(), 'att-dir', 'ui.png');
+  const pdf = join(tmpdir(), 'att-dir', 'spec.pdf');
+
+  // Codex: --image ONLY for images, non-image path appended to prompt
+  const codex = getAgentDescriptor('codex')!;
+  const codexArgs = codex.buildPromptArgs('review', undefined, undefined, [img, pdf]);
+  assert.equal(codexArgs.filter((a) => a === '--image').length, 1);
+  assert.equal(codexArgs[codexArgs.indexOf('--image') + 1], img);
+  const codexPrompt = codexArgs[codexArgs.length - 1]!;
+  assert.ok(codexPrompt.includes('review'));
+  assert.ok(codexPrompt.includes(pdf));
+  assert.ok(!codexPrompt.includes(img));
+
+  // OpenCode CLI: --file for all attachment types
+  const opencode = getAgentDescriptor('opencode')!;
+  const ocArgs = opencode.buildPromptArgs('', undefined, undefined, [pdf]);
+  assert.deepEqual(ocArgs, ['run', '--format', 'json', '--file', pdf, DEFAULT_ATTACHMENT_ONLY_PROMPT]);
+
+  // Claude: --add-dir + paths in prompt
+  const claude = getAgentDescriptor('claude')!;
+  const claudeArgs = claude.buildPromptArgs('', undefined, undefined, [pdf]);
+  assert.ok(claudeArgs[1]!.includes(DEFAULT_ATTACHMENT_ONLY_PROMPT));
+  assert.ok(claudeArgs[1]!.includes(pdf));
+  assert.ok(claudeArgs.includes('--add-dir'));
+});
+
+test('TuiRuntime persists message attachments in SQLite and allows attachment-only sends', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'partyvibe-tui-att-'));
+  const dbPath = join(dir, 'sessions.sqlite');
+  let receivedTurnAttachments: unknown = null;
+  const rt = new TuiRuntime(dbPath, () => {}, async (turn, delta) => {
+    receivedTurnAttachments = turn.attachments;
+    delta('ok');
+  });
+  t.after(() => {
+    rt.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const events: RuntimeEvent[] = [];
+  rt.attach('c1', 'tree1', 'demo', (ev) => events.push(ev));
+  const initial = events.find((e): e is Extract<RuntimeEvent, { type: 'state' }> => e.type === 'state')!;
+  rt.dispatch('c1', {
+    type: 'select',
+    session: initial.active,
+    account: 'cli:opencode',
+    model: 'default',
+    name: 'OpenCode',
+  });
+  const afterSelect = [...events]
+    .reverse()
+    .find((e): e is Extract<RuntimeEvent, { type: 'state' }> => e.type === 'state')!;
+  const att = { id: 'a1', name: 'spec.pdf', size: 2048, mime: 'application/pdf' };
+  rt.dispatch('c1', {
+    type: 'send',
+    session: afterSelect.active,
+    text: '',
+    attachments: [att],
+  });
+
+  assert.deepEqual(receivedTurnAttachments, [att]);
+
+  // Reattach and verify attachments are persisted in SQLite
+  const reattachEvents: RuntimeEvent[] = [];
+  rt.attach('c2', 'tree1', 'demo', (ev) => reattachEvents.push(ev));
+  const snap = reattachEvents.find((e): e is Extract<RuntimeEvent, { type: 'state' }> => e.type === 'state')!;
+  const userMsg = snap.messages.find((m) => m.role === 'user');
+  assert.ok(userMsg);
+  assert.deepEqual(userMsg.attachments, [att]);
+});
+
+test('chatGptAgent sends image, PDF, and text attachments via Responses API content parts', async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const agent = chatGptAgent(
+    async (call) => {
+      if (call.kind === 'access') return 'tok';
+      if (call.kind === 'attachment') {
+        if (call.id === 'img1') {
+          return JSON.stringify({ kind: 'image', name: 'ui.png', mime: 'image/png', dataUrl: TINY_PNG_DATA_URL });
+        }
+        if (call.id === 'pdf1') {
+          return JSON.stringify({ kind: 'pdf', name: 'doc.pdf', mime: 'application/pdf', dataUrl: 'data:application/pdf;base64,JVBERi0=' });
+        }
+        if (call.id === 'txt1') {
+          return JSON.stringify({ kind: 'text', name: 'main.ts', mime: 'text/typescript', text: 'export const x = 1;' });
+        }
+      }
+      throw new Error('unexpected consult');
+    },
+    async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      const sse =
+        `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Done.' })}\n\n` +
+        `data: ${JSON.stringify({ type: 'response.completed', response: { output: [] } })}\n\n`;
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  );
+
+  let out = '';
+  await agent(
+    {
+      account: 'acc1',
+      model: 'gpt-5',
+      effort: 'medium',
+      tree: 't1',
+      session: 's1',
+      input: [{ role: 'user', content: 'Review these' }],
+      attachments: [
+        { id: 'img1', name: 'ui.png', size: 68, mime: 'image/png' },
+        { id: 'pdf1', name: 'doc.pdf', size: 120, mime: 'application/pdf' },
+        { id: 'txt1', name: 'main.ts', size: 19, mime: 'text/typescript' },
+      ],
+      signal: new AbortController().signal,
+    },
+    (d) => {
+      out += d;
+    },
+  );
+
+  assert.equal(out, 'Done.');
+  assert.equal(bodies.length, 1);
+  const lastInput = (bodies[0]!.input as Array<{ role: string; content: Array<Record<string, unknown>> }>).at(-1)!;
+  assert.equal(lastInput.role, 'user');
+  assert.equal(lastInput.content[0]!.type, 'input_text');
+  assert.equal(lastInput.content[1]!.type, 'input_image');
+  assert.equal(lastInput.content[2]!.type, 'input_file');
+  assert.equal(lastInput.content[2]!.filename, 'doc.pdf');
+  assert.equal(lastInput.content[3]!.type, 'input_text');
+  assert.ok(String(lastInput.content[3]!.text).includes('export const x = 1;'));
 });

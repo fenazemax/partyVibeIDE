@@ -4,7 +4,8 @@ use ratatui::{Terminal, backend::TestBackend};
 use super::{
     app::{App, Panel},
     protocol::{
-        Account, AccountStatus, MAX_BYTES, Message, Model, Request, Response, Role, Session, Status,
+        Account, AccountStatus, Attachment, MAX_BYTES, Message, Model, Request, Response, Role,
+        Session, Status,
     },
     text::{Draft, Rows},
     theme::Theme,
@@ -21,6 +22,7 @@ fn message(id: u64, text: impl Into<String>) -> Message {
         model: None,
         text: text.into(),
         tools: vec![],
+        attachments: vec![],
     }
 }
 
@@ -123,7 +125,7 @@ fn input_waits_for_switch_snapshot_not_prior_send_acceptance() {
     ));
     key(&mut app, KeyCode::Enter);
     assert!(
-        matches!(app.requests().next(), Some(Request::Send { session, text }) if session == "b" && text == "ab\n界")
+        matches!(app.requests().next(), Some(Request::Send { session, text, .. }) if session == "b" && text == "ab\n界")
     );
 }
 
@@ -359,6 +361,7 @@ async fn wire_is_one_utf8_json_record_per_line() {
     tx.send(Request::Send {
         session: "a".into(),
         text: "hi\n会".into(),
+        attachments: vec![],
     })
     .await
     .unwrap();
@@ -382,7 +385,7 @@ fn submission_waits_for_matching_acceptance_and_preserves_newer_edits() {
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Enter);
     assert!(matches!(app.requests().collect::<Vec<_>>().as_slice(),
-        [Request::Send { session, text }] if session == "a" && text == "first\nline"));
+        [Request::Send { session, text, .. }] if session == "a" && text == "first\nline"));
     app.receive(state("a", vec![]));
     key(&mut app, KeyCode::Enter);
     assert!(app.requests().next().is_none());
@@ -1167,6 +1170,7 @@ fn structured_tool_events_and_scroll_pinning_during_streaming() {
                 model: Some("Claude".into()),
                 text: "Working...".into(),
                 tools: vec![],
+                attachments: vec![],
             },
         ],
         more: false,
@@ -1238,6 +1242,7 @@ fn tool_calls_collapse_by_default_and_toggle_with_ctrl_o() {
             status: Status::Complete,
             model: Some("Claude".into()),
             text: "Summary answer".into(),
+            attachments: vec![],
             tools: vec![
                 crate::protocol::ToolCall {
                     call_id: "t1".into(),
@@ -1594,4 +1599,82 @@ fn effort_command_picker_shortcut_and_status_line() {
         wire(&mut app),
         [r#"{"type":"effort","session":"a","effort":"low"}"#]
     );
+}
+
+#[test]
+fn attach_detach_chips_send_and_history_rendering() {
+    let mut app = app();
+
+    // /attach with path sends Request::Attach { path: Some(...) }
+    enter(&mut app, "/attach src/main.rs");
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"attach","path":"src/main.rs"}"#]
+    );
+
+    // /attach without path opens file picker (path omitted)
+    enter(&mut app, "/attach");
+    assert_eq!(wire(&mut app), [r#"{"type":"attach"}"#]);
+
+    // Receive attached files from desktop
+    let att1 = Attachment {
+        id: "att-1".into(),
+        name: "spec.pdf".into(),
+        size: 2048,
+        mime: "application/pdf".into(),
+    };
+    let att2 = Attachment {
+        id: "att-2".into(),
+        name: "app.ts".into(),
+        size: 512,
+        mime: "text/typescript".into(),
+    };
+    app.receive(Response::Attached {
+        attachments: vec![att1.clone(), att2.clone()],
+    });
+    assert_eq!(app.active_attachments().len(), 2);
+    // Attachments mark session dirty
+    assert_eq!(wire(&mut app), [r#"{"type":"dirty","dirty":true}"#]);
+
+    // Composer renders chips
+    let view = screen(&mut app, 76, 18);
+    assert!(view.contains("spec.pdf"), "{view}");
+    assert!(view.contains("app.ts"), "{view}");
+
+    // /detach 1 removes first attachment
+    enter(&mut app, "/detach 1");
+    assert_eq!(app.active_attachments().len(), 1);
+    assert_eq!(app.active_attachments()[0].id, "att-2");
+
+    // Sending with empty text and an attachment succeeds
+    key(&mut app, KeyCode::Enter);
+    let sent = wire(&mut app);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(r#""type":"send""#), "{}", sent[0]);
+    assert!(sent[0].contains(r#""id":"att-2""#), "{}", sent[0]);
+
+    // Accepted state clears draft attachments and renders attachment in history
+    let mut user_msg = message(1, "");
+    user_msg.role = Role::User;
+    user_msg.attachments = vec![att2.clone()];
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "app.ts".into(),
+            busy: false,
+        }],
+        messages: vec![user_msg],
+        more: false,
+        accepted: Some("a".into()),
+        theme: Theme::LucentOrange,
+        account: None,
+        model: None,
+        model_name: None,
+        effort: None,
+    });
+    assert!(app.active_attachments().is_empty());
+    let history_view = screen(&mut app, 76, 18);
+    assert!(history_view.contains("app.ts"), "{history_view}");
 }
