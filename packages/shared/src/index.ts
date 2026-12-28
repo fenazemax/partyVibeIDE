@@ -487,6 +487,7 @@ export interface RemoteWorktree {
   sharedPorts: SharedPort[];
   whitelistedScripts: string[];
   streamInfo?: StreamInfo | null;
+  suggestionsPaused?: boolean;
   watchers: WorktreeWatcher[];
   lastSeenAt: number;
 }
@@ -636,6 +637,48 @@ export interface QuestionOptionVote {
   votedAt: number;
 }
 
+export type ChallengeStatus = 'pending' | 'accepted';
+
+export interface PartyChallengeItem {
+  id: string;
+  text: string;
+  custom?: boolean;
+}
+
+export interface ActiveWorktreeChallenge {
+  id: string;
+  spinId: string;
+  spaceId: string;
+  worktreeId: string;
+  worktreeName: string;
+  ownerId: string;
+  challengeId: string;
+  text: string;
+  winnerIndex: number;
+  triggeredById: string;
+  triggeredByHandle: string;
+  status: ChallengeStatus;
+  spunAt: number;
+  acceptedAt?: number;
+}
+
+export interface SpaceChallengeWheelState {
+  spaceId: string;
+  items: PartyChallengeItem[];
+  enabledWorktreeIds: string[];
+  cooldownUntilByWorktree: Record<string, number>;
+  activeByWorktree: Record<string, ActiveWorktreeChallenge>;
+  lastSpin?: {
+    spinId: string;
+    worktreeId: string;
+    worktreeName: string;
+    winnerIndex: number;
+    text: string;
+    triggeredByHandle: string;
+    spunAt: number;
+  };
+}
+
 export interface PartySpace {
   id: string;
   name: string;
@@ -647,6 +690,7 @@ export interface PartySpace {
   voiceParticipants?: VoiceParticipant[];
   predictionState?: SpacePredictionState;
   bingoCard?: PartyBingoCard | null;
+  challengeWheel?: SpaceChallengeWheelState;
 }
 
 export interface PartySessionSnapshot {
@@ -838,6 +882,7 @@ export type PartyWsClientMsg =
   | { type: 'bingo.edit'; spaceId: string; cardId: string; cellIndex: number; text: string }
   | { type: 'prompt.suggest'; worktreeId: string; text: string }
   | { type: 'prompt.suggest.dismiss'; worktreeId: string; suggestionId: string }
+  | { type: 'prompt.suggest.pause'; worktreeId: string; paused: boolean }
   | {
       type: 'question.vote';
       worktreeId: string;
@@ -845,7 +890,18 @@ export type PartyWsClientMsg =
       fieldKey: string;
       optionValue: string;
       multiple?: boolean;
-    };
+    }
+  | { type: 'challenge.optin'; worktreeId: string; enabled: boolean }
+  | { type: 'challenge.spin'; spaceId: string; worktreeId: string }
+  | {
+      type: 'challenge.respond';
+      spaceId: string;
+      worktreeId: string;
+      challengeId: string;
+      action: 'accept' | 'skip' | 'complete';
+    }
+  | { type: 'challenge.item.add'; spaceId: string; text: string }
+  | { type: 'challenge.item.remove'; spaceId: string; itemId: string };
 
 export type PartyWsServerMsg =
   | { type: 'relay.restart'; restart: RelayRestart; serverTime?: number }
@@ -970,12 +1026,14 @@ export type PartyWsServerMsg =
   | { type: 'prediction.state'; state: SpacePredictionState }
   | { type: 'bingo.state'; spaceId: string; card: PartyBingoCard | null }
   | { type: 'prompt.suggestions'; worktreeId: string; suggestions: PromptSuggestion[] }
+  | { type: 'prompt.suggestions.paused'; worktreeId: string; paused: boolean }
   | {
       type: 'question.votes';
       worktreeId: string;
       requestId: string;
       votes: QuestionOptionVote[];
     }
+  | { type: 'challenge.state'; state: SpaceChallengeWheelState }
   | { type: 'error'; message: string };
 
 export const WsMessageSchema = z.object({

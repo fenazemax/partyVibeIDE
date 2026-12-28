@@ -221,12 +221,44 @@ const clientMessage = z.discriminatedUnion('type', [
     suggestionId: id,
   }),
   z.object({
+    type: z.literal('prompt.suggest.pause'),
+    worktreeId,
+    paused: z.boolean(),
+  }),
+  z.object({
     type: z.literal('question.vote'),
     worktreeId,
     requestId: id,
     fieldKey: z.string().min(1).max(128),
     optionValue: z.string().min(1).max(512),
     multiple: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('challenge.optin'),
+    worktreeId,
+    enabled: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('challenge.spin'),
+    spaceId: id,
+    worktreeId,
+  }),
+  z.object({
+    type: z.literal('challenge.respond'),
+    spaceId: id,
+    worktreeId,
+    challengeId: id,
+    action: z.enum(['accept', 'skip', 'complete']),
+  }),
+  z.object({
+    type: z.literal('challenge.item.add'),
+    spaceId: id,
+    text: z.string().max(120).regex(/\S/),
+  }),
+  z.object({
+    type: z.literal('challenge.item.remove'),
+    spaceId: id,
+    itemId: id,
   }),
 ]);
 

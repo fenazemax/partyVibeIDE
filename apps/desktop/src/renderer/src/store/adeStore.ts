@@ -370,13 +370,15 @@ interface AdeState {
   partyCancelPrediction: (predictionId: string) => Promise<void>;
   bingoOpen: boolean;
   setBingoOpen: (open: boolean) => void;
+  challengeWheelOpen: boolean;
+  setChallengeWheelOpen: (open: boolean) => void;
   partyBingoNew: () => Promise<void>;
   partyBingoToggle: (cardId: string, cellIndex: number) => Promise<void>;
   partyBingoEdit: (cardId: string, cellIndex: number, text: string) => Promise<void>;
   promptSuggestionsByWorktree: Record<string, PromptSuggestion[]>;
   suggestionsPausedByWorktree: Record<string, boolean>;
   questionVotesByKey: Record<string, QuestionOptionVote[]>;
-  toggleSuggestionsPaused: (worktreeId: string) => void;
+  toggleSuggestionsPaused: (worktreeId: string) => Promise<void>;
   partySuggestPrompt: (worktreeId: string, text: string) => Promise<void>;
   partyDismissPromptSuggestion: (worktreeId: string, suggestionId: string) => Promise<void>;
   partyVoteQuestionOption: (opts: {
@@ -386,6 +388,15 @@ interface AdeState {
     optionValue: string;
     multiple?: boolean;
   }) => Promise<void>;
+  partyChallengeOptIn: (worktreeId: string, enabled: boolean) => Promise<void>;
+  partyChallengeSpin: (worktreeId: string) => Promise<void>;
+  partyChallengeRespond: (
+    worktreeId: string,
+    challengeId: string,
+    action: 'accept' | 'skip' | 'complete',
+  ) => Promise<void>;
+  partyChallengeAddItem: (text: string) => Promise<void>;
+  partyChallengeRemoveItem: (itemId: string) => Promise<void>;
   partySendSideComment: (
     anchorType: 'message' | 'diff_line',
     anchorId: string,
@@ -1334,6 +1345,48 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
+    if (msg.type === 'prompt.suggestions.paused') {
+      set((s) => {
+        const nextPaused = {
+          ...s.suggestionsPausedByWorktree,
+          [msg.worktreeId]: msg.paused,
+        };
+        if (!s.party) return { suggestionsPausedByWorktree: nextPaused };
+        return {
+          suggestionsPausedByWorktree: nextPaused,
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) => ({
+              ...sp,
+              worktrees: sp.worktrees.map((w) =>
+                w.id === msg.worktreeId ? { ...w, suggestionsPaused: msg.paused } : w,
+              ),
+            })),
+          },
+          activeRemoteWorktree:
+            s.activeRemoteWorktree?.id === msg.worktreeId
+              ? { ...s.activeRemoteWorktree, suggestionsPaused: msg.paused }
+              : s.activeRemoteWorktree,
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'challenge.state') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.state.spaceId ? { ...sp, challengeWheel: msg.state } : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
     if (msg.type === 'question.votes') {
       const key = `${msg.worktreeId}::${msg.requestId}`;
       set((s) => ({
@@ -2132,7 +2185,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   bingoOpen: false,
-  setBingoOpen: (bingoOpen) => set({ bingoOpen }),
+  setBingoOpen: (bingoOpen) =>
+    set((s) => ({ bingoOpen, challengeWheelOpen: bingoOpen ? false : s.challengeWheelOpen })),
+  challengeWheelOpen: false,
+  setChallengeWheelOpen: (challengeWheelOpen) =>
+    set((s) => ({ challengeWheelOpen, bingoOpen: challengeWheelOpen ? false : s.bingoOpen })),
 
   partyBingoNew: async () => {
     const spaceId = get().party?.activeSpaceId;
@@ -2171,13 +2228,33 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   suggestionsPausedByWorktree: {},
   questionVotesByKey: {},
 
-  toggleSuggestionsPaused: (worktreeId) =>
-    set((s) => ({
+  toggleSuggestionsPaused: async (worktreeId) => {
+    const s = get();
+    const fromParty = s.party?.spaces
+      .flatMap((sp) => sp.worktrees)
+      .find((w) => w.id === worktreeId)?.suggestionsPaused;
+    const currentPaused =
+      s.suggestionsPausedByWorktree[worktreeId] ?? Boolean(fromParty);
+    const nextPaused = !currentPaused;
+    set((st) => ({
       suggestionsPausedByWorktree: {
-        ...s.suggestionsPausedByWorktree,
-        [worktreeId]: !s.suggestionsPausedByWorktree[worktreeId],
+        ...st.suggestionsPausedByWorktree,
+        [worktreeId]: nextPaused,
       },
-    })),
+    }));
+    if (!s.party?.connected) return;
+    try {
+      await window.partyvibe.partySetPromptSuggestionsPaused(worktreeId, nextPaused);
+    } catch (err) {
+      set((st) => ({
+        suggestionsPausedByWorktree: {
+          ...st.suggestionsPausedByWorktree,
+          [worktreeId]: currentPaused,
+        },
+      }));
+      get().setToast(String(err));
+    }
+  },
 
   partySuggestPrompt: async (worktreeId, text) => {
     if (!get().party?.connected) {
@@ -2201,6 +2278,61 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.partyVoteQuestionOption(opts);
     } catch {
       // ignore
+    }
+  },
+
+  partyChallengeOptIn: async (worktreeId, enabled) => {
+    if (!get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyChallengeOptIn(worktreeId, enabled);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyChallengeSpin: async (worktreeId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) {
+      get().setToast('Пати недоступна. Дождись подключения.');
+      return;
+    }
+    try {
+      await window.partyvibe.partyChallengeSpin(spaceId, worktreeId);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyChallengeRespond: async (worktreeId, challengeId, action) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyChallengeRespond({ spaceId, worktreeId, challengeId, action });
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyChallengeAddItem: async (text) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyChallengeAddItem(spaceId, text);
+    } catch (err) {
+      get().setToast(String(err));
+    }
+  },
+
+  partyChallengeRemoveItem: async (itemId) => {
+    const spaceId = get().party?.activeSpaceId;
+    if (!spaceId || !get().party?.connected) return;
+    try {
+      await window.partyvibe.partyChallengeRemoveItem(spaceId, itemId);
+    } catch (err) {
+      get().setToast(String(err));
     }
   },
 

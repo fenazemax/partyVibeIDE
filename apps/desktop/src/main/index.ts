@@ -1604,6 +1604,13 @@ function registerIpcHandlers(): void {
     },
   );
   ipcMain.handle(
+    'party:setPromptSuggestionsPaused',
+    (_e, opts: { worktreeId: string; paused: boolean }) => {
+      partyClient.setPromptSuggestionsPaused(opts.worktreeId, opts.paused);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
     'party:voteQuestionOption',
     (
       _e,
@@ -1616,6 +1623,49 @@ function registerIpcHandlers(): void {
       },
     ) => {
       partyClient.voteQuestionOption(opts);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:challengeOptIn',
+    (_e, opts: { worktreeId: string; enabled: boolean }) => {
+      partyClient.setChallengeOptIn(opts.worktreeId, opts.enabled);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:challengeSpin',
+    (_e, opts: { spaceId: string; worktreeId: string }) => {
+      partyClient.spinChallengeWheel(opts.spaceId, opts.worktreeId);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:challengeRespond',
+    (
+      _e,
+      opts: {
+        spaceId: string;
+        worktreeId: string;
+        challengeId: string;
+        action: 'accept' | 'skip' | 'complete';
+      },
+    ) => {
+      partyClient.respondChallenge(opts.spaceId, opts.worktreeId, opts.challengeId, opts.action);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:challengeAddItem',
+    (_e, opts: { spaceId: string; text: string }) => {
+      partyClient.addChallengeItem(opts.spaceId, opts.text);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle(
+    'party:challengeRemoveItem',
+    (_e, opts: { spaceId: string; itemId: string }) => {
+      partyClient.removeChallengeItem(opts.spaceId, opts.itemId);
       return { ok: true };
     },
   );

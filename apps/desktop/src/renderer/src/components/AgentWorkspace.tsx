@@ -53,6 +53,7 @@ import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { PredictionMiniPill } from './PredictionWidget';
+import { OwnerChallengeBanner } from './ChallengeWheelWidget';
 import { StreamPickerModal } from './StreamPickerModal';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
 import { UserAvatar } from './UserAvatar';
@@ -182,6 +183,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     partySuggestPrompt,
     partyDismissPromptSuggestion,
     partyVoteQuestionOption,
+    partyChallengeRespond,
     promptSuggestionsByWorktree,
     suggestionsPausedByWorktree,
     toggleSuggestionsPaused,
@@ -701,10 +703,16 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
     const targetKey = draftKey;
     try {
       if (isSpectator) {
+        const remotePaused = Boolean(
+          activeRemoteWorktree &&
+            (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+              activeRemoteWorktree.suggestionsPaused),
+        );
         const canSuggest = Boolean(
           activeRemoteWorktree &&
             activeRemoteWorktree.isOnline &&
-            activeRemoteWorktree.visibility === 'party',
+            activeRemoteWorktree.visibility === 'party' &&
+            !remotePaused,
         );
         if (spectatorComposeMode === 'suggest' && canSuggest && activeRemoteWorktree) {
           await partySuggestPrompt(activeRemoteWorktree.id, text);
@@ -724,6 +732,18 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
           })),
           deliveryOverride,
         );
+        // Auto-complete accepted Challenge Wheel challenge on next prompt (#59)
+        if (activeWorktree && party?.user && activeSpace?.challengeWheel) {
+          const pubWt = activeSpace.worktrees.find(
+            (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+          );
+          const acceptedCh = pubWt
+            ? activeSpace.challengeWheel.activeByWorktree[pubWt.id]
+            : undefined;
+          if (pubWt && acceptedCh && acceptedCh.status === 'accepted') {
+            void partyChallengeRespond(pubWt.id, acceptedCh.id, 'complete');
+          }
+        }
       }
       setDrafts((prev) => (prev[targetKey] === draft ? { ...prev, [targetKey]: { text: '', audience: '' } } : prev));
       if (!isSpectator && currentAttachments.length > 0) {
@@ -1412,6 +1432,15 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
             );
           })()}
 
+          {/* Active Challenge Wheel banner for owner (#59) */}
+          {!isSpectator && activeQuestions.length === 0 && activeWorktree && activeSpace && party?.user && (() => {
+            const ownerPubWt = activeSpace.worktrees.find(
+              (w) => w.ownerId === party.user!.id && w.localId === activeWorktree.id,
+            );
+            if (!ownerPubWt) return null;
+            return <OwnerChallengeBanner space={activeSpace} ownerWorktreeId={ownerPubWt.id} />;
+          })()}
+
           {/* Incoming Backseat Prompt Suggestions bar for owner (#59) */}
           {!isSpectator && activeQuestions.length === 0 && activeWorktree && (() => {
             const ownerPubWt = party?.user
@@ -1421,8 +1450,10 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
               : undefined;
             if (!ownerPubWt) return null;
             const incoming = promptSuggestionsByWorktree[ownerPubWt.id] ?? [];
-            const paused = Boolean(suggestionsPausedByWorktree[ownerPubWt.id]);
-            if (incoming.length === 0) return null;
+            const paused =
+              suggestionsPausedByWorktree[ownerPubWt.id] ??
+              Boolean(ownerPubWt.suggestionsPaused);
+            if (incoming.length === 0 && !paused) return null;
             return (
               <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-4 py-2">
                 <div className="mx-auto max-w-[70ch] space-y-1.5">
@@ -1430,16 +1461,17 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                     <span className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
                       <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
                       <span>
-                        Идеи от друзей ({incoming.length})
-                        {paused ? ' · на паузе' : ''}
+                        {paused
+                          ? `Приём идей на паузе${incoming.length > 0 ? ` (${incoming.length})` : ''}`
+                          : `Идеи от друзей (${incoming.length})`}
                       </span>
                     </span>
                     <button
                       type="button"
-                      onClick={() => toggleSuggestionsPaused(ownerPubWt.id)}
+                      onClick={() => void toggleSuggestionsPaused(ownerPubWt.id)}
                       className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
-                      {paused ? 'Показать' : 'Скрыть'}
+                      {paused ? 'Возобновить' : 'Пауза'}
                     </button>
                   </div>
                   {!paused && (
@@ -1747,11 +1779,21 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                 }}
                 placeholder={
                   isSpectator
-                    ? spectatorComposeMode === 'suggest' &&
-                      activeRemoteWorktree?.isOnline &&
-                      activeRemoteWorktree.visibility === 'party'
-                      ? `Подбросить идею промпта для ${activeRemoteWorktree.ownerHandle.split('#')[0]} (агент не видит, пока друг не примет)...`
-                      : 'Написать в общий пати-чат комнаты (агент друга это не видит)...'
+                    ? (() => {
+                        const remotePaused = Boolean(
+                          activeRemoteWorktree &&
+                            (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+                              activeRemoteWorktree.suggestionsPaused),
+                        );
+                        if (remotePaused) {
+                          return 'Владелец поставил приём промптов на паузу — сообщение уйдёт в пати-чат...';
+                        }
+                        return spectatorComposeMode === 'suggest' &&
+                          activeRemoteWorktree?.isOnline &&
+                          activeRemoteWorktree.visibility === 'party'
+                          ? `Подбросить идею промпта для ${activeRemoteWorktree.ownerHandle.split('#')[0]} (агент не видит, пока друг не примет)...`
+                          : 'Написать в общий пати-чат комнаты (агент друга это не видит)...';
+                      })()
                     : !agents.length ? 'Поиск агентов…'
                     : selectedAgent === 'pty' ? 'Для чата выбери агента или открой терминал'
                     : isRunning && !runningElsewhere
@@ -1878,26 +1920,35 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                       />
                     )}
                   </div>
-                ) : isSpectator ? (
+                ) : isSpectator ? (() => {
+                  const remotePaused = Boolean(
+                    activeRemoteWorktree &&
+                      (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+                        activeRemoteWorktree.suggestionsPaused),
+                  );
+                  const suggestAvailable = Boolean(
+                    activeRemoteWorktree?.isOnline &&
+                      activeRemoteWorktree.visibility === 'party' &&
+                      !remotePaused,
+                  );
+                  return (
+                  <div className="flex flex-wrap items-center gap-2">
                   <div className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[11.5px]">
                     <button
                       type="button"
-                      disabled={
-                        !activeRemoteWorktree?.isOnline ||
-                        activeRemoteWorktree.visibility !== 'party'
-                      }
+                      disabled={!suggestAvailable}
                       onClick={() => setSpectatorComposeMode('suggest')}
                       title={
-                        activeRemoteWorktree?.visibility !== 'party'
-                          ? 'Недоступно в режиме «Только Diff»'
-                          : !activeRemoteWorktree.isOnline
-                            ? 'Владелец офлайн'
-                            : 'Отправить карточку с идеей промпта владельцу'
+                        remotePaused
+                          ? 'Приём промптов на паузе'
+                          : activeRemoteWorktree?.visibility !== 'party'
+                            ? 'Недоступно в режиме «Только Diff»'
+                            : !activeRemoteWorktree.isOnline
+                              ? 'Владелец офлайн'
+                              : 'Отправить карточку с идеей промпта владельцу'
                       }
                       className={`rounded px-2 py-0.5 font-medium transition-colors disabled:opacity-40 ${
-                        spectatorComposeMode === 'suggest' &&
-                        activeRemoteWorktree?.isOnline &&
-                        activeRemoteWorktree.visibility === 'party'
+                        spectatorComposeMode === 'suggest' && suggestAvailable
                           ? 'bg-[var(--accent)] text-white'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                       }`}
@@ -1908,9 +1959,7 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                       type="button"
                       onClick={() => setSpectatorComposeMode('chat')}
                       className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                        spectatorComposeMode === 'chat' ||
-                        !activeRemoteWorktree?.isOnline ||
-                        activeRemoteWorktree.visibility !== 'party'
+                        spectatorComposeMode === 'chat' || !suggestAvailable
                           ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                       }`}
@@ -1918,7 +1967,14 @@ export function AgentWorkspace({ tuiEnabled }: { tuiEnabled: boolean }) {
                       Пати-чат
                     </button>
                   </div>
-                ) : (
+                  {remotePaused && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-300">
+                      Приём промптов на паузе
+                    </span>
+                  )}
+                  </div>
+                  );
+                })() : (
                   <span className="text-[13px] text-[var(--text-muted)]">
                     Enter — отправить
                   </span>
