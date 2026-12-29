@@ -487,6 +487,15 @@ interface AdeState {
   refreshWorktrees: (projectId: string) => Promise<WorktreeInfo[]>;
   createWorktree: (projectId: string, name: string) => Promise<void>;
   removeWorktree: (projectId: string, worktreePath: string) => Promise<void>;
+  stopWorktreeProcesses: (projectId: string, worktreePath: string, worktreeId?: string) => Promise<void>;
+  handleModeTurnComplete: (payload: {
+    worktreeId: string;
+    chatId: string;
+    mode: 'tui' | 'pty';
+    state: 'idle' | 'error';
+    eventId: string;
+    detail?: string;
+  }) => void;
   setWorktreeVisibility: (wt: WorktreeInfo, visibility: WorktreeVisibility) => Promise<void>;
   selectWorktree: (
     wt: WorktreeInfo | null,
@@ -2316,6 +2325,58 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
+  stopWorktreeProcesses: async (projectId, worktreePath, worktreeId) => {
+    const wtId = worktreeId ?? `${projectId}:${worktreePath.toLowerCase()}`;
+    const state = get();
+    const sessions = state.sessionsByWorktree[wtId] ?? [];
+    for (const s of sessions) {
+      stoppedAgentRuns.add(runNotificationKey(wtId, s.id));
+    }
+    try {
+      const res = await window.partyvibe.stopWorktreeProcesses(projectId, worktreePath);
+      set((s) => {
+        const nextQueue = { ...s.promptQueueByChat };
+        const nextPaused = { ...s.queuePausedByChat };
+        const nextQuestions = { ...s.pendingQuestionsByChat };
+        for (const sess of s.sessionsByWorktree[wtId] ?? []) {
+          delete nextQueue[sess.id];
+          delete nextPaused[sess.id];
+          delete nextQuestions[sess.id];
+          delete nextQuestions[chatKey(sess.id, 'opencode')];
+        }
+        return {
+          agentStatusByWorktree: { ...s.agentStatusByWorktree, [wtId]: 'idle' },
+          runningChatByWorktree: { ...s.runningChatByWorktree, [wtId]: undefined },
+          promptQueueByChat: nextQueue,
+          queuePausedByChat: nextPaused,
+          pendingQuestionsByChat: nextQuestions,
+        };
+      });
+      const details = res.stoppedPtys > 0 ? ` (терминалов: ${res.stoppedPtys})` : '';
+      get().setToast(`Все процессы и сессии worktree остановлены${details}`);
+    } catch (err: unknown) {
+      get().setToast(formatUiError(err, { action: 'остановить процессы worktree' }));
+    }
+  },
+
+  handleModeTurnComplete: (payload) => {
+    const state = get();
+    const { worktreeId, chatId, mode, state: doneState, eventId, detail } = payload;
+    if (shouldShowSystemNotification(notificationVisibility(state), worktreeId, chatId, mode)) {
+      const notification = buildAgentDoneNotification({
+        worktreeId,
+        chatId,
+        eventId,
+        state: doneState,
+        mode,
+        detail,
+        context: notificationContext(state),
+      });
+      void window.partyvibe.showNotification?.(notification)?.catch?.(() => {});
+    }
+    playAgentDone();
+  },
+
   removeWorktree: async (projectId, worktreePath) => {
     if (get().activeWorktree?.path === worktreePath && get().openFileDirty) {
       get().setToast('Сначала сохрани изменения в редакторе');
@@ -3293,7 +3354,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       : undefined;
     await get().selectWorktree(worktree, chat ? { id: chat.id } : undefined);
     if (!get().activeRemoteWorktree) {
-      if (get().centerMode === 'pty') get().setCenterMode('chat');
+      if (target.mode) {
+        if (get().centerMode !== target.mode) {
+          get().setCenterMode(target.mode, worktree.id);
+        }
+      } else if (get().centerMode === 'pty') {
+        get().setCenterMode('chat');
+      }
       if (
         get().centerMode === 'chat' &&
         chat?.agentType &&

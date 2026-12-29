@@ -80,6 +80,7 @@ import {
   initOrSyncProjectCodeGraph,
 } from '../daemon/codegraph-service';
 import { PartyNetworkClient } from '../daemon/party-client';
+import { PtyAttentionDetector } from '../daemon/pty-attention';
 import { UnifiedSessionStore } from '../daemon/session-store';
 import { LocalStateStore } from '../daemon/store';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
@@ -119,6 +120,7 @@ const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 const ptyCwds = new Map<string, string>();
 const ptyTextBuffers = new Map<string, string>();
+const ptyAttentionDetectors = new Map<string, PtyAttentionDetector>();
 const MAX_PTY_TEXT_BUFFER = 16_384;
 
 // eslint-disable-next-line no-control-regex
@@ -193,8 +195,17 @@ const tui = new TuiHost(
       unsharePty(id, exitCode);
     },
   },
-  (worktreeId, cwd) => {
+  (worktreeId, cwd, sessionId, state) => {
     partyClient?.refreshPublishedDiff(worktreeId, cwd);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('agents:modeTurnComplete', {
+        worktreeId,
+        chatId: sessionId || worktreeId,
+        mode: 'tui',
+        state: state ?? 'idle',
+        eventId: crypto.randomUUID(),
+      });
+    }
   },
   (cwd) => openCode.commands(cwd),
 );
@@ -437,6 +448,7 @@ function showAgentNotification(raw: AgentNotificationPayload): boolean {
   const target: AgentNotificationTarget = {
     worktreeId,
     chatId,
+    ...(raw.mode === 'chat' || raw.mode === 'tui' || raw.mode === 'pty' ? { mode: raw.mode } : {}),
     ...(typeof raw.requestId === 'string' && raw.requestId ? { requestId: raw.requestId } : {}),
   };
   activeNotifications.set(id, notification);
@@ -622,6 +634,10 @@ function cleanupRuntimeResources() {
   partyClient?.disconnectWs();
   browserManager?.destroy();
   browserManager = null;
+  for (const detector of ptyAttentionDetectors.values()) {
+    detector.dispose();
+  }
+  ptyAttentionDetectors.clear();
   for (const session of ptySessions.values()) {
     session.kill();
   }
@@ -809,56 +825,84 @@ function registerIpcHandlers(): void {
     },
   );
 
+  async function stopWorktreeProcessesAndSessions(
+    projectId: string,
+    worktreePath: string,
+  ): Promise<{ stoppedPtys: number; stoppedWatcher: boolean }> {
+    const targetLower = worktreePath.toLowerCase();
+    const wtId = `${projectId}:${targetLower}`;
+
+    let stoppedWatcher = false;
+    if (
+      activeWatchedWorktreeId === wtId ||
+      (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, worktreePath))
+    ) {
+      worktreeWatcher.stop();
+      activeWatchedWorktreeId = null;
+      activeWatchedWorktreePath = null;
+      stoppedWatcher = true;
+    }
+
+    partyClient?.endAgentRun(wtId);
+
+    const cleanupTasks: Promise<unknown>[] = [
+      agentManager.stopAndWait(wtId),
+      agyAcp.releaseWorktree(wtId),
+      tui.stopWorktree(wtId, worktreePath),
+    ];
+
+    const native = nativeRuns.get(wtId);
+    if (native) {
+      openCode.stop(native.chatId);
+      cleanupTasks.push(native.done.catch(() => {}));
+    }
+
+    let stoppedPtys = 0;
+    for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
+      if (isPathInside(cwd, worktreePath)) {
+        const term = ptySessions.get(ptyId);
+        ptySessions.delete(ptyId);
+        ptyCwds.delete(ptyId);
+        ptyTextBuffers.delete(ptyId);
+        ptyAttentionDetectors.get(ptyId)?.dispose();
+        ptyAttentionDetectors.delete(ptyId);
+        unsharePty(ptyId, null);
+        stoppedPtys++;
+        if (term) {
+          cleanupTasks.push(
+            terminatePtyAndWait(term).finally(() => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
+              }
+            }),
+          );
+        }
+      }
+    }
+
+    await Promise.allSettled(cleanupTasks);
+    return { stoppedPtys, stoppedWatcher };
+  }
+
+  handleIpc(
+    'worktrees:stopProcesses',
+    async (_e, opts: { projectId: string; worktreePath: string }) => {
+      const project = stateStore.getState().projects.find((p) => p.id === opts.projectId);
+      if (!project) throw new Error('Project not found');
+      const res = await stopWorktreeProcessesAndSessions(opts.projectId, opts.worktreePath);
+      return { ok: true, ...res };
+    },
+  );
+
   handleIpc(
     'worktrees:remove',
     async (_e, opts: { projectId: string; worktreePath: string; force?: boolean }) => {
       const project = stateStore.getState().projects.find((p) => p.id === opts.projectId);
       if (!project) throw new Error('Project not found');
-      const targetLower = opts.worktreePath.toLowerCase();
-      const wtId = `${opts.projectId}:${targetLower}`;
 
       // Release all file/dir locks (watchers, agents, Antigravity ACP, TUI, OpenCode, PTYs)
       // and wait for child process trees to exit before removing the worktree on Windows.
-      if (
-        activeWatchedWorktreeId === wtId ||
-        (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, opts.worktreePath))
-      ) {
-        worktreeWatcher.stop();
-        activeWatchedWorktreeId = null;
-        activeWatchedWorktreePath = null;
-      }
-
-      const cleanupTasks: Promise<unknown>[] = [
-        agentManager.stopAndWait(wtId),
-        agyAcp.releaseWorktree(wtId),
-        tui.stopWorktree(wtId, opts.worktreePath),
-      ];
-
-      const native = nativeRuns.get(wtId);
-      if (native) {
-        openCode.stop(native.chatId);
-        cleanupTasks.push(native.done.catch(() => {}));
-      }
-
-      for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
-        if (isPathInside(cwd, opts.worktreePath)) {
-          const term = ptySessions.get(ptyId);
-          ptySessions.delete(ptyId);
-          ptyCwds.delete(ptyId);
-          unsharePty(ptyId, null);
-          if (term) {
-            cleanupTasks.push(
-              terminatePtyAndWait(term).finally(() => {
-                if (mainWindow && !mainWindow.isDestroyed()) {
-                  mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
-                }
-              }),
-            );
-          }
-        }
-      }
-
-      await Promise.allSettled(cleanupTasks);
+      await stopWorktreeProcessesAndSessions(opts.projectId, opts.worktreePath);
       await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
       return listWorktrees(project.rootPath, project.id, (wtPath) =>
         stateStore.getWorktreeVisibility(wtPath),
@@ -1602,6 +1646,26 @@ function registerIpcHandlers(): void {
       ptySessions.set(opts.id, term);
       ptyCwds.set(opts.id, opts.cwd || process.cwd());
 
+      if (opts.localWorktreeId && opts.agentType) {
+        const wtIdForNotify = opts.localWorktreeId;
+        const chatIdForNotify = opts.chatSessionId || wtIdForNotify;
+        const detector = new PtyAttentionDetector({
+          onAttention: (ev) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('agents:modeTurnComplete', {
+                worktreeId: wtIdForNotify,
+                chatId: chatIdForNotify,
+                mode: 'pty',
+                state: ev.reason === 'exit' && ev.exitCode && ev.exitCode !== 0 ? 'error' : 'idle',
+                eventId: crypto.randomUUID(),
+                ...(ev.body || ev.title ? { detail: [ev.title, ev.body].filter(Boolean).join(': ') } : {}),
+              });
+            }
+          },
+        });
+        ptyAttentionDetectors.set(opts.id, detector);
+      }
+
       if (opts.shareWithParty && opts.localWorktreeId) {
         const mirror = new SharedTerminalMirror(spawnCols, spawnRows);
         const info: SharedPtyInfo = {
@@ -1630,6 +1694,7 @@ function registerIpcHandlers(): void {
       term.onData((data) => {
         if (ptySessions.get(opts.id) !== term) return;
         appendPtyTextBuffer(opts.id, data);
+        ptyAttentionDetectors.get(opts.id)?.feed(data);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
@@ -1648,6 +1713,10 @@ function registerIpcHandlers(): void {
         ptySessions.delete(opts.id);
         ptyCwds.delete(opts.id);
         ptyTextBuffers.delete(opts.id);
+        const detector = ptyAttentionDetectors.get(opts.id);
+        ptyAttentionDetectors.delete(opts.id);
+        detector?.notifyExit(exitCode);
+        detector?.dispose();
         unsharePty(opts.id, exitCode);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:exit', { id: opts.id, exitCode });
@@ -1665,6 +1734,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.on('pty:write', (event, payload: { id: string; data: string }) => {
     if (!fromDesktop(event) || typeof payload?.data !== 'string') return;
+    ptyAttentionDetectors.get(payload.id)?.markUserInput();
     const term = ptySessions.get(payload.id);
     if (term) term.write(payload.data);
     else tui.input(payload.id, payload.data);
@@ -1699,6 +1769,8 @@ function registerIpcHandlers(): void {
     if (id.startsWith('tui:')) return tui.stop(id);
     const term = ptySessions.get(id);
     if (term) {
+      ptyAttentionDetectors.get(id)?.dispose();
+      ptyAttentionDetectors.delete(id);
       term.kill();
       ptySessions.delete(id);
       ptyCwds.delete(id);
