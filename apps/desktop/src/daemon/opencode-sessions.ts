@@ -7,7 +7,7 @@ import {
   type SessionInfo,
   type SessionMessageInfo,
 } from '@opencode/client';
-import { Service } from '@opencode/client/service';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import {
   buildPromptWithAttachments,
   DEFAULT_ATTACHMENT_ONLY_PROMPT,
@@ -36,26 +36,154 @@ import type { LocalStateStore } from './store';
 
 const REQUEST_TIMEOUT = 20_000;
 const STREAM_IDLE_TIMEOUT = 60_000;
+const SERVER_START_TIMEOUT_MS = 15_000;
 const MODEL_POLL_DELAYS_MS = [600, 900, 1200, 1500] as const;
 
-async function localClient(): Promise<OpenCodeClient> {
-  const executable = await resolveAgentLaunch('opencode');
+export function parseOpenCodeServerUrl(output: string): string | null {
+  const match = output.match(/https?:\/\/(?:127\.0\.0\.1|localhost):\d+/i);
+  return match ? match[0] : null;
+}
+
+function killServerProcess(child: ChildProcess | null): void {
+  if (!child || child.exitCode !== null || child.killed) return;
+  const pid = child.pid;
+  if (process.platform === 'win32' && pid) {
+    execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+    return;
+  }
   try {
-    const endpoint = await Service.ensure({
-      // Windows npm installs can expose only a .cmd shim. Pass no user input to it.
-      command: executable.useShell
-        ? [process.env.ComSpec || 'cmd.exe', '/d', '/c', executable.file, 'serve', '--service']
-        : [executable.file, 'serve', '--service'],
-      env: Object.fromEntries(Object.entries(executable.env)
-        .filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    child.kill('SIGTERM');
+  } catch {
+    // ignore already exited
+  }
+}
+
+/**
+ * Owns a private, non-detached, hidden `opencode serve --port 0 --hostname 127.0.0.1`
+ * child process for native OpenCode sessions. Avoids `@opencode/client`'s `Service.ensure`
+ * (`serve --service` with `detached: true`), which opens a visible console window on Windows
+ * and leaves stale `service.json` entries after PartyVibe exits.
+ */
+export class PrivateOpenCodeServer {
+  private child: ChildProcess | null = null;
+  private client: OpenCodeClient | null = null;
+  private starting: Promise<OpenCodeClient> | null = null;
+
+  constructor(
+    private readonly resolveLaunch = () => resolveAgentLaunch('opencode'),
+    private readonly spawnProc = spawn,
+    private readonly makeClient = (baseUrl: string) => OpenCode.make({ baseUrl }),
+  ) {}
+
+  async connect(): Promise<OpenCodeClient> {
+    if (this.client && this.child && this.child.exitCode === null) {
+      return this.client;
+    }
+    if (this.starting) return this.starting;
+    this.starting = this.start().finally(() => {
+      this.starting = null;
     });
-    return OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
-  } catch (err: unknown) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Не удалось запустить сервис OpenCode (${executable.file}): ${detail}. ` +
-      'Убедись, что установлен OpenCode v2, или укажи путь в ~/.partyvibe/agents.local.json.',
-    );
+    return this.starting;
+  }
+
+  private async start(): Promise<OpenCodeClient> {
+    const executable = await this.resolveLaunch();
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...Object.fromEntries(
+        Object.entries(executable.env).filter(
+          (entry): entry is [string, string] => entry[1] !== undefined,
+        ),
+      ),
+    };
+    const serveArgs = ['serve', '--port', '0', '--hostname', '127.0.0.1'];
+    const [cmd, args] = executable.useShell
+      ? [process.env.ComSpec || 'cmd.exe', ['/d', '/c', executable.file, ...serveArgs]]
+      : [executable.file, serveArgs];
+
+    try {
+      const baseUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+        const child = this.spawnProc(cmd, args, {
+          detached: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+        });
+        this.child = child;
+
+        let settled = false;
+        let combined = '';
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          killServerProcess(child);
+          if (this.child === child) {
+            this.child = null;
+            this.client = null;
+          }
+          rejectUrl(new Error('Превышен таймаут запуска скрытого сервера OpenCode.'));
+        }, SERVER_START_TIMEOUT_MS);
+
+        const finish = (err?: Error, url?: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err) {
+            killServerProcess(child);
+            if (this.child === child) {
+              this.child = null;
+              this.client = null;
+            }
+            rejectUrl(err);
+          } else if (url) {
+            resolveUrl(url);
+          }
+        };
+
+        const onChunk = (chunk: Buffer) => {
+          const text = chunk.toString('utf8');
+          if (combined.length < 16_384) combined += text;
+          const url = parseOpenCodeServerUrl(combined);
+          if (url) finish(undefined, url);
+        };
+
+        child.stdout?.on('data', onChunk);
+        child.stderr?.on('data', onChunk);
+        child.once('error', (err) => finish(err));
+        child.once('exit', (code, signal) => {
+          if (this.child === child) {
+            this.child = null;
+            this.client = null;
+          }
+          if (!settled) {
+            const detail = combined.trim().split(/\r?\n/).slice(-2).join(' ').trim();
+            finish(
+              new Error(
+                detail || `Процесс OpenCode завершился до запуска (${code ?? signal ?? 'unknown'}).`,
+              ),
+            );
+          }
+        });
+      });
+
+      const client = this.makeClient(baseUrl);
+      this.client = client;
+      return client;
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Не удалось запустить скрытый сервер OpenCode (${executable.file}): ${detail}. ` +
+        'Убедись, что установлен OpenCode v2, или укажи путь в ~/.partyvibe/agents.local.json.',
+      );
+    }
+  }
+
+  stop(): void {
+    const child = this.child;
+    this.child = null;
+    this.client = null;
+    this.starting = null;
+    killServerProcess(child);
   }
 }
 
@@ -311,13 +439,24 @@ export class OpenCodeSessions {
   private readonly runs = new Map<string, Run>();
   private readonly managing = new Set<string>();
   private readonly attaching = new Set<string>();
+  private readonly privateServer: PrivateOpenCodeServer | null;
+  private readonly connect: () => Promise<OpenCodeClient>;
 
   constructor(
     private readonly store: LocalStateStore,
     private readonly approve: (cwd: string, action: string, resources: string[]) => Promise<boolean>,
-    private readonly connect = localClient,
+    connect?: () => Promise<OpenCodeClient>,
     private readonly options: OpenCodeSessionOptions = {},
-  ) {}
+  ) {
+    if (connect) {
+      this.privateServer = null;
+      this.connect = connect;
+    } else {
+      const server = new PrivateOpenCodeServer();
+      this.privateServer = server;
+      this.connect = () => server.connect();
+    }
+  }
 
   isRunning(chatId: string): boolean {
     return this.runs.has(chatId);
@@ -1046,5 +1185,6 @@ export class OpenCodeSessions {
 
   stopAll(): void {
     for (const id of this.runs.keys()) this.stop(id);
+    this.privateServer?.stop();
   }
 }

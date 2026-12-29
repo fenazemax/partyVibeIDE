@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { OpenCodeClient } from '@opencode/client';
-import { findOrcaOpenCodeExecutable } from '@partyvibe/agent-adapters';
+import {
+  findOrcaOpenCodeExecutable,
+  unwrapWindowsOpenCodeCmdShim,
+} from '@partyvibe/agent-adapters';
 import type { AgentEvent } from '@partyvibe/shared';
-import { OpenCodeSessions } from '../src/daemon/opencode-sessions.ts';
+import {
+  OpenCodeSessions,
+  PrivateOpenCodeServer,
+  parseOpenCodeServerUrl,
+} from '../src/daemon/opencode-sessions.ts';
 import { LocalStateStore } from '../src/daemon/store.ts';
 
 function tempDir(t: TestContext, prefix: string): string {
@@ -119,4 +128,91 @@ test('OpenCodeSessions.run warms up providers and retries model.default on cold 
   assert.equal(defaultCalls, 2);
   assert.deepEqual(createdModel, { providerID: 'opencode-go', id: 'kimi-k3.1-pro' });
   assert.ok(events.some((e) => e.type === 'user_message' && e.text === 'hello'));
+});
+
+test('#98: unwrapWindowsOpenCodeCmdShim resolves npm .cmd shim to native opencode.exe', (t) => {
+  const dir = tempDir(t, 'partyvibe-oc-shim-');
+  const cmdPath = join(dir, 'opencode.cmd');
+  const exePath = join(dir, 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe');
+  mkdirSync(join(dir, 'node_modules', '@opencode', 'cli', 'bin'), { recursive: true });
+  writeFileSync(cmdPath, '@echo off\r\n');
+  writeFileSync(exePath, '');
+
+  assert.equal(unwrapWindowsOpenCodeCmdShim(cmdPath), exePath);
+  assert.equal(unwrapWindowsOpenCodeCmdShim(exePath), null);
+});
+
+test('#98: PrivateOpenCodeServer spawns hidden non-detached server without --service and cleans up on stop', async () => {
+  assert.equal(
+    parseOpenCodeServerUrl('server listening on http://127.0.0.1:28894\n'),
+    'http://127.0.0.1:28894',
+  );
+
+  let spawnCount = 0;
+  let lastCmd = '';
+  let lastArgs: string[] = [];
+  let lastOpts: SpawnOptions | undefined;
+  let killCount = 0;
+  let connectedUrl = '';
+
+  const fakeSpawn = ((cmd: string, args: readonly string[], opts: SpawnOptions) => {
+    spawnCount++;
+    lastCmd = cmd;
+    lastArgs = [...args];
+    lastOpts = opts;
+    const child = new EventEmitter() as unknown as ChildProcess & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      exitCode: number | null;
+      killed: boolean;
+      pid?: number;
+      kill: () => boolean;
+    };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.killed = false;
+    child.pid = undefined; // force child.kill path in unit test without running taskkill
+    child.kill = () => {
+      killCount++;
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+      return true;
+    };
+    queueMicrotask(() => {
+      child.stdout.emit('data', Buffer.from(`server listening on http://127.0.0.1:${29000 + spawnCount}\n`));
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const server = new PrivateOpenCodeServer(
+    async () => ({ file: 'C:\\opencode\\opencode.exe', useShell: false, env: {} }),
+    fakeSpawn,
+    (baseUrl) => {
+      connectedUrl = baseUrl;
+      return { baseUrl } as unknown as OpenCodeClient;
+    },
+  );
+
+  const client1 = await server.connect();
+  const client2 = await server.connect();
+  assert.equal(client1, client2);
+  assert.equal(spawnCount, 1);
+  assert.equal(lastCmd, 'C:\\opencode\\opencode.exe');
+  assert.deepEqual(lastArgs, ['serve', '--port', '0', '--hostname', '127.0.0.1']);
+  assert.ok(!lastArgs.includes('--service'), 'must never pass --service');
+  assert.equal(lastOpts?.detached, false);
+  assert.equal(lastOpts?.windowsHide, true);
+  assert.equal(connectedUrl, 'http://127.0.0.1:29001');
+
+  server.stop();
+  assert.equal(killCount, 1);
+
+  // Subsequent connect cleanly starts a new hidden server
+  await server.connect();
+  assert.equal(spawnCount, 2);
+  assert.equal(connectedUrl, 'http://127.0.0.1:29002');
+  server.stop();
+  assert.equal(killCount, 2);
 });

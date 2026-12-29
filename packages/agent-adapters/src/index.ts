@@ -168,6 +168,36 @@ function compareParsedVersionDesc(a: ParsedExecutableVersion, b: ParsedExecutabl
   return b.patch - a.patch;
 }
 
+export function unwrapWindowsOpenCodeCmdShim(cmdPath: string): string | null {
+  if (!/\.cmd$/i.test(cmdPath)) return null;
+  const dir = dirname(cmdPath);
+  const directCandidates = [
+    join(dir, 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe'),
+    join(dir, 'node_modules', '@opencode', 'cli-win32-x64', 'bin', 'opencode.exe'),
+    join(dir, 'node_modules', '@opencode', 'cli-win32-arm64', 'bin', 'opencode.exe'),
+    join(dir, 'node_modules', 'opencode-windows-x64', 'bin', 'opencode.exe'),
+    join(dir, 'node_modules', 'opencode-windows-arm64', 'bin', 'opencode.exe'),
+    join(dir, 'node_modules', 'opencode-ai', 'node_modules', 'opencode-windows-x64', 'bin', 'opencode.exe'),
+    join(dir, 'node_modules', 'opencode-ai', 'node_modules', 'opencode-windows-arm64', 'bin', 'opencode.exe'),
+  ];
+  for (const candidate of directCandidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  try {
+    if (existsSync(cmdPath)) {
+      const content = readFileSync(cmdPath, 'utf8').slice(0, 8192);
+      const match = content.match(/node_modules[\\/][^"'\r\n]+?opencode\.exe/i);
+      if (match) {
+        const resolved = join(dir, match[0].replace(/\\/g, '/'));
+        if (existsSync(resolved)) return resolved;
+      }
+    }
+  } catch {
+    // ignore unreadable shim
+  }
+  return null;
+}
+
 function collectOpenCodeCandidates(): ExecutableCandidate[] {
   const candidates: ExecutableCandidate[] = [];
   const seen = new Set<string>();
@@ -177,6 +207,11 @@ function collectOpenCodeCandidates(): ExecutableCandidate[] {
     if (seen.has(key)) return;
     seen.add(key);
     candidates.push({ file, useShell });
+  };
+  const pushWindowsCmd = (cmdPath: string) => {
+    const nativeExe = unwrapWindowsOpenCodeCmdShim(cmdPath);
+    if (nativeExe) push(nativeExe, false);
+    push(cmdPath, true);
   };
   const pathEntries = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
 
@@ -201,16 +236,16 @@ function collectOpenCodeCandidates(): ExecutableCandidate[] {
     const orca = findOrcaOpenCodeExecutable();
     if (orca) push(orca, false);
     for (const dir of pathEntries) {
-      push(join(dir, 'opencode.cmd'), true);
-      push(join(dir, 'opencode2.cmd'), true);
+      pushWindowsCmd(join(dir, 'opencode.cmd'));
+      pushWindowsCmd(join(dir, 'opencode2.cmd'));
     }
     for (const dir of [
       join(appData, 'npm'),
       join(localAppData, 'pnpm', 'bin'),
       join(homedir(), 'scoop', 'shims'),
     ]) {
-      push(join(dir, 'opencode.cmd'), true);
-      push(join(dir, 'opencode2.cmd'), true);
+      pushWindowsCmd(join(dir, 'opencode.cmd'));
+      pushWindowsCmd(join(dir, 'opencode2.cmd'));
     }
     return candidates;
   }
@@ -269,7 +304,11 @@ async function resolveOpenCodeExecutable(options: {
       (item): item is { candidate: ExecutableCandidate; version: ParsedExecutableVersion } =>
         item.version !== null && item.version.major >= 2,
     )
-    .sort((a, b) => compareParsedVersionDesc(a.version, b.version));
+    .sort((a, b) => {
+      const cmp = compareParsedVersionDesc(a.version, b.version);
+      if (cmp !== 0) return cmp;
+      return Number(a.candidate.useShell) - Number(b.candidate.useShell);
+    });
   if (v2.length > 0) return v2[0]!.candidate;
   if (options.allowLegacy) {
     if (candidates.length > 0) return candidates[0]!;

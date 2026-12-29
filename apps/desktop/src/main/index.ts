@@ -980,9 +980,7 @@ function registerIpcHandlers(): void {
   handleIpc(
     'agents:models',
     async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) =>
-      opts.agentType === 'opencode' && opts.cwd
-        ? openCode.models(opts.cwd)
-        : fetchAgentModels(opts.agentType, opts.forceRefresh),
+      fetchAgentModels(opts.agentType, opts.forceRefresh),
   );
   handleIpc('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
   handleIpc('opencode:commands', async (_e, cwd: string) =>
