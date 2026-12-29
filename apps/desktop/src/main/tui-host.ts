@@ -34,6 +34,21 @@ import { providerMessage, TuiProvider } from './tui-provider';
 import { checkoutKey } from './tui-inspect';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+export function sanitizeExternalLink(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export interface TuiShareCallbacks {
   onSpawn(opts: { id: string; worktreeId: string; agentType?: AgentType; cols: number; rows: number }): void;
   onData(id: string, data: string): void;
@@ -306,6 +321,13 @@ export class TuiHost {
     if (input.type === 'copy') {
       if (typeof input.text === 'string' && input.text.length > 0 && input.text.length <= 16_384) {
         clipboard.writeText(input.text);
+      }
+      return;
+    }
+    if (input.type === 'openlink') {
+      const safeUrl = sanitizeExternalLink(input.url);
+      if (safeUrl) {
+        void shell.openExternal(safeUrl).catch(() => {});
       }
       return;
     }

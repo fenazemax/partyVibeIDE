@@ -2,6 +2,7 @@ mod app;
 #[cfg(any(windows, test))]
 mod conpty;
 mod history;
+mod markdown;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -9,7 +10,11 @@ mod text;
 mod theme;
 mod ui;
 
-use std::{env, io, path::PathBuf};
+use std::{
+    env,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 use crossterm::{
     cursor::Show,
@@ -17,7 +22,10 @@ use crossterm::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     },
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode,
+    },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::{
@@ -45,12 +53,9 @@ impl Drop for RestoreTerminal {
 
 #[cfg(unix)]
 fn read_input(mut emit: impl FnMut(Event) -> bool) -> io::Result<()> {
-    use crossterm::event::{self, MouseEventKind};
+    use crossterm::event;
     loop {
         let event = event::read()?;
-        if matches!(&event, Event::Mouse(m) if m.kind == MouseEventKind::Moved) {
-            continue;
-        }
         if !emit(event) {
             return Ok(());
         }
@@ -123,13 +128,21 @@ async fn run() -> io::Result<()> {
     let mut input = input();
     let mut app = app::App::default();
     let mut next_frame = Instant::now();
+    let mut anim_next = Instant::now() + Duration::from_millis(110);
     let mut redraw = true;
     loop {
         if redraw && Instant::now() >= next_frame {
+            let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
+            if app.take_force_clear() {
+                terminal.clear()?;
+            }
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            let _ = execute!(io::stdout(), EndSynchronizedUpdate);
+            let _ = io::stdout().flush();
             next_frame = Instant::now() + Duration::from_millis(16);
             redraw = false;
         }
+        let running = app.running();
         tokio::select! {
             result = &mut writer => return result,
             incoming = lines.next_line() => {
@@ -142,7 +155,16 @@ async fn run() -> io::Result<()> {
                 let Some(event) = event else { return Ok(()) };
                 app.input(event?);
             }
+            _ = sleep_until(anim_next), if running => {
+                app.tick_animation();
+                anim_next = Instant::now() + Duration::from_millis(110);
+                redraw = true;
+                continue;
+            }
             _ = sleep_until(next_frame), if redraw => continue,
+        }
+        if app.running() && !running {
+            anim_next = Instant::now() + Duration::from_millis(110);
         }
         redraw = true;
         for request in app.requests() {

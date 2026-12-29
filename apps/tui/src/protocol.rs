@@ -131,6 +131,9 @@ pub enum Request {
     Copy {
         text: String,
     },
+    OpenLink {
+        url: String,
+    },
 }
 
 #[derive(Deserialize)]
