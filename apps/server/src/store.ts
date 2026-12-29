@@ -8,6 +8,7 @@ import {
   canAssignSpaceRole,
   canKickFromSpace,
   canModerateVoice,
+  formatDisplayHandle,
   getSpaceRole,
   type AgentEvent,
   type AgentStatus,
@@ -41,6 +42,8 @@ interface StoredUser {
   avatarMime?: string;
   statusText?: string;
   passwordHash?: string;
+  anonymousMode?: boolean;
+  anonymousName?: string;
   createdAt: number;
 }
 
@@ -138,6 +141,25 @@ const AVATAR_COLORS = [
   '#14b8a6',
   '#f97316',
 ];
+
+const ANON_ADJECTIVES = [
+  'Silent', 'Neon', 'Velvet', 'Cosmic', 'Lunar', 'Pixel', 'Amber', 'Frost',
+  'Solar', 'Echo', 'Cobalt', 'Misty', 'Swift', 'Shadow', 'Crystal', 'Crimson',
+];
+const ANON_NOUNS = [
+  'Fox', 'Otter', 'Lynx', 'Badger', 'Wolf', 'Owl', 'Hawk', 'Panda',
+  'Mink', 'Raven', 'Hare', 'Seal', 'Falcon', 'Puma', 'Crane', 'Viper',
+];
+
+export function generateAnonymousName(exclude?: string): string {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const adj = ANON_ADJECTIVES[Math.floor(Math.random() * ANON_ADJECTIVES.length)]!;
+    const noun = ANON_NOUNS[Math.floor(Math.random() * ANON_NOUNS.length)]!;
+    const candidate = `${adj}${noun}`;
+    if (candidate !== exclude) return candidate;
+  }
+  return `Ghost${Math.floor(100 + Math.random() * 900)}`;
+}
 
 function writePrivateFile(path: string, contents: string, mode: 'replace' | 'create'): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -365,20 +387,37 @@ export class PartyServerStore {
     if (this.queuedSave || this.unsaved) this.save();
   }
 
+  getPublicHandle(u: StoredUser, viewerAnonymous = false): string {
+    if (u.anonymousMode && u.anonymousName) return u.anonymousName;
+    return viewerAnonymous ? u.username : `${u.username}#${u.tag}`;
+  }
+
   toPublicUser(
     u: StoredUser,
     onlineUserIds: Set<string>,
     activeWorktreeByUser: Map<string, string | null>,
+    opts?: { viewerAnonymous?: boolean; isSelf?: boolean },
   ): PartyUser {
+    const isAnon = Boolean(u.anonymousMode && u.anonymousName);
+    const hideTag = isAnon || Boolean(opts?.viewerAnonymous);
+    const displayName = isAnon ? u.anonymousName! : u.username;
     return {
       id: u.id,
-      username: u.username,
-      tag: u.tag,
-      handle: `${u.username}#${u.tag}`,
+      username: displayName,
+      tag: hideTag ? '' : u.tag,
+      handle: hideTag ? displayName : `${displayName}#${u.tag}`,
       avatarColor: u.avatarColor,
       avatarUrl: u.avatarVersion ? `/avatars/${u.id}?v=${u.avatarVersion}` : null,
       statusText: u.statusText ?? null,
       hasPassword: Boolean(u.passwordHash),
+      ...(isAnon ? { anonymousMode: true, anonymousName: u.anonymousName } : {}),
+      ...(opts?.isSelf
+        ? {
+            anonymousMode: Boolean(u.anonymousMode),
+            anonymousName: u.anonymousName ?? null,
+            realUsername: u.username,
+          }
+        : {}),
       online: onlineUserIds.has(u.id),
       activeWorktreeId: activeWorktreeByUser.get(u.id) ?? null,
     };
@@ -403,6 +442,8 @@ export class PartyServerStore {
       avatarColor?: string;
       password?: string;
       avatarDataUrl?: string | null;
+      anonymousMode?: boolean;
+      regenerateAnonymousName?: boolean;
     },
   ): { ok: boolean; error?: string } {
     const user = this.getUserById(userId);
@@ -426,6 +467,15 @@ export class PartyServerStore {
 
     if (typeof patch.password === 'string' && patch.password.trim().length > 0) {
       user.passwordHash = hashPassword(patch.password.trim());
+    }
+
+    if (typeof patch.anonymousMode === 'boolean') {
+      user.anonymousMode = patch.anonymousMode;
+      if (patch.anonymousMode && (!user.anonymousName || patch.regenerateAnonymousName)) {
+        user.anonymousName = generateAnonymousName(user.anonymousName);
+      }
+    } else if (patch.regenerateAnonymousName) {
+      user.anonymousName = generateAnonymousName(user.anonymousName);
     }
 
     if (patch.avatarDataUrl === null) {
@@ -1021,7 +1071,7 @@ export class PartyServerStore {
       id: makeId('msg'),
       spaceId,
       authorId,
-      authorHandle: `${user.username}#${user.tag}`,
+      authorHandle: this.getPublicHandle(user),
       authorColor: user.avatarColor,
       text: text.trim().slice(0, 2000),
       createdAt: Date.now(),
@@ -1056,7 +1106,7 @@ export class PartyServerStore {
       anchorType,
       anchorId,
       authorId,
-      authorHandle: `${user.username}#${user.tag}`,
+      authorHandle: this.getPublicHandle(user),
       authorColor: user.avatarColor,
       text: text.trim().slice(0, 1000),
       emoji,
@@ -1067,8 +1117,19 @@ export class PartyServerStore {
     return comment;
   }
 
-  getSideComments(worktreeId: string): SideComment[] {
-    return this.db.sideComments.filter((c) => c.worktreeId === worktreeId);
+  getSideComments(worktreeId: string, viewerId?: string): SideComment[] {
+    const viewerAnonymous = Boolean(viewerId && this.getUserById(viewerId)?.anonymousMode);
+    return this.db.sideComments
+      .filter((c) => c.worktreeId === worktreeId)
+      .map((c) => {
+        const author = this.getUserById(c.authorId);
+        return {
+          ...c,
+          authorHandle: author
+            ? this.getPublicHandle(author, viewerAnonymous)
+            : formatDisplayHandle(c.authorHandle, viewerAnonymous),
+        };
+      });
   }
 
   getRelatedUserIds(userId: string): Set<string> {
@@ -1095,11 +1156,15 @@ export class PartyServerStore {
   ) {
     const me = this.getUserById(userId);
     if (!me) return null;
+    const viewerAnonymous = Boolean(me.anonymousMode);
 
     const pub = (uid: string): PartyUser | null => {
       const u = this.getUserById(uid);
       if (!u) return null;
-      const user = this.toPublicUser(u, onlineUserIds, activeWorktreeByUser);
+      const user = this.toPublicUser(u, onlineUserIds, activeWorktreeByUser, {
+        viewerAnonymous,
+        isSelf: uid === userId,
+      });
       if (user.activeWorktreeId) {
         const wt = this.getWorktreeById(user.activeWorktreeId);
         if (!wt || !this.getSpaceById(wt.spaceId)?.memberIds.includes(userId)) user.activeWorktreeId = null;
@@ -1164,7 +1229,7 @@ export class PartyServerStore {
               name: w.name,
               branch: w.branch,
               ownerId: w.ownerId,
-              ownerHandle: owner ? `${owner.username}#${owner.tag}` : 'unknown',
+              ownerHandle: owner ? this.getPublicHandle(owner, viewerAnonymous) : 'unknown',
               ownerColor: owner?.avatarColor ?? '#e85d2a',
               visibility: w.visibility,
               isOnline: live,
@@ -1183,7 +1248,17 @@ export class PartyServerStore {
             };
           });
 
-        const chatMessages = this.db.chatMessages.filter((m) => m.spaceId === s.id);
+        const chatMessages = this.db.chatMessages
+          .filter((m) => m.spaceId === s.id)
+          .map((m) => {
+            const author = this.getUserById(m.authorId);
+            return {
+              ...m,
+              authorHandle: author
+                ? this.getPublicHandle(author, viewerAnonymous)
+                : formatDisplayHandle(m.authorHandle, viewerAnonymous),
+            };
+          });
         return {
           id: s.id,
           name: s.name,
@@ -1200,7 +1275,10 @@ export class PartyServerStore {
     return {
       supportsDrafts: true,
       supportsThreadHistory: true,
-      user: this.toPublicUser(me, onlineUserIds, activeWorktreeByUser),
+      user: this.toPublicUser(me, onlineUserIds, activeWorktreeByUser, {
+        viewerAnonymous,
+        isSelf: true,
+      }),
       friends,
       incomingRequests,
       outgoingRequests,

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Copy, Upload, X } from 'lucide-react';
+import { Copy, EyeOff, RefreshCw, Upload, X } from 'lucide-react';
+import { formatDisplayHandle } from '@partyvibe/shared';
 import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
@@ -116,10 +117,11 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
   const user = party?.user;
 
   const [activeTab, setActiveTab] = useState<'profile' | 'friends'>('profile');
-  const [username, setUsername] = useState(user?.username ?? '');
+  const [username, setUsername] = useState(user?.realUsername ?? user?.username ?? '');
   const [statusText, setStatusText] = useState(user?.statusText ?? '');
   const [avatarColor, setAvatarColor] = useState(user?.avatarColor ?? '#e85d2a');
   const [password, setPassword] = useState('');
+  const [anonBusy, setAnonBusy] = useState(false);
   const [sendMode, setSendMode] = useState<BusySendMode>(busySendMode);
   const [diffAsVscode, setDiffAsVscode] = useState(vscodeDiffTree);
   const [minimizeToTray, setMinimizeToTray] = useState(true);
@@ -156,7 +158,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
       setVscodeDiffTree(diffAsVscode);
       await window.partyvibe.setMinimizeToTray(minimizeToTray);
       await partyUpdateProfile({
-        username: username.trim() || user.username,
+        username: username.trim() || user.realUsername || user.username,
         statusText,
         avatarColor,
         ...(password.trim() ? { password: password.trim() } : {}),
@@ -263,12 +265,13 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(user.handle);
-                  setToast(`Скопировано: ${user.handle}`);
+                  const display = formatDisplayHandle(user.handle, Boolean(user.anonymousMode));
+                  void navigator.clipboard.writeText(display);
+                  setToast(`Скопировано: ${display}`);
                 }}
                 className="inline-flex items-center gap-1.5 font-mono-code text-[12px] text-[var(--text-secondary)] hover:text-[var(--accent)]"
               >
-                <span>{user.handle}</span>
+                <span>{formatDisplayHandle(user.handle, Boolean(user.anonymousMode))}</span>
                 <Copy className="h-3 w-3" />
               </button>
               <input
@@ -279,6 +282,63 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
                 className="hidden"
               />
             </div>
+          </div>
+
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
+                  <EyeOff className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <span>Anonymous Mode</span>
+                </div>
+                <p className="mt-0.5 text-[11.5px] leading-snug text-[var(--text-muted)]">
+                  Случайный ник для всех участников, скрытие #tag и блюр кода комнаты (удобно для стримов).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(user.anonymousMode)}
+                disabled={anonBusy}
+                onClick={() => {
+                  setAnonBusy(true);
+                  void partyUpdateProfile({ anonymousMode: !user.anonymousMode })
+                    .finally(() => setAnonBusy(false));
+                }}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 disabled:opacity-50 ${
+                  user.anonymousMode ? 'bg-[var(--accent)]' : 'bg-[var(--border-strong)]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform duration-150 ${
+                    user.anonymousMode ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+            {user.anonymousMode && (
+              <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2 text-[12px]">
+                <div className="min-w-0 truncate text-[var(--text-secondary)]">
+                  Подменный ник:{' '}
+                  <span className="font-mono-code font-medium text-[var(--text-primary)]">
+                    {user.anonymousName || user.username}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={anonBusy}
+                  onClick={() => {
+                    setAnonBusy(true);
+                    void partyUpdateProfile({ regenerateAnonymousName: true })
+                      .finally(() => setAnonBusy(false));
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${anonBusy ? 'animate-spin' : ''}`} />
+                  <span>Новый ник</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="space-y-1.5">

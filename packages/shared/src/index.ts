@@ -448,13 +448,25 @@ export interface PartyUser {
   id: string;
   username: string;
   tag: string;
-  handle: string; // e.g. "max#4821"
+  handle: string; // e.g. "max#4821" or anonymous alias without "#tag"
   avatarColor: string;
   avatarUrl?: string | null;
   statusText?: string | null;
   hasPassword?: boolean;
+  anonymousMode?: boolean;
+  anonymousName?: string | null;
+  /** Real username populated only for the current authenticated user when anonymousMode is active. */
+  realUsername?: string;
   online: boolean;
   activeWorktreeId?: string | null;
+}
+
+/** Strips `#tag` suffix from a handle when viewer has Anonymous Mode enabled (or tag is empty). */
+export function formatDisplayHandle(handle: string, hideTag = false): string {
+  if (!handle) return '';
+  if (!hideTag) return handle;
+  const idx = handle.indexOf('#');
+  return idx > 0 ? handle.slice(0, idx) : handle;
 }
 
 export type WatcherActivity = 'chat' | 'diff' | 'files' | 'stream' | 'drawing';

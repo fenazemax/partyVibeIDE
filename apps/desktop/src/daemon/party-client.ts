@@ -201,6 +201,8 @@ export class PartyNetworkClient {
     avatarColor?: string;
     password?: string;
     avatarDataUrl?: string | null;
+    anonymousMode?: boolean;
+    regenerateAnonymousName?: boolean;
   }): Promise<PartySessionSnapshot> {
     const { snapshot } = await this.apiFetch<{
       snapshot: Omit<PartySessionSnapshot, 'connected' | 'serverUrl' | 'activeSpaceId'>;

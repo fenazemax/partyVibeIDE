@@ -342,6 +342,8 @@ export interface PartyVibeAPI {
     avatarColor?: string;
     password?: string;
     avatarDataUrl?: string | null;
+    anonymousMode?: boolean;
+    regenerateAnonymousName?: boolean;
   }) => Promise<PartySessionSnapshot>;
   partyLogout: () => Promise<PartySessionSnapshot>;
   partySetActiveSpace: (spaceId: string | null) => Promise<PartySessionSnapshot>;
