@@ -174,7 +174,12 @@ jobs:
           merge-multiple: true
           path: installers
       - name: Reject superseded inputs or conflicting tags
-        run: node ops/desktop-unsigned.mjs verify "$VERSION"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          node ops/desktop-unsigned.mjs verify "$VERSION"
       - name: Publish both platforms together on GitHub Releases
         working-directory: installers
         env:
