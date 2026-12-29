@@ -324,6 +324,24 @@ export async function resolveTerminalAgentExecutable(
   return resolveAgentExecutable(command);
 }
 
+function resolveWindowsPathCommand(command: string): { file: string; useShell: boolean } | null {
+  const pathEntries = (process.env.PATH ?? '')
+    .split(delimiter)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+  for (const dir of pathEntries) {
+    for (const [ext, useShell] of [
+      ['.exe', false],
+      ['.cmd', true],
+      ['.bat', true],
+    ] as const) {
+      const candidate = join(dir, `${command}${ext}`);
+      if (existsSync(candidate)) return { file: candidate, useShell };
+    }
+  }
+  return null;
+}
+
 export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
   if (command === 'cursor-agent' && process.platform !== 'win32') {
     const direct = [
@@ -351,6 +369,15 @@ export function resolveAgentExecutable(command: string): { file: string; useShel
     const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
     const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
     if (command === 'agy') {
+      // Honor a user-provided wrapper/shim on PATH (for example an `agy.cmd`
+      // that starts a local proxy before delegating to the installed binary).
+      const fromPath = resolveWindowsPathCommand('agy');
+      if (fromPath) return fromPath;
+      const homeWrapper = [
+        join(homedir(), 'bin', 'agy.cmd'),
+        join(homedir(), 'bin', 'agy.bat'),
+      ].find((p) => existsSync(p));
+      if (homeWrapper) return { file: homeWrapper, useShell: true };
       const candidates = [
         join(localAppData, 'agy', 'bin', 'agy.exe'),
         join(homedir(), 'bin', 'agy.exe'),
