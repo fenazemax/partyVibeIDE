@@ -9,6 +9,7 @@ import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
   type AgentEvent,
   type AgentType,
+  type AssignableSpaceRole,
   type CanvasStroke,
   type DiffFileSummary,
   type IceServerConfig,
@@ -862,6 +863,22 @@ export class PartyNetworkClient {
 
   voiceMute(spaceId: string, muted: boolean): void {
     this.sendWs({ type: 'voice.mute', spaceId, muted });
+  }
+
+  voiceServerMute(spaceId: string, targetUserId: string, muted: boolean): void {
+    this.sendWs({ type: 'voice.serverMute', spaceId, targetUserId, muted });
+  }
+
+  voiceKick(spaceId: string, targetUserId: string): void {
+    this.sendWs({ type: 'voice.kick', spaceId, targetUserId });
+  }
+
+  setSpaceRole(spaceId: string, targetUserId: string, role: AssignableSpaceRole): void {
+    this.sendWs({ type: 'space.setRole', spaceId, targetUserId, role });
+  }
+
+  kickFromSpace(spaceId: string, targetUserId: string): void {
+    this.sendWs({ type: 'space.kick', spaceId, targetUserId });
   }
 
   voiceSignal(

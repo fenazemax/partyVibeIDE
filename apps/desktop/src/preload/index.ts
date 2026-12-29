@@ -8,6 +8,7 @@ import type {
   AgentNotificationTarget,
   AgentType,
   AgentUsageSummary,
+  AssignableSpaceRole,
   BrowserState,
   CanvasStroke,
   CodeGraphStatus,
@@ -387,6 +388,10 @@ export interface PartyVibeAPI {
   partyVoiceJoin: (spaceId: string, muted?: boolean) => void;
   partyVoiceLeave: (spaceId: string) => void;
   partyVoiceMute: (spaceId: string, muted: boolean) => void;
+  partyVoiceServerMute: (spaceId: string, targetUserId: string, muted: boolean) => void;
+  partyVoiceKick: (spaceId: string, targetUserId: string) => void;
+  partySetSpaceRole: (spaceId: string, targetUserId: string, role: AssignableSpaceRole) => void;
+  partyKickFromSpace: (spaceId: string, targetUserId: string) => void;
   partySoundboardPlay: (spaceId: string, soundId: SoundboardSoundId) => void;
   partyVoiceSignal: (opts: {
     spaceId: string;
@@ -678,6 +683,14 @@ const api: PartyVibeAPI = {
   partyVoiceJoin: (spaceId, muted) => ipcRenderer.send('party:voiceJoin', { spaceId, muted }),
   partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
   partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),
+  partyVoiceServerMute: (spaceId, targetUserId, muted) =>
+    ipcRenderer.send('party:voiceServerMute', { spaceId, targetUserId, muted }),
+  partyVoiceKick: (spaceId, targetUserId) =>
+    ipcRenderer.send('party:voiceKick', { spaceId, targetUserId }),
+  partySetSpaceRole: (spaceId, targetUserId, role) =>
+    ipcRenderer.send('party:setSpaceRole', { spaceId, targetUserId, role }),
+  partyKickFromSpace: (spaceId, targetUserId) =>
+    ipcRenderer.send('party:kickFromSpace', { spaceId, targetUserId }),
   partySoundboardPlay: (spaceId, soundId) =>
     ipcRenderer.send('party:soundboardPlay', { spaceId, soundId }),
   partyVoiceSignal: (opts) => ipcRenderer.send('party:voiceSignal', opts),

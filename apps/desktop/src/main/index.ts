@@ -14,6 +14,7 @@ import {
   type AgentNotificationPayload,
   type AgentNotificationTarget,
   type AgentType,
+  type AssignableSpaceRole,
   type CanvasStroke,
   type DesktopCaptureSource,
   type DiffFileStatus,
@@ -1892,6 +1893,24 @@ function registerIpcHandlers(): void {
   });
   ipcMain.on('party:voiceMute', (_e, opts: { spaceId: string; muted: boolean }) => {
     partyClient.voiceMute(opts.spaceId, opts.muted);
+  });
+  ipcMain.on(
+    'party:voiceServerMute',
+    (_e, opts: { spaceId: string; targetUserId: string; muted: boolean }) => {
+      partyClient.voiceServerMute(opts.spaceId, opts.targetUserId, opts.muted);
+    },
+  );
+  ipcMain.on('party:voiceKick', (_e, opts: { spaceId: string; targetUserId: string }) => {
+    partyClient.voiceKick(opts.spaceId, opts.targetUserId);
+  });
+  ipcMain.on(
+    'party:setSpaceRole',
+    (_e, opts: { spaceId: string; targetUserId: string; role: AssignableSpaceRole }) => {
+      partyClient.setSpaceRole(opts.spaceId, opts.targetUserId, opts.role);
+    },
+  );
+  ipcMain.on('party:kickFromSpace', (_e, opts: { spaceId: string; targetUserId: string }) => {
+    partyClient.kickFromSpace(opts.spaceId, opts.targetUserId);
   });
   ipcMain.on(
     'party:voiceSignal',

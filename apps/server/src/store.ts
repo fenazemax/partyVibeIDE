@@ -4,24 +4,30 @@ import {
   renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type {
-  AgentEvent,
-  AgentStatus,
-  AgentType,
-  DiffFileSummary,
-  FriendRequestItem,
-  PartyChatMessage,
-  PartySpace,
-  PartyThread,
-  PartyUser,
-  PublishedWorktreePayload,
-  RemoteWorktree,
-  SharedPort,
-  SideComment,
-  StreamInfo,
-  WatcherActivity,
-  WorktreeVisibility,
-  WorktreeWatcher,
+import {
+  canAssignSpaceRole,
+  canKickFromSpace,
+  canModerateVoice,
+  getSpaceRole,
+  type AgentEvent,
+  type AgentStatus,
+  type AgentType,
+  type AssignableSpaceRole,
+  type DiffFileSummary,
+  type FriendRequestItem,
+  type PartyChatMessage,
+  type PartySpace,
+  type PartyThread,
+  type PartyUser,
+  type PublishedWorktreePayload,
+  type RemoteWorktree,
+  type SharedPort,
+  type SideComment,
+  type SpaceRole,
+  type StreamInfo,
+  type WatcherActivity,
+  type WorktreeVisibility,
+  type WorktreeWatcher,
 } from '@partyvibe/shared';
 
 interface StoredUser {
@@ -50,6 +56,8 @@ interface StoredSpace {
   inviteCode: string;
   ownerId: string;
   memberIds: string[];
+  roles?: Record<string, AssignableSpaceRole>;
+  voiceMutedIds?: string[];
   createdAt: number;
 }
 
@@ -637,9 +645,109 @@ export class PartyServerStore {
     }
     const affectedUserIds = [...space.memberIds];
     space.memberIds = space.memberIds.filter((id) => id !== userId);
+    if (space.roles) delete space.roles[userId];
+    if (space.voiceMutedIds) {
+      space.voiceMutedIds = space.voiceMutedIds.filter((id) => id !== userId);
+    }
     this.removeWorktrees((w) => w.spaceId === spaceId && w.ownerId === userId);
     this.save();
     return { ok: true, affectedUserIds };
+  }
+
+  getMemberRole(spaceId: string, userId: string): SpaceRole {
+    const space = this.getSpaceById(spaceId);
+    if (!space) return 'member';
+    return getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, userId);
+  }
+
+  isVoiceServerMuted(spaceId: string, userId: string): boolean {
+    const space = this.getSpaceById(spaceId);
+    return Boolean(space?.voiceMutedIds?.includes(userId));
+  }
+
+  setMemberRole(
+    actorId: string,
+    spaceId: string,
+    targetUserId: string,
+    nextRole: AssignableSpaceRole,
+  ): { ok: boolean; error?: string; space?: StoredSpace } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, error: 'Пространство не найдено' };
+    }
+    if (actorId === targetUserId || !space.memberIds.includes(targetUserId)) {
+      return { ok: false, error: 'Участник не найден в пространстве' };
+    }
+    const actorRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, actorId);
+    const targetRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, targetUserId);
+    if (!canAssignSpaceRole(actorRole, targetRole, nextRole)) {
+      return { ok: false, error: 'Недостаточно прав для изменения роли этого участника' };
+    }
+    if (!space.roles) space.roles = {};
+    if (nextRole === 'member') {
+      delete space.roles[targetUserId];
+    } else {
+      space.roles[targetUserId] = nextRole;
+    }
+    this.save();
+    return { ok: true, space };
+  }
+
+  setVoiceServerMuted(
+    actorId: string,
+    spaceId: string,
+    targetUserId: string,
+    muted: boolean,
+  ): { ok: boolean; error?: string; space?: StoredSpace } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, error: 'Пространство не найдено' };
+    }
+    if (actorId === targetUserId || !space.memberIds.includes(targetUserId)) {
+      return { ok: false, error: 'Участник не найден в пространстве' };
+    }
+    const actorRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, actorId);
+    const targetRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, targetUserId);
+    if (!canModerateVoice(actorRole, targetRole)) {
+      return { ok: false, error: 'Недостаточно прав для модерации голосового канала' };
+    }
+    const set = new Set(space.voiceMutedIds ?? []);
+    if (muted) {
+      set.add(targetUserId);
+    } else {
+      set.delete(targetUserId);
+    }
+    space.voiceMutedIds = [...set];
+    this.save();
+    return { ok: true, space };
+  }
+
+  kickMemberFromSpace(
+    actorId: string,
+    spaceId: string,
+    targetUserId: string,
+  ): { ok: boolean; error?: string; affectedUserIds?: string[]; spaceName?: string } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, error: 'Пространство не найдено' };
+    }
+    if (actorId === targetUserId || !space.memberIds.includes(targetUserId)) {
+      return { ok: false, error: 'Участник не найден в пространстве' };
+    }
+    const actorRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, actorId);
+    const targetRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, targetUserId);
+    if (!canKickFromSpace(actorRole, targetRole)) {
+      return { ok: false, error: 'Недостаточно прав для удаления этого участника из пространства' };
+    }
+    const affectedUserIds = [...space.memberIds];
+    space.memberIds = space.memberIds.filter((id) => id !== targetUserId);
+    if (space.roles) delete space.roles[targetUserId];
+    if (space.voiceMutedIds) {
+      space.voiceMutedIds = space.voiceMutedIds.filter((id) => id !== targetUserId);
+    }
+    this.removeWorktrees((w) => w.spaceId === spaceId && w.ownerId === targetUserId);
+    this.save();
+    return { ok: true, affectedUserIds, spaceName: space.name };
   }
 
   publishWorktrees(
@@ -954,6 +1062,8 @@ export class PartyServerStore {
           name: s.name,
           inviteCode: s.inviteCode,
           ownerId: s.ownerId,
+          memberRoles: s.roles ? { ...s.roles } : {},
+          voiceMutedUserIds: s.voiceMutedIds ? [...s.voiceMutedIds] : [],
           members,
           worktrees,
           chatMessages,

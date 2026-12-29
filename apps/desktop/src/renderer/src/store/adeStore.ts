@@ -16,6 +16,7 @@ import {
   type AgentTodoItem,
   type AgentType,
   type AgentUsageSummary,
+  type AssignableSpaceRole,
   type CanvasCursor,
   type CanvasPin,
   type CanvasStroke,
@@ -293,6 +294,7 @@ interface AdeState {
   relayRestart: RestartPrompt | null;
   voiceSpaceId: string | null;
   voiceMuted: boolean;
+  voiceServerMuted: boolean;
   voiceDeafened: boolean;
   voicePeersBySpace: Record<string, VoiceParticipant[]>;
   voiceSpeakingUserIds: string[];
@@ -458,6 +460,10 @@ interface AdeState {
   openNotificationTarget: (target: AgentNotificationTarget) => Promise<void>;
   toggleVoiceMute: () => void;
   toggleVoiceDeafen: () => void;
+  voiceServerMute: (spaceId: string, targetUserId: string, muted: boolean) => void;
+  voiceKick: (spaceId: string, targetUserId: string) => void;
+  setSpaceRole: (spaceId: string, targetUserId: string, role: AssignableSpaceRole) => void;
+  kickFromSpace: (spaceId: string, targetUserId: string) => void;
   setVoicePeerVolume: (userId: string, volume: number) => void;
   setVoicePeerLocalMuted: (userId: string, muted: boolean) => void;
   toggleVoicePeerLocalMute: (userId: string) => void;
@@ -738,6 +744,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   relayRestart: null,
   voiceSpaceId: null,
   voiceMuted: false,
+  voiceServerMuted: false,
   voiceDeafened: false,
   voicePeersBySpace: {},
   voiceSpeakingUserIds: [],
@@ -1514,21 +1521,70 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     if (msg.type === 'voice.peers') {
       const current = get();
+      const myUserId = current.party?.user?.id;
       const previous = voiceRosterBaseline.get(msg.spaceId);
       const { diff, next } = diffVoiceRoster(
         previous ?? new Set<string>(),
         msg.participants,
-        current.party?.user?.id,
+        myUserId,
       );
       voiceRosterBaseline.set(msg.spaceId, next);
+      const myPeer = myUserId ? msg.participants.find((p) => p.userId === myUserId) : undefined;
+      const isMyVoiceSpace = current.voiceSpaceId === msg.spaceId;
+      if (isMyVoiceSpace && myPeer?.serverMuted) {
+        voiceManager.forceLocalMute(true);
+      }
       set((s) => ({
         voicePeersBySpace: { ...s.voicePeersBySpace, [msg.spaceId]: msg.participants },
+        ...(isMyVoiceSpace && myPeer
+          ? {
+              voiceServerMuted: Boolean(myPeer.serverMuted),
+              ...(myPeer.serverMuted ? { voiceMuted: true } : {}),
+            }
+          : {}),
       }));
       void voiceManager.syncPeers(msg.spaceId, msg.participants);
-      if (current.voiceSpaceId === msg.spaceId && previous !== undefined) {
+      if (isMyVoiceSpace && previous !== undefined) {
         for (const _userId of diff.joined) playVoiceJoin();
         for (const _userId of diff.left) playVoiceLeave();
       }
+      return;
+    }
+
+    if (msg.type === 'voice.serverMuted') {
+      const current = get();
+      if (current.voiceSpaceId === msg.spaceId) {
+        if (msg.muted) {
+          voiceManager.forceLocalMute(true);
+          set({ voiceServerMuted: true, voiceMuted: true });
+        } else {
+          set({ voiceServerMuted: false });
+        }
+      }
+      const actor = msg.byHandle.split('#')[0] ?? msg.byHandle;
+      get().setToast(
+        msg.muted
+          ? `${actor} отключил вам микрофон в голосовом канале`
+          : `${actor} снял с вас серверный мут`,
+      );
+      return;
+    }
+
+    if (msg.type === 'voice.kicked') {
+      if (get().voiceSpaceId === msg.spaceId) {
+        get().leaveVoice({ silent: false });
+      }
+      const actor = msg.byHandle.split('#')[0] ?? msg.byHandle;
+      get().setToast(`${actor} выгнал вас из голосового канала`);
+      return;
+    }
+
+    if (msg.type === 'space.kicked') {
+      if (get().voiceSpaceId === msg.spaceId) {
+        get().leaveVoice({ silent: false });
+      }
+      const actor = msg.byHandle.split('#')[0] ?? msg.byHandle;
+      get().setToast(`${actor} удалил вас из пространства «${msg.spaceName}»`);
       return;
     }
 
@@ -2676,16 +2732,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const spaceId = get().party?.activeSpaceId;
     const myUserId = get().party?.user?.id;
     if (!spaceId || !myUserId || !get().party?.connected) return;
+    const activeSpace = get().party?.spaces.find((s) => s.id === spaceId);
+    const initialServerMuted = Boolean(activeSpace?.voiceMutedUserIds?.includes(myUserId));
     const alreadyInVoice = get().voiceSpaceId === spaceId;
     const request = ++voiceRequest;
     try {
-      await voiceManager.join(spaceId, myUserId);
+      await voiceManager.join(spaceId, myUserId, undefined, initialServerMuted);
       if (request !== voiceRequest || get().party?.activeSpaceId !== spaceId || !get().party?.connected) return;
       const current = get();
       voiceRosterBaseline.set(spaceId, voiceRosterIds(current.voicePeersBySpace[spaceId], myUserId));
-      set({ voiceSpaceId: spaceId, voiceMuted: false, voiceDeafened: false });
+      set({
+        voiceSpaceId: spaceId,
+        voiceMuted: initialServerMuted,
+        voiceServerMuted: initialServerMuted,
+        voiceDeafened: false,
+      });
       if (!alreadyInVoice) playVoiceJoin();
-      get().setToast('Подключён к голосовому каналу (WebRTC)');
+      get().setToast(
+        initialServerMuted
+          ? 'Подключён к голосовому каналу (микрофон отключён модератором)'
+          : 'Подключён к голосовому каналу (WebRTC)',
+      );
     } catch (err: unknown) {
       if (request !== voiceRequest) return;
       get().setToast(formatUiError(err, { action: 'подключиться к голосовому каналу' }));
@@ -2698,7 +2765,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     ++voiceRequest;
     voiceManager.leave();
     if (spaceId) voiceRosterBaseline.delete(spaceId);
-    set({ voiceSpaceId: null, voiceMuted: false, voiceDeafened: false });
+    set({ voiceSpaceId: null, voiceMuted: false, voiceServerMuted: false, voiceDeafened: false });
     if (wasInVoice && !options?.silent) playVoiceLeave();
   },
 
@@ -2743,9 +2810,29 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   toggleVoiceMute: () => {
+    if (get().voiceServerMuted) {
+      get().setToast('Микрофон отключён модератором');
+      return;
+    }
     const next = !get().voiceMuted;
     voiceManager.setMuted(next);
     set({ voiceMuted: next });
+  },
+
+  voiceServerMute: (spaceId, targetUserId, muted) => {
+    window.partyvibe.partyVoiceServerMute(spaceId, targetUserId, muted);
+  },
+
+  voiceKick: (spaceId, targetUserId) => {
+    window.partyvibe.partyVoiceKick(spaceId, targetUserId);
+  },
+
+  setSpaceRole: (spaceId, targetUserId, role) => {
+    window.partyvibe.partySetSpaceRole(spaceId, targetUserId, role);
+  },
+
+  kickFromSpace: (spaceId, targetUserId) => {
+    window.partyvibe.partyKickFromSpace(spaceId, targetUserId);
   },
 
   toggleVoiceDeafen: () => {

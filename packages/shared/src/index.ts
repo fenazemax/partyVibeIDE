@@ -548,11 +548,59 @@ export interface SideComment {
   createdAt: number;
 }
 
+export const SpaceRoleSchema = z.enum(['owner', 'admin', 'moderator', 'member']);
+export type SpaceRole = z.infer<typeof SpaceRoleSchema>;
+
+export const AssignableSpaceRoleSchema = z.enum(['admin', 'moderator', 'member']);
+export type AssignableSpaceRole = z.infer<typeof AssignableSpaceRoleSchema>;
+
+export const SPACE_ROLE_RANK: Record<SpaceRole, number> = {
+  member: 0,
+  moderator: 1,
+  admin: 2,
+  owner: 3,
+};
+
+export function getSpaceRole(
+  space: { ownerId: string; memberRoles?: Record<string, AssignableSpaceRole> },
+  userId: string,
+): SpaceRole {
+  if (space.ownerId === userId) return 'owner';
+  const role = space.memberRoles?.[userId];
+  if (role === 'admin' || role === 'moderator' || role === 'member') return role;
+  return 'member';
+}
+
+export function canModerateVoice(actor: SpaceRole, target: SpaceRole): boolean {
+  return SPACE_ROLE_RANK[actor] >= SPACE_ROLE_RANK.moderator && SPACE_ROLE_RANK[actor] > SPACE_ROLE_RANK[target];
+}
+
+export function canKickFromSpace(actor: SpaceRole, target: SpaceRole): boolean {
+  return SPACE_ROLE_RANK[actor] >= SPACE_ROLE_RANK.admin && SPACE_ROLE_RANK[actor] > SPACE_ROLE_RANK[target];
+}
+
+export function canAssignSpaceRole(
+  actor: SpaceRole,
+  target: SpaceRole,
+  nextRole: AssignableSpaceRole,
+): boolean {
+  if (SPACE_ROLE_RANK[actor] <= SPACE_ROLE_RANK[target]) return false;
+  if (actor === 'owner') return true;
+  if (actor === 'admin') return nextRole === 'moderator' || nextRole === 'member';
+  return false;
+}
+
+export function getAssignableSpaceRoles(actor: SpaceRole, target: SpaceRole): AssignableSpaceRole[] {
+  const candidates: AssignableSpaceRole[] = ['admin', 'moderator', 'member'];
+  return candidates.filter((role) => canAssignSpaceRole(actor, target, role));
+}
+
 export interface VoiceParticipant {
   userId: string;
   handle: string;
   avatarColor: string;
   muted: boolean;
+  serverMuted?: boolean;
 }
 
 export type PredictionPresetId =
@@ -717,6 +765,8 @@ export interface PartySpace {
   name: string;
   inviteCode: string;
   ownerId: string;
+  memberRoles?: Record<string, AssignableSpaceRole>;
+  voiceMutedUserIds?: string[];
   members: PartyUser[];
   worktrees: RemoteWorktree[];
   chatMessages: PartyChatMessage[];
@@ -812,6 +862,10 @@ export type PartyWsClientMsg =
   | { type: 'voice.join'; spaceId: string; muted?: boolean }
   | { type: 'voice.leave'; spaceId: string }
   | { type: 'voice.mute'; spaceId: string; muted: boolean }
+  | { type: 'voice.serverMute'; spaceId: string; targetUserId: string; muted: boolean }
+  | { type: 'voice.kick'; spaceId: string; targetUserId: string }
+  | { type: 'space.setRole'; spaceId: string; targetUserId: string; role: AssignableSpaceRole }
+  | { type: 'space.kick'; spaceId: string; targetUserId: string }
   | {
       type: 'voice.signal';
       spaceId: string;
@@ -1005,6 +1059,9 @@ export type PartyWsServerMsg =
   | { type: 'canvas.pin.add'; pin: CanvasPin }
   | { type: 'canvas.pin.delete'; worktreeId: string; pinId: string }
   | { type: 'voice.peers'; spaceId: string; participants: VoiceParticipant[] }
+  | { type: 'voice.serverMuted'; spaceId: string; muted: boolean; byHandle: string }
+  | { type: 'voice.kicked'; spaceId: string; byHandle: string }
+  | { type: 'space.kicked'; spaceId: string; spaceName: string; byHandle: string }
   | {
       type: 'voice.signal';
       spaceId: string;
