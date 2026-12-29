@@ -2,7 +2,7 @@
   "name": "@partyvibe/desktop",
   "version": "0.9.1",
   "private": true,
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "main": "./out/main/index.js",
   "scripts": {
     "postinstall": "node scripts/prepare-pty.cjs",

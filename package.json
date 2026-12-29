@@ -1,7 +1,7 @@
 {
   "name": "partyvibe-ide",
   "private": true,
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "packageManager": "pnpm@11.24.0",
   "scripts": {
     "dev": "turbo run dev --concurrency=10",
