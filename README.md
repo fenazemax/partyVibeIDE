@@ -174,4 +174,6 @@ partyVibeIDE/
 
 ## License
 
-MIT
+[PolyForm Small Business License 1.0.0](./LICENSE).
+
+Free for personal use and small businesses with fewer than 100 employees and independent contractors and less than 1,000,000 USD in total revenue in the prior tax year. Larger organizations need a commercial license — see [COMMERCIAL.md](./COMMERCIAL.md).
