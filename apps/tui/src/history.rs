@@ -267,6 +267,12 @@ struct Pin {
     position: Position,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollOutcome {
+    pub changed: bool,
+    pub load_before: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct History {
     entries: VecDeque<Entry>,
@@ -432,25 +438,33 @@ impl History {
         self.top.is_none()
     }
 
-    pub fn follow(&mut self) {
-        self.top = None;
+    pub fn follow(&mut self) -> bool {
+        self.top.take().is_some()
     }
 
-    pub fn scroll_to_top(&mut self) -> Option<u64> {
+    pub fn scroll_to_top(&mut self) -> ScrollOutcome {
         if self.is_empty() {
-            return None;
+            return ScrollOutcome::default();
         }
+        let before = self.anchor();
+        let was_following = self.following();
         let tail = self.tail();
         let top = Anchor::default();
         self.top = (top < tail).then_some(Pin {
             index: 0,
             position: Position::Speaker,
         });
-        if self.more && !self.loading {
+        let load_before = if self.more && !self.loading {
             self.loading = true;
-            return Some(self.entries[0].message.id);
+            Some(self.entries[0].message.id)
+        } else {
+            None
+        };
+        let after = self.anchor();
+        ScrollOutcome {
+            changed: after != before || self.following() != was_following || load_before.is_some(),
+            load_before,
         }
-        None
     }
 
     // Resolve the original pinned byte at each width. Re-pinning the start
@@ -504,13 +518,16 @@ impl History {
         Anchor::default()
     }
 
-    /// Returns the exclusive message cursor when another page is needed.
-    pub fn scroll(&mut self, down: bool, count: usize) -> Option<u64> {
+    /// Returns whether the visible scroll state changed and an optional
+    /// exclusive message cursor when another page is needed.
+    pub fn scroll(&mut self, down: bool, count: usize) -> ScrollOutcome {
         if self.is_empty() || (down && self.following()) {
-            return None;
+            return ScrollOutcome::default();
         }
         let expanded = self.tools_expanded;
-        let mut top = self.anchor();
+        let before = self.anchor();
+        let was_following = self.following();
+        let mut top = before;
         for _ in 0..count {
             if down {
                 top.line += 1;
@@ -530,7 +547,8 @@ impl History {
                 break;
             }
         }
-        self.top = (top < self.tail()).then(|| {
+        let tail = self.tail();
+        self.top = (top < tail).then(|| {
             let entry = &mut self.entries[top.index];
             let height = entry.height(self.width, expanded);
             let tlen = entry.tool_lines.len();
@@ -550,11 +568,17 @@ impl History {
                 position,
             }
         });
-        if !down && top.index <= 1 && self.more && !self.loading {
+        let load_before = if !down && top.index <= 1 && self.more && !self.loading {
             self.loading = true;
-            return Some(self.entries[0].message.id);
+            Some(self.entries[0].message.id)
+        } else {
+            None
+        };
+        let after = self.anchor();
+        ScrollOutcome {
+            changed: after != before || self.following() != was_following || load_before.is_some(),
+            load_before,
         }
-        None
     }
 
     pub fn visible(&mut self, width: usize, height: usize) -> Vec<Line<'_>> {

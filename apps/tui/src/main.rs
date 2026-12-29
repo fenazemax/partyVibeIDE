@@ -11,9 +11,11 @@ mod theme;
 mod ui;
 
 use std::{
+    cell::RefCell,
     env,
     io::{self, Write},
     path::PathBuf,
+    rc::Rc,
 };
 
 use crossterm::{
@@ -21,7 +23,7 @@ use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     },
-    execute,
+    execute, queue,
     terminal::{
         BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
         disable_raw_mode, enable_raw_mode,
@@ -35,6 +37,22 @@ use tokio::{
 };
 
 use protocol::Request;
+
+/// Buffers an entire Ratatui frame in memory so BeginSynchronizedUpdate, the
+/// diff payload, and EndSynchronizedUpdate reach stdout in a single atomic write.
+#[derive(Clone, Default)]
+struct FrameBuffer(Rc<RefCell<Vec<u8>>>);
+
+impl Write for FrameBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 struct RestoreTerminal;
 
@@ -124,7 +142,8 @@ async fn run() -> io::Result<()> {
     {
         return Err(error);
     }
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let frame_buf = FrameBuffer::default();
+    let mut terminal = Terminal::new(CrosstermBackend::new(frame_buf.clone()))?;
     let mut input = input();
     let mut app = app::App::default();
     let mut next_frame = Instant::now();
@@ -132,13 +151,25 @@ async fn run() -> io::Result<()> {
     let mut redraw = true;
     loop {
         if redraw && Instant::now() >= next_frame {
-            let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
+            {
+                let mut bytes = frame_buf.0.borrow_mut();
+                bytes.clear();
+                let _ = queue!(&mut *bytes, BeginSynchronizedUpdate);
+            }
             if app.take_force_clear() {
                 terminal.clear()?;
             }
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
-            let _ = execute!(io::stdout(), EndSynchronizedUpdate);
-            let _ = io::stdout().flush();
+            {
+                let mut bytes = frame_buf.0.borrow_mut();
+                let _ = queue!(&mut *bytes, EndSynchronizedUpdate);
+                if !bytes.is_empty() {
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(&bytes)?;
+                    stdout.flush()?;
+                    bytes.clear();
+                }
+            }
             next_frame = Instant::now() + Duration::from_millis(16);
             redraw = false;
         }
@@ -150,10 +181,18 @@ async fn run() -> io::Result<()> {
                 let response = serde_json::from_str(&line)
                     .map_err(|_| io::Error::other("Invalid PartyVibe message."))?;
                 app.receive(response);
+                redraw = true;
             }
             event = input.recv() => {
                 let Some(event) = event else { return Ok(()) };
-                app.input(event?);
+                if app.input(event?) {
+                    redraw = true;
+                }
+                while let Ok(next) = input.try_recv() {
+                    if app.input(next?) {
+                        redraw = true;
+                    }
+                }
             }
             _ = sleep_until(anim_next), if running => {
                 app.tick_animation();
@@ -166,7 +205,6 @@ async fn run() -> io::Result<()> {
         if app.running() && !running {
             anim_next = Instant::now() + Duration::from_millis(110);
         }
-        redraw = true;
         for request in app.requests() {
             tx.try_send(request)
                 .map_err(|_| io::Error::other("PartyVibe connection stalled."))?;
