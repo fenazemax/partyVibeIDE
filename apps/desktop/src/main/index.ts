@@ -3,12 +3,15 @@ import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import {
+  buildInteractiveLaunchArgs,
   detectInstalledAgents,
   fetchAgentModels,
+  formatInteractiveAgentCommand,
   getAgentDescriptor,
   resolveTerminalAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import {
+  redactSecrets,
   sensitivePrompt,
   type AgentEvent,
   type AgentNotificationPayload,
@@ -22,9 +25,11 @@ import {
   type PromptAttachment,
   type PromptDelivery,
   type PromptImageAttachment,
+  type SessionMode,
   type ShellOption,
   type SoundboardSoundId,
   type StreamInfo,
+  type UnifiedSessionRecord,
   type WatcherActivity,
   type WorktreeSnapshot,
   type WorktreeVisibility,
@@ -74,6 +79,7 @@ import {
   initOrSyncProjectCodeGraph,
 } from '../daemon/codegraph-service';
 import { PartyNetworkClient } from '../daemon/party-client';
+import { UnifiedSessionStore } from '../daemon/session-store';
 import { LocalStateStore } from '../daemon/store';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 import { AgyAcpSessionManager } from '../daemon/agy-acp-sessions';
@@ -95,6 +101,7 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
+let sessionStore: UnifiedSessionStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
 const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
@@ -110,6 +117,35 @@ const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 const ptyCwds = new Map<string, string>();
+const ptyTextBuffers = new Map<string, string>();
+const MAX_PTY_TEXT_BUFFER = 16_384;
+
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
+
+function appendPtyTextBuffer(id: string, chunk: string): void {
+  const prev = ptyTextBuffers.get(id) ?? '';
+  const combined = prev + chunk;
+  ptyTextBuffers.set(
+    id,
+    combined.length > MAX_PTY_TEXT_BUFFER ? combined.slice(-MAX_PTY_TEXT_BUFFER) : combined,
+  );
+}
+
+function readPtyTextBuffer(id: string): string {
+  const raw = ptyTextBuffers.get(id) ?? '';
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0)
+    .slice(-80)
+    .join('\n');
+  return redactSecrets(cleaned).slice(-4000);
+}
 const tuiEnabled = process.env.PARTYVIBE_TUI !== '0';
 const tui = new TuiHost(
   () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
@@ -1095,8 +1131,102 @@ function registerIpcHandlers(): void {
   );
   handleIpc('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);
+    sessionStore?.clearAgentSession(chatId);
     return { ok: true };
   });
+
+  // --- Unified Sessions & Handoff ---
+  handleIpc('sessions:list', (_e, worktreeId?: string) => {
+    return sessionStore.listSessions(worktreeId);
+  });
+  handleIpc('sessions:upsert', (_e, session: UnifiedSessionRecord) => {
+    return sessionStore.upsertSession(session);
+  });
+  handleIpc(
+    'sessions:update',
+    (
+      _e,
+      opts: {
+        sessionId: string;
+        patch: Partial<
+          Pick<
+            UnifiedSessionRecord,
+            'title' | 'mode' | 'agentType' | 'model' | 'effort' | 'privateChat' | 'updatedAt'
+          >
+        >;
+      },
+    ) => {
+      return sessionStore.updateSession(opts.sessionId, opts.patch);
+    },
+  );
+  handleIpc('sessions:delete', (_e, sessionId: string) => {
+    stateStore.clearAgentSession(sessionId);
+    stateStore.setOpenCodeSession(sessionId, null);
+    return { ok: sessionStore.deleteSession(sessionId) };
+  });
+  handleIpc('sessions:events', (_e, opts: { sessionId: string; limit?: number }) => {
+    return sessionStore.getSessionEvents(opts.sessionId, opts.limit);
+  });
+  handleIpc('sessions:appendEvent', (_e, opts: { sessionId: string; event: AgentEvent }) => {
+    sessionStore.appendEvent(opts.sessionId, opts.event);
+    return { ok: true };
+  });
+  handleIpc('sessions:replaceEvents', (_e, opts: { sessionId: string; events: AgentEvent[] }) => {
+    sessionStore.replaceSessionEvents(opts.sessionId, opts.events);
+    return { ok: true };
+  });
+  handleIpc(
+    'sessions:handoff',
+    (
+      _e,
+      opts: {
+        sourceSessionId: string;
+        targetMode: SessionMode;
+        targetAgentType?: AgentType;
+        terminalContextText?: string;
+        forceNew?: boolean;
+      },
+    ) => {
+      const result = sessionStore.handoffSession(opts);
+      // Mirror OpenCode provider binding to LocalStateStore so OpenCodeSessions resumes seamlessly.
+      const ocBinding = sessionStore.getAgentSession('opencode', result.session.id);
+      if (ocBinding?.sessionId) {
+        stateStore.setOpenCodeSession(result.session.id, ocBinding.sessionId);
+      }
+      if (result.session.mode === 'tui') {
+        tui.openSession(result.session.worktreeId, result.session.id);
+      }
+      return result;
+    },
+  );
+  handleIpc('sessions:providerSessions', (_e, sessionId: string) => {
+    return sessionStore.listProviderSessions(sessionId);
+  });
+  handleIpc(
+    'sessions:migrateLegacy',
+    (
+      _e,
+      payload: {
+        sessionsByWorktree: Record<
+          string,
+          Array<{
+            id: string;
+            worktreeId: string;
+            title: string;
+            agentType: AgentType;
+            threadId?: string;
+            privateChat?: boolean;
+            mode?: SessionMode;
+            createdAt?: number;
+            updatedAt?: number;
+          }>
+        >;
+        chatEventsBySession: Record<string, AgentEvent[]>;
+      },
+    ) => {
+      return sessionStore.migrateFromRendererLocalStorage(payload);
+    },
+  );
 
   handleIpc(
     'agents:runPrompt',
@@ -1152,9 +1282,11 @@ function registerIpcHandlers(): void {
       const runId = crypto.randomUUID();
       const publish = partyClient.beginAgentRun(opts.worktreeId, opts.cwd, opts.agentType, share, opts.chatId, runId);
       const emit = (event: AgentEvent, localOnly = false) => {
+        const enriched = { ...event, runId };
+        sessionStore?.appendEvent(opts.chatId, enriched);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('agents:event', {
-            worktreeId: opts.worktreeId, chatId: opts.chatId, source: opts.agentType, event: { ...event, runId },
+            worktreeId: opts.worktreeId, chatId: opts.chatId, source: opts.agentType, event: enriched,
           });
         }
         if (!localOnly) publish(event);
@@ -1166,7 +1298,11 @@ function registerIpcHandlers(): void {
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId);
         agyAcp.stop(opts.worktreeId);
-        return submitOpenCode(
+        const existingOc = sessionStore?.getAgentSession('opencode', opts.chatId);
+        if (existingOc?.sessionId && !stateStore.getState().openCodeSessions[opts.chatId]) {
+          stateStore.setOpenCodeSession(opts.chatId, existingOc.sessionId);
+        }
+        const res = await submitOpenCode(
           opts.worktreeId,
           opts.chatId,
           opts.cwd,
@@ -1176,6 +1312,11 @@ function registerIpcHandlers(): void {
           savedAttachments,
           share,
         );
+        const ocSessionId = stateStore.getState().openCodeSessions[opts.chatId];
+        if (ocSessionId) {
+          sessionStore?.setAgentSession('opencode', opts.chatId, ocSessionId, opts.cwd);
+        }
+        return res;
       }
       if (opts.agentType === 'agy') {
         agentManager.stop(opts.worktreeId);
@@ -1193,6 +1334,10 @@ function registerIpcHandlers(): void {
         return { ok };
       }
       agyAcp.stop(opts.worktreeId);
+      const effectiveContextTurns =
+        opts.contextTurns && opts.contextTurns.length > 0
+          ? opts.contextTurns
+          : sessionStore?.getConversationTurns(opts.chatId, 12);
       const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
@@ -1202,7 +1347,7 @@ function registerIpcHandlers(): void {
         opts.model,
         opts.effort,
         savedAttachments,
-        { chatId: opts.chatId, contextTurns: opts.contextTurns, delivery: opts.delivery },
+        { chatId: opts.chatId, contextTurns: effectiveContextTurns, delivery: opts.delivery },
       );
       return { ok };
     },
@@ -1294,6 +1439,11 @@ function registerIpcHandlers(): void {
     if (!fromDesktop(event)) throw new Error('Untrusted TUI request');
     return tui.spawn(opts);
   });
+  handleIpc('tui:openSession', (event, opts: { worktreeId: string; sessionId: string }) => {
+    if (!tuiEnabled) throw new Error('TUI disabled');
+    if (!fromDesktop(event)) throw new Error('Untrusted TUI request');
+    return { ok: tui.openSession(opts.worktreeId, opts.sessionId) };
+  });
   handleIpc('tui:selectAgent', (event, id: string, agentType: AgentType) => {
     if (!tuiEnabled) throw new Error('TUI disabled');
     if (!fromDesktop(event) || typeof id !== 'string') throw new Error('Untrusted TUI request');
@@ -1325,6 +1475,11 @@ function registerIpcHandlers(): void {
     if (typeof text === 'string') tui.input(id, text, true);
   });
 
+  handleIpc('pty:captureBuffer', (event, id: string) => {
+    if (!fromDesktop(event) || typeof id !== 'string') return '';
+    return readPtyTextBuffer(id);
+  });
+
   handleIpc(
     'pty:spawn',
     async (
@@ -1338,6 +1493,8 @@ function registerIpcHandlers(): void {
         shellId?: string;
         localWorktreeId?: string;
         shareWithParty?: boolean;
+        chatSessionId?: string;
+        resumeProviderSessionId?: string;
       },
     ) => {
       desktopUpdates.assertCanStartWork();
@@ -1347,6 +1504,7 @@ function registerIpcHandlers(): void {
         existing.kill();
         ptySessions.delete(opts.id);
         ptyCwds.delete(opts.id);
+        ptyTextBuffers.delete(opts.id);
         unsharePty(opts.id, null);
       }
 
@@ -1360,8 +1518,18 @@ function registerIpcHandlers(): void {
         };
 
       const descriptor = opts.agentType ? getAgentDescriptor(opts.agentType) : null;
+      const resumedSessionId =
+        opts.resumeProviderSessionId?.trim() ||
+        (opts.chatSessionId && descriptor
+          ? sessionStore?.getAgentSession(descriptor.type, opts.chatSessionId, opts.cwd)?.sessionId
+          : undefined) ||
+        undefined;
+      const interactiveArgs =
+        descriptor && opts.agentType
+          ? buildInteractiveLaunchArgs(opts.agentType, { sessionId: resumedSessionId })
+          : [];
       const agentCommand = descriptor
-        ? [descriptor.command, ...descriptor.interactiveArgs].join(' ')
+        ? formatInteractiveAgentCommand(descriptor.command, interactiveArgs, chosenShell.id)
         : '';
       const file = chosenShell.executable;
       let args: string[] = [];
@@ -1423,6 +1591,7 @@ function registerIpcHandlers(): void {
 
       term.onData((data) => {
         if (ptySessions.get(opts.id) !== term) return;
+        appendPtyTextBuffer(opts.id, data);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
@@ -1439,6 +1608,7 @@ function registerIpcHandlers(): void {
         if (ptySessions.get(opts.id) !== term) return;
         ptySessions.delete(opts.id);
         ptyCwds.delete(opts.id);
+        ptyTextBuffers.delete(opts.id);
         unsharePty(opts.id, exitCode);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:exit', { id: opts.id, exitCode });
@@ -1449,6 +1619,7 @@ function registerIpcHandlers(): void {
         ok: true,
         pid: term.pid,
         shell: descriptor ? `${chosenShell.label} · ${descriptor.command}` : chosenShell.label,
+        resumedSessionId: resumedSessionId ?? null,
       };
     },
   );
@@ -1491,6 +1662,7 @@ function registerIpcHandlers(): void {
       term.kill();
       ptySessions.delete(id);
       ptyCwds.delete(id);
+      ptyTextBuffers.delete(id);
       unsharePty(id, null);
     }
   });
@@ -1982,8 +2154,30 @@ if (!gotSingleInstanceLock) {
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
   stateStore = new LocalStateStore(app.getPath('userData'));
-  agentManager.setSessionStore(stateStore);
-  agyAcp = new AgyAcpSessionManager(stateStore);
+  sessionStore = new UnifiedSessionStore(join(app.getPath('userData'), 'partyvibe-sessions.sqlite'));
+  sessionStore.migrateFromLocalState(stateStore.getState());
+  sessionStore.migrateFromTuiSqlite(join(app.getPath('userData'), 'tui', 'sessions.sqlite'));
+
+  const unifiedAgentSessionStore = {
+    getAgentSession: (agentType: Exclude<AgentType, 'pty'>, chatId: string, cwd?: string) =>
+      sessionStore.getAgentSession(agentType, chatId, cwd) ??
+      stateStore.getAgentSession(agentType, chatId, cwd),
+    setAgentSession: (
+      agentType: Exclude<AgentType, 'pty'>,
+      chatId: string,
+      sessionId: string,
+      cwd: string,
+    ) => {
+      sessionStore.setAgentSession(agentType, chatId, sessionId, cwd);
+      stateStore.setAgentSession(agentType, chatId, sessionId, cwd);
+    },
+    clearAgentSession: (chatId: string, agentType?: Exclude<AgentType, 'pty'>) => {
+      sessionStore.clearAgentSession(chatId, agentType);
+      stateStore.clearAgentSession(chatId, agentType);
+    },
+  };
+  agentManager.setSessionStore(unifiedAgentSessionStore);
+  agyAcp = new AgyAcpSessionManager(unifiedAgentSessionStore);
   openCode = new OpenCodeSessions(
     stateStore,
     async (cwd, action, resources) => {
@@ -2005,6 +2199,193 @@ app.whenReady().then(() => {
       },
     },
   );
+  tui.setUnifiedBridge({
+    sessionStore,
+    onSessionsChanged: (worktreeId, activeSessionId) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sessions:changed', {
+          worktreeId,
+          sessions: sessionStore.listSessions(worktreeId),
+          ...(activeSessionId ? { activeSessionId } : {}),
+        });
+      }
+    },
+    onHandoffRequested: (worktreeId, sourceSessionId, targetMode) => {
+      try {
+        const result = sessionStore.handoffSession({ sourceSessionId, targetMode });
+        const ocBinding = sessionStore.getAgentSession('opencode', result.session.id);
+        if (ocBinding?.sessionId) {
+          stateStore.setOpenCodeSession(result.session.id, ocBinding.sessionId);
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('sessions:changed', {
+            worktreeId,
+            sessions: sessionStore.listSessions(worktreeId),
+            activeSessionId: result.session.id,
+          });
+          mainWindow.webContents.send('sessions:handoff', result);
+        }
+      } catch {
+        // ignore if source session disappeared
+      }
+    },
+    runCliTurn: async ({
+      worktreeId,
+      sessionId,
+      cwd,
+      agentType,
+      model,
+      effort,
+      prompt,
+      attachments,
+      signal,
+      onDelta,
+      onTool,
+    }) => {
+      const existing = sessionStore.getSession(sessionId);
+      const runId = crypto.randomUUID();
+      const visibility = stateStore.getWorktreeVisibility(cwd);
+      const partySnap = partyClient.getSnapshot();
+      const activeSpace = partySnap.spaces.find((s) => s.id === partySnap.activeSpaceId);
+      const publishedWt =
+        partySnap.connected && partySnap.user && activeSpace
+          ? activeSpace.worktrees.find(
+              (w) => w.ownerId === partySnap.user!.id && w.localId === worktreeId,
+            )
+          : undefined;
+      const share: ThreadTarget | undefined =
+        visibility === 'party' &&
+        !existing?.privateChat &&
+        !sensitivePrompt(prompt) &&
+        partySnap.connected &&
+        partySnap.user &&
+        partySnap.activeSpaceId &&
+        publishedWt
+          ? {
+              serverUrl: partySnap.serverUrl,
+              spaceId: partySnap.activeSpaceId,
+              ownerId: partySnap.user.id,
+              worktreeId: publishedWt.id,
+              thread: {
+                id: `${agentType}_${existing?.threadId ?? sessionId}`,
+                agentType,
+              },
+            }
+          : undefined;
+      const publish = partyClient.beginAgentRun(worktreeId, cwd, agentType, share, sessionId, runId);
+      const toolMeta = new Map<string, { name: string; summary: string; startedAt: number }>();
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onAbort = () => {
+          if (agentType === 'opencode') openCode.stop(sessionId);
+          else if (agentType === 'agy') agyAcp.stop(worktreeId);
+          else agentManager.stop(worktreeId);
+          partyClient.endAgentRun(worktreeId);
+          done(new Error('Cancelled.'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+
+        const emit = (event: AgentEvent, localOnly = false) => {
+          const enriched = { ...event, runId };
+          sessionStore.appendEvent(sessionId, enriched);
+          if (!localOnly) publish(event);
+          if (signal.aborted) return;
+
+          if (event.type === 'assistant_text' && event.delta) {
+            onDelta(redactSecrets(event.delta));
+          } else if (event.type === 'tool_call') {
+            const startedAt = toolMeta.get(event.callId)?.startedAt ?? Date.now();
+            const summary = redactSecrets(event.inputSummary || '').replace(/\s+/g, ' ').slice(0, 240);
+            toolMeta.set(event.callId, { name: event.name, summary, startedAt });
+            onTool({
+              callId: event.callId,
+              name: event.name,
+              summary,
+              status: event.status,
+              startedAt,
+              ...(event.status !== 'running' ? { durationMs: Math.max(0, Date.now() - startedAt) } : {}),
+            });
+          } else if (event.type === 'tool_result') {
+            const prev = toolMeta.get(event.callId);
+            const startedAt = prev?.startedAt ?? Date.now();
+            const rawOut = redactSecrets(event.outputSnippet || '');
+            const truncated = rawOut.length > 2000;
+            onTool({
+              callId: event.callId,
+              name: prev?.name ?? 'tool',
+              summary: prev?.summary ?? '',
+              status: event.exitCode && event.exitCode !== 0 ? 'error' : 'done',
+              ...(rawOut ? { output: truncated ? rawOut.slice(0, 2000) : rawOut } : {}),
+              ...(truncated ? { truncated: true } : {}),
+              startedAt,
+              durationMs: Math.max(0, Date.now() - startedAt),
+            });
+          } else if (event.type === 'pty_chunk' && event.data.trim()) {
+            onDelta(redactSecrets(event.data));
+          } else if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {
+            if (agentType === 'opencode') {
+              const ocId = stateStore.getState().openCodeSessions[sessionId];
+              if (ocId) sessionStore.setAgentSession('opencode', sessionId, ocId, cwd);
+            }
+            done();
+          }
+        };
+
+        void (async () => {
+          try {
+            if (agentType === 'opencode') {
+              const existingOc = sessionStore.getAgentSession('opencode', sessionId);
+              if (existingOc?.sessionId && !stateStore.getState().openCodeSessions[sessionId]) {
+                stateStore.setOpenCodeSession(sessionId, existingOc.sessionId);
+              }
+              await submitOpenCode(worktreeId, sessionId, cwd, prompt, emit, model, attachments, share);
+              const ocId = stateStore.getState().openCodeSessions[sessionId];
+              if (ocId) sessionStore.setAgentSession('opencode', sessionId, ocId, cwd);
+              done();
+              return;
+            }
+            if (agentType === 'agy') {
+              const ok = agyAcp.runPrompt({
+                worktreeId,
+                chatId: sessionId,
+                cwd,
+                prompt,
+                emit,
+                model,
+                effort,
+                attachments,
+              });
+              if (!ok) done(new Error('Не удалось запустить Antigravity ACP'));
+              return;
+            }
+            const contextTurns = sessionStore.getConversationTurns(sessionId, 12);
+            const ok = await agentManager.runPrompt(
+              worktreeId,
+              cwd,
+              agentType,
+              prompt,
+              (_wtId, ev) => emit(ev),
+              model,
+              effort,
+              attachments,
+              { chatId: sessionId, contextTurns },
+            );
+            if (!ok) done(new Error(`Не удалось запустить ${agentType}`));
+          } catch (err) {
+            done(err instanceof Error ? err : new Error(String(err)));
+          }
+        })();
+      });
+    },
+  });
   let connected = false;
   partyClient = new PartyNetworkClient(
     stateStore,

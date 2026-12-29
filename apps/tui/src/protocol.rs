@@ -134,6 +134,10 @@ pub enum Request {
     OpenLink {
         url: String,
     },
+    Handoff {
+        session: String,
+        target: String,
+    },
 }
 
 #[derive(Deserialize)]

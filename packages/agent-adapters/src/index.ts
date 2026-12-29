@@ -649,12 +649,18 @@ export function isStaleSessionError(text: string): boolean {
   return STALE_SESSION_PATTERNS.some((re) => re.test(text));
 }
 
+export interface InteractiveLaunchOptions {
+  sessionId?: string;
+  serverUrl?: string;
+}
+
 export interface AgentDescriptor {
   type: Exclude<AgentType, 'pty'>;
   label: string;
   command: string;
   versionArgs: string[];
   interactiveArgs: string[];
+  buildInteractiveArgs?: (opts?: InteractiveLaunchOptions) => string[];
   models: AgentModelOption[];
   /**
    * Builds CLI arguments for non-interactive prompts.
@@ -681,6 +687,10 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'agy',
     versionArgs: ['--version'],
     interactiveArgs: ['--dangerously-skip-permissions'],
+    buildInteractiveArgs: (opts) => [
+      ...(opts?.sessionId ? ['--resume', opts.sessionId] : []),
+      '--dangerously-skip-permissions',
+    ],
     models: [{ id: '', label: 'По умолчанию' }],
     buildPromptArgs: (prompt, model, effort, imagePaths, sessionId) => [
       ...(sessionId ? ['--resume', sessionId] : []),
@@ -702,6 +712,7 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'claude',
     versionArgs: ['--version'],
     interactiveArgs: [],
+    buildInteractiveArgs: (opts) => (opts?.sessionId ? ['--resume', opts.sessionId] : []),
     models: [
       { id: '', label: 'По умолчанию' },
     ],
@@ -722,6 +733,7 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'codex',
     versionArgs: ['--version'],
     interactiveArgs: [],
+    buildInteractiveArgs: (opts) => (opts?.sessionId ? ['resume', opts.sessionId] : []),
     models: [
       { id: '', label: 'По умолчанию' },
     ],
@@ -749,6 +761,10 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'opencode',
     versionArgs: ['--version'],
     interactiveArgs: [],
+    buildInteractiveArgs: (opts) => [
+      ...(opts?.serverUrl ? ['--server', opts.serverUrl] : []),
+      ...(opts?.sessionId ? ['--session', opts.sessionId] : []),
+    ],
     models: [
       { id: '', label: 'По умолчанию' },
     ],
@@ -768,6 +784,7 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'kimi',
     versionArgs: ['--version'],
     interactiveArgs: [],
+    buildInteractiveArgs: (opts) => (opts?.sessionId ? ['-S', opts.sessionId] : []),
     models: [
       { id: '', label: 'По умолчанию' },
     ],
@@ -783,6 +800,7 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     command: 'cursor-agent',
     versionArgs: ['--version'],
     interactiveArgs: [],
+    buildInteractiveArgs: (opts) => (opts?.sessionId ? ['--resume', opts.sessionId] : []),
     models: [
       { id: '', label: 'По умолчанию' },
     ],
@@ -802,6 +820,43 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
 export function getAgentDescriptor(type: AgentType): AgentDescriptor | null {
   if (type === 'pty') return null;
   return REGISTERED_AGENTS.find((a) => a.type === type) ?? null;
+}
+
+export function buildInteractiveLaunchArgs(
+  type: AgentType,
+  opts?: InteractiveLaunchOptions,
+): string[] {
+  const descriptor = getAgentDescriptor(type);
+  if (!descriptor) return [];
+  const cleanedSessionId = opts?.sessionId?.trim();
+  const cleanedServerUrl = opts?.serverUrl?.trim();
+  const normalized: InteractiveLaunchOptions = {
+    ...(cleanedSessionId ? { sessionId: cleanedSessionId } : {}),
+    ...(cleanedServerUrl ? { serverUrl: cleanedServerUrl } : {}),
+  };
+  return descriptor.buildInteractiveArgs
+    ? descriptor.buildInteractiveArgs(normalized)
+    : [...descriptor.interactiveArgs];
+}
+
+function quoteInteractiveArg(arg: string, shellId: string): string {
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg;
+  if (shellId === 'powershell' || shellId === 'pwsh') {
+    return `'${arg.replace(/'/g, "''")}'`;
+  }
+  if (shellId === 'cmd') {
+    return `"${arg.replace(/"/g, '""')}"`;
+  }
+  // POSIX shells (bash, zsh, git-bash, wsl, sh)
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+export function formatInteractiveAgentCommand(
+  command: string,
+  args: string[],
+  shellId: string,
+): string {
+  return [command, ...args.map((a) => quoteInteractiveArg(a, shellId))].join(' ');
 }
 
 const modelsCache = new Map<string, { ts: number; models: AgentModelOption[] }>();

@@ -13,6 +13,7 @@ import {
   HeadphoneOff,
   Lock,
   LogOut,
+  MessageSquare,
   MessageSquarePlus,
   Mic,
   MicOff,
@@ -24,6 +25,8 @@ import {
   Radio,
   RefreshCw,
   Settings2,
+  SquareTerminal,
+  Terminal,
   Trash2,
   Users,
   Volume2,
@@ -36,6 +39,7 @@ import {
   getAssignableSpaceRoles,
   getSpaceRole,
   type RemoteWorktree,
+  type SessionMode,
   type SpaceRole,
   type WorktreeVisibility,
 } from '@partyvibe/shared';
@@ -226,6 +230,7 @@ export function Sidebar() {
     [],
   );
   const [openSpaceMenuId, setOpenSpaceMenuId] = useState<string | null>(null);
+  const [creatingSessionForWt, setCreatingSessionForWt] = useState<string | null>(null);
   const [showPartyNewProjInput, setShowPartyNewProjInput] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
@@ -582,10 +587,14 @@ export function Sidebar() {
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      void createChatSession(wt);
+                                      setCreatingSessionForWt((prev) => (prev === wt.id ? null : wt.id));
                                     }}
-                                    className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--accent)]"
-                                    title="Новая сессия с агентом"
+                                    className={`rounded p-1 transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--accent)] ${
+                                      creatingSessionForWt === wt.id
+                                        ? 'bg-[var(--bg-canvas)] text-[var(--accent)]'
+                                        : 'text-[var(--text-muted)]'
+                                    }`}
+                                    title="Новая сессия (выбрать ChatUI / TUI / Терминал)"
                                   >
                                     <MessageSquarePlus className="h-3.5 w-3.5" />
                                   </button>
@@ -619,22 +628,67 @@ export function Sidebar() {
                                 </div>
                               </div>
 
+                              {/* Typed session creator popover */}
+                              {creatingSessionForWt === wt.id && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="flex items-center gap-1 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-2 py-1.5"
+                                >
+                                  {(
+                                    [
+                                      { mode: 'chat' as SessionMode, label: 'Чат', Icon: MessageSquare },
+                                      { mode: 'tui' as SessionMode, label: 'TUI', Icon: SquareTerminal },
+                                      { mode: 'pty' as SessionMode, label: 'Терминал', Icon: Terminal },
+                                    ] as const
+                                  ).map(({ mode, label, Icon }) => (
+                                    <button
+                                      key={mode}
+                                      type="button"
+                                      onClick={() => {
+                                        setCreatingSessionForWt(null);
+                                        void createChatSession(wt, mode);
+                                      }}
+                                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                                    >
+                                      <Icon className="h-3 w-3 shrink-0" />
+                                      <span>{label}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
                               {/* Agent chat sessions list inside worktree card */}
                               {sessions.length > 0 && (
                                 <div className="space-y-0.5 border-t border-[var(--border-hairline)] px-1.5 py-1.5">
                                   {sessions.map((sess) => {
                                     const isSessActive = isActive && activeSid === sess.id;
+                                    const mode = sess.mode ?? 'chat';
+                                    const ModeIcon =
+                                      mode === 'tui'
+                                        ? SquareTerminal
+                                        : mode === 'pty'
+                                          ? Terminal
+                                          : MessageSquare;
+                                    const modeLabel =
+                                      mode === 'tui' ? 'TUI' : mode === 'pty' ? 'Терминал' : 'ChatUI';
+                                    const tooltip = sess.handoffSourceMode
+                                      ? `${modeLabel} · передано из ${sess.handoffSourceMode.toUpperCase()}`
+                                      : modeLabel;
                                     return (
                                       <div
                                         key={sess.id}
                                         onClick={() => void selectChatSession(wt, sess.id)}
+                                        title={tooltip}
                                         className={`group/sess flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
                                           isSessActive
                                             ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)]'
                                             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                                         }`}
                                       >
-                                        <span className="truncate">{sess.title}</span>
+                                        <span className="flex min-w-0 items-center gap-1.5">
+                                          <ModeIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                          <span className="truncate">{sess.title}</span>
+                                        </span>
                                         <div className="flex shrink-0 items-center gap-1">
                                           <span className="tabular text-[11px] text-[var(--text-muted)] group-hover/sess:hidden">
                                             {formatRelativeTime(sess.updatedAt)}

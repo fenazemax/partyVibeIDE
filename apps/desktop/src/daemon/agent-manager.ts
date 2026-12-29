@@ -102,7 +102,7 @@ export class AgentSessionManager {
         ? this.sessionStore.getAgentSession(descriptor.type, chatId, cwd)
         : null;
     const effectivePrompt =
-      descriptor.type === 'kimi' && options?.contextTurns?.length
+      !savedSession?.sessionId && options?.contextTurns?.length
         ? buildPromptWithConversationContext(prompt, options.contextTurns)
         : prompt;
 

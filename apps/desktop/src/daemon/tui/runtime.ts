@@ -315,6 +315,66 @@ export class TuiRuntime {
     return true;
   }
 
+  importSession(
+    client: string,
+    payload: {
+      id: string;
+      title?: string;
+      binding?: Binding;
+      messages?: Array<{ role: 'user' | 'assistant'; text: string; created?: number }>;
+    },
+  ): void {
+    const pane = this.panes.get(client);
+    if (!pane) return;
+    const { id, title, binding, messages } = payload;
+    if (!id) return;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = this.db.prepare('SELECT id FROM sessions WHERE id = ?').get(id);
+        if (!existing) {
+          this.db
+            .prepare(
+              `INSERT INTO sessions(id, tree, title, visited)
+               SELECT ?, ?, ?, COALESCE(MAX(visited), 0) + 1 FROM sessions WHERE tree = ?`,
+            )
+            .run(id, pane.tree, title ? title.slice(0, 72) : null, pane.tree);
+          if (binding) this.bind(id, binding);
+          if (messages && messages.length > 0) {
+            const insertMsg = this.db.prepare(
+              `INSERT INTO messages(session, run, role, text, status, created, attachments)
+               VALUES (?, ?, ?, ?, 'complete', ?, NULL)`,
+            );
+            const runId = randomUUID();
+            const now = Date.now();
+            for (const m of messages) {
+              if (!m.text) continue;
+              insertMsg.run(id, runId, m.role, m.text, m.created || now);
+            }
+          }
+        } else {
+          this.db
+            .prepare(
+              `UPDATE sessions SET visited = COALESCE((SELECT MAX(visited) + 1 FROM sessions WHERE tree = ?), 1)
+               WHERE tree = ? AND id = ?`,
+            )
+            .run(pane.tree, pane.tree, id);
+          if (binding && !this.runs.has(id)) {
+            this.bind(id, binding);
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+      pane.session = id;
+      this.snapshot(pane);
+    } catch {
+      pane.emit({ type: 'error', message: 'Failed to open session in TUI.' });
+    }
+  }
+
   dispatch(client: string, input: unknown): void {
     const pane = this.panes.get(client);
     if (!pane) return;
@@ -353,9 +413,16 @@ export class TuiRuntime {
           parseEffort(rawEffort) ??
           (previous && previous.account === account ? previous.effort : DEFAULT_EFFORT);
         const selection: Binding = { account, model, modelName: name, effort };
-        // A new account never inherits another registration's context or a local demo transcript.
-        if (previous ? previous.account !== account :
-          this.db.prepare('SELECT 1 FROM messages WHERE session = ? LIMIT 1').get(session)) {
+        // Keep the same session when switching between CLI providers so history stays unified;
+        // still isolate distinct native OAuth accounts and unbound local demo transcripts.
+        const switchingDistinctNativeAccount =
+          previous &&
+          previous.account !== account &&
+          (!previous.account.startsWith('cli:') || !account.startsWith('cli:'));
+        if (
+          switchingDistinctNativeAccount ||
+          (!previous && this.db.prepare('SELECT 1 FROM messages WHERE session = ? LIMIT 1').get(session))
+        ) {
           pane.session = this.create(pane.tree, selection);
         } else {
           if (this.runs.has(session)) return reject('Stop the reply before changing models');

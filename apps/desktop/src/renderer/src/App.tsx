@@ -161,6 +161,12 @@ export function App() {
     const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, chatId, event, source }) => {
       pushAgentEvent(worktreeId, event, chatId, source);
     });
+    const offSessionsChanged = window.partyvibe.onSessionsChanged?.((payload) => {
+      useAdeStore.getState().applySessionsChanged(payload);
+    });
+    const offSessionHandoff = window.partyvibe.onSessionHandoff?.((result) => {
+      useAdeStore.getState().applySessionHandoff(result);
+    });
     const offTui = window.partyvibe.onTuiActivity(tuiActivity => useAdeStore.setState({ tuiActivity }));
     const offTuiNotice = window.partyvibe.onTuiNotice(message => useAdeStore.getState().setToast(message));
     const offInbox = window.partyvibe.onOpenCodeInbox?.(({ chatId, update }) => {
@@ -203,6 +209,8 @@ export function App() {
 
     return () => {
       offAgent();
+      offSessionsChanged?.();
+      offSessionHandoff?.();
       offTui();
       offTuiNotice();
       offInbox?.();

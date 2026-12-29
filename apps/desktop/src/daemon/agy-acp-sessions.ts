@@ -12,7 +12,7 @@ import {
   type AgentEffort,
 } from '@partyvibe/agent-adapters';
 import { splitSavedAttachmentsForEvent, type SavedAttachment } from './attachments';
-import type { LocalStateStore } from './store';
+import type { AgentSessionStore } from './agent-manager';
 
 function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -274,7 +274,7 @@ export class AgyAcpSessionManager {
   private activeBySession = new Map<string, ActiveRun>();
   private pendingPermissions = new Map<string, PendingPermission>();
 
-  constructor(private readonly sessionStore?: LocalStateStore) {}
+  constructor(private readonly sessionStore?: AgentSessionStore) {}
 
   hasActiveRun(): boolean {
     return this.activeByWorktree.size > 0;

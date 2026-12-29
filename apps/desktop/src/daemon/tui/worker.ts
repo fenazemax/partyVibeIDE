@@ -17,6 +17,14 @@ export type RuntimeRequest =
   | { type: 'cli-done'; id: number; error?: string }
   | { type: 'logout'; account: string }
   | { type: 'theme'; name: string }
+  | {
+      type: 'import-session';
+      client: string;
+      id: string;
+      title?: string;
+      binding?: { account: string; model: string; modelName: string; effort: Effort };
+      messages?: Array<{ role: 'user' | 'assistant'; text: string; created?: number }>;
+    }
   | { type: 'command'; client: string; input: Record<string, unknown> };
 export type RuntimeResponse =
   | { type: 'event'; client: string; event: RuntimeEvent }
@@ -133,6 +141,14 @@ port.on('message', ({ data }: { data: RuntimeRequest }) => {
       break;
     case 'detach':
       runtime.detach(data.client);
+      break;
+    case 'import-session':
+      runtime.importSession(data.client, {
+        id: data.id,
+        title: data.title,
+        binding: data.binding,
+        messages: data.messages,
+      });
       break;
     case 'command':
       runtime.dispatch(data.client, data.input);

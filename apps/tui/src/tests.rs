@@ -2005,3 +2005,29 @@ fn mouse_move_only_redraws_when_hovered_link_changes() {
     assert!(app.input(move_to(0, 0)));
     assert!(!app.input(move_to(1, 0)));
 }
+
+#[test]
+fn handoff_slash_commands_emit_handoff_requests() {
+    let mut app = app();
+    app.input(Event::Paste("/handoff chat".into()));
+    key(&mut app, KeyCode::Enter);
+    let reqs = wire(&mut app);
+    assert!(
+        reqs.iter()
+            .any(|v| v.contains(r#""type":"handoff""#) && v.contains(r#""target":"chat""#)),
+        "{reqs:?}"
+    );
+
+    app.input(Event::Paste("/handoff pty".into()));
+    key(&mut app, KeyCode::Enter);
+    let reqs = wire(&mut app);
+    assert!(
+        reqs.iter()
+            .any(|v| v.contains(r#""type":"handoff""#) && v.contains(r#""target":"pty""#)),
+        "{reqs:?}"
+    );
+
+    app.input(Event::Paste("/handoff invalid".into()));
+    key(&mut app, KeyCode::Enter);
+    assert!(wire(&mut app).is_empty());
+}

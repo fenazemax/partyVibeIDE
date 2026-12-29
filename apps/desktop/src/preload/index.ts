@@ -30,12 +30,15 @@ import type {
   PromptAttachment,
   PromptDelivery,
   PromptImageAttachment,
+  ProviderSessionBinding,
   RelayRestart,
   RendererErrorReport,
+  SessionMode,
   SharedPort,
   ShellOption,
   SoundboardSoundId,
   StreamInfo,
+  UnifiedSessionRecord,
   WatcherActivity,
   WorktreeInfo,
   WorktreeMention,
@@ -213,8 +216,59 @@ export interface PartyVibeAPI {
     cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
   ) => () => void;
 
+  // Unified Sessions & Handoff
+  listSessions: (worktreeId?: string) => Promise<UnifiedSessionRecord[]>;
+  upsertSession: (session: UnifiedSessionRecord) => Promise<UnifiedSessionRecord>;
+  updateSession: (
+    sessionId: string,
+    patch: Partial<Pick<UnifiedSessionRecord, 'title' | 'mode' | 'agentType' | 'model' | 'effort' | 'privateChat' | 'updatedAt'>>,
+  ) => Promise<UnifiedSessionRecord | null>;
+  deleteSession: (sessionId: string) => Promise<{ ok: boolean }>;
+  getSessionEvents: (sessionId: string, limit?: number) => Promise<AgentEvent[]>;
+  appendSessionEvent: (sessionId: string, event: AgentEvent) => Promise<{ ok: boolean }>;
+  replaceSessionEvents: (sessionId: string, events: AgentEvent[]) => Promise<{ ok: boolean }>;
+  handoffSession: (opts: {
+    sourceSessionId: string;
+    targetMode: SessionMode;
+    targetAgentType?: AgentType;
+    terminalContextText?: string;
+    forceNew?: boolean;
+  }) => Promise<{
+    session: UnifiedSessionRecord;
+    events: AgentEvent[];
+    reused: boolean;
+    switchedInPlace: boolean;
+  }>;
+  listProviderSessions: (sessionId: string) => Promise<ProviderSessionBinding[]>;
+  migrateLegacySessions: (payload: {
+    sessionsByWorktree: Record<string, Array<{
+      id: string;
+      worktreeId: string;
+      title: string;
+      agentType: AgentType;
+      threadId?: string;
+      privateChat?: boolean;
+      mode?: SessionMode;
+      createdAt?: number;
+      updatedAt?: number;
+    }>>;
+    chatEventsBySession: Record<string, AgentEvent[]>;
+  }) => Promise<{ importedSessions: number }>;
+  onSessionsChanged: (
+    cb: (payload: { worktreeId: string; sessions: UnifiedSessionRecord[]; activeSessionId?: string }) => void,
+  ) => () => void;
+  onSessionHandoff: (
+    cb: (payload: {
+      session: UnifiedSessionRecord;
+      events: AgentEvent[];
+      reused: boolean;
+      switchedInPlace: boolean;
+    }) => void,
+  ) => () => void;
+
   // PTY
   spawnTui: (opts: TuiLaunch) => Promise<{ ok: boolean; pid: number; shell: string }>;
+  openTuiSession: (worktreeId: string, sessionId: string) => Promise<{ ok: boolean }>;
   selectTuiAgent: (id: string, agentType: AgentType) => Promise<void>;
   pasteTui: (id: string, text?: string) => void;
   pickTuiAttachments: (id: string) => Promise<{ ok: boolean; error?: string }>;
@@ -232,7 +286,10 @@ export interface PartyVibeAPI {
     shellId?: string;
     localWorktreeId?: string;
     shareWithParty?: boolean;
-  }) => Promise<{ ok: boolean; pid: number; shell: string }>;
+    chatSessionId?: string;
+    resumeProviderSessionId?: string;
+  }) => Promise<{ ok: boolean; pid: number; shell: string; resumedSessionId?: string | null }>;
+  capturePtyBuffer: (id: string) => Promise<string>;
   writePty: (id: string, data: string) => void;
   resizePty: (id: string, cols: number, rows: number) => void;
   setActiveSharedPty: (id: string) => void;
@@ -544,7 +601,41 @@ const api: PartyVibeAPI = {
     return () => ipcRenderer.removeListener('agents:event', listener);
   },
 
+  listSessions: (worktreeId) => ipcRenderer.invoke('sessions:list', worktreeId),
+  upsertSession: (session) => ipcRenderer.invoke('sessions:upsert', session),
+  updateSession: (sessionId, patch) => ipcRenderer.invoke('sessions:update', { sessionId, patch }),
+  deleteSession: (sessionId) => ipcRenderer.invoke('sessions:delete', sessionId),
+  getSessionEvents: (sessionId, limit) => ipcRenderer.invoke('sessions:events', { sessionId, limit }),
+  appendSessionEvent: (sessionId, event) => ipcRenderer.invoke('sessions:appendEvent', { sessionId, event }),
+  replaceSessionEvents: (sessionId, events) => ipcRenderer.invoke('sessions:replaceEvents', { sessionId, events }),
+  handoffSession: (opts) => ipcRenderer.invoke('sessions:handoff', opts),
+  listProviderSessions: (sessionId) => ipcRenderer.invoke('sessions:providerSessions', sessionId),
+  migrateLegacySessions: (payload) => ipcRenderer.invoke('sessions:migrateLegacy', payload),
+  onSessionsChanged: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: { worktreeId: string; sessions: UnifiedSessionRecord[]; activeSessionId?: string },
+    ) => cb(payload);
+    ipcRenderer.on('sessions:changed', listener);
+    return () => ipcRenderer.removeListener('sessions:changed', listener);
+  },
+  onSessionHandoff: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: {
+        session: UnifiedSessionRecord;
+        events: AgentEvent[];
+        reused: boolean;
+        switchedInPlace: boolean;
+      },
+    ) => cb(payload);
+    ipcRenderer.on('sessions:handoff', listener);
+    return () => ipcRenderer.removeListener('sessions:handoff', listener);
+  },
+
   spawnTui: (opts) => ipcRenderer.invoke('tui:spawn', opts),
+  openTuiSession: (worktreeId, sessionId) =>
+    ipcRenderer.invoke('tui:openSession', { worktreeId, sessionId }),
   selectTuiAgent: (id, agentType) => ipcRenderer.invoke('tui:selectAgent', id, agentType),
   pasteTui: (id, text) => ipcRenderer.send('tui:paste', id, text),
   pickTuiAttachments: (id) => ipcRenderer.invoke('tui:pickAttachments', id),
@@ -566,6 +657,7 @@ const api: PartyVibeAPI = {
   },
   listShells: () => ipcRenderer.invoke('pty:shells'),
   spawnPty: (opts) => ipcRenderer.invoke('pty:spawn', opts),
+  capturePtyBuffer: (id) => ipcRenderer.invoke('pty:captureBuffer', id),
   writePty: (id, data) => ipcRenderer.send('pty:write', { id, data }),
   resizePty: (id, cols, rows) => ipcRenderer.send('pty:resize', { id, cols, rows }),
   setActiveSharedPty: (id) => ipcRenderer.send('pty:activate', id),
