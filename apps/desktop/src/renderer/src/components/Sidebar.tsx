@@ -30,7 +30,15 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import type { RemoteWorktree, WorktreeVisibility } from '@partyvibe/shared';
+import {
+  canKickFromSpace,
+  canModerateVoice,
+  getAssignableSpaceRoles,
+  getSpaceRole,
+  type RemoteWorktree,
+  type SpaceRole,
+  type WorktreeVisibility,
+} from '@partyvibe/shared';
 import { voiceManager } from '../services/voiceManager';
 import { SOUNDBOARD_SOUND_BY_ID } from '../services/soundboard';
 import { useAdeStore } from '../store/adeStore';
@@ -50,6 +58,12 @@ import {
   type CollapsedProjectsState,
   type ProjectCollapseGroup,
 } from '../utils/sidebarCollapse';
+
+const SPACE_ROLE_BADGE: Partial<Record<SpaceRole, { label: string; className: string }>> = {
+  owner: { label: 'Овнер', className: 'bg-[var(--accent)]/15 text-[var(--accent)]' },
+  admin: { label: 'Админ', className: 'bg-[var(--sem-warn)]/15 text-[var(--sem-warn)]' },
+  moderator: { label: 'Модер', className: 'bg-[var(--sem-add)]/15 text-[var(--sem-add)]' },
+};
 
 const VISIBILITY_CYCLE: WorktreeVisibility[] = ['party', 'diff_only', 'private'];
 
@@ -86,10 +100,15 @@ export function Sidebar() {
     party,
     voiceSpaceId,
     voiceMuted,
+    voiceServerMuted,
     voiceDeafened,
     voicePeersBySpace,
     voiceSpeakingUserIds,
     voicePeerAudio,
+    voiceServerMute,
+    voiceKick,
+    setSpaceRole,
+    kickFromSpace,
     streamVolume,
     streamMuted,
     addProject,
@@ -215,6 +234,7 @@ export function Sidebar() {
   const [selectedSpeakerId, setSelectedSpeakerId] = useState('');
   const [audioMenu, setAudioMenu] = useState<
     | { kind: 'voice'; userId: string; title: string; pos: AudioContextMenuPosition }
+    | { kind: 'member'; userId: string; title: string; pos: AudioContextMenuPosition }
     | { kind: 'stream'; title: string; pos: AudioContextMenuPosition }
     | null
   >(null);
@@ -1281,10 +1301,36 @@ export function Sidebar() {
                       .filter((m) => m.id !== party.user?.id)
                       .map((m) => {
                         const isFriend = party.friends.some((f) => f.id === m.id);
+                        const myRole = party.user
+                          ? getSpaceRole(activeSpace, party.user.id)
+                          : 'member';
+                        const memberRole = getSpaceRole(activeSpace, m.id);
+                        const roleBadge = SPACE_ROLE_BADGE[memberRole];
+                        const canAct =
+                          canModerateVoice(myRole, memberRole) ||
+                          canKickFromSpace(myRole, memberRole) ||
+                          getAssignableSpaceRoles(myRole, memberRole).length > 0;
+                        const displayName = m.handle.split('#')[0] ?? m.handle;
                         return (
                           <div
                             key={m.id}
-                            className="flex items-center justify-between gap-2 text-[13px]"
+                            onContextMenu={
+                              canAct
+                                ? (e) => {
+                                    e.preventDefault();
+                                    setAudioMenu({
+                                      kind: 'member',
+                                      userId: m.id,
+                                      title: displayName,
+                                      pos: { x: e.clientX, y: e.clientY },
+                                    });
+                                  }
+                                : undefined
+                            }
+                            title={canAct ? `${m.handle} (ПКМ для управления)` : m.handle}
+                            className={`flex items-center justify-between gap-2 rounded-md px-1 py-0.5 text-[13px] ${
+                              canAct ? 'hover:bg-[var(--bg-hover)]' : ''
+                            }`}
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <UserAvatar
@@ -1294,8 +1340,17 @@ export function Sidebar() {
                                 size="xs"
                               />
                               <div className="min-w-0">
-                                <div className="truncate text-[13px] text-[var(--text-primary)]">
-                                  {m.handle}
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-[13px] text-[var(--text-primary)]">
+                                    {m.handle}
+                                  </span>
+                                  {roleBadge && (
+                                    <span
+                                      className={`shrink-0 rounded px-1 py-0.2 text-[10px] font-medium ${roleBadge.className}`}
+                                    >
+                                      {roleBadge.label}
+                                    </span>
+                                  )}
                                 </div>
                                 {m.statusText && (
                                   <div className="truncate text-[11px] text-[var(--text-muted)]">
@@ -1418,6 +1473,8 @@ export function Sidebar() {
                           (!voiceDeafened || isMe);
                         const member = activeSpace.members.find((m) => m.id === vp.userId);
                         const displayName = vp.handle.split('#')[0] ?? vp.handle;
+                        const peerRole = getSpaceRole(activeSpace, vp.userId);
+                        const peerRoleBadge = SPACE_ROLE_BADGE[peerRole];
 
                         return (
                           <div
@@ -1472,6 +1529,13 @@ export function Sidebar() {
                               >
                                 {displayName}
                               </span>
+                              {peerRoleBadge && (
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.2 text-[10px] font-medium ${peerRoleBadge.className}`}
+                                >
+                                  {peerRoleBadge.label}
+                                </span>
+                              )}
                               {soundboardLastEvent &&
                                 soundboardLastEvent.spaceId === activeSpace.id &&
                                 soundboardLastEvent.senderId === vp.userId && (
@@ -1528,7 +1592,18 @@ export function Sidebar() {
                                 </button>
                               )}
                               {vp.muted && (
-                                <span title="Микрофон выключен">
+                                <span
+                                  title={
+                                    vp.serverMuted
+                                      ? 'Микрофон отключён модератором'
+                                      : 'Микрофон выключен'
+                                  }
+                                  className={
+                                    vp.serverMuted
+                                      ? 'rounded bg-[var(--sem-del)]/15 p-0.5'
+                                      : undefined
+                                  }
+                                >
                                   <MicOff className="h-3.5 w-3.5 text-[var(--sem-del)]" />
                                 </span>
                               )}
@@ -1568,12 +1643,21 @@ export function Sidebar() {
                         <button
                           type="button"
                           onClick={toggleVoiceMute}
+                          aria-disabled={voiceServerMuted}
                           className={`rounded p-1.5 transition-colors duration-150 ${
-                            voiceMuted
-                              ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                            voiceServerMuted
+                              ? 'cursor-not-allowed bg-[var(--sem-del)]/25 text-[var(--sem-del)] opacity-75'
+                              : voiceMuted
+                                ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
+                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                           }`}
-                          title={voiceMuted ? 'Включить микрофон' : 'Выключить микрофон'}
+                          title={
+                            voiceServerMuted
+                              ? 'Микрофон отключён модератором'
+                              : voiceMuted
+                                ? 'Включить микрофон'
+                                : 'Выключить микрофон'
+                          }
                         >
                           {voiceMuted ? (
                             <MicOff className="h-3.5 w-3.5" />
@@ -1728,6 +1812,7 @@ export function Sidebar() {
         open={audioMenu !== null}
         position={audioMenu?.pos ?? null}
         title={audioMenu?.title ?? ''}
+        showAudioControls={audioMenu?.kind !== 'member'}
         volume={
           audioMenu?.kind === 'voice'
             ? (voicePeerAudio[audioMenu.userId]?.volume ?? 100)
@@ -1740,13 +1825,46 @@ export function Sidebar() {
         }
         muteLabel={audioMenu?.kind === 'voice' ? 'Локально замьютить' : 'Выключить звук'}
         unmuteLabel={audioMenu?.kind === 'voice' ? 'Локально размьютить' : 'Включить звук'}
+        moderation={(() => {
+          if (
+            !audioMenu ||
+            audioMenu.kind === 'stream' ||
+            !activeSpace ||
+            !party?.user
+          ) {
+            return null;
+          }
+          const myRole = getSpaceRole(activeSpace, party.user.id);
+          const targetRole = getSpaceRole(activeSpace, audioMenu.userId);
+          const inVoice = (voicePeersBySpace[activeSpace.id] ?? []).some(
+            (p) => p.userId === audioMenu.userId,
+          );
+          const serverMuted = Boolean(
+            activeSpace.voiceMutedUserIds?.includes(audioMenu.userId) ||
+              (voicePeersBySpace[activeSpace.id] ?? []).find((p) => p.userId === audioMenu.userId)
+                ?.serverMuted,
+          );
+          return {
+            targetRole,
+            canModerateVoice: canModerateVoice(myRole, targetRole),
+            inVoice,
+            serverMuted,
+            assignableRoles: getAssignableSpaceRoles(myRole, targetRole),
+            canKickFromSpace: canKickFromSpace(myRole, targetRole),
+            onToggleServerMute: () =>
+              voiceServerMute(activeSpace.id, audioMenu.userId, !serverMuted),
+            onVoiceKick: () => voiceKick(activeSpace.id, audioMenu.userId),
+            onSetRole: (role) => setSpaceRole(activeSpace.id, audioMenu.userId, role),
+            onKickFromSpace: () => kickFromSpace(activeSpace.id, audioMenu.userId),
+          };
+        })()}
         onVolumeChange={(v) => {
-          if (!audioMenu) return;
+          if (!audioMenu || audioMenu.kind === 'member') return;
           if (audioMenu.kind === 'voice') setVoicePeerVolume(audioMenu.userId, v);
           else setStreamVolume(v);
         }}
         onToggleMute={() => {
-          if (!audioMenu) return;
+          if (!audioMenu || audioMenu.kind === 'member') return;
           if (audioMenu.kind === 'voice') toggleVoicePeerLocalMute(audioMenu.userId);
           else toggleStreamMute();
         }}

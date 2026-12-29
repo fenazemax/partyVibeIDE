@@ -151,7 +151,12 @@ class VoiceMeshManager {
     }
   }
 
-  async join(spaceId: string, myUserId: string, inputDeviceId?: string): Promise<void> {
+  async join(
+    spaceId: string,
+    myUserId: string,
+    inputDeviceId?: string,
+    initialMuted = false,
+  ): Promise<void> {
     if (this.spaceId === spaceId && this.myUserId === myUserId && this.localStream) return;
     this.leave();
     const session = this.session;
@@ -171,11 +176,16 @@ class VoiceMeshManager {
     this.spaceId = spaceId;
     this.myUserId = myUserId;
     this.localStream = stream;
-    this.muted = false;
+    this.muted = initialMuted;
     this.deafened = false;
+    if (initialMuted) {
+      for (const track of stream.getAudioTracks()) {
+        track.enabled = false;
+      }
+    }
 
     this.attachAnalyser(myUserId, stream);
-    window.partyvibe.partyVoiceJoin(spaceId, false);
+    window.partyvibe.partyVoiceJoin(spaceId, initialMuted);
   }
 
   private requestMicrophone(): Promise<MediaStream | null> {
@@ -267,6 +277,15 @@ class VoiceMeshManager {
     this.stopSpeakingLoop();
     this.spaceId = null;
     this.myUserId = null;
+  }
+
+  forceLocalMute(muted: boolean): void {
+    this.muted = muted;
+    if (this.localStream) {
+      for (const track of this.localStream.getAudioTracks()) {
+        track.enabled = !muted;
+      }
+    }
   }
 
   setMuted(muted: boolean): void {

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { WebSocket } from 'ws';
 import {
   AgentEventRedactor,
+  canModerateVoice,
   REMOTE_TERMINAL_BUFFER_LIMIT,
   redactDraft,
   type CanvasPin,
@@ -1407,11 +1408,13 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!voiceBySpace.has(space.id)) {
         voiceBySpace.set(space.id, new Map());
       }
+      const serverMuted = store.isVoiceServerMuted(space.id, userId);
       voiceBySpace.get(space.id)!.set(userId, {
         userId,
         handle: `${user.username}#${user.tag}`,
         avatarColor: user.avatarColor,
-        muted: Boolean(msg.muted),
+        muted: Boolean(msg.muted) || serverMuted,
+        serverMuted,
       });
       broadcastVoicePeers(space.id);
       return;
@@ -1429,9 +1432,118 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     if (msg.type === 'voice.mute') {
       const p = voiceBySpace.get(msg.spaceId)?.get(userId);
       if (p) {
-        p.muted = msg.muted;
+        const serverMuted = store.isVoiceServerMuted(msg.spaceId, userId);
+        if (serverMuted && !msg.muted) {
+          p.muted = true;
+          p.serverMuted = true;
+          broadcastVoicePeers(msg.spaceId);
+          socket.send(JSON.stringify({ type: 'error', message: 'Микрофон отключён модератором' }));
+          return;
+        }
+        p.muted = msg.muted || serverMuted;
+        p.serverMuted = serverMuted;
         broadcastVoicePeers(msg.spaceId);
       }
+      return;
+    }
+
+    if (msg.type === 'voice.serverMute') {
+      const actor = store.getUserById(userId);
+      if (!actor) return;
+      const res = store.setVoiceServerMuted(userId, msg.spaceId, msg.targetUserId, msg.muted);
+      if (!res.ok || !res.space) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error ?? 'Недостаточно прав' }));
+        return;
+      }
+      const p = voiceBySpace.get(msg.spaceId)?.get(msg.targetUserId);
+      if (p) {
+        p.serverMuted = msg.muted;
+        if (msg.muted) {
+          p.muted = true;
+        }
+        broadcastVoicePeers(msg.spaceId);
+      }
+      sendToUser(msg.targetUserId, {
+        type: 'voice.serverMuted',
+        spaceId: msg.spaceId,
+        muted: msg.muted,
+        byHandle: `${actor.username}#${actor.tag}`,
+      });
+      broadcastStateToUsers(res.space.memberIds);
+      return;
+    }
+
+    if (msg.type === 'voice.kick') {
+      const space = store.getSpaceById(msg.spaceId);
+      const actor = store.getUserById(userId);
+      if (
+        !space ||
+        !actor ||
+        !space.memberIds.includes(userId) ||
+        userId === msg.targetUserId ||
+        !space.memberIds.includes(msg.targetUserId)
+      ) {
+        return;
+      }
+      const actorRole = store.getMemberRole(space.id, userId);
+      const targetRole = store.getMemberRole(space.id, msg.targetUserId);
+      if (!canModerateVoice(actorRole, targetRole)) {
+        socket.send(
+          JSON.stringify({
+            type: 'error',
+            message: 'Недостаточно прав для кика из голосового канала',
+          }),
+        );
+        return;
+      }
+      const room = voiceBySpace.get(space.id);
+      if (room?.delete(msg.targetUserId)) {
+        if (room.size === 0) voiceBySpace.delete(space.id);
+        broadcastVoicePeers(space.id);
+        sendToUser(msg.targetUserId, {
+          type: 'voice.kicked',
+          spaceId: space.id,
+          byHandle: `${actor.username}#${actor.tag}`,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'space.setRole') {
+      const res = store.setMemberRole(userId, msg.spaceId, msg.targetUserId, msg.role);
+      if (!res.ok || !res.space) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error ?? 'Недостаточно прав' }));
+        return;
+      }
+      broadcastStateToUsers(res.space.memberIds);
+      return;
+    }
+
+    if (msg.type === 'space.kick') {
+      const actor = store.getUserById(userId);
+      if (!actor) return;
+      const res = store.kickMemberFromSpace(userId, msg.spaceId, msg.targetUserId);
+      if (!res.ok || !res.affectedUserIds) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error ?? 'Недостаточно прав' }));
+        return;
+      }
+      const watched = activeWorktreeByUser.get(msg.targetUserId);
+      if (watched && store.getWorktreeById(watched)?.spaceId === msg.spaceId) {
+        setUserWatching(msg.targetUserId, null);
+      }
+      const room = voiceBySpace.get(msg.spaceId);
+      if (room?.delete(msg.targetUserId)) {
+        if (room.size === 0) voiceBySpace.delete(msg.spaceId);
+        broadcastVoicePeers(msg.spaceId);
+      }
+      pruneLiveState();
+      sendToUser(msg.targetUserId, {
+        type: 'space.kicked',
+        spaceId: msg.spaceId,
+        spaceName: res.spaceName ?? 'пространство',
+        byHandle: `${actor.username}#${actor.tag}`,
+      });
+      broadcastStateToUsers(res.affectedUserIds);
       return;
     }
 
