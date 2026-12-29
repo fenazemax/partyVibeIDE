@@ -3,6 +3,7 @@ import {
   sensitivePrompt,
   type AgentNotificationPayload,
   type AgentType,
+  type SessionMode,
 } from '@partyvibe/shared';
 
 export interface NotificationSessionLike {
@@ -71,21 +72,23 @@ export function isViewingNotificationTarget(
   visibility: NotificationVisibility,
   worktreeId: string,
   chatId: string,
+  mode: SessionMode = 'chat',
 ): boolean {
-  return (
-    visibility.windowFocused &&
-    visibility.activeWorktreeId === worktreeId &&
-    visibility.activeChatId === chatId &&
-    visibility.centerMode === 'chat'
-  );
+  if (!visibility.windowFocused || visibility.activeWorktreeId !== worktreeId) return false;
+  if (visibility.centerMode !== mode) return false;
+  if (mode === 'chat') {
+    return visibility.activeChatId === chatId;
+  }
+  return !chatId || !visibility.activeChatId || visibility.activeChatId === chatId;
 }
 
 export function shouldShowSystemNotification(
   visibility: NotificationVisibility,
   worktreeId: string,
   chatId: string,
+  mode: SessionMode = 'chat',
 ): boolean {
-  return !isViewingNotificationTarget(visibility, worktreeId, chatId);
+  return !isViewingNotificationTarget(visibility, worktreeId, chatId, mode);
 }
 
 export function doneNotificationId(worktreeId: string, chatId: string, eventId: string): string {
@@ -101,6 +104,8 @@ export function buildAgentDoneNotification(options: {
   chatId: string;
   eventId: string;
   state: 'idle' | 'error';
+  mode?: SessionMode;
+  detail?: string;
   context: NotificationContext;
 }): AgentNotificationPayload {
   const { worktreeName, location, chatTitle } = targetContext(
@@ -108,11 +113,15 @@ export function buildAgentDoneNotification(options: {
     options.worktreeId,
     options.chatId,
   );
+  const mode = options.mode ?? 'chat';
+  const modePrefix = mode === 'tui' ? 'TUI · ' : mode === 'pty' ? 'Терминал · ' : '';
   const title =
     options.state === 'error'
-      ? `Агент завершился с ошибкой · ${worktreeName}`
-      : `Агент завершил работу · ${worktreeName}`;
-  const body = [location, chatTitle].filter(Boolean).join(' · ') || 'PartyVibeIDE';
+      ? `${modePrefix}Агент завершился с ошибкой · ${worktreeName}`
+      : `${modePrefix}Агент завершил работу · ${worktreeName}`;
+  const detailText = options.detail ? cleanText(options.detail, 140) : '';
+  const body =
+    [detailText, location, chatTitle].filter(Boolean).join(' · ') || 'PartyVibeIDE';
   return {
     id: doneNotificationId(options.worktreeId, options.chatId, options.eventId),
     kind: 'done',
@@ -120,6 +129,7 @@ export function buildAgentDoneNotification(options: {
     body,
     worktreeId: options.worktreeId,
     chatId: options.chatId,
+    mode,
   };
 }
 

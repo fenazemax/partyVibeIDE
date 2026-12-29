@@ -25,6 +25,7 @@ import {
   Radio,
   RefreshCw,
   Settings2,
+  Square,
   SquareTerminal,
   Terminal,
   Trash2,
@@ -121,6 +122,7 @@ export function Sidebar() {
     syncProjectCodeGraph,
     createWorktree,
     removeWorktree,
+    stopWorktreeProcesses,
     selectWorktree,
     createChatSession,
     selectChatSession,
@@ -231,6 +233,31 @@ export function Sidebar() {
   );
   const [openSpaceMenuId, setOpenSpaceMenuId] = useState<string | null>(null);
   const [creatingSessionForWt, setCreatingSessionForWt] = useState<string | null>(null);
+  const [worktreeMenu, setWorktreeMenu] = useState<{
+    wt: (typeof worktreesByProject)[string][number];
+    projectId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const worktreeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!worktreeMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setWorktreeMenu(null);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (!worktreeMenuRef.current?.contains(e.target as Node)) {
+        setWorktreeMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [worktreeMenu]);
   const [showPartyNewProjInput, setShowPartyNewProjInput] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
@@ -550,6 +577,18 @@ export function Sidebar() {
                               {/* Worktree card header */}
                               <div
                                 onClick={() => void selectWorktree(wt)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const menuWidth = 252;
+                                  const menuHeight = wt.isMain ? 88 : 128;
+                                  setWorktreeMenu({
+                                    wt,
+                                    projectId: proj.id,
+                                    x: Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8)),
+                                    y: Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8)),
+                                  });
+                                }}
                                 className="group flex cursor-pointer items-start justify-between gap-1.5 px-2.5 py-2"
                               >
                                 <div className="flex min-w-0 flex-1 items-start gap-2">
@@ -1924,6 +1963,62 @@ export function Sidebar() {
         }}
         onClose={closeAudioMenu}
       />
+      {worktreeMenu &&
+        createPortal(
+          <div
+            ref={worktreeMenuRef}
+            role="menu"
+            aria-label="Действия worktree"
+            style={{ top: worktreeMenu.y, left: worktreeMenu.x }}
+            className="fixed z-50 min-w-[236px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 text-[12.5px] text-[var(--text-primary)] shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const { projectId, wt } = worktreeMenu;
+                setWorktreeMenu(null);
+                void stopWorktreeProcesses(projectId, wt.path, wt.id);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <Square className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span>Остановить все процессы и сессии</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const { wt } = worktreeMenu;
+                setWorktreeMenu(null);
+                copyText(wt.path, 'путь worktree');
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span>Копировать путь</span>
+            </button>
+            {!worktreeMenu.wt.isMain && (
+              <>
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const { projectId, wt } = worktreeMenu;
+                    setWorktreeMenu(null);
+                    void removeWorktree(projectId, wt.path);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--sem-del)] transition-colors hover:bg-[var(--sem-del)]/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>Удалить worktree</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
     </aside>
   );
 }

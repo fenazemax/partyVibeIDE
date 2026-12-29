@@ -100,6 +100,10 @@ export interface PartyVibeAPI {
     worktreePath: string,
     force?: boolean,
   ) => Promise<WorktreeInfo[]>;
+  stopWorktreeProcesses: (
+    projectId: string,
+    worktreePath: string,
+  ) => Promise<{ ok: boolean; stoppedPtys: number; stoppedWatcher: boolean }>;
   setWorktreeVisibility: (
     worktreePath: string,
     visibility: WorktreeVisibility,
@@ -214,6 +218,16 @@ export interface PartyVibeAPI {
   stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
     cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
+  ) => () => void;
+  onModeTurnComplete: (
+    cb: (payload: {
+      worktreeId: string;
+      chatId: string;
+      mode: 'tui' | 'pty';
+      state: 'idle' | 'error';
+      eventId: string;
+      detail?: string;
+    }) => void,
   ) => () => void;
 
   // Unified Sessions & Handoff
@@ -519,6 +533,8 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('worktrees:create', { projectId, name }),
   removeWorktree: (projectId, worktreePath, force) =>
     ipcRenderer.invoke('worktrees:remove', { projectId, worktreePath, force }),
+  stopWorktreeProcesses: (projectId, worktreePath) =>
+    ipcRenderer.invoke('worktrees:stopProcesses', { projectId, worktreePath }),
   setWorktreeVisibility: (worktreePath, visibility) =>
     ipcRenderer.invoke('worktrees:setVisibility', { worktreePath, visibility }),
   watchWorktree: (worktreePath) => ipcRenderer.invoke('worktrees:watch', worktreePath),
@@ -599,6 +615,21 @@ const api: PartyVibeAPI = {
     ) => cb(payload);
     ipcRenderer.on('agents:event', listener);
     return () => ipcRenderer.removeListener('agents:event', listener);
+  },
+  onModeTurnComplete: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: {
+        worktreeId: string;
+        chatId: string;
+        mode: 'tui' | 'pty';
+        state: 'idle' | 'error';
+        eventId: string;
+        detail?: string;
+      },
+    ) => cb(payload);
+    ipcRenderer.on('agents:modeTurnComplete', listener);
+    return () => ipcRenderer.removeListener('agents:modeTurnComplete', listener);
   },
 
   listSessions: (worktreeId) => ipcRenderer.invoke('sessions:list', worktreeId),

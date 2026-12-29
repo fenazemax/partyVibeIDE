@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Check,
   CornerUpLeft,
   Download,
@@ -151,6 +152,25 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const draftKey = activeRemoteWorktree
     ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : `${selectedAgent}:${chatId}`;
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
+  const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+  const prevEventsLenRef = useRef(0);
+
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const away = distanceFromBottom > 80;
+    setIsAwayFromBottom(away);
+    if (!away) setHasUnreadBelow(false);
+  }, []);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    bottomRef.current?.scrollIntoView({ behavior });
+    setIsAwayFromBottom(false);
+    setHasUnreadBelow(false);
+  }, []);
 
   useEffect(() => {
     if (centerMode === 'chat' && !isSpectator && selectedAgent !== 'pty') {
@@ -515,11 +535,28 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     setCommentingAnchor(null);
     setCommentText('');
     setSelectedScript('');
+    setIsAwayFromBottom(false);
+    setHasUnreadBelow(false);
+    prevEventsLenRef.current = events.length;
+    requestAnimationFrame(() => {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    });
   }, [currentWorktreeId, party?.activeSpaceId, localKey, threadId]);
 
+  // Do not force-scroll on agent actions (#114); only flag new content below the fold.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [currentWorktreeId, localKey, events.length, threadId, Boolean(visibleDraft)]);
+    if (events.length > prevEventsLenRef.current) {
+      const el = chatScrollRef.current;
+      if (el) {
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distanceFromBottom > 80) {
+          setIsAwayFromBottom(true);
+          setHasUnreadBelow(true);
+        }
+      }
+    }
+    prevEventsLenRef.current = events.length;
+  }, [events.length]);
 
   useEffect(() => {
     if (!previewLightboxSrc) return;
@@ -690,6 +727,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
           [targetKey]: (prev[targetKey] ?? []).filter((a) => !sentIds.has(a.id)),
         }));
       }
+      requestAnimationFrame(() => scrollToBottom('smooth'));
     } catch (error) {
       useAdeStore.getState().setToast(formatUiError(error, { action: 'отправить сообщение' }));
     }
@@ -896,7 +934,11 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 }}
               />
             )}
-            <div className="relative h-full overflow-y-auto">
+            <div
+              ref={chatScrollRef}
+              onScroll={handleChatScroll}
+              className="relative h-full overflow-y-auto"
+            >
               <div className="relative min-h-full px-6 py-6">
               <ChatCanvasOverlay
                 globalWorktreeId={globalCanvasWorktreeId}
@@ -983,6 +1025,20 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             </div>
             </div>
             </div>
+            {isAwayFromBottom && (
+              <button
+                type="button"
+                onClick={() => scrollToBottom('smooth')}
+                aria-label="Прокрутить вниз к последнему сообщению"
+                title={hasUnreadBelow ? 'Есть новые сообщения ниже' : 'Вниз'}
+                className="absolute bottom-3 left-1/2 z-20 inline-flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 text-[var(--text-primary)] shadow-md backdrop-blur-sm transition-all duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <ArrowDown className="h-4 w-4" />
+                {hasUnreadBelow && (
+                  <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-elevated)]" />
+                )}
+              </button>
+            )}
           </div>
 
           {/* Agent HUD (todo list + background tasks) docked directly above composer */}
@@ -1446,7 +1502,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 }
                 className="min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
-              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 pt-1">
                 {!isSpectator && selectedAgent !== 'pty' ? (
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <input

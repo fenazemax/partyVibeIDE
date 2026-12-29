@@ -59,6 +59,7 @@ export interface WorktreeMention {
 export interface AgentNotificationTarget {
   worktreeId: string;
   chatId: string;
+  mode?: SessionMode;
   requestId?: string;
 }
 

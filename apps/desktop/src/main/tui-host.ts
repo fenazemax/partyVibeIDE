@@ -109,7 +109,12 @@ export class TuiHost {
     private readonly localTree: (cwd: string, id: string) => Promise<WorktreeInfo>,
     private readonly assertCanStart: () => void,
     private readonly share?: TuiShareCallbacks,
-    private readonly onTurnComplete?: (worktreeId: string, cwd: string) => void,
+    private readonly onTurnComplete?: (
+      worktreeId: string,
+      cwd: string,
+      sessionId?: string,
+      state?: 'idle' | 'error',
+    ) => void,
     private readonly openCodeCommands?: (cwd: string) => Promise<Array<{ name: string; description?: string }>>,
   ) {}
 
@@ -262,7 +267,7 @@ export class TuiHost {
               },
             });
           }
-          this.onTurnComplete?.(resolvedTree.id, resolvedTree.path);
+          this.onTurnComplete?.(resolvedTree.id, resolvedTree.path, session, 'idle');
         })().then(
           () => {
             this.cliControllers.delete(id);
@@ -270,8 +275,12 @@ export class TuiHost {
             if (worker === this.worker) this.post({ type: 'cli-done', id });
           },
           (error) => {
+            const meta = this.cliWorktrees.get(id);
             this.cliControllers.delete(id);
             this.cliWorktrees.delete(id);
+            if (!controller.signal.aborted && meta) {
+              this.onTurnComplete?.(meta.tree, meta.cwd, session, 'error');
+            }
             if (worker === this.worker) {
               this.post({ type: 'cli-done', id, error: providerMessage(error) });
             }
@@ -323,10 +332,22 @@ export class TuiHost {
             });
           }
           this.syncTuiStateToUnifiedStore(pane, msg.event);
-        } else if (msg.event.type === 'delta' && msg.event.status === 'complete' && pane.state) {
-          // Sync completed native ChatGPT replies into UnifiedSessionStore so ChatUI handoff sees them.
-          if (pane.state.account && !isCliAccount(pane.state.account) && this.bridge) {
-            this.syncNativeChatGptCompletion(pane, msg.event.session, msg.event.id, msg.event.text);
+        } else if (
+          msg.event.type === 'delta' &&
+          (msg.event.status === 'complete' || msg.event.status === 'interrupted') &&
+          pane.state
+        ) {
+          // Sync completed native ChatGPT replies into UnifiedSessionStore and emit turn completion.
+          if (pane.state.account && !isCliAccount(pane.state.account)) {
+            if (msg.event.status === 'complete' && this.bridge) {
+              this.syncNativeChatGptCompletion(pane, msg.event.session, msg.event.id, msg.event.text);
+            }
+            this.onTurnComplete?.(
+              pane.tree,
+              pane.cwd,
+              msg.event.session,
+              msg.event.status === 'complete' ? 'idle' : 'error',
+            );
           }
         } else if (msg.event.type === 'theme' && pane.state) {
           pane.state.theme = msg.event.name;

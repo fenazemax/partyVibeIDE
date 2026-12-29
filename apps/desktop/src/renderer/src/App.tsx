@@ -161,6 +161,9 @@ export function App() {
     const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, chatId, event, source }) => {
       pushAgentEvent(worktreeId, event, chatId, source);
     });
+    const offModeTurnComplete = window.partyvibe.onModeTurnComplete?.((payload) => {
+      useAdeStore.getState().handleModeTurnComplete(payload);
+    });
     const offSessionsChanged = window.partyvibe.onSessionsChanged?.((payload) => {
       useAdeStore.getState().applySessionsChanged(payload);
     });
@@ -209,6 +212,7 @@ export function App() {
 
     return () => {
       offAgent();
+      offModeTurnComplete?.();
       offSessionsChanged?.();
       offSessionHandoff?.();
       offTui();
