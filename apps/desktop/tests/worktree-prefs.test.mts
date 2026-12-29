@@ -288,7 +288,7 @@ test('adeStore keeps mode, agents, model, effort and spectator view isolated per
     assert.equal(useAdeStore.getState().worktreePrefsById['wt-a']?.chatAgent, 'opencode');
     assert.equal(useAdeStore.getState().worktreePrefsById['wt-b']?.chatAgent, 'agy');
 
-    // 8b. Explicitly clicking a chat session in A switches ONLY A to chat + session agent, leaving tuiAgent & B intact
+    // 8b. Clicking a chat session or creating a new chat on a TUI worktree preserves TUI mode (#94)
     useAdeStore.getState().setCenterMode('tui');
     assert.equal(useAdeStore.getState().centerMode, 'tui');
     useAdeStore.setState((s) => ({
@@ -309,10 +309,29 @@ test('adeStore keeps mode, agents, model, effort and spectator view isolated per
       },
     }));
     await useAdeStore.getState().selectChatSession(wtA, 'sess-agy');
-    assert.equal(useAdeStore.getState().centerMode, 'chat');
-    assert.equal(useAdeStore.getState().selectedAgent, 'agy');
+    assert.equal(useAdeStore.getState().centerMode, 'tui');
+    assert.equal(useAdeStore.getState().activeSessionIdByWorktree['wt-a'], 'sess-agy');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-a']?.centerMode, 'tui');
     assert.equal(useAdeStore.getState().worktreePrefsById['wt-a']?.tuiAgent, 'codex');
     assert.equal(useAdeStore.getState().worktreePrefsById['wt-b']?.chatAgent, 'agy');
+
+    await useAdeStore.getState().createChatSession(wtA);
+    assert.equal(useAdeStore.getState().centerMode, 'tui');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-a']?.centerMode, 'tui');
+
+    // 8c. Switching A(TUI) -> B(ChatUI) -> A via session row or notification preserves TUI (#94)
+    await useAdeStore.getState().selectWorktree(wtB);
+    assert.equal(useAdeStore.getState().centerMode, 'chat');
+    // Closing/updating a hidden panel scoped to wt-a must not clobber active wt-b
+    useAdeStore.getState().setCenterMode('chat', 'wt-a');
+    assert.equal(useAdeStore.getState().centerMode, 'chat');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-a']?.centerMode, 'chat');
+    // Restore wt-a to TUI and verify openNotificationTarget preserves TUI
+    useAdeStore.getState().setCenterMode('tui', 'wt-a');
+    await useAdeStore.getState().openNotificationTarget({ worktreeId: 'wt-a', chatId: 'sess-agy' });
+    assert.equal(useAdeStore.getState().activeWorktree?.id, 'wt-a');
+    assert.equal(useAdeStore.getState().centerMode, 'tui');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-a']?.centerMode, 'tui');
 
     // 9. Removing worktree B cleans up its persisted preferences
     await useAdeStore.getState().removeWorktree('proj-1', wtB.path);

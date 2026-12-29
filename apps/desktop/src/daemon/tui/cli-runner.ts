@@ -5,6 +5,7 @@ import {
   extractAgentSessionId,
   fetchAgentModels,
   getAgentDescriptor,
+  getCachedAgentModels,
   parseAgentOutputLine,
   REGISTERED_AGENTS,
   resolveAgentLaunch,
@@ -76,7 +77,9 @@ export function resolveCliModelName(agentType: AgentType, slug: string): string 
   const descriptor = getAgentDescriptor(agentType);
   if (!descriptor) throw new AgentError(`Unknown agent: ${agentType}`);
   if (!slug || slug === 'default') return descriptor.label;
-  const found = descriptor.models.find((m) => m.id === slug);
+  const cached = getCachedAgentModels(agentType);
+  const found =
+    cached?.find((m) => m.id === slug) ?? descriptor.models.find((m) => m.id === slug);
   return `${descriptor.label} · ${found?.label ?? slug}`;
 }
 
@@ -91,6 +94,23 @@ function killProcessTree(pid: number | undefined): void {
   } catch {
     // ignore already exited
   }
+}
+
+export function formatCliSpawnArgs(
+  rawArgs: string[],
+  useShell: boolean,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (!useShell || platform !== 'win32') return rawArgs;
+  return rawArgs.map((arg) => {
+    // cmd.exe terminates a command line at literal CR/LF characters.
+    const singleLine = arg.replace(/\r?\n/g, ' ');
+    if (!/[\s"&|<>^()]/.test(singleLine)) return singleLine;
+    const escaped = singleLine
+      .replace(/(\\*)"/g, '$1$1\\"')
+      .replace(/(\\+)$/, '$1$1');
+    return `"${escaped}"`;
+  });
 }
 
 export async function runCliTurn(opts: {
@@ -123,13 +143,14 @@ export async function runCliTurn(opts: {
   }
   if (opts.signal.aborted) throw new AgentError('Cancelled.');
   const modelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
-  const args = descriptor.buildPromptArgs(
+  const rawArgs = descriptor.buildPromptArgs(
     opts.prompt,
     modelArg,
     opts.effort,
     opts.attachmentPaths?.length ? opts.attachmentPaths : undefined,
     opts.sessionId,
   );
+  const args = formatCliSpawnArgs(rawArgs, launch.useShell);
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,

@@ -2,7 +2,9 @@
 //! keys. It never emits Paste and can pair a surrogate with its own key-up.
 //! Keep xterm's VT framing in ConPTY and translate just the keys this pane uses.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 #[cfg(windows)]
 pub fn enable_vt_input() -> std::io::Result<()> {
@@ -38,8 +40,31 @@ pub fn read_input(mut emit: impl FnMut(Event) -> bool) -> std::io::Result<()> {
                         return Ok(());
                     }
                 }
-                InputRecord::MouseEvent(m) if m.event_flags == EventFlags::MouseWheeled => {
-                    if !emit(wheel(m.button_state.scroll_down())) {
+                InputRecord::MouseEvent(m) => {
+                    let event = if m.event_flags == EventFlags::MouseWheeled {
+                        Some(wheel(m.button_state.scroll_down()))
+                    } else if m.event_flags == EventFlags::MouseMoved {
+                        Some(Event::Mouse(MouseEvent {
+                            kind: MouseEventKind::Moved,
+                            column: m.mouse_position.x.max(0) as u16,
+                            row: m.mouse_position.y.max(0) as u16,
+                            modifiers: KeyModifiers::NONE,
+                        }))
+                    } else if m.event_flags == EventFlags::PressOrRelease
+                        && m.button_state.left_button()
+                    {
+                        Some(Event::Mouse(MouseEvent {
+                            kind: MouseEventKind::Down(MouseButton::Left),
+                            column: m.mouse_position.x.max(0) as u16,
+                            row: m.mouse_position.y.max(0) as u16,
+                            modifiers: KeyModifiers::NONE,
+                        }))
+                    } else {
+                        None
+                    };
+                    if let Some(ev) = event
+                        && !emit(ev)
+                    {
                         return Ok(());
                     }
                 }
@@ -194,6 +219,43 @@ fn decode_csi_modified(body: &str) -> Option<Event> {
     Some(Event::Key(KeyEvent::new(code, mods)))
 }
 
+    fn decode_sgr_mouse(body: &str) -> Option<Event> {
+        let rest = body.strip_prefix("[<")?;
+        let final_ch = rest.chars().last()?;
+        if final_ch != 'M' && final_ch != 'm' {
+            return None;
+        }
+        let params = &rest[..rest.len() - 1];
+        let mut parts = params.split(';');
+        let btn = parts.next()?.parse::<u16>().ok()?;
+        let col = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
+        let row = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
+        if parts.next().is_some() {
+            return None;
+        }
+        let kind = if btn == 64 {
+            MouseEventKind::ScrollUp
+        } else if btn == 65 {
+            MouseEventKind::ScrollDown
+        } else if btn & 32 != 0 {
+            MouseEventKind::Moved
+        } else if (btn & 3) == 0 {
+            if final_ch == 'M' {
+                MouseEventKind::Down(MouseButton::Left)
+            } else {
+                MouseEventKind::Up(MouseButton::Left)
+            }
+        } else {
+            return None;
+        };
+        Some(Event::Mouse(MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
     fn sequence(&mut self, ch: char) -> Option<Event> {
         use KeyCode::*;
         self.escape.push(ch);
@@ -205,6 +267,9 @@ fn decode_csi_modified(body: &str) -> Option<Event> {
         }
         let sequence = std::mem::take(&mut self.escape);
         let body = &sequence[1..];
+        if body.starts_with("[<") {
+            return Self::decode_sgr_mouse(body);
+        }
         let code = match body {
             "[200~" => {
                 self.paste = Some(String::new());
@@ -222,8 +287,6 @@ fn decode_csi_modified(body: &str) -> Option<Event> {
             "[6~" => PageDown,
             "\r" => return Some(Event::Key(KeyEvent::new(Enter, KeyModifiers::ALT))),
             "\x1b" => Esc,
-            mouse if mouse.starts_with("[<64;") => return Some(wheel(false)),
-            mouse if mouse.starts_with("[<65;") => return Some(wheel(true)),
             _ => return Self::decode_csi_modified(body),
         };
         Some(key(code))

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::{
+    markdown::{MdLine, MdSpan, render_markdown},
     protocol::{Message, Role, Status, ToolCall, ToolStatus, format_size},
     text::{Rows, clean},
 };
@@ -153,6 +154,9 @@ fn build_tool_lines(tools: &[ToolCall], width: usize, expanded: bool) -> Vec<Too
 struct Entry {
     message: Message,
     rows: Rows,
+    md_width: usize,
+    md_len: usize,
+    md_lines: Vec<MdLine>,
     tool_width: usize,
     tool_expanded: bool,
     tool_lines: Vec<ToolRenderLine>,
@@ -181,9 +185,25 @@ impl Entry {
         Self {
             message,
             rows: Rows::default(),
+            md_width: 0,
+            md_len: 0,
+            md_lines: Vec::new(),
             tool_width: 0,
             tool_expanded: false,
             tool_lines: Vec::new(),
+        }
+    }
+
+    fn is_markdown(&self) -> bool {
+        self.message.role == Role::Assistant
+    }
+
+    fn layout_markdown(&mut self, width: usize) {
+        let w = width.max(1);
+        if self.md_width != w || self.md_len != self.message.text.len() {
+            self.md_width = w;
+            self.md_len = self.message.text.len();
+            self.md_lines = render_markdown(&self.message.text, w);
         }
     }
 
@@ -204,6 +224,10 @@ impl Entry {
         if self.message.text.is_empty() && !self.message.tools.is_empty() {
             return 0;
         }
+        if self.is_markdown() {
+            self.layout_markdown(width);
+            return self.md_lines.len();
+        }
         self.rows.layout(&self.message.text, width);
         self.rows.len()
     }
@@ -219,6 +243,7 @@ pub enum Line<'a> {
     Speaker(Role, Status, Option<&'a str>),
     Tool(ToolStatus, &'a str, bool),
     Text(&'a str),
+    Rich(&'a [MdSpan]),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -232,6 +257,7 @@ enum Position {
     Speaker,
     Tool(usize),
     Text(usize),
+    MdRow(usize),
     Spacer,
 }
 
@@ -336,8 +362,13 @@ impl History {
             }
         }
         if !text.is_empty() {
+            let is_md = message.role == Role::Assistant;
             message.text.push_str(&clean(text, true));
-            entry.rows.appended(&message.text);
+            if is_md {
+                entry.md_width = 0;
+            } else {
+                entry.rows.appended(&message.text);
+            }
         }
         true
     }
@@ -442,6 +473,14 @@ impl History {
                     1 + tlen + entry.rows.row_at(byte)
                 }
             }
+            Position::MdRow(row) => {
+                let body = entry.body_rows(self.width);
+                if body == 0 {
+                    1 + tlen
+                } else {
+                    1 + tlen + row.min(body - 1)
+                }
+            }
             Position::Spacer => height - 1,
         };
         Anchor { index, line }
@@ -501,6 +540,8 @@ impl History {
                 Position::Tool(top.line - 1)
             } else if top.line == height - 1 {
                 Position::Spacer
+            } else if entry.is_markdown() {
+                Position::MdRow(top.line - 1 - tlen)
             } else {
                 Position::Text(entry.rows.start(top.line - 1 - tlen))
             };
@@ -540,6 +581,8 @@ impl History {
                     Line::Tool(tl.status, &tl.text, tl.is_output)
                 } else if line > tlen + body {
                     Line::Text("")
+                } else if entry.is_markdown() {
+                    Line::Rich(&entry.md_lines[line - 1 - tlen].spans)
                 } else {
                     Line::Text(entry.rows.line(&entry.message.text, line - 1 - tlen))
                 });

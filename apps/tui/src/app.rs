@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 
 use crate::{
     history::History,
@@ -223,6 +225,14 @@ enum Switch {
     Failed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkHit {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub url: String,
+}
+
 #[derive(Default)]
 pub struct App {
     pub worktree: String,
@@ -251,6 +261,10 @@ pub struct App {
     pub notice_offset: usize,
     pub notice_max: usize,
     pub notice_height: usize,
+    pub anim_frame: usize,
+    pub link_hits: Vec<LinkHit>,
+    pub hovered_link: Option<String>,
+    force_clear: bool,
     // An asynchronous failure can arrive mid-keystroke. Keep it visible
     // while the user edits their next prompt, until Esc or another action.
     keep_notice: bool,
@@ -401,6 +415,28 @@ impl App {
                 .is_some_and(|(id, _)| id == &self.active)
     }
 
+    pub fn is_pending_send(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(id, _)| id == &self.active)
+            && !self.current().is_some_and(|s| s.busy)
+    }
+
+    pub fn tick_animation(&mut self) {
+        self.anim_frame = self.anim_frame.wrapping_add(1);
+    }
+
+    pub fn take_force_clear(&mut self) -> bool {
+        std::mem::take(&mut self.force_clear)
+    }
+
+    pub fn link_at(&self, column: u16, row: u16) -> Option<&str> {
+        self.link_hits
+            .iter()
+            .find(|hit| hit.row == row && column >= hit.start_col && column < hit.end_col)
+            .map(|hit| hit.url.as_str())
+    }
+
     pub fn active_attachments(&self) -> &[Attachment] {
         self.attachments
             .get(&self.active)
@@ -463,7 +499,12 @@ impl App {
                     session.title = clean(&session.title, false);
                 }
                 let account_changed = self.account != account;
-                self.history.snapshot(messages, more, active == self.active);
+                let same_session = active == self.active;
+                self.history.snapshot(messages, more, same_session);
+                if !same_session {
+                    self.force_clear = true;
+                    self.hovered_link = None;
+                }
                 self.worktree = clean(&worktree, false);
                 self.theme = theme;
                 self.account = account;
@@ -742,6 +783,7 @@ impl App {
 
     fn panel(&mut self, panel: Panel) {
         self.panel = Some(panel);
+        self.hovered_link = None;
         self.filter.clear();
         self.selected = match panel {
             Panel::Sessions => self.sessions.iter().position(|s| s.id == self.active),
@@ -872,6 +914,9 @@ impl App {
 
     fn cancel(&mut self) {
         if self.running() {
+            if self.is_pending_send() {
+                self.pending = None;
+            }
             self.outbox.push(Request::Cancel {
                 session: self.active.clone(),
             });
@@ -1149,11 +1194,15 @@ impl App {
             } else {
                 self.selected.saturating_sub(count)
             };
-        } else if let Some(before) = self.history.scroll(down, count) {
-            self.outbox.push(Request::Older {
-                session: self.active.clone(),
-                before,
-            });
+        } else {
+            self.force_clear = true;
+            self.hovered_link = None;
+            if let Some(before) = self.history.scroll(down, count) {
+                self.outbox.push(Request::Older {
+                    session: self.active.clone(),
+                    before,
+                });
+            }
         }
     }
 
@@ -1215,9 +1264,23 @@ impl App {
                 }
                 self.insert(&text);
             }
+            Event::Resize(_, _) => {
+                self.force_clear = true;
+                self.hovered_link = None;
+            }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll(false, 3),
                 MouseEventKind::ScrollDown => self.scroll(true, 3),
+                MouseEventKind::Moved if self.panel.is_none() => {
+                    self.hovered_link = self
+                        .link_at(mouse.column, mouse.row)
+                        .map(str::to_string);
+                }
+                MouseEventKind::Down(MouseButton::Left) if self.panel.is_none() => {
+                    if let Some(url) = self.link_at(mouse.column, mouse.row).map(str::to_string) {
+                        self.outbox.push(Request::OpenLink { url });
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -1379,6 +1442,8 @@ impl App {
             Up => draft.move_vertical(false, self.editor_width, shift),
             Down => draft.move_vertical(true, self.editor_width, shift),
             Home if ctrl && !shift => {
+                self.force_clear = true;
+                self.hovered_link = None;
                 if let Some(before) = self.history.scroll_to_top() {
                     self.outbox.push(Request::Older {
                         session: self.active.clone(),
@@ -1387,8 +1452,16 @@ impl App {
                 }
             }
             Home => draft.move_line_edge(false, shift),
-            End if ctrl && !shift => self.history.follow(),
-            End if !shift && !self.history.following() => self.history.follow(),
+            End if ctrl && !shift => {
+                self.force_clear = true;
+                self.hovered_link = None;
+                self.history.follow();
+            }
+            End if !shift && !self.history.following() => {
+                self.force_clear = true;
+                self.hovered_link = None;
+                self.history.follow();
+            }
             End => draft.move_line_edge(true, shift),
             PageUp => self.scroll(false, page),
             PageDown => self.scroll(true, page),

@@ -12,8 +12,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    app::App,
+    app::{App, LinkHit},
     history,
+    markdown::{MdSpan, MdStyle},
     protocol::{MAX_BYTES, Role, Status, ToolStatus, format_size},
     text::Rows,
     theme::Palette,
@@ -53,6 +54,7 @@ fn pair(frame: &mut Frame, area: Rect, left: Line, right: Line) {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.link_hits.clear();
     let p = app.display_theme().palette();
     let screen = frame.area();
     let (w, h) = (screen.width, screen.height);
@@ -98,7 +100,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     );
 
     let top = header.y + 1 + u16::from(h >= 12);
-    let welcome = app.history.is_empty() && app.panel.is_none() && app.notice.is_empty();
+    let welcome =
+        app.history.is_empty() && !app.running() && app.panel.is_none() && app.notice.is_empty();
     // Reserve a cell for a caret at the end of a full-width draft row.
     app.editor_width = area.width as usize - 4;
     let draft = app.drafts.get_mut(&app.active).unwrap();
@@ -114,7 +117,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let att_rows = u16::from(has_attachments && h >= 7);
     let pad = u16::from(h >= 15);
     let height = lines + att_rows + context + pad * 2;
-    let free = h - top - height - 1;
+    let show_activity = app.running() && app.panel.is_none() && h >= 10 && !welcome;
+    let activity_rows = u16::from(show_activity);
+    let free = h.saturating_sub(top + height + activity_rows + 1);
     let body = Rect::new(area.x, top, area.width, free);
     let y = if welcome {
         intro(frame, app, body, height + 1, p)
@@ -125,7 +130,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else if !app.history.is_empty() && chat.height > 0 {
             transcript(frame, app, inset(chat, 1), p);
         }
-        top + free
+        if show_activity {
+            activity_bar(frame, app, inset(row(area, top + free), 1), p);
+        }
+        top + free + activity_rows
     };
 
     let composer = Rect::new(area.x, y, area.width, height);
@@ -304,10 +312,104 @@ fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
     }
 }
 
+fn activity_bar(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
+    if area.width < 12 {
+        return;
+    }
+    // Smooth PartyVibe wave pulse in theme colors.
+    const CELLS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▄", "▂"];
+    let frame_idx = app.anim_frame;
+    let mut left_spans = Vec::with_capacity(8);
+    for pos in 0..5usize {
+        let phase = (frame_idx + pos * 2) % CELLS.len();
+        let color = if phase == 4 || phase == 5 {
+            p.primary
+        } else if phase == 2 || phase == 3 || phase == 6 {
+            p.secondary
+        } else {
+            p.muted
+        };
+        left_spans.push(Span::styled(CELLS[phase], Style::new().fg(color)));
+    }
+    left_spans.push(Span::raw(" "));
+
+    let status_text: Cow<'_, str> = if let Some(tool) = app.history.running_tool() {
+        format!("Working · ⚙ {}", tool.name).into()
+    } else if app.is_pending_send() {
+        "Thinking…".into()
+    } else {
+        "Working…".into()
+    };
+    let right = Line::from(vec![
+        Span::styled("Esc", Style::new().fg(p.primary).bold()),
+        Span::styled(" to interrupt", Style::new().fg(p.muted)),
+    ]);
+    let max_left = (area.width as usize).saturating_sub(right.width() + 8);
+    left_spans.push(Span::styled(
+        fit(&status_text, max_left).into_owned(),
+        Style::new().fg(p.secondary).bold(),
+    ));
+    pair(frame, area, Line::from(left_spans), right);
+}
+
+fn md_span_style(style: MdStyle, p: Palette) -> Style {
+    match style {
+        MdStyle::Normal => Style::new().fg(p.text),
+        MdStyle::Bold => Style::new().fg(p.text).bold(),
+        MdStyle::Italic => Style::new().fg(p.text).italic(),
+        MdStyle::BoldItalic => Style::new().fg(p.text).bold().italic(),
+        MdStyle::Strike => Style::new().fg(p.muted).crossed_out(),
+        MdStyle::InlineCode => Style::new().fg(p.secondary).bg(p.raised),
+        MdStyle::CodeBlock => Style::new().fg(p.text).bg(p.raised),
+        MdStyle::CodeLang => Style::new().fg(p.muted).bg(p.raised).italic(),
+        MdStyle::Heading(1) => Style::new().fg(p.primary).bold(),
+        MdStyle::Heading(2) => Style::new().fg(p.secondary).bold(),
+        MdStyle::Heading(_) => Style::new().fg(p.text).bold(),
+        MdStyle::QuoteBar => Style::new().fg(p.primary),
+        MdStyle::QuoteText => Style::new().fg(p.muted).italic(),
+        MdStyle::ListMarker => Style::new().fg(p.secondary).bold(),
+        MdStyle::Rule => Style::new().fg(p.muted),
+        MdStyle::Link => Style::new().fg(p.primary).underlined(),
+        MdStyle::TableBorder => Style::new().fg(p.muted),
+        MdStyle::TableHeader => Style::new().fg(p.secondary).bold(),
+    }
+}
+
+fn render_rich_line<'a>(
+    spans: &'a [MdSpan],
+    p: Palette,
+    area: Rect,
+    row_y: u16,
+    hits: &mut Vec<LinkHit>,
+) -> Line<'a> {
+    let mut out = Vec::with_capacity(spans.len());
+    let mut col = area.x;
+    let max_col = area.x.saturating_add(area.width);
+    for span in spans {
+        let w = span.text.width() as u16;
+        if let Some(url) = &span.url
+            && w > 0
+            && col < max_col
+        {
+            hits.push(LinkHit {
+                row: row_y,
+                start_col: col,
+                end_col: col.saturating_add(w).min(max_col),
+                url: url.clone(),
+            });
+        }
+        col = col.saturating_add(w);
+        out.push(Span::styled(span.text.as_str(), md_span_style(span.style, p)));
+    }
+    Line::from(out)
+}
+
 fn transcript(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) {
-    use history::Line::{Speaker, Text, Tool};
+    use history::Line::{Rich, Speaker, Text, Tool};
+    let mut hits = Vec::new();
     let lines = app.history.visible(area.width.into(), area.height.into());
     for (i, line) in lines.into_iter().enumerate() {
+        let row_rect = row(area, i as u16);
         let line = match line {
             Speaker(Role::User, _, _) => Line::from("You".bold().fg(p.muted)),
             Speaker(Role::Assistant, status, model) => {
@@ -338,9 +440,11 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect, p: Palette) {
                 Line::from(Span::styled(text, style))
             }
             Text(text) => Line::from(text),
+            Rich(spans) => render_rich_line(spans, p, area, row_rect.y, &mut hits),
         };
-        frame.render_widget(line, row(area, i as u16));
+        frame.render_widget(line, row_rect);
     }
+    app.link_hits = hits;
 }
 
 // Notices share space with the transcript and never sit behind a modal. A
@@ -389,19 +493,16 @@ fn footer(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
         if !draft.is_empty() {
             frame.render_widget("Draft".fg(p.muted), area);
         }
+    } else if let Some(url) = &app.hovered_link {
+        let label = format!("↗ {}", fit(url, (area.width as usize).saturating_sub(2)));
+        frame.render_widget(Span::styled(label, Style::new().fg(p.primary)), area);
     } else {
-        let running_tool_name = app
-            .running()
-            .then(|| app.history.running_tool().map(|t| format!("⚙ {}", t.name)))
-            .flatten();
         let (key, label): (&str, Cow<'_, str>) = if app.history.loading {
             ("", "Loading history…".into())
         } else if !app.history.following() {
             ("↑ history · End", "to follow".into())
-        } else if let Some(tool_label) = running_tool_name {
-            ("Esc", format!("stop · {tool_label}").into())
         } else if app.running() {
-            ("Esc", "stop streaming".into())
+            ("Esc", "to interrupt".into())
         } else if draft.starts_with('/') && !draft.starts_with("/inspect ") {
             ("Enter", "run".into())
         } else {

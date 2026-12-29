@@ -1678,3 +1678,232 @@ fn attach_detach_chips_send_and_history_rendering() {
     let history_view = screen(&mut app, 76, 18);
     assert!(history_view.contains("app.ts"), "{history_view}");
 }
+
+#[test]
+fn markdown_rendering_strips_raw_syntax_and_sanitizes_control_chars() {
+    let md = "\
+# Heading One\n\
+\n\
+Paragraph with **bold**, *italic*, ~~strike~~, `inline_code`, and [Docs](https://example.com/docs).\n\
+\n\
+- [x] Done task\n\
+- [ ] Pending task\n\
+\n\
+> Quoted text\x1b[31m safe\n\
+\n\
+```rust\n\
+fn main() { println!(\"hello\"); }\n\
+```\n\
+\n\
+| Key | Val |\n\
+| --- | --- |\n\
+| foo | bar |\n\
+";
+    let mut app = app();
+    let mut msg = message(1, md);
+    msg.role = Role::Assistant;
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![msg],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: None,
+        model: Some("gpt-5".into()),
+        model_name: Some("GPT-5".into()),
+        effort: None,
+    });
+
+    let view = screen(&mut app, 80, 34);
+    assert!(view.contains("Heading One"), "{view}");
+    assert!(!view.contains("# Heading"), "{view}");
+    assert!(view.contains("bold"), "{view}");
+    assert!(!view.contains("**bold**"), "{view}");
+    assert!(view.contains("inline_code"), "{view}");
+    assert!(!view.contains("`inline_code`"), "{view}");
+    assert!(view.contains("Docs"), "{view}");
+    assert!(!view.contains("[Docs]("), "{view}");
+    assert!(view.contains("☑ Done task"), "{view}");
+    assert!(view.contains("☐ Pending task"), "{view}");
+    assert!(view.contains("│ Quoted text"), "{view}");
+    assert!(!view.contains('\x1b'), "{view}");
+    assert!(view.contains("rust"), "{view}");
+    assert!(view.contains("fn main()"), "{view}");
+    assert!(view.contains("foo"), "{view}");
+    assert!(view.contains("bar"), "{view}");
+}
+
+#[test]
+fn markdown_links_support_hover_click_and_reject_unsafe_schemes() {
+    let mut app = app();
+    let mut msg = message(
+        1,
+        "Visit [PartyVibe](https://example.com/pv) or [bad](javascript:alert(1)).",
+    );
+    msg.role = Role::Assistant;
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![msg],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: None,
+        model: None,
+        model_name: None,
+        effort: None,
+    });
+
+    let _ = screen(&mut app, 80, 18);
+    assert_eq!(app.link_hits.len(), 1, "{:?}", app.link_hits);
+    let hit = app.link_hits[0].clone();
+    assert_eq!(hit.url, "https://example.com/pv");
+
+    // Hovering over the link displays URL in footer
+    app.input(Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Moved,
+        column: hit.start_col,
+        row: hit.row,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.hovered_link.as_deref(), Some("https://example.com/pv"));
+    let hovered_view = screen(&mut app, 80, 18);
+    assert!(hovered_view.contains("https://example.com/pv"), "{hovered_view}");
+
+    // Clicking the link emits Request::OpenLink
+    app.input(Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: hit.start_col,
+        row: hit.row,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let reqs = wire(&mut app);
+    assert!(
+        reqs.iter()
+            .any(|r| r == r#"{"type":"openlink","url":"https://example.com/pv"}"#),
+        "{reqs:?}"
+    );
+}
+
+#[test]
+fn conpty_decodes_sgr_mouse_click_move_and_wheel() {
+    let mut dec = crate::conpty::Decoder::default();
+    let feed = |dec: &mut crate::conpty::Decoder, s: &str| -> Option<Event> {
+        let mut last = None;
+        for u in s.encode_utf16() {
+            if let Some(ev) = dec.unit(true, u) {
+                last = Some(ev);
+            }
+        }
+        last
+    };
+    assert_eq!(
+        feed(&mut dec, "\x1b[<0;12;5M"),
+        Some(Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 11,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        }))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[<35;15;6M"),
+        Some(Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            column: 14,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[<64;10;10M"),
+        Some(Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 9,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        }))
+    );
+}
+
+#[test]
+fn animated_working_indicator_appears_immediately_on_submit_and_cancels_on_esc() {
+    let mut app = app();
+    enter(&mut app, "hello world");
+    let sent = wire(&mut app);
+    assert!(sent.iter().any(|r| r.contains(r#""type":"send""#)), "{sent:?}");
+    assert!(app.running());
+
+    let frame0 = screen(&mut app, 76, 16);
+    assert!(frame0.contains("Thinking…"), "{frame0}");
+    assert!(frame0.contains("Esc to interrupt"), "{frame0}");
+
+    app.tick_animation();
+    let frame1 = screen(&mut app, 76, 16);
+    assert!(frame1.contains("Thinking…"), "{frame1}");
+    assert_ne!(frame0, frame1);
+
+    // Pressing Esc cancels and stops the indicator immediately
+    key(&mut app, KeyCode::Esc);
+    let cancel_reqs = wire(&mut app);
+    assert!(
+        cancel_reqs
+            .iter()
+            .any(|r| r == r#"{"type":"cancel","session":"a"}"#),
+        "{cancel_reqs:?}"
+    );
+    assert!(!app.running());
+    let after = screen(&mut app, 76, 16);
+    assert!(!after.contains("Esc to interrupt"), "{after}");
+}
+
+#[test]
+fn scroll_and_resize_request_full_clear_to_prevent_stale_glyphs() {
+    let mut app = app();
+    let _ = app.take_force_clear();
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![message(
+            1,
+            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10",
+        )],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: None,
+        model: None,
+        model_name: None,
+        effort: None,
+    });
+    let _ = screen(&mut app, 60, 12);
+    assert!(!app.take_force_clear());
+
+    app.input(Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollUp,
+        column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.take_force_clear());
+    assert!(!app.take_force_clear());
+
+    app.input(Event::Resize(90, 24));
+    assert!(app.take_force_clear());
+}
