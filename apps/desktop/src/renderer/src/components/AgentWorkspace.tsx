@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   Check,
+  ChevronDown,
+  ChevronUp,
   CornerUpLeft,
   Download,
   Eye,
@@ -32,6 +34,7 @@ import {
 } from 'lucide-react';
 import {
   AGENT_DRAFT_TEXT_LIMIT,
+  formatDisplayHandle,
   MAX_PROMPT_ATTACHMENTS,
   MAX_TOTAL_ATTACHMENTS_BYTES,
   type AgentType,
@@ -155,6 +158,24 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+  const [spectatorBannerCollapsed, setSpectatorBannerCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('partyvibe:spectatorBannerCollapsed:v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSpectatorBanner = useCallback(() => {
+    setSpectatorBannerCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('partyvibe:spectatorBannerCollapsed:v1', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const prevEventsLenRef = useRef(0);
 
   const handleChatScroll = useCallback(() => {
@@ -777,13 +798,42 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
         </div>
       )}
 
-      {/* Spectator banner with calm grouped actions */}
+      {/* Spectator banner with calm grouped actions (#110 collapsible dark bar) */}
       {activeRemoteWorktree && (
+        spectatorBannerCollapsed ? (
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-4 py-1 text-[12px] text-[var(--text-secondary)]">
+            <div className="flex min-w-0 items-center gap-2">
+              <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span className="truncate">
+                Наблюдение за{' '}
+                <span className="font-medium text-[var(--text-primary)]">
+                  {formatDisplayHandle(activeRemoteWorktree.ownerHandle, Boolean(party?.user?.anonymousMode))}
+                </span>
+              </span>
+              <span className="shrink-0 text-[var(--text-muted)]">
+                · {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={toggleSpectatorBanner}
+              aria-expanded={false}
+              title="Развернуть панель наблюдения"
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <span>Развернуть</span>
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--accent)]/25 bg-[var(--accent-soft)] px-5 py-2.5 text-[13px]">
           <div className="flex flex-wrap items-center gap-2 text-[var(--text-primary)]">
             <Eye className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             <span>
-              Наблюдение за <b>{activeRemoteWorktree.ownerHandle}</b>
+              Наблюдение за{' '}
+              <b>
+                {formatDisplayHandle(activeRemoteWorktree.ownerHandle, Boolean(party?.user?.anonymousMode))}
+              </b>
             </span>
             <span className="text-[var(--text-secondary)]">
               {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн, показан кеш чата'}
@@ -898,7 +948,18 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
               )}
             </div>
           )}
+          <button
+            type="button"
+            onClick={toggleSpectatorBanner}
+            aria-expanded={true}
+            title="Свернуть панель наблюдения"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span>Свернуть</span>
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
         </div>
+        )
       )}
 
       {activeRemoteWorktree && !showRemoteTerminal && (
