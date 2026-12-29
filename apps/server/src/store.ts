@@ -21,11 +21,13 @@ import {
   type PartyUser,
   type PublishedWorktreePayload,
   type RemoteWorktree,
+  type SessionMode,
   type SharedPort,
   type SideComment,
   type SpaceRole,
   type StreamInfo,
   type WatcherActivity,
+  type WorktreeActivityByMode,
   type WorktreeVisibility,
   type WorktreeWatcher,
 } from '@partyvibe/shared';
@@ -77,6 +79,7 @@ interface StoredWorktree {
   sharedPorts?: SharedPort[];
   whitelistedScripts?: string[];
   cachedEvents: AgentEvent[];
+  lastActivityByMode?: WorktreeActivityByMode;
   lastSeenAt: number;
 }
 
@@ -89,7 +92,31 @@ interface DbSchema {
   sideComments: SideComment[];
 }
 
-const CACHED_EVENT_LIMIT = 100;
+export const CACHED_EVENT_LIMIT = 500;
+
+const LOW_PRIORITY_EVICTION_TYPES = new Set<AgentEvent['type']>([
+  'status',
+  'thinking',
+  'tool_call',
+  'tool_result',
+  'todo_list',
+  'background_tasks',
+  'pty_chunk',
+]);
+
+function trimCachedEvents(events: AgentEvent[], limit = CACHED_EVENT_LIMIT): AgentEvent[] {
+  if (events.length <= limit) return events;
+  let excess = events.length - limit;
+  const keep: AgentEvent[] = [];
+  for (const ev of events) {
+    if (excess > 0 && LOW_PRIORITY_EVICTION_TYPES.has(ev.type)) {
+      excess--;
+      continue;
+    }
+    keep.push(ev);
+  }
+  return keep.length > limit ? keep.slice(-limit) : keep;
+}
 
 // The history is the only thread index: eviction and visibility changes remove
 // a thread as soon as its last event disappears.
@@ -814,19 +841,78 @@ export class PartyServerStore {
     return space;
   }
 
+  recordModeActivity(
+    ownerId: string,
+    spaceId: string,
+    localWorktreeId: string,
+    mode: SessionMode,
+    ts = Date.now(),
+  ): { wt: StoredWorktree; leadingChanged: boolean } | null {
+    const wt = this.findPublication(ownerId, spaceId, localWorktreeId);
+    if (!wt || wt.visibility !== 'party') return null;
+    const prev = wt.lastActivityByMode ?? {};
+    const prevLeader = (['chat', 'tui', 'pty'] as const).reduce<SessionMode | null>(
+      (best, m) => ((prev[m] ?? 0) > (best ? (prev[best] ?? 0) : 0) ? m : best),
+      null,
+    );
+    wt.lastActivityByMode = { ...prev, [mode]: Math.max(prev[mode] ?? 0, ts) };
+    wt.lastSeenAt = Math.max(wt.lastSeenAt, ts);
+    const nextLeader = (['chat', 'tui', 'pty'] as const).reduce<SessionMode | null>(
+      (best, m) =>
+        (wt.lastActivityByMode?.[m] ?? 0) > (best ? (wt.lastActivityByMode?.[best] ?? 0) : 0)
+          ? m
+          : best,
+      null,
+    );
+    this.queuedSave ??= setTimeout(() => {
+      try {
+        this.save();
+      } catch {
+        console.error('Relay database write failed; pending output retained for retry');
+      }
+    }, 500);
+    return { wt, leadingChanged: prevLeader !== nextLeader };
+  }
+
   recordAgentEvent(
     ownerId: string,
     spaceId: string,
     localWorktreeId: string,
     event: AgentEvent,
+    sourceMode: SessionMode = 'chat',
   ): StoredWorktree | null {
     const wt = this.findPublication(ownerId, spaceId, localWorktreeId);
     if (!wt || wt.visibility !== 'party') return null;
 
-    wt.lastSeenAt = Date.now();
+    const now = Date.now();
+    wt.lastSeenAt = now;
+    if (
+      event.type === 'user_message' ||
+      event.type === 'assistant_text' ||
+      event.type === 'tool_call'
+    ) {
+      const prevActivity = wt.lastActivityByMode ?? {};
+      wt.lastActivityByMode = {
+        ...prevActivity,
+        [sourceMode]: Math.max(prevActivity[sourceMode] ?? 0, event.ts || now),
+      };
+    }
+
     if (event.type === 'status') {
       wt.agentStatus = event.state;
-      if (event.thread || event.runId) wt.cachedEvents.push(event);
+      if (event.thread || event.runId) {
+        const idx = wt.cachedEvents.findIndex(
+          (e) =>
+            e.type === 'status' &&
+            e.thread?.id === event.thread?.id &&
+            e.runId === event.runId,
+        );
+        if (idx >= 0) {
+          wt.cachedEvents[idx] = event;
+        } else {
+          wt.cachedEvents.push(event);
+        }
+      }
     } else if (event.type === 'assistant_text') {
       const idx = wt.cachedEvents.findIndex(
         (e) => e.type === 'assistant_text' && e.messageId === event.messageId &&
@@ -836,8 +922,46 @@ export class PartyServerStore {
         const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'assistant_text' }>;
         wt.cachedEvents[idx] = {
           ...prev,
+          ts: Math.max(prev.ts, event.ts),
           delta: prev.delta + event.delta,
           done: event.done ?? prev.done,
+        };
+      } else {
+        wt.cachedEvents.push(event);
+      }
+    } else if (event.type === 'thinking') {
+      const idx = wt.cachedEvents.findIndex(
+        (e) =>
+          e.type === 'thinking' &&
+          e.messageId === event.messageId &&
+          e.thread?.id === event.thread?.id &&
+          e.runId === event.runId,
+      );
+      if (idx >= 0) {
+        const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'thinking' }>;
+        wt.cachedEvents[idx] = {
+          ...prev,
+          ts: Math.max(prev.ts, event.ts),
+          delta: prev.delta + event.delta,
+          collapsed: event.collapsed ?? prev.collapsed,
+        };
+      } else {
+        wt.cachedEvents.push(event);
+      }
+    } else if (event.type === 'tool_call') {
+      const idx = wt.cachedEvents.findIndex(
+        (e) =>
+          e.type === 'tool_call' &&
+          e.callId === event.callId &&
+          e.thread?.id === event.thread?.id &&
+          e.runId === event.runId,
+      );
+      if (idx >= 0) {
+        const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'tool_call' }>;
+        wt.cachedEvents[idx] = {
+          ...prev,
+          ...event,
+          inputSummary: event.inputSummary || prev.inputSummary,
         };
       } else {
         wt.cachedEvents.push(event);
@@ -847,11 +971,11 @@ export class PartyServerStore {
     }
 
     if (wt.cachedEvents.length > CACHED_EVENT_LIMIT) {
-      wt.cachedEvents = wt.cachedEvents.slice(-CACHED_EVENT_LIMIT);
+      wt.cachedEvents = trimCachedEvents(wt.cachedEvents, CACHED_EVENT_LIMIT);
     }
     // Keep the live feed immediate without rewriting and fsyncing the entire
     // database on every token. Completion and status changes flush immediately.
-    if (event.type === 'assistant_text' && !event.done) {
+    if ((event.type === 'assistant_text' && !event.done) || event.type === 'thinking') {
       this.queuedSave ??= setTimeout(() => {
         try {
           this.save();
@@ -1051,6 +1175,9 @@ export class PartyServerStore {
               sharedPorts: live && w.visibility === 'party' ? w.sharedPorts ?? [] : [],
               whitelistedScripts: live && w.visibility === 'party' ? w.whitelistedScripts ?? [] : [],
               streamInfo: live && w.visibility === 'party' ? streamByWorktree?.get(w.id) ?? null : null,
+              ...(w.visibility === 'party' && w.lastActivityByMode
+                ? { lastActivityByMode: { ...w.lastActivityByMode } }
+                : {}),
               watchers,
               lastSeenAt: w.lastSeenAt,
             };

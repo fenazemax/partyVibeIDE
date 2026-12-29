@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ClipboardPaste, Copy, Paperclip, RotateCw, Terminal as TerminalIcon, Trash2, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
+import { type AgentType, type RemoteWorktree, type ShellOption, type TerminalChannel } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { parseTuiAccountAgent } from '../store/worktreePrefs';
 import { getThemeById } from '../themes';
@@ -777,10 +777,20 @@ function TerminalView({
   );
 }
 
-export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
+export function RemoteTerminalView({
+  worktree,
+  channel = 'pty',
+}: {
+  worktree: RemoteWorktree;
+  channel?: TerminalChannel;
+}) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const termHostRef = useRef<HTMLDivElement | null>(null);
-  const terminal = useAdeStore((s) => s.remoteTerminalByWorktree[worktree.id]);
+  const terminal = useAdeStore((s) =>
+    channel === 'tui'
+      ? s.remoteTuiTerminalByWorktree[worktree.id]
+      : s.remoteTerminalByWorktree[worktree.id],
+  );
   const setRemoteCenterMode = useAdeStore((s) => s.setRemoteCenterMode);
   const themeId = useAdeStore((s) => s.themeId);
   const remoteTermRef = useRef<Terminal | null>(null);
@@ -896,24 +906,31 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
       rafId = requestAnimationFrame(updateLayout);
     };
 
-    const initial = useAdeStore.getState().remoteTerminalByWorktree[worktree.id];
+    const initial =
+      channel === 'tui'
+        ? useAdeStore.getState().remoteTuiTerminalByWorktree[worktree.id]
+        : useAdeStore.getState().remoteTerminalByWorktree[worktree.id];
     if (initial) {
       player.applySnapshot(initial);
     }
     scheduleLayout();
 
-    const unsubscribe = subscribeRemoteTerminalStream(worktree.id, (event) => {
-      if (event.type === 'snapshot') {
-        if (player.applySnapshot(event.terminal)) scheduleLayout();
-      } else if (event.type === 'state') {
-        if (player.applyState(event.terminal, event.hasSnapshot)) scheduleLayout();
-      } else if (event.type === 'output') {
-        player.applyOutput(event.sessionId, event.data, event.seq);
-      } else if (event.type === 'clear') {
-        player.clear();
-        scheduleLayout();
-      }
-    });
+    const unsubscribe = subscribeRemoteTerminalStream(
+      worktree.id,
+      (event) => {
+        if (event.type === 'snapshot') {
+          if (player.applySnapshot(event.terminal)) scheduleLayout();
+        } else if (event.type === 'state') {
+          if (player.applyState(event.terminal, event.hasSnapshot)) scheduleLayout();
+        } else if (event.type === 'output') {
+          player.applyOutput(event.sessionId, event.data, event.seq);
+        } else if (event.type === 'clear') {
+          player.clear();
+          scheduleLayout();
+        }
+      },
+      channel,
+    );
 
     const ro = new ResizeObserver(() => scheduleLayout());
     ro.observe(viewport);
@@ -924,35 +941,40 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
       ro.disconnect();
       term.dispose();
     };
-  }, [worktree.id]);
+  }, [worktree.id, channel]);
 
   const ownerName = worktree.ownerHandle.split('#')[0];
   const agent = terminal?.agentType ?? worktree.agentType;
+  const channelLabel = channel === 'tui' ? 'TUI' : 'Терминал';
   let statusText: string;
   let statusClass = 'text-[var(--text-secondary)]';
   if (!canView) {
     statusText = worktree.isOnline
-      ? 'Терминал недоступен в режиме «Только Diff»'
+      ? `${channelLabel} недоступен в режиме «Только Diff»`
       : 'Владелец worktree сейчас офлайн';
     statusClass = 'text-[var(--text-muted)]';
   } else if (!terminal) {
-    statusText = 'Ожидание запуска терминала владельцем';
+    statusText = channel === 'tui' ? 'Ожидание запуска TUI владельцем' : 'Ожидание запуска терминала владельцем';
     statusClass = 'text-[var(--text-muted)]';
   } else if (terminal.active) {
-    statusText = 'Только просмотр · в реальном времени';
+    statusText = `${channelLabel} · только просмотр · в реальном времени`;
     statusClass = 'text-[var(--sem-add)]';
   } else {
-    statusText = `Терминал завершён${terminal.exitCode != null ? ` (код ${terminal.exitCode})` : ''} · только просмотр`;
+    statusText = `${channelLabel} завершён${terminal.exitCode != null ? ` (код ${terminal.exitCode})` : ''} · только просмотр`;
     if (terminal.exitCode && terminal.exitCode !== 0) statusClass = 'text-[var(--sem-del)]';
   }
   const placeholder = !canView
     ? statusText
     : !terminal
-      ? `Владелец (${ownerName}) ещё не запускал терминал агента`
+      ? channel === 'tui'
+        ? `Владелец (${ownerName}) ещё не открывал TUI в этом worktree`
+        : `Владелец (${ownerName}) ещё не запускал терминал агента`
       : !terminal.data
         ? terminal.active
-          ? 'Ожидание вывода терминала…'
-          : 'Терминал завершён без вывода'
+          ? channel === 'tui'
+            ? 'Ожидание экрана TUI…'
+            : 'Ожидание вывода терминала…'
+          : `${channelLabel} завершён без вывода`
         : '';
 
   const sizeBadge =

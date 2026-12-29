@@ -21,9 +21,11 @@ import {
   type PublishedWorktreePayload,
   type RemoteExecRequest,
   type RpcMethod,
+  type SessionMode,
   type SharedPort,
   type SoundboardSoundId,
   type StreamInfo,
+  type TerminalChannel,
   type WatcherActivity,
 } from '@partyvibe/shared';
 import { listFileTree, readWorktreeFile } from './fs-service';
@@ -696,7 +698,7 @@ export class PartyNetworkClient {
 
   // A run can only publish to the worktree and room visible when Send was pressed.
   beginAgentRun(localId: string, cwd: string, agentType: AgentType, target?: ThreadTarget,
-    chatId?: string, runId = crypto.randomUUID()) {
+    chatId?: string, runId = crypto.randomUUID(), sourceMode: SessionMode = 'chat') {
     this.endAgentRun(localId);
     const wt = target && this.publicationFor(target);
     if (!target || wt?.localId !== localId || wt.path !== cwd || target.thread.agentType !== agentType) {
@@ -723,6 +725,7 @@ export class PartyNetworkClient {
       this.sendWs({
         type: 'agent.event', spaceId: target.spaceId, localWorktreeId: localId,
         event: { ...redactedEvent, thread: target.thread, runId },
+        ...(sourceMode !== 'chat' ? { sourceMode } : {}),
       });
     };
     this.sharedRuns.set(localId, { chatId, publish });
@@ -766,7 +769,7 @@ export class PartyNetworkClient {
     active: boolean,
     exitCode: number | null = null,
     data?: string,
-    meta?: { cols?: number; rows?: number; seq?: number },
+    meta?: { cols?: number; rows?: number; seq?: number; channel?: TerminalChannel },
   ): void {
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
@@ -779,6 +782,7 @@ export class PartyNetworkClient {
       spaceId,
       localWorktreeId,
       sessionId,
+      ...(meta?.channel ? { channel: meta.channel } : {}),
       ...(agentType ? { agentType } : {}),
       active,
       ...(active ? {} : { exitCode }),
@@ -789,7 +793,13 @@ export class PartyNetworkClient {
     });
   }
 
-  emitLocalPtyOutput(localWorktreeId: string, sessionId: string, data: string, seq?: number): void {
+  emitLocalPtyOutput(
+    localWorktreeId: string,
+    sessionId: string,
+    data: string,
+    seq?: number,
+    channel?: TerminalChannel,
+  ): void {
     if (!data) return;
     const spaceId = this.snapshot.activeSpaceId;
     if (!spaceId || !this.snapshot.connected) return;
@@ -800,6 +810,7 @@ export class PartyNetworkClient {
       spaceId,
       localWorktreeId,
       sessionId,
+      ...(channel ? { channel } : {}),
       ...(seq !== undefined ? { seq } : {}),
       data: redactSecrets(data),
     });

@@ -29,6 +29,7 @@ import {
   type ShellOption,
   type SoundboardSoundId,
   type StreamInfo,
+  type TerminalChannel,
   type UnifiedSessionRecord,
   type WatcherActivity,
   type WorktreeSnapshot,
@@ -160,13 +161,15 @@ const tui = new TuiHost(
       const info: SharedPtyInfo = {
         localWorktreeId: worktreeId,
         sessionId: id,
+        channel: 'tui',
         ...(agentType && agentType !== 'pty' ? { agentType } : {}),
         mirror,
         bytesSinceSnapshot: 0,
       };
-      clearSharedPtyOutbox(info.localWorktreeId);
+      const slot = sharedPtySlotKey(info.localWorktreeId, info.channel);
+      clearSharedPtyOutbox(slot);
       sharedPtySessions.set(info.sessionId, info);
-      sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
+      sharedPtyBySlot.set(slot, info.sessionId);
       partyClient?.emitLocalPtyState(
         info.localWorktreeId,
         info.sessionId,
@@ -174,14 +177,15 @@ const tui = new TuiHost(
         true,
         null,
         '',
-        { cols: mirror.cols, rows: mirror.rows, seq: mirror.seq },
+        { cols: mirror.cols, rows: mirror.rows, seq: mirror.seq, channel: info.channel },
       );
     },
     onData(id, data) {
       const shared = sharedPtySessions.get(id);
       if (!shared) return;
       shared.mirror.write(data);
-      if (sharedPtyByWorktree.get(shared.localWorktreeId) === shared.sessionId) {
+      const slot = sharedPtySlotKey(shared.localWorktreeId, shared.channel);
+      if (sharedPtyBySlot.get(slot) === shared.sessionId) {
         queueSharedPtyOutput(shared, data);
       }
     },
@@ -198,14 +202,17 @@ const tui = new TuiHost(
 interface SharedPtyInfo {
   localWorktreeId: string;
   sessionId: string;
+  channel: TerminalChannel;
   agentType?: AgentType;
   mirror: SharedTerminalMirror;
   bytesSinceSnapshot: number;
 }
 const sharedPtySessions = new Map<string, SharedPtyInfo>();
-const sharedPtyByWorktree = new Map<string, string>();
+const sharedPtyBySlot = new Map<string, string>();
 const sharedPtyOutbox = new Map<string, {
   sessionId: string;
+  localWorktreeId: string;
+  channel: TerminalChannel;
   chunks: string[];
   size: number;
   timer: ReturnType<typeof setTimeout> | null;
@@ -215,21 +222,26 @@ const SHARED_PTY_FLUSH_BYTES = 16 * 1024;
 const SHARED_PTY_CHUNK_MAX = 48 * 1024;
 const SHARED_PTY_SNAPSHOT_INTERVAL_BYTES = 24 * 1024;
 
-function clearSharedPtyOutbox(localWorktreeId: string, sessionId?: string): void {
-  const box = sharedPtyOutbox.get(localWorktreeId);
+function sharedPtySlotKey(localWorktreeId: string, channel: TerminalChannel): string {
+  return `${localWorktreeId}:${channel}`;
+}
+
+function clearSharedPtyOutbox(slot: string, sessionId?: string): void {
+  const box = sharedPtyOutbox.get(slot);
   if (!box || (sessionId !== undefined && box.sessionId !== sessionId)) return;
   if (box.timer) clearTimeout(box.timer);
-  sharedPtyOutbox.delete(localWorktreeId);
+  sharedPtyOutbox.delete(slot);
 }
 
 function publishSharedPtySnapshot(info: SharedPtyInfo, flushFirst = true): void {
+  const slot = sharedPtySlotKey(info.localWorktreeId, info.channel);
   if (flushFirst) {
-    flushSharedPtyOutput(info.localWorktreeId, info.sessionId, false);
+    flushSharedPtyOutput(slot, info.sessionId, false);
   }
   info.bytesSinceSnapshot = 0;
   void info.mirror.snapshot().then((snap) => {
     if (sharedPtySessions.get(info.sessionId) !== info) return;
-    if (sharedPtyByWorktree.get(info.localWorktreeId) !== info.sessionId) return;
+    if (sharedPtyBySlot.get(slot) !== info.sessionId) return;
     partyClient?.emitLocalPtyState(
       info.localWorktreeId,
       info.sessionId,
@@ -237,22 +249,28 @@ function publishSharedPtySnapshot(info: SharedPtyInfo, flushFirst = true): void 
       true,
       null,
       snap.data,
-      { cols: snap.cols, rows: snap.rows, seq: snap.seq },
+      { cols: snap.cols, rows: snap.rows, seq: snap.seq, channel: info.channel },
     );
   });
 }
 
-function flushSharedPtyOutput(localWorktreeId: string, sessionId?: string, allowSnapshot = true): void {
-  const box = sharedPtyOutbox.get(localWorktreeId);
+function flushSharedPtyOutput(slot: string, sessionId?: string, allowSnapshot = true): void {
+  const box = sharedPtyOutbox.get(slot);
   if (!box || (sessionId !== undefined && box.sessionId !== sessionId)) return;
   if (box.timer) clearTimeout(box.timer);
-  sharedPtyOutbox.delete(localWorktreeId);
+  sharedPtyOutbox.delete(slot);
   const data = box.chunks.join('');
   if (!data) return;
   const shared = sharedPtySessions.get(box.sessionId);
   for (let i = 0; i < data.length; i += SHARED_PTY_CHUNK_MAX) {
     const seq = shared ? shared.mirror.advanceSeq() : undefined;
-    partyClient?.emitLocalPtyOutput(localWorktreeId, box.sessionId, data.slice(i, i + SHARED_PTY_CHUNK_MAX), seq);
+    partyClient?.emitLocalPtyOutput(
+      box.localWorktreeId,
+      box.sessionId,
+      data.slice(i, i + SHARED_PTY_CHUNK_MAX),
+      seq,
+      box.channel,
+    );
   }
   if (shared) {
     shared.bytesSinceSnapshot += data.length;
@@ -263,23 +281,31 @@ function flushSharedPtyOutput(localWorktreeId: string, sessionId?: string, allow
 }
 
 function queueSharedPtyOutput(info: SharedPtyInfo, data: string): void {
-  let box = sharedPtyOutbox.get(info.localWorktreeId);
+  const slot = sharedPtySlotKey(info.localWorktreeId, info.channel);
+  let box = sharedPtyOutbox.get(slot);
   if (!box || box.sessionId !== info.sessionId) {
     if (box?.timer) clearTimeout(box.timer);
-    box = { sessionId: info.sessionId, chunks: [], size: 0, timer: null };
-    sharedPtyOutbox.set(info.localWorktreeId, box);
+    box = {
+      sessionId: info.sessionId,
+      localWorktreeId: info.localWorktreeId,
+      channel: info.channel,
+      chunks: [],
+      size: 0,
+      timer: null,
+    };
+    sharedPtyOutbox.set(slot, box);
   }
   box.chunks.push(data);
   box.size += data.length;
   if (box.size >= SHARED_PTY_FLUSH_BYTES) {
-    flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
+    flushSharedPtyOutput(slot, info.sessionId);
   } else if (!box.timer) {
     const pendingBox = box;
     box.timer = setTimeout(() => {
-      const pending = sharedPtyOutbox.get(info.localWorktreeId);
+      const pending = sharedPtyOutbox.get(slot);
       if (!pending || pending !== pendingBox) return;
       pending.timer = null;
-      flushSharedPtyOutput(info.localWorktreeId, info.sessionId);
+      flushSharedPtyOutput(slot, info.sessionId);
     }, SHARED_PTY_FLUSH_MS);
   }
 }
@@ -287,21 +313,28 @@ function queueSharedPtyOutput(info: SharedPtyInfo, data: string): void {
 function setActiveSharedPty(ptyId: string): void {
   const info = sharedPtySessions.get(ptyId);
   if (!info) return;
-  if (sharedPtyByWorktree.get(info.localWorktreeId) === info.sessionId) return;
-  clearSharedPtyOutbox(info.localWorktreeId);
-  sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
+  const slot = sharedPtySlotKey(info.localWorktreeId, info.channel);
+  if (sharedPtyBySlot.get(slot) === info.sessionId) return;
+  clearSharedPtyOutbox(slot);
+  sharedPtyBySlot.set(slot, info.sessionId);
   publishSharedPtySnapshot(info, false);
 }
 
 function unsharePty(ptyId: string, exitCode: number | null): void {
   const info = sharedPtySessions.get(ptyId);
   if (!info) return;
-  const wasActive = sharedPtyByWorktree.get(info.localWorktreeId) === ptyId;
+  const slot = sharedPtySlotKey(info.localWorktreeId, info.channel);
+  const wasActive = sharedPtyBySlot.get(slot) === ptyId;
   if (wasActive) {
-    flushSharedPtyOutput(info.localWorktreeId, info.sessionId, false);
-    sharedPtyByWorktree.delete(info.localWorktreeId);
+    flushSharedPtyOutput(slot, info.sessionId, false);
+    sharedPtyBySlot.delete(slot);
   }
-  const meta = { cols: info.mirror.cols, rows: info.mirror.rows, seq: info.mirror.seq };
+  const meta = {
+    cols: info.mirror.cols,
+    rows: info.mirror.rows,
+    seq: info.mirror.seq,
+    channel: info.channel,
+  };
   sharedPtySessions.delete(ptyId);
   info.mirror.dispose();
   if (!wasActive) return;
@@ -317,10 +350,11 @@ function unsharePty(ptyId: string, exitCode: number | null): void {
 }
 
 function announceSharedPtys(): void {
-  for (const sessionId of sharedPtyByWorktree.values()) {
+  for (const sessionId of sharedPtyBySlot.values()) {
     const info = sharedPtySessions.get(sessionId);
     if (!info) continue;
-    clearSharedPtyOutbox(info.localWorktreeId, info.sessionId);
+    const slot = sharedPtySlotKey(info.localWorktreeId, info.channel);
+    clearSharedPtyOutbox(slot, info.sessionId);
     publishSharedPtySnapshot(info, false);
   }
 }
@@ -328,11 +362,13 @@ function announceSharedPtys(): void {
 function resyncSharedPtyForRemoteWorktree(remoteWorktreeId: string): void {
   const localWorktreeId = partyClient?.findLocalWorktreeId(remoteWorktreeId);
   if (!localWorktreeId) return;
-  const sessionId = sharedPtyByWorktree.get(localWorktreeId);
-  if (!sessionId) return;
-  const info = sharedPtySessions.get(sessionId);
-  if (!info) return;
-  publishSharedPtySnapshot(info, true);
+  for (const channel of ['pty', 'tui'] as const) {
+    const sessionId = sharedPtyBySlot.get(sharedPtySlotKey(localWorktreeId, channel));
+    if (!sessionId) continue;
+    const info = sharedPtySessions.get(sessionId);
+    if (!info) continue;
+    publishSharedPtySnapshot(info, true);
+  }
 }
 
 function resolveTrayIcon(): Electron.NativeImage {
@@ -596,7 +632,7 @@ function cleanupRuntimeResources() {
   }
   sharedPtyOutbox.clear();
   sharedPtySessions.clear();
-  sharedPtyByWorktree.clear();
+  sharedPtyBySlot.clear();
 }
 
 function submitOpenCode(
@@ -1571,13 +1607,15 @@ function registerIpcHandlers(): void {
         const info: SharedPtyInfo = {
           localWorktreeId: opts.localWorktreeId,
           sessionId: opts.id,
+          channel: 'pty',
           ...(opts.agentType && opts.agentType !== 'pty' ? { agentType: opts.agentType } : {}),
           mirror,
           bytesSinceSnapshot: 0,
         };
-        clearSharedPtyOutbox(info.localWorktreeId);
+        const slot = sharedPtySlotKey(info.localWorktreeId, info.channel);
+        clearSharedPtyOutbox(slot);
         sharedPtySessions.set(info.sessionId, info);
-        sharedPtyByWorktree.set(info.localWorktreeId, info.sessionId);
+        sharedPtyBySlot.set(slot, info.sessionId);
         partyClient?.emitLocalPtyState(
           info.localWorktreeId,
           info.sessionId,
@@ -1585,7 +1623,7 @@ function registerIpcHandlers(): void {
           true,
           null,
           '',
-          { cols: mirror.cols, rows: mirror.rows, seq: mirror.seq },
+          { cols: mirror.cols, rows: mirror.rows, seq: mirror.seq, channel: info.channel },
         );
       }
 
@@ -1598,7 +1636,8 @@ function registerIpcHandlers(): void {
         const shared = sharedPtySessions.get(opts.id);
         if (shared) {
           shared.mirror.write(data);
-          if (sharedPtyByWorktree.get(shared.localWorktreeId) === shared.sessionId) {
+          const slot = sharedPtySlotKey(shared.localWorktreeId, shared.channel);
+          if (sharedPtyBySlot.get(slot) === shared.sessionId) {
             queueSharedPtyOutput(shared, data);
           }
         }
@@ -1643,7 +1682,8 @@ function registerIpcHandlers(): void {
       }
       const shared = sharedPtySessions.get(payload.id);
       if (shared && shared.mirror.resize(payload.cols, payload.rows)) {
-        if (sharedPtyByWorktree.get(shared.localWorktreeId) === shared.sessionId) {
+        const slot = sharedPtySlotKey(shared.localWorktreeId, shared.channel);
+        if (sharedPtyBySlot.get(slot) === shared.sessionId) {
           publishSharedPtySnapshot(shared, true);
         }
       }
@@ -2272,7 +2312,7 @@ app.whenReady().then(() => {
               },
             }
           : undefined;
-      const publish = partyClient.beginAgentRun(worktreeId, cwd, agentType, share, sessionId, runId);
+      const publish = partyClient.beginAgentRun(worktreeId, cwd, agentType, share, sessionId, runId, 'tui');
       const toolMeta = new Map<string, { name: string; summary: string; startedAt: number }>();
 
       await new Promise<void>((resolve, reject) => {

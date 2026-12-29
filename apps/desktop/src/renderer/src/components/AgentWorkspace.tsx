@@ -600,7 +600,11 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const remoteTerminalAvailable = Boolean(
     activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
   );
-  const showRemoteTerminal = isSpectator && remoteCenterMode === 'pty' && remoteTerminalAvailable;
+  const remoteTerminalChannel =
+    isSpectator && remoteTerminalAvailable && (remoteCenterMode === 'pty' || remoteCenterMode === 'tui')
+      ? remoteCenterMode
+      : null;
+  const showRemoteTerminal = Boolean(remoteTerminalChannel);
   const pendingApprovals = pendingExecRequests.flatMap((req) => {
     const target = activeSpace?.worktrees.find((w) => w.id === req.worktreeId);
     return target ? [{ req, target }] : [];
@@ -865,8 +869,12 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
 
       {/* Body */}
       <WorktreeTerminals key="terminals" panel="agent" />
-      {showRemoteTerminal && activeRemoteWorktree && (
-        <RemoteTerminalView worktree={activeRemoteWorktree} />
+      {remoteTerminalChannel && activeRemoteWorktree && (
+        <RemoteTerminalView
+          key={`${activeRemoteWorktree.id}:${remoteTerminalChannel}`}
+          worktree={activeRemoteWorktree}
+          channel={remoteTerminalChannel}
+        />
       )}
       {!showRemoteTerminal && (isSpectator || centerMode === 'chat') && (
         <>
