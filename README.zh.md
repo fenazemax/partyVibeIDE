@@ -172,6 +172,8 @@ partyVibeIDE/
 ├── docker-compose.yml        # 一键部署中继服务器
 ```
 
-## 开源协议
+## 许可协议
 
-MIT
+[PolyForm Small Business License 1.0.0](./LICENSE)。
+
+个人和小型企业可免费使用：员工及独立承包商少于 100 人，且上一纳税年度总营收低于 1,000,000 美元。大型组织需要商业许可 — 参见 [COMMERCIAL.md](./COMMERCIAL.md)。
