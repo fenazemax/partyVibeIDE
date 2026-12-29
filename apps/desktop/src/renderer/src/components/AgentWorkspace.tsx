@@ -1502,7 +1502,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 }
                 className="min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
-              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 pt-1">
                 {!isSpectator && selectedAgent !== 'pty' ? (
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <input
