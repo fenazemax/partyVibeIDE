@@ -101,10 +101,10 @@ test('PartyServerStore persists roles, voice server-mutes, and enforces hierarch
   const dir = tempDataDir(t);
   const store = new PartyServerStore(dir);
 
-  const owner = store.registerOrLogin('owner', 'pass1234').user!;
-  const admin = store.registerOrLogin('admin', 'pass1234').user!;
-  const mod = store.registerOrLogin('mod', 'pass1234').user!;
-  const member = store.registerOrLogin('member', 'pass1234').user!;
+  const owner = store.loginOrRegister('owner', 'pass1234').user!;
+  const admin = store.loginOrRegister('admin', 'pass1234').user!;
+  const mod = store.loginOrRegister('mod', 'pass1234').user!;
+  const member = store.loginOrRegister('member', 'pass1234').user!;
 
   const space = store.createSpace(owner.id, 'Voice Squad');
   assert.equal(store.joinSpaceByCode(admin.id, space.inviteCode).ok, true);
