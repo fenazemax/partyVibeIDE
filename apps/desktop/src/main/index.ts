@@ -1825,6 +1825,8 @@ function registerIpcHandlers(): void {
         avatarColor?: string;
         password?: string;
         avatarDataUrl?: string | null;
+        anonymousMode?: boolean;
+        regenerateAnonymousName?: boolean;
       },
     ) => partyClient.updateProfile(patch),
   );

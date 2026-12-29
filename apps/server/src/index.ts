@@ -5,6 +5,7 @@ import type { WebSocket } from 'ws';
 import {
   AgentEventRedactor,
   canModerateVoice,
+  formatDisplayHandle,
   REMOTE_TERMINAL_BUFFER_LIMIT,
   redactDraft,
   type CanvasPin,
@@ -250,8 +251,16 @@ function routeReply(sender: WebSocket, msg: Extract<PartyWsClientMsg,
 function broadcastVoicePeers(spaceId: string): void {
   const space = store.getSpaceById(spaceId);
   if (!space) return;
-  const participants = Array.from(voiceBySpace.get(spaceId)?.values() ?? []);
+  const rawParticipants = Array.from(voiceBySpace.get(spaceId)?.values() ?? []);
   for (const memberId of space.memberIds) {
+    const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+    const participants = rawParticipants.map((p) => {
+      const u = store.getUserById(p.userId);
+      return {
+        ...p,
+        handle: u ? store.getPublicHandle(u, viewerAnon) : formatDisplayHandle(p.handle, viewerAnon),
+      };
+    });
     sendToUser(memberId, { type: 'voice.peers', spaceId, participants });
   }
 }
@@ -448,12 +457,25 @@ app.patch<{
     avatarColor?: string;
     password?: string;
     avatarDataUrl?: string | null;
+    anonymousMode?: boolean;
+    regenerateAnonymousName?: boolean;
   };
 }>('/me/profile', async (req, reply) => {
   const userId = extractAuthUserId(req.headers.authorization);
   if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
   const res = store.updateProfile(userId, req.body ?? {});
   if (!res.ok) return reply.code(400).send({ error: res.error });
+  const updatedUser = store.getUserById(userId);
+  if (updatedUser) {
+    for (const [spId, room] of voiceBySpace.entries()) {
+      const vp = room.get(userId);
+      if (vp) {
+        vp.handle = store.getPublicHandle(updatedUser);
+        vp.avatarColor = updatedUser.avatarColor;
+        broadcastVoicePeers(spId);
+      }
+    }
+  }
   broadcastStateToUsers(store.getRelatedUserIds(userId));
   const snapshot = store.buildSnapshotForUser(
     userId,
@@ -653,7 +675,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
                 type: 'worktree.history',
                 worktreeId: wt.id,
                 events: wt.visibility === 'party' ? wt.cachedEvents : [],
-                comments: store.getSideComments(wt.id),
+                comments: store.getSideComments(wt.id, userId),
                 strokes: canvasStrokesByWorktree.get(wt.id) ?? [],
                 pins: canvasPinsByWorktree.get(wt.id) ?? [],
                 terminal: serializeTerminalSnapshot(terminal),
@@ -860,8 +882,18 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!chatMsg) return;
       const space = store.getSpaceById(msg.spaceId);
       if (!space) return;
+      const author = store.getUserById(userId);
       for (const memberId of space.memberIds) {
-        sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+        const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+        sendToUser(memberId, {
+          type: 'party.chat',
+          message: {
+            ...chatMsg,
+            authorHandle: author
+              ? store.getPublicHandle(author, viewerAnon)
+              : formatDisplayHandle(chatMsg.authorHandle, viewerAnon),
+          },
+        });
       }
       return;
     }
@@ -1465,7 +1497,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       const serverMuted = store.isVoiceServerMuted(space.id, userId);
       voiceBySpace.get(space.id)!.set(userId, {
         userId,
-        handle: `${user.username}#${user.tag}`,
+        handle: store.getPublicHandle(user),
         avatarColor: user.avatarColor,
         muted: Boolean(msg.muted) || serverMuted,
         serverMuted,
@@ -1628,16 +1660,19 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         socket.send(JSON.stringify({ type: 'error', message: rate.error }));
         return;
       }
-      const event = {
-        spaceId: space.id,
-        soundId: msg.soundId,
-        senderId: author.id,
-        senderHandle: `${author.username}#${author.tag}`,
-        avatarColor: author.avatarColor,
-        playedAt: now,
-      };
       for (const memberId of space.memberIds) {
-        sendToUser(memberId, { type: 'soundboard.played', event });
+        const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+        sendToUser(memberId, {
+          type: 'soundboard.played',
+          event: {
+            spaceId: space.id,
+            soundId: msg.soundId,
+            senderId: author.id,
+            senderHandle: store.getPublicHandle(author, viewerAnon),
+            avatarColor: author.avatarColor,
+            playedAt: now,
+          },
+        });
       }
       return;
     }

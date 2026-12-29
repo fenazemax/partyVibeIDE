@@ -529,6 +529,8 @@ interface AdeState {
     avatarColor?: string;
     password?: string;
     avatarDataUrl?: string | null;
+    anonymousMode?: boolean;
+    regenerateAnonymousName?: boolean;
   }) => Promise<void>;
   partyLogout: () => Promise<void>;
   partyVoteRestart: (requestId: string, agree: boolean) => Promise<void>;

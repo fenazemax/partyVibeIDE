@@ -1054,13 +1054,20 @@ export function Sidebar() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    copyText(sp.inviteCode, sp.inviteCode);
+                                    copyText(
+                                      sp.inviteCode,
+                                      party?.user?.anonymousMode ? 'код комнаты' : sp.inviteCode,
+                                    );
                                     setOpenSpaceMenuId(null);
                                   }}
                                   className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                                 >
                                   <span>Инвайт-код</span>
-                                  <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
+                                  <span
+                                    className={`font-mono-code text-[11px] text-[var(--text-muted)] ${
+                                      party?.user?.anonymousMode ? 'blur-[4px] select-none' : ''
+                                    }`}
+                                  >
                                     {sp.inviteCode}
                                   </span>
                                 </button>
@@ -1111,13 +1118,24 @@ export function Sidebar() {
                             <div className="space-y-2.5 border-t border-[var(--border-hairline)] px-2.5 py-2.5">
                               <button
                                 type="button"
-                                onClick={() => copyText(sp.inviteCode, sp.inviteCode)}
+                                onClick={() =>
+                                  copyText(
+                                    sp.inviteCode,
+                                    party?.user?.anonymousMode ? 'код комнаты' : sp.inviteCode,
+                                  )
+                                }
                                 className="flex w-full items-center justify-between rounded-md bg-[var(--bg-elevated)]/70 px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
                                 title="Скопировать инвайт-код пространства"
                               >
                                 <span>Код комнаты</span>
                                 <span className="flex items-center gap-1 font-mono-code text-[var(--text-primary)]">
-                                  {sp.inviteCode}
+                                  <span
+                                    className={
+                                      party?.user?.anonymousMode ? 'blur-[4px] select-none' : ''
+                                    }
+                                  >
+                                    {sp.inviteCode}
+                                  </span>
                                   <Copy className="h-3 w-3 text-[var(--text-muted)]" />
                                 </span>
                               </button>
