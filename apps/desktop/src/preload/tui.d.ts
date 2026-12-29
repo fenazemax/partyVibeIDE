@@ -10,6 +10,7 @@ export interface TuiAppearance {
   theme: 'lucent-orng' | 'nord' | 'dracula' | 'cursor-dark' | 'black' | 'white';
   model?: string;
   account?: string;
+  sessionId?: string;
 }
 
 export interface TuiLaunch {
@@ -20,4 +21,5 @@ export interface TuiLaunch {
   rows: number;
   agentType?: AgentType;
   shareWithParty?: boolean;
+  initialSessionId?: string;
 }

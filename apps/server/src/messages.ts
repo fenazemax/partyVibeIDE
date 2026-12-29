@@ -5,7 +5,9 @@ import {
   AgentTypeSchema,
   CollaborationIdSchema,
   PartyThreadSchema,
+  SessionModeSchema,
   SoundboardSoundIdSchema,
+  TerminalChannelSchema,
   WorktreeVisibilitySchema,
   type PartyWsClientMsg,
 } from '@partyvibe/shared';
@@ -112,7 +114,7 @@ const clientMessage = z.discriminatedUnion('type', [
     type: z.literal('worktree.watch'), worktreeId: worktreeId.nullable(),
     activity: z.enum(['chat', 'diff', 'files', 'stream', 'drawing']).optional(),
   }),
-  z.object({ type: z.literal('agent.event'), ...local, event }),
+  z.object({ type: z.literal('agent.event'), ...local, event, sourceMode: SessionModeSchema.optional() }),
   z.object({ type: z.literal('agent.history'), worktreeId }),
   z.object({
     type: z.literal('agent.draft'), ...local, thread: PartyThreadSchema, text: z.string().max(AGENT_DRAFT_TEXT_LIMIT),
@@ -120,6 +122,7 @@ const clientMessage = z.discriminatedUnion('type', [
   z.object({ type: z.literal('diff.update'), ...local, diffSummary }),
   z.object({
     type: z.literal('pty.state'), ...local, sessionId: ptySessionId,
+    channel: TerminalChannelSchema.optional(),
     agentType: AgentTypeSchema.optional(), active: z.boolean(),
     exitCode: z.number().int().safe().nullable().optional(),
     cols: ptyCols.optional(),
@@ -129,6 +132,7 @@ const clientMessage = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('pty.output'), ...local, sessionId: ptySessionId,
+    channel: TerminalChannelSchema.optional(),
     seq: count.optional(),
     data: z.string().max(64 * KiB),
   }),
@@ -145,6 +149,15 @@ const clientMessage = z.discriminatedUnion('type', [
   z.object({ type: z.literal('voice.join'), spaceId: id, muted: z.boolean().optional() }),
   z.object({ type: z.literal('voice.leave'), spaceId: id }),
   z.object({ type: z.literal('voice.mute'), spaceId: id, muted: z.boolean() }),
+  z.object({ type: z.literal('voice.serverMute'), spaceId: id, targetUserId: id, muted: z.boolean() }),
+  z.object({ type: z.literal('voice.kick'), spaceId: id, targetUserId: id }),
+  z.object({
+    type: z.literal('space.setRole'),
+    spaceId: id,
+    targetUserId: id,
+    role: z.enum(['admin', 'moderator', 'member']),
+  }),
+  z.object({ type: z.literal('space.kick'), spaceId: id, targetUserId: id }),
   z.object({ type: z.literal('voice.signal'), spaceId: id, ...signal }),
   z.object({ type: z.literal('stream.status'), ...local, streamInfo }),
   z.object({ type: z.literal('stream.watch'), ...target }),

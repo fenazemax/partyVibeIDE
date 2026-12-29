@@ -1869,9 +1869,52 @@ fn animated_working_indicator_appears_immediately_on_submit_and_cancels_on_esc()
 }
 
 #[test]
-fn scroll_and_resize_request_full_clear_to_prevent_stale_glyphs() {
+fn scroll_avoids_full_clear_and_skips_redraw_when_noop() {
+    let scroll_up = Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollUp,
+        column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    let scroll_down = Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+
+    // 1. Empty history: neither ScrollUp nor ScrollDown triggers redraw or clear.
     let mut app = app();
     let _ = app.take_force_clear();
+    let _ = screen(&mut app, 60, 12);
+    assert!(!app.input(scroll_up.clone()));
+    assert!(!app.input(scroll_down.clone()));
+    assert!(!app.take_force_clear());
+
+    // 2. Short history that fits in viewport: scroll is a no-op.
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![message(1, "short")],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: None,
+        model: None,
+        model_name: None,
+        effort: None,
+    });
+    let _ = screen(&mut app, 60, 16);
+    assert!(!app.input(scroll_up.clone()));
+    assert!(!app.input(scroll_down.clone()));
+    assert!(!app.take_force_clear());
+
+    // 3. Long history: active scroll redraws WITHOUT force_clear, and clamps at edges.
     app.receive(Response::State {
         worktree: "sandbox".into(),
         active: "a".into(),
@@ -1882,7 +1925,7 @@ fn scroll_and_resize_request_full_clear_to_prevent_stale_glyphs() {
         }],
         messages: vec![message(
             1,
-            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10",
+            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12",
         )],
         more: false,
         accepted: None,
@@ -1895,15 +1938,96 @@ fn scroll_and_resize_request_full_clear_to_prevent_stale_glyphs() {
     let _ = screen(&mut app, 60, 12);
     assert!(!app.take_force_clear());
 
-    app.input(Event::Mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::ScrollUp,
-        column: 5,
-        row: 5,
-        modifiers: KeyModifiers::NONE,
-    }));
-    assert!(app.take_force_clear());
+    // Already at bottom -> ScrollDown is a no-op.
+    assert!(!app.input(scroll_down.clone()));
+    // ScrollUp moves -> redraws, but NEVER triggers full terminal clear (ESC[2J).
+    assert!(app.input(scroll_up.clone()));
+    assert!(!app.take_force_clear());
+    // Scroll all the way to the top, then verify extra ScrollUp is a no-op.
+    for _ in 0..20 {
+        let _ = app.input(scroll_up.clone());
+    }
+    assert!(!app.input(scroll_up.clone()));
+    assert!(!app.take_force_clear());
+    // Scroll all the way back down, then verify extra ScrollDown is a no-op.
+    for _ in 0..20 {
+        let _ = app.input(scroll_down.clone());
+    }
+    assert!(!app.input(scroll_down.clone()));
     assert!(!app.take_force_clear());
 
-    app.input(Event::Resize(90, 24));
+    // 4. Resize still requests a full clear and redraw.
+    assert!(app.input(Event::Resize(90, 24)));
     assert!(app.take_force_clear());
+}
+
+#[test]
+fn mouse_move_only_redraws_when_hovered_link_changes() {
+    let mut app = app();
+    let mut msg = message(1, "See [Docs](https://example.com/docs)");
+    msg.role = Role::Assistant;
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![msg],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: None,
+        model: None,
+        model_name: None,
+        effort: None,
+    });
+    let _ = screen(&mut app, 80, 18);
+    let hit = app.link_hits[0].clone();
+
+    let move_to = |col, row| {
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+
+    // Moving outside any link does not trigger redraw.
+    assert!(!app.input(move_to(0, 0)));
+    // Hovering onto the link triggers redraw.
+    assert!(app.input(move_to(hit.start_col, hit.row)));
+    // Moving within the same link does not trigger redraw.
+    assert!(!app.input(move_to(hit.start_col, hit.row)));
+    // Moving off the link triggers redraw once, then stays quiet.
+    assert!(app.input(move_to(0, 0)));
+    assert!(!app.input(move_to(1, 0)));
+}
+
+#[test]
+fn handoff_slash_commands_emit_handoff_requests() {
+    let mut app = app();
+    app.input(Event::Paste("/handoff chat".into()));
+    key(&mut app, KeyCode::Enter);
+    let reqs = wire(&mut app);
+    assert!(
+        reqs.iter()
+            .any(|v| v.contains(r#""type":"handoff""#) && v.contains(r#""target":"chat""#)),
+        "{reqs:?}"
+    );
+
+    app.input(Event::Paste("/handoff pty".into()));
+    key(&mut app, KeyCode::Enter);
+    let reqs = wire(&mut app);
+    assert!(
+        reqs.iter()
+            .any(|v| v.contains(r#""type":"handoff""#) && v.contains(r#""target":"pty""#)),
+        "{reqs:?}"
+    );
+
+    app.input(Event::Paste("/handoff invalid".into()));
+    key(&mut app, KeyCode::Enter);
+    assert!(wire(&mut app).is_empty());
 }

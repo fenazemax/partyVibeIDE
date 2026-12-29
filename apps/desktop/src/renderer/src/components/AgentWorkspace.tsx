@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Check,
+  ChevronDown,
+  ChevronUp,
   CornerUpLeft,
   Download,
   Eye,
@@ -31,6 +34,7 @@ import {
 } from 'lucide-react';
 import {
   AGENT_DRAFT_TEXT_LIMIT,
+  formatDisplayHandle,
   MAX_PROMPT_ATTACHMENTS,
   MAX_TOTAL_ATTACHMENTS_BYTES,
   type AgentType,
@@ -151,6 +155,43 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const draftKey = activeRemoteWorktree
     ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : `${selectedAgent}:${chatId}`;
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
+  const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+  const [spectatorBannerCollapsed, setSpectatorBannerCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('partyvibe:spectatorBannerCollapsed:v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSpectatorBanner = useCallback(() => {
+    setSpectatorBannerCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('partyvibe:spectatorBannerCollapsed:v1', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+  const prevEventsLenRef = useRef(0);
+
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const away = distanceFromBottom > 80;
+    setIsAwayFromBottom(away);
+    if (!away) setHasUnreadBelow(false);
+  }, []);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    bottomRef.current?.scrollIntoView({ behavior });
+    setIsAwayFromBottom(false);
+    setHasUnreadBelow(false);
+  }, []);
 
   useEffect(() => {
     if (centerMode === 'chat' && !isSpectator && selectedAgent !== 'pty') {
@@ -515,11 +556,28 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     setCommentingAnchor(null);
     setCommentText('');
     setSelectedScript('');
+    setIsAwayFromBottom(false);
+    setHasUnreadBelow(false);
+    prevEventsLenRef.current = events.length;
+    requestAnimationFrame(() => {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    });
   }, [currentWorktreeId, party?.activeSpaceId, localKey, threadId]);
 
+  // Do not force-scroll on agent actions (#114); only flag new content below the fold.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [currentWorktreeId, localKey, events.length, threadId, Boolean(visibleDraft)]);
+    if (events.length > prevEventsLenRef.current) {
+      const el = chatScrollRef.current;
+      if (el) {
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distanceFromBottom > 80) {
+          setIsAwayFromBottom(true);
+          setHasUnreadBelow(true);
+        }
+      }
+    }
+    prevEventsLenRef.current = events.length;
+  }, [events.length]);
 
   useEffect(() => {
     if (!previewLightboxSrc) return;
@@ -600,7 +658,11 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const remoteTerminalAvailable = Boolean(
     activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
   );
-  const showRemoteTerminal = isSpectator && remoteCenterMode === 'pty' && remoteTerminalAvailable;
+  const remoteTerminalChannel =
+    isSpectator && remoteTerminalAvailable && (remoteCenterMode === 'pty' || remoteCenterMode === 'tui')
+      ? remoteCenterMode
+      : null;
+  const showRemoteTerminal = Boolean(remoteTerminalChannel);
   const pendingApprovals = pendingExecRequests.flatMap((req) => {
     const target = activeSpace?.worktrees.find((w) => w.id === req.worktreeId);
     return target ? [{ req, target }] : [];
@@ -686,6 +748,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
           [targetKey]: (prev[targetKey] ?? []).filter((a) => !sentIds.has(a.id)),
         }));
       }
+      requestAnimationFrame(() => scrollToBottom('smooth'));
     } catch (error) {
       useAdeStore.getState().setToast(formatUiError(error, { action: 'отправить сообщение' }));
     }
@@ -735,13 +798,42 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
         </div>
       )}
 
-      {/* Spectator banner with calm grouped actions */}
+      {/* Spectator banner with calm grouped actions (#110 collapsible dark bar) */}
       {activeRemoteWorktree && (
+        spectatorBannerCollapsed ? (
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] px-4 py-1 text-[12px] text-[var(--text-secondary)]">
+            <div className="flex min-w-0 items-center gap-2">
+              <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span className="truncate">
+                Наблюдение за{' '}
+                <span className="font-medium text-[var(--text-primary)]">
+                  {formatDisplayHandle(activeRemoteWorktree.ownerHandle, Boolean(party?.user?.anonymousMode))}
+                </span>
+              </span>
+              <span className="shrink-0 text-[var(--text-muted)]">
+                · {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={toggleSpectatorBanner}
+              aria-expanded={false}
+              title="Развернуть панель наблюдения"
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <span>Развернуть</span>
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--accent)]/25 bg-[var(--accent-soft)] px-5 py-2.5 text-[13px]">
           <div className="flex flex-wrap items-center gap-2 text-[var(--text-primary)]">
             <Eye className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             <span>
-              Наблюдение за <b>{activeRemoteWorktree.ownerHandle}</b>
+              Наблюдение за{' '}
+              <b>
+                {formatDisplayHandle(activeRemoteWorktree.ownerHandle, Boolean(party?.user?.anonymousMode))}
+              </b>
             </span>
             <span className="text-[var(--text-secondary)]">
               {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн, показан кеш чата'}
@@ -856,7 +948,18 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
               )}
             </div>
           )}
+          <button
+            type="button"
+            onClick={toggleSpectatorBanner}
+            aria-expanded={true}
+            title="Свернуть панель наблюдения"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span>Свернуть</span>
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
         </div>
+        )
       )}
 
       {activeRemoteWorktree && !showRemoteTerminal && (
@@ -865,8 +968,12 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
 
       {/* Body */}
       <WorktreeTerminals key="terminals" panel="agent" />
-      {showRemoteTerminal && activeRemoteWorktree && (
-        <RemoteTerminalView worktree={activeRemoteWorktree} />
+      {remoteTerminalChannel && activeRemoteWorktree && (
+        <RemoteTerminalView
+          key={`${activeRemoteWorktree.id}:${remoteTerminalChannel}`}
+          worktree={activeRemoteWorktree}
+          channel={remoteTerminalChannel}
+        />
       )}
       {!showRemoteTerminal && (isSpectator || centerMode === 'chat') && (
         <>
@@ -888,7 +995,11 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 }}
               />
             )}
-            <div className="relative h-full overflow-y-auto">
+            <div
+              ref={chatScrollRef}
+              onScroll={handleChatScroll}
+              className="relative h-full overflow-y-auto"
+            >
               <div className="relative min-h-full px-6 py-6">
               <ChatCanvasOverlay
                 globalWorktreeId={globalCanvasWorktreeId}
@@ -975,6 +1086,20 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             </div>
             </div>
             </div>
+            {isAwayFromBottom && (
+              <button
+                type="button"
+                onClick={() => scrollToBottom('smooth')}
+                aria-label="Прокрутить вниз к последнему сообщению"
+                title={hasUnreadBelow ? 'Есть новые сообщения ниже' : 'Вниз'}
+                className="absolute bottom-3 left-1/2 z-20 inline-flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 text-[var(--text-primary)] shadow-md backdrop-blur-sm transition-all duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <ArrowDown className="h-4 w-4" />
+                {hasUnreadBelow && (
+                  <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-elevated)]" />
+                )}
+              </button>
+            )}
           </div>
 
           {/* Agent HUD (todo list + background tasks) docked directly above composer */}
@@ -1438,7 +1563,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 }
                 className="min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
-              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 pt-1">
                 {!isSpectator && selectedAgent !== 'pty' ? (
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <input

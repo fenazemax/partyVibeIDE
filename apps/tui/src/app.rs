@@ -40,6 +40,7 @@ const COMMANDS: &[Command] = &[
     ("/detach", "Remove attachment(s)", ""),
     ("/demo", "New local demo", ""),
     ("/inspect", "Ask about files", ""),
+    ("/handoff", "Continue in chat / pty", ""),
     ("/help", "Keyboard guide", ""),
 ];
 
@@ -65,6 +66,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/effort", "Set reasoning effort"),
     ("/attach", "Attach file(s) or open picker"),
     ("/detach", "Remove last/index/all files"),
+    ("/handoff", "Continue session in chat or pty"),
     ("/inspect", "Ask about files"),
     ("", "Approve file reads"),
     ("", "for this turn only."),
@@ -460,10 +462,12 @@ impl App {
 
     pub fn receive(&mut self, response: Response) {
         match response {
-            Response::Paste { text } => self.route(Input {
-                event: Event::Paste(text),
-                acknowledge: true,
-            }),
+            Response::Paste { text } => {
+                self.route(Input {
+                    event: Event::Paste(text),
+                    acknowledge: true,
+                });
+            }
             Response::State {
                 worktree,
                 active,
@@ -937,6 +941,14 @@ impl App {
             "/help" => self.panel(Panel::Help),
             "/stop" => self.cancel(),
             "/new" => self.switch(Request::New),
+            "/handoff" => {
+                if self.drafts[&self.active].text.is_empty() {
+                    self.insert("/handoff ");
+                }
+                self.notify("Usage: /handoff chat | /handoff pty");
+            }
+            "/handoff chat" => self.handoff("chat"),
+            "/handoff pty" => self.handoff("pty"),
             "/demo" => self.switch(Request::Demo),
             "/themes" => self.panel(Panel::Themes),
             "/provider" => {
@@ -970,6 +982,27 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handoff(&mut self, target: &str) {
+        let normalized = match target.trim().to_ascii_lowercase().as_str() {
+            "chat" | "chatui" => "chat",
+            "pty" | "term" | "terminal" => "pty",
+            _ => {
+                self.notify("Usage: /handoff chat | /handoff pty");
+                return;
+            }
+        };
+        if self.active.is_empty() {
+            self.notify("No active session to hand off.");
+            return;
+        }
+        self.outbox.push(Request::Handoff {
+            session: self.active.clone(),
+            target: normalized.to_string(),
+        });
+        let label = if normalized == "chat" { "ChatUI" } else { "Terminal" };
+        self.notify(&format!("Continuing session in {label}…"));
     }
 
     fn detach_args(&mut self, args: &str) {
@@ -1046,6 +1079,14 @@ impl App {
                 let args = rest.to_string();
                 self.drafts.get_mut(&self.active).unwrap().clear();
                 self.submit_effort_args(&args);
+                return;
+            }
+            if let Some(rest) = text.strip_prefix("/handoff")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let args = rest.to_string();
+                self.drafts.get_mut(&self.active).unwrap().clear();
+                self.handoff(&args);
                 return;
             }
             let builtin = match text {
@@ -1175,8 +1216,9 @@ impl App {
         }
     }
 
-    fn scroll(&mut self, down: bool, count: usize) {
+    fn scroll(&mut self, down: bool, count: usize) -> bool {
         if self.notice_max > 0 {
+            let prev = self.notice_offset;
             self.notice_offset = if down {
                 self.notice_offset
                     .saturating_add(count)
@@ -1184,25 +1226,31 @@ impl App {
             } else {
                 self.notice_offset.saturating_sub(count)
             };
+            self.notice_offset != prev
         } else if let Some(panel) = self.panel {
             let len = self.panel_len(panel);
             if len == 0 {
-                return;
+                return false;
             }
+            let prev = self.selected;
             self.selected = if down {
                 self.selected.saturating_add(count).min(len - 1)
             } else {
                 self.selected.saturating_sub(count)
             };
+            self.selected != prev
         } else {
-            self.force_clear = true;
-            self.hovered_link = None;
-            if let Some(before) = self.history.scroll(down, count) {
+            let outcome = self.history.scroll(down, count);
+            if let Some(before) = outcome.load_before {
                 self.outbox.push(Request::Older {
                     session: self.active.clone(),
                     before,
                 });
             }
+            if outcome.changed {
+                self.hovered_link = None;
+            }
+            outcome.changed
         }
     }
 
@@ -1212,7 +1260,9 @@ impl App {
         }
     }
 
-    pub fn input(&mut self, event: Event) {
+    /// Handles a terminal input event and returns `true` if the UI state changed
+    /// and requires a redraw.
+    pub fn input(&mut self, event: Event) -> bool {
         // Desktop inserts Ctrl+Y into the PTY at the exact position of a paste.
         // It can only release a pending edit, never read the system clipboard.
         if let Event::Key(key) = &event
@@ -1221,23 +1271,22 @@ impl App {
             && key.modifiers.contains(KeyModifiers::CONTROL)
         {
             self.outbox.push(Request::Pull);
-            return;
+            return false;
         }
         self.route(Input {
             event,
             acknowledge: false,
-        });
+        })
     }
 
-    fn route(&mut self, input: Input) {
+    fn route(&mut self, input: Input) -> bool {
         if !self.active.is_empty() && self.switch != Switch::Pending {
-            self.apply(input);
-            return;
+            return self.apply(input);
         }
         match &input.event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {}
             Event::Paste(_) => {}
-            _ => return,
+            _ => return false,
         }
         // Drop the entire batch on overflow: a partial command followed by
         // Enter is not necessarily the command the user intended.
@@ -1251,9 +1300,10 @@ impl App {
         } else {
             self.deferred.push_back(input);
         }
+        false
     }
 
-    fn apply(&mut self, input: Input) {
+    fn apply(&mut self, input: Input) -> bool {
         self.pasted += usize::from(input.acknowledge);
         match input.event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
@@ -1263,43 +1313,55 @@ impl App {
                     self.notify("");
                 }
                 self.insert(&text);
+                true
             }
             Event::Resize(_, _) => {
                 self.force_clear = true;
                 self.hovered_link = None;
+                true
             }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll(false, 3),
                 MouseEventKind::ScrollDown => self.scroll(true, 3),
                 MouseEventKind::Moved if self.panel.is_none() => {
-                    self.hovered_link = self
+                    let next = self
                         .link_at(mouse.column, mouse.row)
                         .map(str::to_string);
+                    if next != self.hovered_link {
+                        self.hovered_link = next;
+                        true
+                    } else {
+                        false
+                    }
                 }
                 MouseEventKind::Down(MouseButton::Left) if self.panel.is_none() => {
                     if let Some(url) = self.link_at(mouse.column, mouse.row).map(str::to_string) {
                         self.outbox.push(Request::OpenLink { url });
                     }
+                    false
                 }
-                _ => {}
+                _ => false,
             },
-            _ => {}
+            _ => false,
         }
     }
 
-    fn key(&mut self, key: KeyEvent) {
+    fn key(&mut self, key: KeyEvent) -> bool {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if self.notice_max > 0 && matches!(key.code, PageUp | PageDown) {
-            self.scroll(key.code == PageDown, self.notice_height.max(1));
-            return;
+            return self.scroll(key.code == PageDown, self.notice_height.max(1));
         }
+        let mut changed = false;
         if !self.keep_notice
             || ctrl
             || self.panel.is_some()
             || matches!(key.code, Esc | Char('\x1b') | Enter)
         {
+            if !self.notice.is_empty() {
+                changed = true;
+            }
             self.notify("");
         }
         if std::mem::take(&mut self.chord) {
@@ -1312,7 +1374,7 @@ impl App {
                 Char('e' | 'E') => self.command("/effort"),
                 _ => {}
             }
-            return;
+            return true;
         }
         if let Some(panel) = self.panel {
             let page = self.panel_height.saturating_sub(1).max(1);
@@ -1332,7 +1394,7 @@ impl App {
                     }
                     self.panel = (panel == Panel::ConfirmLogout).then_some(Panel::Accounts);
                 }
-                return;
+                return true;
             }
             match key.code {
                 Char('r' | 'R') if panel == Panel::Accounts => {
@@ -1340,7 +1402,9 @@ impl App {
                         && !a.id.starts_with("cli:")
                     {
                         self.login(Some(a.id.clone()));
+                        return true;
                     }
+                    return changed;
                 }
                 Char('s' | 'S') | Delete if panel == Panel::Accounts => {
                     if self
@@ -1349,38 +1413,47 @@ impl App {
                         .is_some_and(|a| !a.id.starts_with("cli:") && a.status != AccountStatus::SignedOut)
                     {
                         self.panel = Some(Panel::ConfirmLogout);
+                        return true;
                     }
+                    return changed;
                 }
                 Char('y' | 'Y') if panel == Panel::ConfirmLogout && !ctrl && !alt => {
                     self.outbox.push(Request::Logout {
                         account: self.accounts[self.selected].id.clone(),
                     });
                     self.panel(Panel::LoadingAccounts);
+                    return true;
                 }
                 Backspace if panel == Panel::Commands => {
                     self.filter.pop();
                     self.selected = 0;
+                    return true;
                 }
                 Char('u' | 'U') if ctrl && panel == Panel::Commands => {
                     self.filter.clear();
                     self.selected = 0;
+                    return true;
                 }
                 Char(c) if !ctrl && !alt && panel == Panel::Commands => {
                     if self.filter.len() < 48 && !c.is_control() {
                         self.filter.push(c.to_ascii_lowercase());
                         self.selected = 0;
+                        return true;
                     }
+                    return changed;
                 }
-                Enter => self.choose(),
-                Up | Char('k') => self.scroll(false, 1),
-                Down | Char('j') => self.scroll(true, 1),
-                PageUp => self.scroll(false, page),
-                PageDown => self.scroll(true, page),
-                Home => self.scroll(false, usize::MAX),
-                End => self.scroll(true, usize::MAX),
-                _ => {}
+                Enter => {
+                    self.choose();
+                    return true;
+                }
+                Up | Char('k') => return self.scroll(false, 1) || changed,
+                Down | Char('j') => return self.scroll(true, 1) || changed,
+                PageUp => return self.scroll(false, page) || changed,
+                PageDown => return self.scroll(true, page) || changed,
+                Home => return self.scroll(false, usize::MAX) || changed,
+                End => return self.scroll(true, usize::MAX) || changed,
+                _ => return changed,
             }
-            return;
         }
         let page = self.history.height.saturating_sub(1).max(1);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1391,33 +1464,64 @@ impl App {
                 if self.is_cli_account() && self.provider_commands.is_empty() {
                     self.outbox.push(Request::Commands);
                 }
+                true
             }
             Char('o' | 'O') if ctrl => {
                 self.history.toggle_tools_expanded();
+                true
             }
-            Char('x' | 'X') if ctrl => self.chord = true,
+            Char('x' | 'X') if ctrl => {
+                self.chord = true;
+                true
+            }
             Char('c' | 'C') if ctrl && shift => {
                 if let Some(text) = draft.selected_text().map(str::to_string) {
                     self.outbox.push(Request::Copy { text });
                     self.notify("Copied selection");
+                    return true;
                 }
+                changed
             }
             Insert if ctrl => {
                 if let Some(text) = draft.selected_text().map(str::to_string) {
                     self.outbox.push(Request::Copy { text });
                     self.notify("Copied selection");
+                    return true;
                 }
+                changed
             }
-            Char('j' | 'J') if ctrl => self.insert("\n"),
-            Char('u' | 'U') if ctrl => draft.clear(),
-            Char('a' | 'A') if ctrl => draft.move_line_edge(false, shift),
-            Char('e' | 'E') if ctrl => draft.move_line_edge(true, shift),
-            Char(c) if !ctrl && !alt || ctrl && alt => self.insert(c.encode_utf8(&mut [0; 4])),
+            Char('j' | 'J') if ctrl => {
+                self.insert("\n");
+                true
+            }
+            Char('u' | 'U') if ctrl => {
+                draft.clear();
+                true
+            }
+            Char('a' | 'A') if ctrl => {
+                draft.move_line_edge(false, shift);
+                true
+            }
+            Char('e' | 'E') if ctrl => {
+                draft.move_line_edge(true, shift);
+                true
+            }
+            Char(c) if !ctrl && !alt || ctrl && alt => {
+                self.insert(c.encode_utf8(&mut [0; 4]));
+                true
+            }
             Enter if alt || ctrl || shift => {
-                self.insert("\n")
+                self.insert("\n");
+                true
             }
-            Enter => self.submit(),
-            Tab => self.insert("\t"),
+            Enter => {
+                self.submit();
+                true
+            }
+            Tab => {
+                self.insert("\t");
+                true
+            }
             Backspace => {
                 if draft.text.is_empty()
                     && self
@@ -1429,46 +1533,81 @@ impl App {
                 } else {
                     draft.horizontal(false, true);
                 }
+                true
             }
-            Delete => draft.horizontal(true, true),
-            Left => draft.move_horizontal(false, ctrl, shift),
-            Right => draft.move_horizontal(true, ctrl, shift),
+            Delete => {
+                draft.horizontal(true, true);
+                true
+            }
+            Left => {
+                draft.move_horizontal(false, ctrl, shift);
+                true
+            }
+            Right => {
+                draft.move_horizontal(true, ctrl, shift);
+                true
+            }
             Up if !shift && draft.text.is_empty() && !self.history.following() => {
-                self.scroll(false, 1);
+                self.scroll(false, 1) || changed
             }
             Down if !shift && draft.text.is_empty() && !self.history.following() => {
-                self.scroll(true, 1);
+                self.scroll(true, 1) || changed
             }
-            Up => draft.move_vertical(false, self.editor_width, shift),
-            Down => draft.move_vertical(true, self.editor_width, shift),
+            Up => {
+                draft.move_vertical(false, self.editor_width, shift);
+                true
+            }
+            Down => {
+                draft.move_vertical(true, self.editor_width, shift);
+                true
+            }
             Home if ctrl && !shift => {
-                self.force_clear = true;
-                self.hovered_link = None;
-                if let Some(before) = self.history.scroll_to_top() {
+                let outcome = self.history.scroll_to_top();
+                if let Some(before) = outcome.load_before {
                     self.outbox.push(Request::Older {
                         session: self.active.clone(),
                         before,
                     });
                 }
+                if outcome.changed {
+                    self.hovered_link = None;
+                }
+                outcome.changed || changed
             }
-            Home => draft.move_line_edge(false, shift),
+            Home => {
+                draft.move_line_edge(false, shift);
+                true
+            }
             End if ctrl && !shift => {
-                self.force_clear = true;
-                self.hovered_link = None;
-                self.history.follow();
+                let moved = self.history.follow();
+                if moved {
+                    self.hovered_link = None;
+                }
+                moved || changed
             }
             End if !shift && !self.history.following() => {
-                self.force_clear = true;
-                self.hovered_link = None;
-                self.history.follow();
+                let moved = self.history.follow();
+                if moved {
+                    self.hovered_link = None;
+                }
+                moved || changed
             }
-            End => draft.move_line_edge(true, shift),
-            PageUp => self.scroll(false, page),
-            PageDown => self.scroll(true, page),
-            Esc | Char('\x1b') if draft.clear_selection() => {}
-            Esc | Char('\x1b') if self.switch_failed() => self.switch = Switch::Idle,
-            Esc | Char('\x1b') if self.running() => self.cancel(),
-            _ => {}
+            End => {
+                draft.move_line_edge(true, shift);
+                true
+            }
+            PageUp => self.scroll(false, page) || changed,
+            PageDown => self.scroll(true, page) || changed,
+            Esc | Char('\x1b') if draft.clear_selection() => true,
+            Esc | Char('\x1b') if self.switch_failed() => {
+                self.switch = Switch::Idle;
+                true
+            }
+            Esc | Char('\x1b') if self.running() => {
+                self.cancel();
+                true
+            }
+            _ => changed,
         }
     }
 }

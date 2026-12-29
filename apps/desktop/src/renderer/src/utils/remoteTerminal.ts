@@ -1,35 +1,42 @@
-import type { RemoteTerminalSnapshot } from '@partyvibe/shared';
+import type { RemoteTerminalSnapshot, TerminalChannel } from '@partyvibe/shared';
 
 export type RemoteTerminalStreamEvent =
-  | { type: 'snapshot'; worktreeId: string; terminal: RemoteTerminalSnapshot | null }
-  | { type: 'state'; worktreeId: string; terminal: RemoteTerminalSnapshot; hasSnapshot: boolean }
-  | { type: 'output'; worktreeId: string; sessionId: string; data: string; seq?: number }
-  | { type: 'clear'; worktreeId: string };
+  | { type: 'snapshot'; worktreeId: string; channel?: TerminalChannel; terminal: RemoteTerminalSnapshot | null }
+  | { type: 'state'; worktreeId: string; channel?: TerminalChannel; terminal: RemoteTerminalSnapshot; hasSnapshot: boolean }
+  | { type: 'output'; worktreeId: string; channel?: TerminalChannel; sessionId: string; data: string; seq?: number }
+  | { type: 'clear'; worktreeId: string; channel?: TerminalChannel };
 
 type StreamListener = (event: RemoteTerminalStreamEvent) => void;
 
-const listenersByWorktree = new Map<string, Set<StreamListener>>();
+const listenersByKey = new Map<string, Set<StreamListener>>();
+
+function streamKey(worktreeId: string, channel: TerminalChannel = 'pty'): string {
+  return `${worktreeId}:${channel}`;
+}
 
 export function subscribeRemoteTerminalStream(
   worktreeId: string,
   listener: StreamListener,
+  channel: TerminalChannel = 'pty',
 ): () => void {
-  let set = listenersByWorktree.get(worktreeId);
+  const key = streamKey(worktreeId, channel);
+  let set = listenersByKey.get(key);
   if (!set) {
     set = new Set();
-    listenersByWorktree.set(worktreeId, set);
+    listenersByKey.set(key, set);
   }
   set.add(listener);
   return () => {
-    const current = listenersByWorktree.get(worktreeId);
+    const current = listenersByKey.get(key);
     if (!current) return;
     current.delete(listener);
-    if (current.size === 0) listenersByWorktree.delete(worktreeId);
+    if (current.size === 0) listenersByKey.delete(key);
   };
 }
 
 export function emitRemoteTerminalStreamEvent(event: RemoteTerminalStreamEvent): void {
-  const set = listenersByWorktree.get(event.worktreeId);
+  const key = streamKey(event.worktreeId, event.channel ?? 'pty');
+  const set = listenersByKey.get(key);
   if (!set) return;
   for (const listener of set) {
     listener(event);

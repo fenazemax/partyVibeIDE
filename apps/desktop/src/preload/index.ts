@@ -8,6 +8,7 @@ import type {
   AgentNotificationTarget,
   AgentType,
   AgentUsageSummary,
+  AssignableSpaceRole,
   BrowserState,
   CanvasStroke,
   CodeGraphStatus,
@@ -29,12 +30,15 @@ import type {
   PromptAttachment,
   PromptDelivery,
   PromptImageAttachment,
+  ProviderSessionBinding,
   RelayRestart,
   RendererErrorReport,
+  SessionMode,
   SharedPort,
   ShellOption,
   SoundboardSoundId,
   StreamInfo,
+  UnifiedSessionRecord,
   WatcherActivity,
   WorktreeInfo,
   WorktreeMention,
@@ -96,6 +100,10 @@ export interface PartyVibeAPI {
     worktreePath: string,
     force?: boolean,
   ) => Promise<WorktreeInfo[]>;
+  stopWorktreeProcesses: (
+    projectId: string,
+    worktreePath: string,
+  ) => Promise<{ ok: boolean; stoppedPtys: number; stoppedWatcher: boolean }>;
   setWorktreeVisibility: (
     worktreePath: string,
     visibility: WorktreeVisibility,
@@ -211,9 +219,70 @@ export interface PartyVibeAPI {
   onAgentEvent: (
     cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
   ) => () => void;
+  onModeTurnComplete: (
+    cb: (payload: {
+      worktreeId: string;
+      chatId: string;
+      mode: 'tui' | 'pty';
+      state: 'idle' | 'error';
+      eventId: string;
+      detail?: string;
+    }) => void,
+  ) => () => void;
+
+  // Unified Sessions & Handoff
+  listSessions: (worktreeId?: string) => Promise<UnifiedSessionRecord[]>;
+  upsertSession: (session: UnifiedSessionRecord) => Promise<UnifiedSessionRecord>;
+  updateSession: (
+    sessionId: string,
+    patch: Partial<Pick<UnifiedSessionRecord, 'title' | 'mode' | 'agentType' | 'model' | 'effort' | 'privateChat' | 'updatedAt'>>,
+  ) => Promise<UnifiedSessionRecord | null>;
+  deleteSession: (sessionId: string) => Promise<{ ok: boolean }>;
+  getSessionEvents: (sessionId: string, limit?: number) => Promise<AgentEvent[]>;
+  appendSessionEvent: (sessionId: string, event: AgentEvent) => Promise<{ ok: boolean }>;
+  replaceSessionEvents: (sessionId: string, events: AgentEvent[]) => Promise<{ ok: boolean }>;
+  handoffSession: (opts: {
+    sourceSessionId: string;
+    targetMode: SessionMode;
+    targetAgentType?: AgentType;
+    terminalContextText?: string;
+    forceNew?: boolean;
+  }) => Promise<{
+    session: UnifiedSessionRecord;
+    events: AgentEvent[];
+    reused: boolean;
+    switchedInPlace: boolean;
+  }>;
+  listProviderSessions: (sessionId: string) => Promise<ProviderSessionBinding[]>;
+  migrateLegacySessions: (payload: {
+    sessionsByWorktree: Record<string, Array<{
+      id: string;
+      worktreeId: string;
+      title: string;
+      agentType: AgentType;
+      threadId?: string;
+      privateChat?: boolean;
+      mode?: SessionMode;
+      createdAt?: number;
+      updatedAt?: number;
+    }>>;
+    chatEventsBySession: Record<string, AgentEvent[]>;
+  }) => Promise<{ importedSessions: number }>;
+  onSessionsChanged: (
+    cb: (payload: { worktreeId: string; sessions: UnifiedSessionRecord[]; activeSessionId?: string }) => void,
+  ) => () => void;
+  onSessionHandoff: (
+    cb: (payload: {
+      session: UnifiedSessionRecord;
+      events: AgentEvent[];
+      reused: boolean;
+      switchedInPlace: boolean;
+    }) => void,
+  ) => () => void;
 
   // PTY
   spawnTui: (opts: TuiLaunch) => Promise<{ ok: boolean; pid: number; shell: string }>;
+  openTuiSession: (worktreeId: string, sessionId: string) => Promise<{ ok: boolean }>;
   selectTuiAgent: (id: string, agentType: AgentType) => Promise<void>;
   pasteTui: (id: string, text?: string) => void;
   pickTuiAttachments: (id: string) => Promise<{ ok: boolean; error?: string }>;
@@ -231,7 +300,10 @@ export interface PartyVibeAPI {
     shellId?: string;
     localWorktreeId?: string;
     shareWithParty?: boolean;
-  }) => Promise<{ ok: boolean; pid: number; shell: string }>;
+    chatSessionId?: string;
+    resumeProviderSessionId?: string;
+  }) => Promise<{ ok: boolean; pid: number; shell: string; resumedSessionId?: string | null }>;
+  capturePtyBuffer: (id: string) => Promise<string>;
   writePty: (id: string, data: string) => void;
   resizePty: (id: string, cols: number, rows: number) => void;
   setActiveSharedPty: (id: string) => void;
@@ -270,6 +342,8 @@ export interface PartyVibeAPI {
     avatarColor?: string;
     password?: string;
     avatarDataUrl?: string | null;
+    anonymousMode?: boolean;
+    regenerateAnonymousName?: boolean;
   }) => Promise<PartySessionSnapshot>;
   partyLogout: () => Promise<PartySessionSnapshot>;
   partySetActiveSpace: (spaceId: string | null) => Promise<PartySessionSnapshot>;
@@ -387,6 +461,10 @@ export interface PartyVibeAPI {
   partyVoiceJoin: (spaceId: string, muted?: boolean) => void;
   partyVoiceLeave: (spaceId: string) => void;
   partyVoiceMute: (spaceId: string, muted: boolean) => void;
+  partyVoiceServerMute: (spaceId: string, targetUserId: string, muted: boolean) => void;
+  partyVoiceKick: (spaceId: string, targetUserId: string) => void;
+  partySetSpaceRole: (spaceId: string, targetUserId: string, role: AssignableSpaceRole) => void;
+  partyKickFromSpace: (spaceId: string, targetUserId: string) => void;
   partySoundboardPlay: (spaceId: string, soundId: SoundboardSoundId) => void;
   partyVoiceSignal: (opts: {
     spaceId: string;
@@ -457,6 +535,8 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('worktrees:create', { projectId, name }),
   removeWorktree: (projectId, worktreePath, force) =>
     ipcRenderer.invoke('worktrees:remove', { projectId, worktreePath, force }),
+  stopWorktreeProcesses: (projectId, worktreePath) =>
+    ipcRenderer.invoke('worktrees:stopProcesses', { projectId, worktreePath }),
   setWorktreeVisibility: (worktreePath, visibility) =>
     ipcRenderer.invoke('worktrees:setVisibility', { worktreePath, visibility }),
   watchWorktree: (worktreePath) => ipcRenderer.invoke('worktrees:watch', worktreePath),
@@ -538,8 +618,57 @@ const api: PartyVibeAPI = {
     ipcRenderer.on('agents:event', listener);
     return () => ipcRenderer.removeListener('agents:event', listener);
   },
+  onModeTurnComplete: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: {
+        worktreeId: string;
+        chatId: string;
+        mode: 'tui' | 'pty';
+        state: 'idle' | 'error';
+        eventId: string;
+        detail?: string;
+      },
+    ) => cb(payload);
+    ipcRenderer.on('agents:modeTurnComplete', listener);
+    return () => ipcRenderer.removeListener('agents:modeTurnComplete', listener);
+  },
+
+  listSessions: (worktreeId) => ipcRenderer.invoke('sessions:list', worktreeId),
+  upsertSession: (session) => ipcRenderer.invoke('sessions:upsert', session),
+  updateSession: (sessionId, patch) => ipcRenderer.invoke('sessions:update', { sessionId, patch }),
+  deleteSession: (sessionId) => ipcRenderer.invoke('sessions:delete', sessionId),
+  getSessionEvents: (sessionId, limit) => ipcRenderer.invoke('sessions:events', { sessionId, limit }),
+  appendSessionEvent: (sessionId, event) => ipcRenderer.invoke('sessions:appendEvent', { sessionId, event }),
+  replaceSessionEvents: (sessionId, events) => ipcRenderer.invoke('sessions:replaceEvents', { sessionId, events }),
+  handoffSession: (opts) => ipcRenderer.invoke('sessions:handoff', opts),
+  listProviderSessions: (sessionId) => ipcRenderer.invoke('sessions:providerSessions', sessionId),
+  migrateLegacySessions: (payload) => ipcRenderer.invoke('sessions:migrateLegacy', payload),
+  onSessionsChanged: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: { worktreeId: string; sessions: UnifiedSessionRecord[]; activeSessionId?: string },
+    ) => cb(payload);
+    ipcRenderer.on('sessions:changed', listener);
+    return () => ipcRenderer.removeListener('sessions:changed', listener);
+  },
+  onSessionHandoff: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: {
+        session: UnifiedSessionRecord;
+        events: AgentEvent[];
+        reused: boolean;
+        switchedInPlace: boolean;
+      },
+    ) => cb(payload);
+    ipcRenderer.on('sessions:handoff', listener);
+    return () => ipcRenderer.removeListener('sessions:handoff', listener);
+  },
 
   spawnTui: (opts) => ipcRenderer.invoke('tui:spawn', opts),
+  openTuiSession: (worktreeId, sessionId) =>
+    ipcRenderer.invoke('tui:openSession', { worktreeId, sessionId }),
   selectTuiAgent: (id, agentType) => ipcRenderer.invoke('tui:selectAgent', id, agentType),
   pasteTui: (id, text) => ipcRenderer.send('tui:paste', id, text),
   pickTuiAttachments: (id) => ipcRenderer.invoke('tui:pickAttachments', id),
@@ -561,6 +690,7 @@ const api: PartyVibeAPI = {
   },
   listShells: () => ipcRenderer.invoke('pty:shells'),
   spawnPty: (opts) => ipcRenderer.invoke('pty:spawn', opts),
+  capturePtyBuffer: (id) => ipcRenderer.invoke('pty:captureBuffer', id),
   writePty: (id, data) => ipcRenderer.send('pty:write', { id, data }),
   resizePty: (id, cols, rows) => ipcRenderer.send('pty:resize', { id, cols, rows }),
   setActiveSharedPty: (id) => ipcRenderer.send('pty:activate', id),
@@ -678,6 +808,14 @@ const api: PartyVibeAPI = {
   partyVoiceJoin: (spaceId, muted) => ipcRenderer.send('party:voiceJoin', { spaceId, muted }),
   partyVoiceLeave: (spaceId) => ipcRenderer.send('party:voiceLeave', spaceId),
   partyVoiceMute: (spaceId, muted) => ipcRenderer.send('party:voiceMute', { spaceId, muted }),
+  partyVoiceServerMute: (spaceId, targetUserId, muted) =>
+    ipcRenderer.send('party:voiceServerMute', { spaceId, targetUserId, muted }),
+  partyVoiceKick: (spaceId, targetUserId) =>
+    ipcRenderer.send('party:voiceKick', { spaceId, targetUserId }),
+  partySetSpaceRole: (spaceId, targetUserId, role) =>
+    ipcRenderer.send('party:setSpaceRole', { spaceId, targetUserId, role }),
+  partyKickFromSpace: (spaceId, targetUserId) =>
+    ipcRenderer.send('party:kickFromSpace', { spaceId, targetUserId }),
   partySoundboardPlay: (spaceId, soundId) =>
     ipcRenderer.send('party:soundboardPlay', { spaceId, soundId }),
   partyVoiceSignal: (opts) => ipcRenderer.send('party:voiceSignal', opts),

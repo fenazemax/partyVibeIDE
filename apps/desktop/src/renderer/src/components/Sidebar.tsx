@@ -13,6 +13,7 @@ import {
   HeadphoneOff,
   Lock,
   LogOut,
+  MessageSquare,
   MessageSquarePlus,
   Mic,
   MicOff,
@@ -24,13 +25,25 @@ import {
   Radio,
   RefreshCw,
   Settings2,
+  Square,
+  SquareTerminal,
+  Terminal,
   Trash2,
   Users,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import type { RemoteWorktree, WorktreeVisibility } from '@partyvibe/shared';
+import {
+  canKickFromSpace,
+  canModerateVoice,
+  getAssignableSpaceRoles,
+  getSpaceRole,
+  type RemoteWorktree,
+  type SessionMode,
+  type SpaceRole,
+  type WorktreeVisibility,
+} from '@partyvibe/shared';
 import { voiceManager } from '../services/voiceManager';
 import { SOUNDBOARD_SOUND_BY_ID } from '../services/soundboard';
 import { useAdeStore } from '../store/adeStore';
@@ -50,6 +63,12 @@ import {
   type CollapsedProjectsState,
   type ProjectCollapseGroup,
 } from '../utils/sidebarCollapse';
+
+const SPACE_ROLE_BADGE: Partial<Record<SpaceRole, { label: string; className: string }>> = {
+  owner: { label: 'Овнер', className: 'bg-[var(--accent)]/15 text-[var(--accent)]' },
+  admin: { label: 'Админ', className: 'bg-[var(--sem-warn)]/15 text-[var(--sem-warn)]' },
+  moderator: { label: 'Модер', className: 'bg-[var(--sem-add)]/15 text-[var(--sem-add)]' },
+};
 
 const VISIBILITY_CYCLE: WorktreeVisibility[] = ['party', 'diff_only', 'private'];
 
@@ -86,10 +105,15 @@ export function Sidebar() {
     party,
     voiceSpaceId,
     voiceMuted,
+    voiceServerMuted,
     voiceDeafened,
     voicePeersBySpace,
     voiceSpeakingUserIds,
     voicePeerAudio,
+    voiceServerMute,
+    voiceKick,
+    setSpaceRole,
+    kickFromSpace,
     streamVolume,
     streamMuted,
     addProject,
@@ -98,6 +122,7 @@ export function Sidebar() {
     syncProjectCodeGraph,
     createWorktree,
     removeWorktree,
+    stopWorktreeProcesses,
     selectWorktree,
     createChatSession,
     selectChatSession,
@@ -207,6 +232,32 @@ export function Sidebar() {
     [],
   );
   const [openSpaceMenuId, setOpenSpaceMenuId] = useState<string | null>(null);
+  const [creatingSessionForWt, setCreatingSessionForWt] = useState<string | null>(null);
+  const [worktreeMenu, setWorktreeMenu] = useState<{
+    wt: (typeof worktreesByProject)[string][number];
+    projectId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const worktreeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!worktreeMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setWorktreeMenu(null);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (!worktreeMenuRef.current?.contains(e.target as Node)) {
+        setWorktreeMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [worktreeMenu]);
   const [showPartyNewProjInput, setShowPartyNewProjInput] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
@@ -215,6 +266,7 @@ export function Sidebar() {
   const [selectedSpeakerId, setSelectedSpeakerId] = useState('');
   const [audioMenu, setAudioMenu] = useState<
     | { kind: 'voice'; userId: string; title: string; pos: AudioContextMenuPosition }
+    | { kind: 'member'; userId: string; title: string; pos: AudioContextMenuPosition }
     | { kind: 'stream'; title: string; pos: AudioContextMenuPosition }
     | null
   >(null);
@@ -525,6 +577,18 @@ export function Sidebar() {
                               {/* Worktree card header */}
                               <div
                                 onClick={() => void selectWorktree(wt)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const menuWidth = 252;
+                                  const menuHeight = wt.isMain ? 88 : 128;
+                                  setWorktreeMenu({
+                                    wt,
+                                    projectId: proj.id,
+                                    x: Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8)),
+                                    y: Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8)),
+                                  });
+                                }}
                                 className="group flex cursor-pointer items-start justify-between gap-1.5 px-2.5 py-2"
                               >
                                 <div className="flex min-w-0 flex-1 items-start gap-2">
@@ -562,10 +626,14 @@ export function Sidebar() {
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      void createChatSession(wt);
+                                      setCreatingSessionForWt((prev) => (prev === wt.id ? null : wt.id));
                                     }}
-                                    className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--accent)]"
-                                    title="Новая сессия с агентом"
+                                    className={`rounded p-1 transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--accent)] ${
+                                      creatingSessionForWt === wt.id
+                                        ? 'bg-[var(--bg-canvas)] text-[var(--accent)]'
+                                        : 'text-[var(--text-muted)]'
+                                    }`}
+                                    title="Новая сессия (выбрать ChatUI / TUI / Терминал)"
                                   >
                                     <MessageSquarePlus className="h-3.5 w-3.5" />
                                   </button>
@@ -599,22 +667,67 @@ export function Sidebar() {
                                 </div>
                               </div>
 
+                              {/* Typed session creator popover */}
+                              {creatingSessionForWt === wt.id && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="flex items-center gap-1 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-2 py-1.5"
+                                >
+                                  {(
+                                    [
+                                      { mode: 'chat' as SessionMode, label: 'Чат', Icon: MessageSquare },
+                                      { mode: 'tui' as SessionMode, label: 'TUI', Icon: SquareTerminal },
+                                      { mode: 'pty' as SessionMode, label: 'Терминал', Icon: Terminal },
+                                    ] as const
+                                  ).map(({ mode, label, Icon }) => (
+                                    <button
+                                      key={mode}
+                                      type="button"
+                                      onClick={() => {
+                                        setCreatingSessionForWt(null);
+                                        void createChatSession(wt, mode);
+                                      }}
+                                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                                    >
+                                      <Icon className="h-3 w-3 shrink-0" />
+                                      <span>{label}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
                               {/* Agent chat sessions list inside worktree card */}
                               {sessions.length > 0 && (
                                 <div className="space-y-0.5 border-t border-[var(--border-hairline)] px-1.5 py-1.5">
                                   {sessions.map((sess) => {
                                     const isSessActive = isActive && activeSid === sess.id;
+                                    const mode = sess.mode ?? 'chat';
+                                    const ModeIcon =
+                                      mode === 'tui'
+                                        ? SquareTerminal
+                                        : mode === 'pty'
+                                          ? Terminal
+                                          : MessageSquare;
+                                    const modeLabel =
+                                      mode === 'tui' ? 'TUI' : mode === 'pty' ? 'Терминал' : 'ChatUI';
+                                    const tooltip = sess.handoffSourceMode
+                                      ? `${modeLabel} · передано из ${sess.handoffSourceMode.toUpperCase()}`
+                                      : modeLabel;
                                     return (
                                       <div
                                         key={sess.id}
                                         onClick={() => void selectChatSession(wt, sess.id)}
+                                        title={tooltip}
                                         className={`group/sess flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
                                           isSessActive
                                             ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)]'
                                             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                                         }`}
                                       >
-                                        <span className="truncate">{sess.title}</span>
+                                        <span className="flex min-w-0 items-center gap-1.5">
+                                          <ModeIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                          <span className="truncate">{sess.title}</span>
+                                        </span>
                                         <div className="flex shrink-0 items-center gap-1">
                                           <span className="tabular text-[11px] text-[var(--text-muted)] group-hover/sess:hidden">
                                             {formatRelativeTime(sess.updatedAt)}
@@ -941,13 +1054,20 @@ export function Sidebar() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    copyText(sp.inviteCode, sp.inviteCode);
+                                    copyText(
+                                      sp.inviteCode,
+                                      party?.user?.anonymousMode ? 'код комнаты' : sp.inviteCode,
+                                    );
                                     setOpenSpaceMenuId(null);
                                   }}
                                   className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                                 >
                                   <span>Инвайт-код</span>
-                                  <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
+                                  <span
+                                    className={`font-mono-code text-[11px] text-[var(--text-muted)] ${
+                                      party?.user?.anonymousMode ? 'blur-[4px] select-none' : ''
+                                    }`}
+                                  >
                                     {sp.inviteCode}
                                   </span>
                                 </button>
@@ -998,13 +1118,24 @@ export function Sidebar() {
                             <div className="space-y-2.5 border-t border-[var(--border-hairline)] px-2.5 py-2.5">
                               <button
                                 type="button"
-                                onClick={() => copyText(sp.inviteCode, sp.inviteCode)}
+                                onClick={() =>
+                                  copyText(
+                                    sp.inviteCode,
+                                    party?.user?.anonymousMode ? 'код комнаты' : sp.inviteCode,
+                                  )
+                                }
                                 className="flex w-full items-center justify-between rounded-md bg-[var(--bg-elevated)]/70 px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
                                 title="Скопировать инвайт-код пространства"
                               >
                                 <span>Код комнаты</span>
                                 <span className="flex items-center gap-1 font-mono-code text-[var(--text-primary)]">
-                                  {sp.inviteCode}
+                                  <span
+                                    className={
+                                      party?.user?.anonymousMode ? 'blur-[4px] select-none' : ''
+                                    }
+                                  >
+                                    {sp.inviteCode}
+                                  </span>
                                   <Copy className="h-3 w-3 text-[var(--text-muted)]" />
                                 </span>
                               </button>
@@ -1281,10 +1412,36 @@ export function Sidebar() {
                       .filter((m) => m.id !== party.user?.id)
                       .map((m) => {
                         const isFriend = party.friends.some((f) => f.id === m.id);
+                        const myRole = party.user
+                          ? getSpaceRole(activeSpace, party.user.id)
+                          : 'member';
+                        const memberRole = getSpaceRole(activeSpace, m.id);
+                        const roleBadge = SPACE_ROLE_BADGE[memberRole];
+                        const canAct =
+                          canModerateVoice(myRole, memberRole) ||
+                          canKickFromSpace(myRole, memberRole) ||
+                          getAssignableSpaceRoles(myRole, memberRole).length > 0;
+                        const displayName = m.handle.split('#')[0] ?? m.handle;
                         return (
                           <div
                             key={m.id}
-                            className="flex items-center justify-between gap-2 text-[13px]"
+                            onContextMenu={
+                              canAct
+                                ? (e) => {
+                                    e.preventDefault();
+                                    setAudioMenu({
+                                      kind: 'member',
+                                      userId: m.id,
+                                      title: displayName,
+                                      pos: { x: e.clientX, y: e.clientY },
+                                    });
+                                  }
+                                : undefined
+                            }
+                            title={canAct ? `${m.handle} (ПКМ для управления)` : m.handle}
+                            className={`flex items-center justify-between gap-2 rounded-md px-1 py-0.5 text-[13px] ${
+                              canAct ? 'hover:bg-[var(--bg-hover)]' : ''
+                            }`}
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <UserAvatar
@@ -1294,8 +1451,17 @@ export function Sidebar() {
                                 size="xs"
                               />
                               <div className="min-w-0">
-                                <div className="truncate text-[13px] text-[var(--text-primary)]">
-                                  {m.handle}
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-[13px] text-[var(--text-primary)]">
+                                    {m.handle}
+                                  </span>
+                                  {roleBadge && (
+                                    <span
+                                      className={`shrink-0 rounded px-1 py-0.2 text-[10px] font-medium ${roleBadge.className}`}
+                                    >
+                                      {roleBadge.label}
+                                    </span>
+                                  )}
                                 </div>
                                 {m.statusText && (
                                   <div className="truncate text-[11px] text-[var(--text-muted)]">
@@ -1418,6 +1584,8 @@ export function Sidebar() {
                           (!voiceDeafened || isMe);
                         const member = activeSpace.members.find((m) => m.id === vp.userId);
                         const displayName = vp.handle.split('#')[0] ?? vp.handle;
+                        const peerRole = getSpaceRole(activeSpace, vp.userId);
+                        const peerRoleBadge = SPACE_ROLE_BADGE[peerRole];
 
                         return (
                           <div
@@ -1472,6 +1640,13 @@ export function Sidebar() {
                               >
                                 {displayName}
                               </span>
+                              {peerRoleBadge && (
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.2 text-[10px] font-medium ${peerRoleBadge.className}`}
+                                >
+                                  {peerRoleBadge.label}
+                                </span>
+                              )}
                               {soundboardLastEvent &&
                                 soundboardLastEvent.spaceId === activeSpace.id &&
                                 soundboardLastEvent.senderId === vp.userId && (
@@ -1528,7 +1703,18 @@ export function Sidebar() {
                                 </button>
                               )}
                               {vp.muted && (
-                                <span title="Микрофон выключен">
+                                <span
+                                  title={
+                                    vp.serverMuted
+                                      ? 'Микрофон отключён модератором'
+                                      : 'Микрофон выключен'
+                                  }
+                                  className={
+                                    vp.serverMuted
+                                      ? 'rounded bg-[var(--sem-del)]/15 p-0.5'
+                                      : undefined
+                                  }
+                                >
                                   <MicOff className="h-3.5 w-3.5 text-[var(--sem-del)]" />
                                 </span>
                               )}
@@ -1568,12 +1754,21 @@ export function Sidebar() {
                         <button
                           type="button"
                           onClick={toggleVoiceMute}
+                          aria-disabled={voiceServerMuted}
                           className={`rounded p-1.5 transition-colors duration-150 ${
-                            voiceMuted
-                              ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                            voiceServerMuted
+                              ? 'cursor-not-allowed bg-[var(--sem-del)]/25 text-[var(--sem-del)] opacity-75'
+                              : voiceMuted
+                                ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
+                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                           }`}
-                          title={voiceMuted ? 'Включить микрофон' : 'Выключить микрофон'}
+                          title={
+                            voiceServerMuted
+                              ? 'Микрофон отключён модератором'
+                              : voiceMuted
+                                ? 'Включить микрофон'
+                                : 'Выключить микрофон'
+                          }
                         >
                           {voiceMuted ? (
                             <MicOff className="h-3.5 w-3.5" />
@@ -1728,6 +1923,7 @@ export function Sidebar() {
         open={audioMenu !== null}
         position={audioMenu?.pos ?? null}
         title={audioMenu?.title ?? ''}
+        showAudioControls={audioMenu?.kind !== 'member'}
         volume={
           audioMenu?.kind === 'voice'
             ? (voicePeerAudio[audioMenu.userId]?.volume ?? 100)
@@ -1740,18 +1936,107 @@ export function Sidebar() {
         }
         muteLabel={audioMenu?.kind === 'voice' ? 'Локально замьютить' : 'Выключить звук'}
         unmuteLabel={audioMenu?.kind === 'voice' ? 'Локально размьютить' : 'Включить звук'}
+        moderation={(() => {
+          if (
+            !audioMenu ||
+            audioMenu.kind === 'stream' ||
+            !activeSpace ||
+            !party?.user
+          ) {
+            return null;
+          }
+          const myRole = getSpaceRole(activeSpace, party.user.id);
+          const targetRole = getSpaceRole(activeSpace, audioMenu.userId);
+          const inVoice = (voicePeersBySpace[activeSpace.id] ?? []).some(
+            (p) => p.userId === audioMenu.userId,
+          );
+          const serverMuted = Boolean(
+            activeSpace.voiceMutedUserIds?.includes(audioMenu.userId) ||
+              (voicePeersBySpace[activeSpace.id] ?? []).find((p) => p.userId === audioMenu.userId)
+                ?.serverMuted,
+          );
+          return {
+            targetRole,
+            canModerateVoice: canModerateVoice(myRole, targetRole),
+            inVoice,
+            serverMuted,
+            assignableRoles: getAssignableSpaceRoles(myRole, targetRole),
+            canKickFromSpace: canKickFromSpace(myRole, targetRole),
+            onToggleServerMute: () =>
+              voiceServerMute(activeSpace.id, audioMenu.userId, !serverMuted),
+            onVoiceKick: () => voiceKick(activeSpace.id, audioMenu.userId),
+            onSetRole: (role) => setSpaceRole(activeSpace.id, audioMenu.userId, role),
+            onKickFromSpace: () => kickFromSpace(activeSpace.id, audioMenu.userId),
+          };
+        })()}
         onVolumeChange={(v) => {
-          if (!audioMenu) return;
+          if (!audioMenu || audioMenu.kind === 'member') return;
           if (audioMenu.kind === 'voice') setVoicePeerVolume(audioMenu.userId, v);
           else setStreamVolume(v);
         }}
         onToggleMute={() => {
-          if (!audioMenu) return;
+          if (!audioMenu || audioMenu.kind === 'member') return;
           if (audioMenu.kind === 'voice') toggleVoicePeerLocalMute(audioMenu.userId);
           else toggleStreamMute();
         }}
         onClose={closeAudioMenu}
       />
+      {worktreeMenu &&
+        createPortal(
+          <div
+            ref={worktreeMenuRef}
+            role="menu"
+            aria-label="Действия worktree"
+            style={{ top: worktreeMenu.y, left: worktreeMenu.x }}
+            className="fixed z-50 min-w-[236px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 text-[12.5px] text-[var(--text-primary)] shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const { projectId, wt } = worktreeMenu;
+                setWorktreeMenu(null);
+                void stopWorktreeProcesses(projectId, wt.path, wt.id);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <Square className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span>Остановить все процессы и сессии</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const { wt } = worktreeMenu;
+                setWorktreeMenu(null);
+                copyText(wt.path, 'путь worktree');
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span>Копировать путь</span>
+            </button>
+            {!worktreeMenu.wt.isMain && (
+              <>
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const { projectId, wt } = worktreeMenu;
+                    setWorktreeMenu(null);
+                    void removeWorktree(projectId, wt.path);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--sem-del)] transition-colors hover:bg-[var(--sem-del)]/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>Удалить worktree</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
     </aside>
   );
 }

@@ -20,7 +20,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { BrowserState, FileTreeEntry } from '@partyvibe/shared';
+import { formatDisplayHandle, type BrowserState, type FileTreeEntry } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
 import { useAdeStore, type RightTab } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
@@ -745,7 +745,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
           ) : activeRemoteWorktree ? (
             <div className="flex h-full flex-col bg-[var(--bg-canvas)]">
               <div className="border-b border-[var(--border-hairline)] px-4 py-2 text-[12px] text-[var(--text-secondary)]">
-                Вывод скриптов · {activeRemoteWorktree.ownerHandle}
+                Вывод скриптов · {formatDisplayHandle(activeRemoteWorktree.ownerHandle, Boolean(party?.user?.anonymousMode))}
               </div>
               <pre className="min-h-0 flex-1 overflow-auto p-4 font-mono-code text-[12px] leading-5 text-[var(--text-primary)] whitespace-pre-wrap">
                 {remoteExecOutputByWorktree[activeRemoteWorktree.id] ||
@@ -1003,7 +1003,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                     <div key={m.id} className="space-y-0.5 text-[13px]">
                       <div className="flex items-baseline gap-2">
                         <span className="font-semibold" style={{ color: m.authorColor }}>
-                          {m.authorHandle}
+                          {formatDisplayHandle(m.authorHandle, Boolean(party?.user?.anonymousMode))}
                         </span>
                         <span className="tabular text-[11px] text-[var(--text-muted)]">
                           {new Date(m.createdAt).toLocaleTimeString([], {

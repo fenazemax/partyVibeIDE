@@ -14,6 +14,36 @@ export const AgentTypeSchema = z.enum([
 ]);
 export type AgentType = z.infer<typeof AgentTypeSchema>;
 
+export const SessionModeSchema = z.enum(['chat', 'tui', 'pty']);
+export type SessionMode = z.infer<typeof SessionModeSchema>;
+
+export interface UnifiedSessionRecord {
+  id: string;
+  worktreeId: string;
+  mode: SessionMode;
+  title: string;
+  agentType: AgentType;
+  model?: string;
+  effort?: 'low' | 'medium' | 'high' | 'xhigh';
+  threadId: string;
+  privateChat?: boolean;
+  handoffGroupId: string;
+  parentSessionId?: string | null;
+  handoffSourceMode?: SessionMode | null;
+  handoffSourceTitle?: string | null;
+  handoffAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProviderSessionBinding {
+  sessionId: string;
+  agentType: Exclude<AgentType, 'pty'>;
+  providerSessionId: string;
+  cwd: string;
+  updatedAt: number;
+}
+
 export interface ComposerCommandOption {
   name: string;
   description?: string;
@@ -29,6 +59,7 @@ export interface WorktreeMention {
 export interface AgentNotificationTarget {
   worktreeId: string;
   chatId: string;
+  mode?: SessionMode;
   requestId?: string;
 }
 
@@ -254,13 +285,32 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     type: z.literal('background_tasks'),
     tasks: z.array(AgentBackgroundTaskSchema),
   }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('handoff_marker'),
+    sourceMode: SessionModeSchema,
+    sourceSessionId: z.string(),
+    sourceTitle: z.string(),
+    hasProviderSession: z.boolean().optional(),
+    note: z.string().optional(),
+  }),
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
 
 export const REMOTE_TERMINAL_BUFFER_LIMIT = 64 * 1024;
 
+export const TerminalChannelSchema = z.enum(['pty', 'tui']);
+export type TerminalChannel = z.infer<typeof TerminalChannelSchema>;
+
+export interface WorktreeActivityByMode {
+  chat?: number;
+  tui?: number;
+  pty?: number;
+}
+
 export interface RemoteTerminalSnapshot {
   sessionId: string;
+  channel?: TerminalChannel;
   agentType?: AgentType;
   active: boolean;
   exitCode?: number | null;
@@ -398,13 +448,25 @@ export interface PartyUser {
   id: string;
   username: string;
   tag: string;
-  handle: string; // e.g. "max#4821"
+  handle: string; // e.g. "max#4821" or anonymous alias without "#tag"
   avatarColor: string;
   avatarUrl?: string | null;
   statusText?: string | null;
   hasPassword?: boolean;
+  anonymousMode?: boolean;
+  anonymousName?: string | null;
+  /** Real username populated only for the current authenticated user when anonymousMode is active. */
+  realUsername?: string;
   online: boolean;
   activeWorktreeId?: string | null;
+}
+
+/** Strips `#tag` suffix from a handle when viewer has Anonymous Mode enabled (or tag is empty). */
+export function formatDisplayHandle(handle: string, hideTag = false): string {
+  if (!handle) return '';
+  if (!hideTag) return handle;
+  const idx = handle.indexOf('#');
+  return idx > 0 ? handle.slice(0, idx) : handle;
 }
 
 export type WatcherActivity = 'chat' | 'diff' | 'files' | 'stream' | 'drawing';
@@ -521,6 +583,7 @@ export interface RemoteWorktree {
   whitelistedScripts: string[];
   streamInfo?: StreamInfo | null;
   suggestionsPaused?: boolean;
+  lastActivityByMode?: WorktreeActivityByMode;
   watchers: WorktreeWatcher[];
   lastSeenAt: number;
 }
@@ -548,11 +611,59 @@ export interface SideComment {
   createdAt: number;
 }
 
+export const SpaceRoleSchema = z.enum(['owner', 'admin', 'moderator', 'member']);
+export type SpaceRole = z.infer<typeof SpaceRoleSchema>;
+
+export const AssignableSpaceRoleSchema = z.enum(['admin', 'moderator', 'member']);
+export type AssignableSpaceRole = z.infer<typeof AssignableSpaceRoleSchema>;
+
+export const SPACE_ROLE_RANK: Record<SpaceRole, number> = {
+  member: 0,
+  moderator: 1,
+  admin: 2,
+  owner: 3,
+};
+
+export function getSpaceRole(
+  space: { ownerId: string; memberRoles?: Record<string, AssignableSpaceRole> },
+  userId: string,
+): SpaceRole {
+  if (space.ownerId === userId) return 'owner';
+  const role = space.memberRoles?.[userId];
+  if (role === 'admin' || role === 'moderator' || role === 'member') return role;
+  return 'member';
+}
+
+export function canModerateVoice(actor: SpaceRole, target: SpaceRole): boolean {
+  return SPACE_ROLE_RANK[actor] >= SPACE_ROLE_RANK.moderator && SPACE_ROLE_RANK[actor] > SPACE_ROLE_RANK[target];
+}
+
+export function canKickFromSpace(actor: SpaceRole, target: SpaceRole): boolean {
+  return SPACE_ROLE_RANK[actor] >= SPACE_ROLE_RANK.admin && SPACE_ROLE_RANK[actor] > SPACE_ROLE_RANK[target];
+}
+
+export function canAssignSpaceRole(
+  actor: SpaceRole,
+  target: SpaceRole,
+  nextRole: AssignableSpaceRole,
+): boolean {
+  if (SPACE_ROLE_RANK[actor] <= SPACE_ROLE_RANK[target]) return false;
+  if (actor === 'owner') return true;
+  if (actor === 'admin') return nextRole === 'moderator' || nextRole === 'member';
+  return false;
+}
+
+export function getAssignableSpaceRoles(actor: SpaceRole, target: SpaceRole): AssignableSpaceRole[] {
+  const candidates: AssignableSpaceRole[] = ['admin', 'moderator', 'member'];
+  return candidates.filter((role) => canAssignSpaceRole(actor, target, role));
+}
+
 export interface VoiceParticipant {
   userId: string;
   handle: string;
   avatarColor: string;
   muted: boolean;
+  serverMuted?: boolean;
 }
 
 export type PredictionPresetId =
@@ -717,6 +828,8 @@ export interface PartySpace {
   name: string;
   inviteCode: string;
   ownerId: string;
+  memberRoles?: Record<string, AssignableSpaceRole>;
+  voiceMutedUserIds?: string[];
   members: PartyUser[];
   worktrees: RemoteWorktree[];
   chatMessages: PartyChatMessage[];
@@ -771,7 +884,13 @@ export type PartyWsClientMsg =
   | { type: 'worktree.publish'; spaceId: string; worktrees: PublishedWorktreePayload[] }
   | { type: 'worktree.watch'; worktreeId: string | null; activity?: WatcherActivity }
   | { type: 'agent.history'; worktreeId: string }
-  | { type: 'agent.event'; spaceId: string; localWorktreeId: string; event: AgentEvent }
+  | {
+      type: 'agent.event';
+      spaceId: string;
+      localWorktreeId: string;
+      event: AgentEvent;
+      sourceMode?: SessionMode;
+    }
   | { type: 'agent.draft'; spaceId: string; localWorktreeId: string; thread: PartyThread; text: string }
   | { type: 'diff.update'; spaceId: string; localWorktreeId: string; diffSummary: DiffFileSummary[] }
   | {
@@ -779,6 +898,7 @@ export type PartyWsClientMsg =
       spaceId: string;
       localWorktreeId: string;
       sessionId: string;
+      channel?: TerminalChannel;
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
@@ -792,6 +912,7 @@ export type PartyWsClientMsg =
       spaceId: string;
       localWorktreeId: string;
       sessionId: string;
+      channel?: TerminalChannel;
       seq?: number;
       data: string;
     }
@@ -812,6 +933,10 @@ export type PartyWsClientMsg =
   | { type: 'voice.join'; spaceId: string; muted?: boolean }
   | { type: 'voice.leave'; spaceId: string }
   | { type: 'voice.mute'; spaceId: string; muted: boolean }
+  | { type: 'voice.serverMute'; spaceId: string; targetUserId: string; muted: boolean }
+  | { type: 'voice.kick'; spaceId: string; targetUserId: string }
+  | { type: 'space.setRole'; spaceId: string; targetUserId: string; role: AssignableSpaceRole }
+  | { type: 'space.kick'; spaceId: string; targetUserId: string }
   | {
       type: 'voice.signal';
       spaceId: string;
@@ -978,6 +1103,7 @@ export type PartyWsServerMsg =
       strokes: CanvasStroke[];
       pins: CanvasPin[];
       terminal?: RemoteTerminalSnapshot | null;
+      tuiTerminal?: RemoteTerminalSnapshot | null;
     }
   | { type: 'agent.event'; worktreeId: string; event: AgentEvent }
   | { type: 'agent.history'; worktreeId: string; events: AgentEvent[] }
@@ -987,6 +1113,7 @@ export type PartyWsServerMsg =
       type: 'pty.state';
       worktreeId: string;
       sessionId: string;
+      channel?: TerminalChannel;
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
@@ -995,8 +1122,15 @@ export type PartyWsServerMsg =
       seq?: number;
       data?: string;
     }
-  | { type: 'pty.output'; worktreeId: string; sessionId: string; seq?: number; data: string }
-  | { type: 'pty.clear'; worktreeId: string }
+  | {
+      type: 'pty.output';
+      worktreeId: string;
+      sessionId: string;
+      channel?: TerminalChannel;
+      seq?: number;
+      data: string;
+    }
+  | { type: 'pty.clear'; worktreeId: string; channel?: TerminalChannel }
   | { type: 'party.chat'; message: PartyChatMessage }
   | { type: 'side.comment'; comment: SideComment }
   | { type: 'canvas.stroke'; stroke: CanvasStroke }
@@ -1005,6 +1139,9 @@ export type PartyWsServerMsg =
   | { type: 'canvas.pin.add'; pin: CanvasPin }
   | { type: 'canvas.pin.delete'; worktreeId: string; pinId: string }
   | { type: 'voice.peers'; spaceId: string; participants: VoiceParticipant[] }
+  | { type: 'voice.serverMuted'; spaceId: string; muted: boolean; byHandle: string }
+  | { type: 'voice.kicked'; spaceId: string; byHandle: string }
+  | { type: 'space.kicked'; spaceId: string; spaceName: string; byHandle: string }
   | {
       type: 'voice.signal';
       spaceId: string;

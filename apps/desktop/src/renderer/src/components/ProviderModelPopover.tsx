@@ -287,12 +287,12 @@ export function ProviderModelPopover({
         aria-haspopup="dialog"
         aria-label={`Провайдер ${triggerProviderLabel}, модель ${triggerModelLabel}${selectedAgent !== 'opencode' ? `, усилие ${activeEffortShort}` : ''}`}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border px-2 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
+        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
           open
-            ? 'border-[var(--accent)] bg-[var(--bg-canvas)] text-[var(--text-primary)]'
+            ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
             : isSelectedModelMissing
-              ? 'border-[var(--sem-warn)]/70 bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--sem-warn)]'
-              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
+              ? 'text-[var(--sem-warn)] hover:bg-[var(--bg-hover)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
         }`}
         title={
           isSelectedModelMissing
@@ -303,7 +303,7 @@ export function ProviderModelPopover({
         <ProviderIcon provider={selectedAgent} className="h-4 w-4 shrink-0 text-[var(--accent)]" />
         <span
           className={`min-w-0 truncate ${
-            isSelectedModelMissing ? 'text-[var(--sem-warn)]' : 'text-[var(--text-secondary)]'
+            isSelectedModelMissing ? 'text-[var(--sem-warn)]' : ''
           }`}
         >
           {triggerModelLabel}
@@ -315,7 +315,7 @@ export function ProviderModelPopover({
           />
         )}
         {selectedAgent !== 'opencode' && (
-          <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1 py-0.2 font-mono-code text-[10.5px] text-[var(--text-muted)]">
+          <span className="shrink-0 text-[12px] text-[var(--text-muted)]">
             {activeEffortShort}
           </span>
         )}

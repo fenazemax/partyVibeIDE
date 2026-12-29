@@ -1,7 +1,7 @@
 import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 
 export type CenterMode = 'chat' | 'pty' | 'tui';
-export type RemoteCenterMode = 'chat' | 'pty';
+export type RemoteCenterMode = 'chat' | 'tui' | 'pty';
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
 
 export interface WorktreePrefs {

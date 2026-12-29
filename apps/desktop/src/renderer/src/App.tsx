@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { PanelLeft, PanelRight, X } from 'lucide-react';
+import { formatDisplayHandle } from '@partyvibe/shared';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
 import { DesktopUpdate, DesktopUpdateToast } from './components/DesktopUpdate';
@@ -161,6 +162,15 @@ export function App() {
     const offAgent = window.partyvibe.onAgentEvent(({ worktreeId, chatId, event, source }) => {
       pushAgentEvent(worktreeId, event, chatId, source);
     });
+    const offModeTurnComplete = window.partyvibe.onModeTurnComplete?.((payload) => {
+      useAdeStore.getState().handleModeTurnComplete(payload);
+    });
+    const offSessionsChanged = window.partyvibe.onSessionsChanged?.((payload) => {
+      useAdeStore.getState().applySessionsChanged(payload);
+    });
+    const offSessionHandoff = window.partyvibe.onSessionHandoff?.((result) => {
+      useAdeStore.getState().applySessionHandoff(result);
+    });
     const offTui = window.partyvibe.onTuiActivity(tuiActivity => useAdeStore.setState({ tuiActivity }));
     const offTuiNotice = window.partyvibe.onTuiNotice(message => useAdeStore.getState().setToast(message));
     const offInbox = window.partyvibe.onOpenCodeInbox?.(({ chatId, update }) => {
@@ -203,6 +213,9 @@ export function App() {
 
     return () => {
       offAgent();
+      offModeTurnComplete?.();
+      offSessionsChanged?.();
+      offSessionHandoff?.();
       offTui();
       offTuiNotice();
       offInbox?.();
@@ -276,7 +289,7 @@ export function App() {
           )}
           {activeRemoteWorktree && (
             <span className="hidden min-w-0 truncate text-[13px] text-[var(--accent)] md:inline">
-              / {activeRemoteWorktree.ownerHandle} · {activeRemoteWorktree.projectName}
+              / {formatDisplayHandle(activeRemoteWorktree.ownerHandle, Boolean(party?.user?.anonymousMode))} · {activeRemoteWorktree.projectName}
             </span>
           )}
         </div>
@@ -299,7 +312,9 @@ export function App() {
                 avatarUrl={party.user.avatarUrl}
                 size="xs"
               />
-              <span className="max-w-[16vw] truncate">{party.user.handle}</span>
+              <span className="max-w-[16vw] truncate">
+                {formatDisplayHandle(party.user.handle, Boolean(party.user.anonymousMode))}
+              </span>
               {party.incomingRequests.length > 0 && (
                 <span
                   className="rounded-full bg-[var(--accent)] px-1.5 py-0.2 font-mono-code text-[10.5px] font-semibold text-white"

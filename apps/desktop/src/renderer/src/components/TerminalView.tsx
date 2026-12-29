@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ClipboardPaste, Copy, Paperclip, RotateCw, Terminal as TerminalIcon, Trash2, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { type AgentType, type RemoteWorktree, type ShellOption } from '@partyvibe/shared';
+import { type AgentType, type RemoteWorktree, type ShellOption, type TerminalChannel } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { parseTuiAccountAgent } from '../store/worktreePrefs';
 import { getThemeById } from '../themes';
@@ -80,6 +80,7 @@ interface TerminalViewProps {
   cwd: string;
   agentType?: AgentType;
   localWorktreeId: string;
+  chatSessionId?: string;
   tui?: boolean;
   shareWithParty?: boolean;
   visible?: boolean;
@@ -91,21 +92,62 @@ interface TerminalViewProps {
 // Each open terminal owns its xterm screen and PTY until explicitly closed
 // or its worktree disappears. Changing tabs only changes visibility.
 export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
-  const { activeWorktree, worktreePrefsById, defaultAgent, selectedAgent, centerMode, rightTab, projects,
-    worktreesByProject, setCenterMode, setRightTab, setWorktreeTuiAgent } = useAdeStore();
-  const [sessions, setSessions] = useState<Array<{ id: string; worktree: string; agent?: AgentType; tui: boolean }>>([]);
+  const {
+    activeWorktree,
+    worktreePrefsById,
+    defaultAgent,
+    selectedAgent,
+    centerMode,
+    rightTab,
+    projects,
+    worktreesByProject,
+    sessionsByWorktree,
+    activeSessionIdByWorktree,
+    setCenterMode,
+    setRightTab,
+    setWorktreeTuiAgent,
+    handoffActiveSession,
+  } = useAdeStore();
+  const [sessions, setSessions] = useState<
+    Array<{ id: string; worktree: string; agent?: AgentType; tui: boolean; chatSessionId?: string }>
+  >([]);
   const tui = panel === 'agent' && Boolean(activeWorktree) && centerMode === 'tui';
+  const activeChatSessionId = activeWorktree ? activeSessionIdByWorktree[activeWorktree.id] : undefined;
+  const activeChatSession = activeWorktree
+    ? (sessionsByWorktree[activeWorktree.id] ?? []).find((s) => s.id === activeChatSessionId)
+    : undefined;
   const agent = panel === 'agent' && !tui
-    ? (activeWorktree ? (worktreePrefsById[activeWorktree.id]?.ptyAgent ?? selectedAgent) : selectedAgent)
+    ? (activeChatSession?.agentType ??
+      (activeWorktree ? (worktreePrefsById[activeWorktree.id]?.ptyAgent ?? selectedAgent) : selectedAgent))
     : undefined;
   const visible = panel === 'agent' ? Boolean(activeWorktree) && (tui || centerMode === 'pty') : rightTab === 'terminal';
   const worktree = visible ? activeWorktree?.id : undefined;
-  const current = worktree ? `${panel}:${tui ? 'tui' : agent ?? 'shell'}:${worktree}` : null;
+  // TUI keeps 1 process per worktree and switches active session via RPC `open`;
+  // PTY gets its own node-pty process keyed per `chatSessionId`.
+  const current = worktree
+    ? tui
+      ? `${panel}:tui:${worktree}`
+      : panel === 'agent' && activeChatSessionId
+        ? `${panel}:pty:${activeChatSessionId}`
+        : `${panel}:${agent ?? 'shell'}:${worktree}`
+    : null;
   useEffect(() => {
     if (!current || !worktree) return;
-    setSessions((prev) => prev.some((s) => s.id === current) ? prev
-      : [...prev, { id: current, worktree, agent, tui }]);
-  }, [current, worktree, agent, tui]);
+    setSessions((prev) =>
+      prev.some((s) => s.id === current)
+        ? prev
+        : [
+            ...prev,
+            {
+              id: current,
+              worktree,
+              agent,
+              tui,
+              ...(panel === 'agent' && activeChatSessionId ? { chatSessionId: activeChatSessionId } : {}),
+            },
+          ],
+    );
+  }, [current, worktree, agent, tui, panel, activeChatSessionId]);
 
   const worktrees = projects.flatMap((p) => worktreesByProject[p.id] ?? []);
   useEffect(() => {
@@ -120,6 +162,9 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
     const sessionAgentType = session.tui
       ? (worktreePrefsById[session.worktree]?.tuiAgent ?? (defaultAgent !== 'pty' ? defaultAgent : 'agy'))
       : session.agent;
+    const effectiveChatSessionId = session.tui
+      ? activeSessionIdByWorktree[session.worktree]
+      : session.chatSessionId;
     return (
       <div key={session.id} className={show ? 'min-h-0 min-w-0 flex-1 overflow-hidden' : 'hidden'}>
         <TerminalView
@@ -128,10 +173,11 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
           visible={show}
           agentType={sessionAgentType}
           localWorktreeId={session.worktree}
+          chatSessionId={effectiveChatSessionId}
           tui={session.tui}
           shareWithParty={panel === 'agent'}
           onTuiAccountChange={session.tui ? (nextAgent) => setWorktreeTuiAgent(session.worktree, nextAgent) : undefined}
-          onBackToChat={panel === 'agent' ? () => setCenterMode('chat', session.worktree) : undefined}
+          onBackToChat={panel === 'agent' ? () => void handoffActiveSession('chat') : undefined}
           onClose={() => {
             if (panel === 'agent') setCenterMode('chat', session.worktree);
             else setRightTab('diff');
@@ -148,6 +194,7 @@ function TerminalView({
   cwd,
   agentType,
   localWorktreeId,
+  chatSessionId,
   tui = false,
   shareWithParty = false,
   visible = true,
@@ -197,8 +244,34 @@ function TerminalView({
   const palette = TUI_THEMES[appearance?.theme ?? 'lucent-orng'];
   const [exited, setExited] = useState(false);
   const [restartTick, setRestartTick] = useState(0);
+  const [resumedProviderSessionId, setResumedProviderSessionId] = useState<string | null>(null);
+  const [availableProviderSessionId, setAvailableProviderSessionId] = useState<string | null>(null);
   const [tuiDragOver, setTuiDragOver] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!tui || !chatSessionId || !visible) return;
+    void window.partyvibe.openTuiSession?.(localWorktreeId, chatSessionId)?.catch?.(() => {});
+  }, [tui, localWorktreeId, chatSessionId, visible]);
+
+  useEffect(() => {
+    if (tui || !visible || !chatSessionId || !agentType || agentType === 'pty') {
+      setAvailableProviderSessionId(null);
+      return;
+    }
+    let cancelled = false;
+    void window.partyvibe
+      .listProviderSessions?.(chatSessionId)
+      .then((bindings) => {
+        if (cancelled) return;
+        const match = bindings?.find((b) => b.agentType === agentType);
+        setAvailableProviderSessionId(match?.providerSessionId ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tui, visible, chatSessionId, agentType, restartTick]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -372,6 +445,7 @@ function TerminalView({
         worktreeId: localWorktreeId,
         agentType: initialTuiAgentRef.current,
         shareWithParty,
+        ...(chatSessionId ? { initialSessionId: chatSessionId } : {}),
       })
       : window.partyvibe.spawnPty({
         id: sessionId,
@@ -382,10 +456,19 @@ function TerminalView({
         shellId: selectedShell || undefined,
         localWorktreeId,
         shareWithParty,
+        ...(chatSessionId ? { chatSessionId } : {}),
       });
+    if (!tui && chatSessionId) {
+      useAdeStore.getState().setPtyRuntimeId(chatSessionId, sessionId);
+    }
     void launch.then((res) => {
       if (!active) return;
-      setStatus(`${res.shell} · PID ${res.pid}`);
+      const resumed =
+        !tui && 'resumedSessionId' in res && typeof res.resumedSessionId === 'string'
+          ? res.resumedSessionId
+          : null;
+      setResumedProviderSessionId(resumed);
+      setStatus(`${res.shell} · PID ${res.pid}${resumed ? ' · resume' : ''}`);
       window.partyvibe.resizePty(sessionId, term.cols, term.rows);
     }).catch((err: unknown) => {
       if (active) {
@@ -402,6 +485,9 @@ function TerminalView({
     return () => {
       active = false;
       if (sessionIdRef.current === sessionId) sessionIdRef.current = null;
+      if (!tui && chatSessionId) {
+        useAdeStore.getState().setPtyRuntimeId(chatSessionId, null);
+      }
       ro.disconnect();
       onResize.dispose();
       onInput.dispose();
@@ -573,6 +659,20 @@ function TerminalView({
           </button>
         </div>
       </div>}
+      {!tui && availableProviderSessionId && availableProviderSessionId !== resumedProviderSessionId && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--accent)]/10 px-3 py-1.5 text-[12px] text-[var(--text-primary)]">
+          <span className="truncate">
+            Для этой сессии доступен контекст агента — можно перезапустить терминал с <code className="font-mono-code">--resume</code>.
+          </span>
+          <button
+            type="button"
+            onClick={() => setRestartTick((t) => t + 1)}
+            className="shrink-0 rounded-md bg-[var(--accent)] px-2.5 py-0.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+          >
+            Продолжить текущую сессию в терминале
+          </button>
+        </div>
+      )}
       <div
         ref={containerRef}
         onMouseDown={() => termRef.current?.focus()}
@@ -677,10 +777,20 @@ function TerminalView({
   );
 }
 
-export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
+export function RemoteTerminalView({
+  worktree,
+  channel = 'pty',
+}: {
+  worktree: RemoteWorktree;
+  channel?: TerminalChannel;
+}) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const termHostRef = useRef<HTMLDivElement | null>(null);
-  const terminal = useAdeStore((s) => s.remoteTerminalByWorktree[worktree.id]);
+  const terminal = useAdeStore((s) =>
+    channel === 'tui'
+      ? s.remoteTuiTerminalByWorktree[worktree.id]
+      : s.remoteTerminalByWorktree[worktree.id],
+  );
   const setRemoteCenterMode = useAdeStore((s) => s.setRemoteCenterMode);
   const themeId = useAdeStore((s) => s.themeId);
   const remoteTermRef = useRef<Terminal | null>(null);
@@ -796,24 +906,31 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
       rafId = requestAnimationFrame(updateLayout);
     };
 
-    const initial = useAdeStore.getState().remoteTerminalByWorktree[worktree.id];
+    const initial =
+      channel === 'tui'
+        ? useAdeStore.getState().remoteTuiTerminalByWorktree[worktree.id]
+        : useAdeStore.getState().remoteTerminalByWorktree[worktree.id];
     if (initial) {
       player.applySnapshot(initial);
     }
     scheduleLayout();
 
-    const unsubscribe = subscribeRemoteTerminalStream(worktree.id, (event) => {
-      if (event.type === 'snapshot') {
-        if (player.applySnapshot(event.terminal)) scheduleLayout();
-      } else if (event.type === 'state') {
-        if (player.applyState(event.terminal, event.hasSnapshot)) scheduleLayout();
-      } else if (event.type === 'output') {
-        player.applyOutput(event.sessionId, event.data, event.seq);
-      } else if (event.type === 'clear') {
-        player.clear();
-        scheduleLayout();
-      }
-    });
+    const unsubscribe = subscribeRemoteTerminalStream(
+      worktree.id,
+      (event) => {
+        if (event.type === 'snapshot') {
+          if (player.applySnapshot(event.terminal)) scheduleLayout();
+        } else if (event.type === 'state') {
+          if (player.applyState(event.terminal, event.hasSnapshot)) scheduleLayout();
+        } else if (event.type === 'output') {
+          player.applyOutput(event.sessionId, event.data, event.seq);
+        } else if (event.type === 'clear') {
+          player.clear();
+          scheduleLayout();
+        }
+      },
+      channel,
+    );
 
     const ro = new ResizeObserver(() => scheduleLayout());
     ro.observe(viewport);
@@ -824,35 +941,40 @@ export function RemoteTerminalView({ worktree }: { worktree: RemoteWorktree }) {
       ro.disconnect();
       term.dispose();
     };
-  }, [worktree.id]);
+  }, [worktree.id, channel]);
 
   const ownerName = worktree.ownerHandle.split('#')[0];
   const agent = terminal?.agentType ?? worktree.agentType;
+  const channelLabel = channel === 'tui' ? 'TUI' : 'Терминал';
   let statusText: string;
   let statusClass = 'text-[var(--text-secondary)]';
   if (!canView) {
     statusText = worktree.isOnline
-      ? 'Терминал недоступен в режиме «Только Diff»'
+      ? `${channelLabel} недоступен в режиме «Только Diff»`
       : 'Владелец worktree сейчас офлайн';
     statusClass = 'text-[var(--text-muted)]';
   } else if (!terminal) {
-    statusText = 'Ожидание запуска терминала владельцем';
+    statusText = channel === 'tui' ? 'Ожидание запуска TUI владельцем' : 'Ожидание запуска терминала владельцем';
     statusClass = 'text-[var(--text-muted)]';
   } else if (terminal.active) {
-    statusText = 'Только просмотр · в реальном времени';
+    statusText = `${channelLabel} · только просмотр · в реальном времени`;
     statusClass = 'text-[var(--sem-add)]';
   } else {
-    statusText = `Терминал завершён${terminal.exitCode != null ? ` (код ${terminal.exitCode})` : ''} · только просмотр`;
+    statusText = `${channelLabel} завершён${terminal.exitCode != null ? ` (код ${terminal.exitCode})` : ''} · только просмотр`;
     if (terminal.exitCode && terminal.exitCode !== 0) statusClass = 'text-[var(--sem-del)]';
   }
   const placeholder = !canView
     ? statusText
     : !terminal
-      ? `Владелец (${ownerName}) ещё не запускал терминал агента`
+      ? channel === 'tui'
+        ? `Владелец (${ownerName}) ещё не открывал TUI в этом worktree`
+        : `Владелец (${ownerName}) ещё не запускал терминал агента`
       : !terminal.data
         ? terminal.active
-          ? 'Ожидание вывода терминала…'
-          : 'Терминал завершён без вывода'
+          ? channel === 'tui'
+            ? 'Ожидание экрана TUI…'
+            : 'Ожидание вывода терминала…'
+          : `${channelLabel} завершён без вывода`
         : '';
 
   const sizeBadge =

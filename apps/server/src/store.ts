@@ -4,24 +4,33 @@ import {
   renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type {
-  AgentEvent,
-  AgentStatus,
-  AgentType,
-  DiffFileSummary,
-  FriendRequestItem,
-  PartyChatMessage,
-  PartySpace,
-  PartyThread,
-  PartyUser,
-  PublishedWorktreePayload,
-  RemoteWorktree,
-  SharedPort,
-  SideComment,
-  StreamInfo,
-  WatcherActivity,
-  WorktreeVisibility,
-  WorktreeWatcher,
+import {
+  canAssignSpaceRole,
+  canKickFromSpace,
+  canModerateVoice,
+  formatDisplayHandle,
+  getSpaceRole,
+  type AgentEvent,
+  type AgentStatus,
+  type AgentType,
+  type AssignableSpaceRole,
+  type DiffFileSummary,
+  type FriendRequestItem,
+  type PartyChatMessage,
+  type PartySpace,
+  type PartyThread,
+  type PartyUser,
+  type PublishedWorktreePayload,
+  type RemoteWorktree,
+  type SessionMode,
+  type SharedPort,
+  type SideComment,
+  type SpaceRole,
+  type StreamInfo,
+  type WatcherActivity,
+  type WorktreeActivityByMode,
+  type WorktreeVisibility,
+  type WorktreeWatcher,
 } from '@partyvibe/shared';
 
 interface StoredUser {
@@ -33,6 +42,8 @@ interface StoredUser {
   avatarMime?: string;
   statusText?: string;
   passwordHash?: string;
+  anonymousMode?: boolean;
+  anonymousName?: string;
   createdAt: number;
 }
 
@@ -50,6 +61,8 @@ interface StoredSpace {
   inviteCode: string;
   ownerId: string;
   memberIds: string[];
+  roles?: Record<string, AssignableSpaceRole>;
+  voiceMutedIds?: string[];
   createdAt: number;
 }
 
@@ -69,6 +82,7 @@ interface StoredWorktree {
   sharedPorts?: SharedPort[];
   whitelistedScripts?: string[];
   cachedEvents: AgentEvent[];
+  lastActivityByMode?: WorktreeActivityByMode;
   lastSeenAt: number;
 }
 
@@ -81,7 +95,31 @@ interface DbSchema {
   sideComments: SideComment[];
 }
 
-const CACHED_EVENT_LIMIT = 100;
+export const CACHED_EVENT_LIMIT = 500;
+
+const LOW_PRIORITY_EVICTION_TYPES = new Set<AgentEvent['type']>([
+  'status',
+  'thinking',
+  'tool_call',
+  'tool_result',
+  'todo_list',
+  'background_tasks',
+  'pty_chunk',
+]);
+
+function trimCachedEvents(events: AgentEvent[], limit = CACHED_EVENT_LIMIT): AgentEvent[] {
+  if (events.length <= limit) return events;
+  let excess = events.length - limit;
+  const keep: AgentEvent[] = [];
+  for (const ev of events) {
+    if (excess > 0 && LOW_PRIORITY_EVICTION_TYPES.has(ev.type)) {
+      excess--;
+      continue;
+    }
+    keep.push(ev);
+  }
+  return keep.length > limit ? keep.slice(-limit) : keep;
+}
 
 // The history is the only thread index: eviction and visibility changes remove
 // a thread as soon as its last event disappears.
@@ -103,6 +141,25 @@ const AVATAR_COLORS = [
   '#14b8a6',
   '#f97316',
 ];
+
+const ANON_ADJECTIVES = [
+  'Silent', 'Neon', 'Velvet', 'Cosmic', 'Lunar', 'Pixel', 'Amber', 'Frost',
+  'Solar', 'Echo', 'Cobalt', 'Misty', 'Swift', 'Shadow', 'Crystal', 'Crimson',
+];
+const ANON_NOUNS = [
+  'Fox', 'Otter', 'Lynx', 'Badger', 'Wolf', 'Owl', 'Hawk', 'Panda',
+  'Mink', 'Raven', 'Hare', 'Seal', 'Falcon', 'Puma', 'Crane', 'Viper',
+];
+
+export function generateAnonymousName(exclude?: string): string {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const adj = ANON_ADJECTIVES[Math.floor(Math.random() * ANON_ADJECTIVES.length)]!;
+    const noun = ANON_NOUNS[Math.floor(Math.random() * ANON_NOUNS.length)]!;
+    const candidate = `${adj}${noun}`;
+    if (candidate !== exclude) return candidate;
+  }
+  return `Ghost${Math.floor(100 + Math.random() * 900)}`;
+}
 
 function writePrivateFile(path: string, contents: string, mode: 'replace' | 'create'): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -330,20 +387,37 @@ export class PartyServerStore {
     if (this.queuedSave || this.unsaved) this.save();
   }
 
+  getPublicHandle(u: StoredUser, viewerAnonymous = false): string {
+    if (u.anonymousMode && u.anonymousName) return u.anonymousName;
+    return viewerAnonymous ? u.username : `${u.username}#${u.tag}`;
+  }
+
   toPublicUser(
     u: StoredUser,
     onlineUserIds: Set<string>,
     activeWorktreeByUser: Map<string, string | null>,
+    opts?: { viewerAnonymous?: boolean; isSelf?: boolean },
   ): PartyUser {
+    const isAnon = Boolean(u.anonymousMode && u.anonymousName);
+    const hideTag = isAnon || Boolean(opts?.viewerAnonymous);
+    const displayName = isAnon ? u.anonymousName! : u.username;
     return {
       id: u.id,
-      username: u.username,
-      tag: u.tag,
-      handle: `${u.username}#${u.tag}`,
+      username: displayName,
+      tag: hideTag ? '' : u.tag,
+      handle: hideTag ? displayName : `${displayName}#${u.tag}`,
       avatarColor: u.avatarColor,
       avatarUrl: u.avatarVersion ? `/avatars/${u.id}?v=${u.avatarVersion}` : null,
       statusText: u.statusText ?? null,
       hasPassword: Boolean(u.passwordHash),
+      ...(isAnon ? { anonymousMode: true, anonymousName: u.anonymousName } : {}),
+      ...(opts?.isSelf
+        ? {
+            anonymousMode: Boolean(u.anonymousMode),
+            anonymousName: u.anonymousName ?? null,
+            realUsername: u.username,
+          }
+        : {}),
       online: onlineUserIds.has(u.id),
       activeWorktreeId: activeWorktreeByUser.get(u.id) ?? null,
     };
@@ -368,6 +442,8 @@ export class PartyServerStore {
       avatarColor?: string;
       password?: string;
       avatarDataUrl?: string | null;
+      anonymousMode?: boolean;
+      regenerateAnonymousName?: boolean;
     },
   ): { ok: boolean; error?: string } {
     const user = this.getUserById(userId);
@@ -391,6 +467,15 @@ export class PartyServerStore {
 
     if (typeof patch.password === 'string' && patch.password.trim().length > 0) {
       user.passwordHash = hashPassword(patch.password.trim());
+    }
+
+    if (typeof patch.anonymousMode === 'boolean') {
+      user.anonymousMode = patch.anonymousMode;
+      if (patch.anonymousMode && (!user.anonymousName || patch.regenerateAnonymousName)) {
+        user.anonymousName = generateAnonymousName(user.anonymousName);
+      }
+    } else if (patch.regenerateAnonymousName) {
+      user.anonymousName = generateAnonymousName(user.anonymousName);
     }
 
     if (patch.avatarDataUrl === null) {
@@ -637,9 +722,109 @@ export class PartyServerStore {
     }
     const affectedUserIds = [...space.memberIds];
     space.memberIds = space.memberIds.filter((id) => id !== userId);
+    if (space.roles) delete space.roles[userId];
+    if (space.voiceMutedIds) {
+      space.voiceMutedIds = space.voiceMutedIds.filter((id) => id !== userId);
+    }
     this.removeWorktrees((w) => w.spaceId === spaceId && w.ownerId === userId);
     this.save();
     return { ok: true, affectedUserIds };
+  }
+
+  getMemberRole(spaceId: string, userId: string): SpaceRole {
+    const space = this.getSpaceById(spaceId);
+    if (!space) return 'member';
+    return getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, userId);
+  }
+
+  isVoiceServerMuted(spaceId: string, userId: string): boolean {
+    const space = this.getSpaceById(spaceId);
+    return Boolean(space?.voiceMutedIds?.includes(userId));
+  }
+
+  setMemberRole(
+    actorId: string,
+    spaceId: string,
+    targetUserId: string,
+    nextRole: AssignableSpaceRole,
+  ): { ok: boolean; error?: string; space?: StoredSpace } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, error: 'Пространство не найдено' };
+    }
+    if (actorId === targetUserId || !space.memberIds.includes(targetUserId)) {
+      return { ok: false, error: 'Участник не найден в пространстве' };
+    }
+    const actorRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, actorId);
+    const targetRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, targetUserId);
+    if (!canAssignSpaceRole(actorRole, targetRole, nextRole)) {
+      return { ok: false, error: 'Недостаточно прав для изменения роли этого участника' };
+    }
+    if (!space.roles) space.roles = {};
+    if (nextRole === 'member') {
+      delete space.roles[targetUserId];
+    } else {
+      space.roles[targetUserId] = nextRole;
+    }
+    this.save();
+    return { ok: true, space };
+  }
+
+  setVoiceServerMuted(
+    actorId: string,
+    spaceId: string,
+    targetUserId: string,
+    muted: boolean,
+  ): { ok: boolean; error?: string; space?: StoredSpace } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, error: 'Пространство не найдено' };
+    }
+    if (actorId === targetUserId || !space.memberIds.includes(targetUserId)) {
+      return { ok: false, error: 'Участник не найден в пространстве' };
+    }
+    const actorRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, actorId);
+    const targetRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, targetUserId);
+    if (!canModerateVoice(actorRole, targetRole)) {
+      return { ok: false, error: 'Недостаточно прав для модерации голосового канала' };
+    }
+    const set = new Set(space.voiceMutedIds ?? []);
+    if (muted) {
+      set.add(targetUserId);
+    } else {
+      set.delete(targetUserId);
+    }
+    space.voiceMutedIds = [...set];
+    this.save();
+    return { ok: true, space };
+  }
+
+  kickMemberFromSpace(
+    actorId: string,
+    spaceId: string,
+    targetUserId: string,
+  ): { ok: boolean; error?: string; affectedUserIds?: string[]; spaceName?: string } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, error: 'Пространство не найдено' };
+    }
+    if (actorId === targetUserId || !space.memberIds.includes(targetUserId)) {
+      return { ok: false, error: 'Участник не найден в пространстве' };
+    }
+    const actorRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, actorId);
+    const targetRole = getSpaceRole({ ownerId: space.ownerId, memberRoles: space.roles }, targetUserId);
+    if (!canKickFromSpace(actorRole, targetRole)) {
+      return { ok: false, error: 'Недостаточно прав для удаления этого участника из пространства' };
+    }
+    const affectedUserIds = [...space.memberIds];
+    space.memberIds = space.memberIds.filter((id) => id !== targetUserId);
+    if (space.roles) delete space.roles[targetUserId];
+    if (space.voiceMutedIds) {
+      space.voiceMutedIds = space.voiceMutedIds.filter((id) => id !== targetUserId);
+    }
+    this.removeWorktrees((w) => w.spaceId === spaceId && w.ownerId === targetUserId);
+    this.save();
+    return { ok: true, affectedUserIds, spaceName: space.name };
   }
 
   publishWorktrees(
@@ -706,19 +891,78 @@ export class PartyServerStore {
     return space;
   }
 
+  recordModeActivity(
+    ownerId: string,
+    spaceId: string,
+    localWorktreeId: string,
+    mode: SessionMode,
+    ts = Date.now(),
+  ): { wt: StoredWorktree; leadingChanged: boolean } | null {
+    const wt = this.findPublication(ownerId, spaceId, localWorktreeId);
+    if (!wt || wt.visibility !== 'party') return null;
+    const prev = wt.lastActivityByMode ?? {};
+    const prevLeader = (['chat', 'tui', 'pty'] as const).reduce<SessionMode | null>(
+      (best, m) => ((prev[m] ?? 0) > (best ? (prev[best] ?? 0) : 0) ? m : best),
+      null,
+    );
+    wt.lastActivityByMode = { ...prev, [mode]: Math.max(prev[mode] ?? 0, ts) };
+    wt.lastSeenAt = Math.max(wt.lastSeenAt, ts);
+    const nextLeader = (['chat', 'tui', 'pty'] as const).reduce<SessionMode | null>(
+      (best, m) =>
+        (wt.lastActivityByMode?.[m] ?? 0) > (best ? (wt.lastActivityByMode?.[best] ?? 0) : 0)
+          ? m
+          : best,
+      null,
+    );
+    this.queuedSave ??= setTimeout(() => {
+      try {
+        this.save();
+      } catch {
+        console.error('Relay database write failed; pending output retained for retry');
+      }
+    }, 500);
+    return { wt, leadingChanged: prevLeader !== nextLeader };
+  }
+
   recordAgentEvent(
     ownerId: string,
     spaceId: string,
     localWorktreeId: string,
     event: AgentEvent,
+    sourceMode: SessionMode = 'chat',
   ): StoredWorktree | null {
     const wt = this.findPublication(ownerId, spaceId, localWorktreeId);
     if (!wt || wt.visibility !== 'party') return null;
 
-    wt.lastSeenAt = Date.now();
+    const now = Date.now();
+    wt.lastSeenAt = now;
+    if (
+      event.type === 'user_message' ||
+      event.type === 'assistant_text' ||
+      event.type === 'tool_call'
+    ) {
+      const prevActivity = wt.lastActivityByMode ?? {};
+      wt.lastActivityByMode = {
+        ...prevActivity,
+        [sourceMode]: Math.max(prevActivity[sourceMode] ?? 0, event.ts || now),
+      };
+    }
+
     if (event.type === 'status') {
       wt.agentStatus = event.state;
-      if (event.thread || event.runId) wt.cachedEvents.push(event);
+      if (event.thread || event.runId) {
+        const idx = wt.cachedEvents.findIndex(
+          (e) =>
+            e.type === 'status' &&
+            e.thread?.id === event.thread?.id &&
+            e.runId === event.runId,
+        );
+        if (idx >= 0) {
+          wt.cachedEvents[idx] = event;
+        } else {
+          wt.cachedEvents.push(event);
+        }
+      }
     } else if (event.type === 'assistant_text') {
       const idx = wt.cachedEvents.findIndex(
         (e) => e.type === 'assistant_text' && e.messageId === event.messageId &&
@@ -728,8 +972,46 @@ export class PartyServerStore {
         const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'assistant_text' }>;
         wt.cachedEvents[idx] = {
           ...prev,
+          ts: Math.max(prev.ts, event.ts),
           delta: prev.delta + event.delta,
           done: event.done ?? prev.done,
+        };
+      } else {
+        wt.cachedEvents.push(event);
+      }
+    } else if (event.type === 'thinking') {
+      const idx = wt.cachedEvents.findIndex(
+        (e) =>
+          e.type === 'thinking' &&
+          e.messageId === event.messageId &&
+          e.thread?.id === event.thread?.id &&
+          e.runId === event.runId,
+      );
+      if (idx >= 0) {
+        const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'thinking' }>;
+        wt.cachedEvents[idx] = {
+          ...prev,
+          ts: Math.max(prev.ts, event.ts),
+          delta: prev.delta + event.delta,
+          collapsed: event.collapsed ?? prev.collapsed,
+        };
+      } else {
+        wt.cachedEvents.push(event);
+      }
+    } else if (event.type === 'tool_call') {
+      const idx = wt.cachedEvents.findIndex(
+        (e) =>
+          e.type === 'tool_call' &&
+          e.callId === event.callId &&
+          e.thread?.id === event.thread?.id &&
+          e.runId === event.runId,
+      );
+      if (idx >= 0) {
+        const prev = wt.cachedEvents[idx] as Extract<AgentEvent, { type: 'tool_call' }>;
+        wt.cachedEvents[idx] = {
+          ...prev,
+          ...event,
+          inputSummary: event.inputSummary || prev.inputSummary,
         };
       } else {
         wt.cachedEvents.push(event);
@@ -739,11 +1021,11 @@ export class PartyServerStore {
     }
 
     if (wt.cachedEvents.length > CACHED_EVENT_LIMIT) {
-      wt.cachedEvents = wt.cachedEvents.slice(-CACHED_EVENT_LIMIT);
+      wt.cachedEvents = trimCachedEvents(wt.cachedEvents, CACHED_EVENT_LIMIT);
     }
     // Keep the live feed immediate without rewriting and fsyncing the entire
     // database on every token. Completion and status changes flush immediately.
-    if (event.type === 'assistant_text' && !event.done) {
+    if ((event.type === 'assistant_text' && !event.done) || event.type === 'thinking') {
       this.queuedSave ??= setTimeout(() => {
         try {
           this.save();
@@ -789,7 +1071,7 @@ export class PartyServerStore {
       id: makeId('msg'),
       spaceId,
       authorId,
-      authorHandle: `${user.username}#${user.tag}`,
+      authorHandle: this.getPublicHandle(user),
       authorColor: user.avatarColor,
       text: text.trim().slice(0, 2000),
       createdAt: Date.now(),
@@ -824,7 +1106,7 @@ export class PartyServerStore {
       anchorType,
       anchorId,
       authorId,
-      authorHandle: `${user.username}#${user.tag}`,
+      authorHandle: this.getPublicHandle(user),
       authorColor: user.avatarColor,
       text: text.trim().slice(0, 1000),
       emoji,
@@ -835,8 +1117,19 @@ export class PartyServerStore {
     return comment;
   }
 
-  getSideComments(worktreeId: string): SideComment[] {
-    return this.db.sideComments.filter((c) => c.worktreeId === worktreeId);
+  getSideComments(worktreeId: string, viewerId?: string): SideComment[] {
+    const viewerAnonymous = Boolean(viewerId && this.getUserById(viewerId)?.anonymousMode);
+    return this.db.sideComments
+      .filter((c) => c.worktreeId === worktreeId)
+      .map((c) => {
+        const author = this.getUserById(c.authorId);
+        return {
+          ...c,
+          authorHandle: author
+            ? this.getPublicHandle(author, viewerAnonymous)
+            : formatDisplayHandle(c.authorHandle, viewerAnonymous),
+        };
+      });
   }
 
   getRelatedUserIds(userId: string): Set<string> {
@@ -863,11 +1156,15 @@ export class PartyServerStore {
   ) {
     const me = this.getUserById(userId);
     if (!me) return null;
+    const viewerAnonymous = Boolean(me.anonymousMode);
 
     const pub = (uid: string): PartyUser | null => {
       const u = this.getUserById(uid);
       if (!u) return null;
-      const user = this.toPublicUser(u, onlineUserIds, activeWorktreeByUser);
+      const user = this.toPublicUser(u, onlineUserIds, activeWorktreeByUser, {
+        viewerAnonymous,
+        isSelf: uid === userId,
+      });
       if (user.activeWorktreeId) {
         const wt = this.getWorktreeById(user.activeWorktreeId);
         if (!wt || !this.getSpaceById(wt.spaceId)?.memberIds.includes(userId)) user.activeWorktreeId = null;
@@ -932,7 +1229,7 @@ export class PartyServerStore {
               name: w.name,
               branch: w.branch,
               ownerId: w.ownerId,
-              ownerHandle: owner ? `${owner.username}#${owner.tag}` : 'unknown',
+              ownerHandle: owner ? this.getPublicHandle(owner, viewerAnonymous) : 'unknown',
               ownerColor: owner?.avatarColor ?? '#e85d2a',
               visibility: w.visibility,
               isOnline: live,
@@ -943,17 +1240,32 @@ export class PartyServerStore {
               sharedPorts: live && w.visibility === 'party' ? w.sharedPorts ?? [] : [],
               whitelistedScripts: live && w.visibility === 'party' ? w.whitelistedScripts ?? [] : [],
               streamInfo: live && w.visibility === 'party' ? streamByWorktree?.get(w.id) ?? null : null,
+              ...(w.visibility === 'party' && w.lastActivityByMode
+                ? { lastActivityByMode: { ...w.lastActivityByMode } }
+                : {}),
               watchers,
               lastSeenAt: w.lastSeenAt,
             };
           });
 
-        const chatMessages = this.db.chatMessages.filter((m) => m.spaceId === s.id);
+        const chatMessages = this.db.chatMessages
+          .filter((m) => m.spaceId === s.id)
+          .map((m) => {
+            const author = this.getUserById(m.authorId);
+            return {
+              ...m,
+              authorHandle: author
+                ? this.getPublicHandle(author, viewerAnonymous)
+                : formatDisplayHandle(m.authorHandle, viewerAnonymous),
+            };
+          });
         return {
           id: s.id,
           name: s.name,
           inviteCode: s.inviteCode,
           ownerId: s.ownerId,
+          memberRoles: s.roles ? { ...s.roles } : {},
+          voiceMutedUserIds: s.voiceMutedIds ? [...s.voiceMutedIds] : [],
           members,
           worktrees,
           chatMessages,
@@ -963,7 +1275,10 @@ export class PartyServerStore {
     return {
       supportsDrafts: true,
       supportsThreadHistory: true,
-      user: this.toPublicUser(me, onlineUserIds, activeWorktreeByUser),
+      user: this.toPublicUser(me, onlineUserIds, activeWorktreeByUser, {
+        viewerAnonymous,
+        isSelf: true,
+      }),
       friends,
       incomingRequests,
       outgoingRequests,

@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import type { WebSocket } from 'ws';
 import {
   AgentEventRedactor,
+  canModerateVoice,
+  formatDisplayHandle,
   REMOTE_TERMINAL_BUFFER_LIMIT,
   redactDraft,
   type CanvasPin,
@@ -14,7 +16,7 @@ import {
   type VoiceParticipant,
   type WatcherActivity,
 } from '@partyvibe/shared';
-import type { AgentType, RemoteTerminalSnapshot } from '@partyvibe/shared';
+import type { AgentType, RemoteTerminalSnapshot, TerminalChannel } from '@partyvibe/shared';
 import { cachedThreads, PartyServerStore, verifyToken } from './store.js';
 import { parseClientMessage } from './messages.js';
 import { listenForUpdates, RestartWindow } from './restart.js';
@@ -42,27 +44,63 @@ const voiceBySpace = new Map<string, Map<string, VoiceParticipant>>();
 const soundboardLimiter = new SoundboardRateLimiter();
 const streamByWorktree = new Map<string, StreamInfo>();
 interface RemoteTerminalState extends RemoteTerminalSnapshot {
+  channel: TerminalChannel;
   spaceId: string;
   ownerId: string;
   exitCode?: number | null;
 }
 const terminalByWorktree = new Map<string, RemoteTerminalState>();
+const tuiTerminalByWorktree = new Map<string, RemoteTerminalState>();
 
-function clearTerminal(worktreeId: string): void {
-  const terminal = terminalByWorktree.get(worktreeId);
-  if (!terminal) return;
-  terminalByWorktree.delete(worktreeId);
-  const space = store.getSpaceById(terminal.spaceId);
-  for (const memberId of space?.memberIds ?? []) {
-    if (memberId === terminal.ownerId) continue;
-    sendToUser(memberId, { type: 'pty.clear', worktreeId });
+function resolveTerminalChannel(
+  channel: TerminalChannel | undefined,
+  sessionId: string,
+): TerminalChannel {
+  if (channel === 'tui' || channel === 'pty') return channel;
+  return sessionId.startsWith('tui:') ? 'tui' : 'pty';
+}
+
+function getTerminalMap(channel: TerminalChannel): Map<string, RemoteTerminalState> {
+  return channel === 'tui' ? tuiTerminalByWorktree : terminalByWorktree;
+}
+
+function serializeTerminalSnapshot(terminal: RemoteTerminalState | undefined): RemoteTerminalSnapshot | null {
+  if (!terminal) return null;
+  return {
+    sessionId: terminal.sessionId,
+    channel: terminal.channel,
+    agentType: terminal.agentType,
+    active: terminal.active,
+    exitCode: terminal.exitCode ?? null,
+    ...(terminal.cols !== undefined ? { cols: terminal.cols } : {}),
+    ...(terminal.rows !== undefined ? { rows: terminal.rows } : {}),
+    ...(terminal.seq !== undefined ? { seq: terminal.seq } : {}),
+    data: terminal.data,
+  };
+}
+
+function clearTerminal(worktreeId: string, channel?: TerminalChannel): void {
+  const channels: TerminalChannel[] = channel ? [channel] : ['pty', 'tui'];
+  for (const ch of channels) {
+    const map = getTerminalMap(ch);
+    const terminal = map.get(worktreeId);
+    if (!terminal) continue;
+    map.delete(worktreeId);
+    const space = store.getSpaceById(terminal.spaceId);
+    for (const memberId of space?.memberIds ?? []) {
+      if (memberId === terminal.ownerId) continue;
+      sendToUser(memberId, { type: 'pty.clear', worktreeId, channel: ch });
+    }
   }
 }
 
 function pruneLiveState(): void {
-  for (const id of Array.from(terminalByWorktree.keys())) {
-    if (!store.isPublished(id) || store.getWorktreeById(id)?.visibility !== 'party') {
-      clearTerminal(id);
+  for (const ch of ['pty', 'tui'] as const) {
+    const map = getTerminalMap(ch);
+    for (const id of Array.from(map.keys())) {
+      if (!store.isPublished(id) || store.getWorktreeById(id)?.visibility !== 'party') {
+        clearTerminal(id, ch);
+      }
     }
   }
   for (const [id, request] of activeExec) {
@@ -171,6 +209,7 @@ const restart = new RestartWindow<WebSocket>(
     predictions.hasActivePrediction() || bingo.hasActiveCard() || backseat.hasActiveChallenge() ||
     Array.from(draftingUntil.values()).some((until) => until > Date.now()) ||
     Array.from(terminalByWorktree).some(([id, terminal]) => terminal.active && watchersByWorktree.has(id)) ||
+    Array.from(tuiTerminalByWorktree).some(([id, terminal]) => terminal.active && watchersByWorktree.has(id)) ||
     Array.from(socketsByUser.values()).some((set) => [...set].some((ws) => ws.readyState !== 1 || ws.bufferedAmount > 0)),
   () => store.flushPendingSave(),
 );
@@ -212,8 +251,16 @@ function routeReply(sender: WebSocket, msg: Extract<PartyWsClientMsg,
 function broadcastVoicePeers(spaceId: string): void {
   const space = store.getSpaceById(spaceId);
   if (!space) return;
-  const participants = Array.from(voiceBySpace.get(spaceId)?.values() ?? []);
+  const rawParticipants = Array.from(voiceBySpace.get(spaceId)?.values() ?? []);
   for (const memberId of space.memberIds) {
+    const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+    const participants = rawParticipants.map((p) => {
+      const u = store.getUserById(p.userId);
+      return {
+        ...p,
+        handle: u ? store.getPublicHandle(u, viewerAnon) : formatDisplayHandle(p.handle, viewerAnon),
+      };
+    });
     sendToUser(memberId, { type: 'voice.peers', spaceId, participants });
   }
 }
@@ -410,12 +457,25 @@ app.patch<{
     avatarColor?: string;
     password?: string;
     avatarDataUrl?: string | null;
+    anonymousMode?: boolean;
+    regenerateAnonymousName?: boolean;
   };
 }>('/me/profile', async (req, reply) => {
   const userId = extractAuthUserId(req.headers.authorization);
   if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
   const res = store.updateProfile(userId, req.body ?? {});
   if (!res.ok) return reply.code(400).send({ error: res.error });
+  const updatedUser = store.getUserById(userId);
+  if (updatedUser) {
+    for (const [spId, room] of voiceBySpace.entries()) {
+      const vp = room.get(userId);
+      if (vp) {
+        vp.handle = store.getPublicHandle(updatedUser);
+        vp.avatarColor = updatedUser.avatarColor;
+        broadcastVoicePeers(spId);
+      }
+    }
+  }
   broadcastStateToUsers(store.getRelatedUserIds(userId));
   const snapshot = store.buildSnapshotForUser(
     userId,
@@ -610,23 +670,16 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
             const changed = setUserWatching(userId, msg.worktreeId, msg.activity ?? 'chat');
             if (changed) {
               const terminal = wt.visibility === 'party' ? terminalByWorktree.get(wt.id) : undefined;
+              const tuiTerminal = wt.visibility === 'party' ? tuiTerminalByWorktree.get(wt.id) : undefined;
               sendToUser(userId, {
                 type: 'worktree.history',
                 worktreeId: wt.id,
                 events: wt.visibility === 'party' ? wt.cachedEvents : [],
-                comments: store.getSideComments(wt.id),
+                comments: store.getSideComments(wt.id, userId),
                 strokes: canvasStrokesByWorktree.get(wt.id) ?? [],
                 pins: canvasPinsByWorktree.get(wt.id) ?? [],
-                terminal: terminal ? {
-                  sessionId: terminal.sessionId,
-                  agentType: terminal.agentType,
-                  active: terminal.active,
-                  exitCode: terminal.exitCode ?? null,
-                  ...(terminal.cols !== undefined ? { cols: terminal.cols } : {}),
-                  ...(terminal.rows !== undefined ? { rows: terminal.rows } : {}),
-                  ...(terminal.seq !== undefined ? { seq: terminal.seq } : {}),
-                  data: terminal.data,
-                } : null,
+                terminal: serializeTerminalSnapshot(terminal),
+                tuiTerminal: serializeTerminalSnapshot(tuiTerminal),
               });
               // Notify owner when a friend enters their worktree
               if (wt.ownerId !== userId) {
@@ -682,11 +735,22 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       } else {
         const event = redactor.redact(msg.event, source.id);
         const before = cachedThreads(source.cachedEvents);
-        const wt = store.recordAgentEvent(userId, msg.spaceId, msg.localWorktreeId, event);
+        const prevActivity = source.lastActivityByMode?.[msg.sourceMode ?? 'chat'] ?? 0;
+        const wt = store.recordAgentEvent(
+          userId,
+          msg.spaceId,
+          msg.localWorktreeId,
+          event,
+          msg.sourceMode ?? 'chat',
+        );
         if (!wt) return;
         outgoing = { type: 'agent.event', worktreeId: wt.id, event };
         const after = cachedThreads(wt.cachedEvents);
-        sync = event.type === 'status' || before.length !== after.length ||
+        const nextActivity = wt.lastActivityByMode?.[msg.sourceMode ?? 'chat'] ?? 0;
+        const activityUpdated =
+          nextActivity > prevActivity &&
+          (event.type === 'user_message' || (event.type === 'assistant_text' && Boolean(event.done)));
+        sync = event.type === 'status' || activityUpdated || before.length !== after.length ||
           before.some((t, i) => t.id !== after[i]?.id || t.agentType !== after[i]?.agentType);
         predictions.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
         bingo.observeAgentEvent(source.spaceId, wt.id, wt.visibility, event);
@@ -724,7 +788,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     if (msg.type === 'pty.state') {
       const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
       if (!source || source.visibility !== 'party' || store.publisher(source.id) !== socket) return;
-      const existing = terminalByWorktree.get(source.id);
+      const channel = resolveTerminalChannel(msg.channel, msg.sessionId);
+      const map = getTerminalMap(channel);
+      const existing = map.get(source.id);
       const sameSession = existing?.sessionId === msg.sessionId;
       const agentType = msg.agentType ?? (sameSession ? existing.agentType : undefined);
       const cols = msg.cols ?? (sameSession ? existing.cols : undefined);
@@ -733,8 +799,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       const snapshotData =
         msg.data !== undefined ? msg.data.slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
       if (msg.active) {
-        terminalByWorktree.set(source.id, {
+        map.set(source.id, {
           sessionId: msg.sessionId,
+          channel,
           agentType,
           active: true,
           exitCode: null,
@@ -754,6 +821,9 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         if (seq !== undefined) existing.seq = seq;
         if (snapshotData !== undefined) existing.data = snapshotData;
       }
+      const activity = msg.active
+        ? store.recordModeActivity(userId, msg.spaceId, msg.localWorktreeId, channel)
+        : null;
       const space = store.getSpaceById(source.spaceId);
       if (!space) return;
       for (const memberId of space.memberIds) {
@@ -762,6 +832,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           type: 'pty.state',
           worktreeId: source.id,
           sessionId: msg.sessionId,
+          channel,
           ...(agentType ? { agentType } : {}),
           active: msg.active,
           exitCode: msg.active ? null : (msg.exitCode ?? null),
@@ -771,20 +842,24 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           ...(snapshotData !== undefined ? { data: snapshotData } : {}),
         });
       }
+      if (activity?.leadingChanged) broadcastStateToUsers(space.memberIds);
       return;
     }
 
     if (msg.type === 'pty.output') {
       const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
       if (!source || source.visibility !== 'party' || store.publisher(source.id) !== socket) return;
-      const existing = terminalByWorktree.get(source.id);
+      const channel = resolveTerminalChannel(msg.channel, msg.sessionId);
+      const map = getTerminalMap(channel);
+      const existing = map.get(source.id);
       const state: RemoteTerminalState = existing?.sessionId === msg.sessionId
         ? existing
-        : { sessionId: msg.sessionId, active: true, exitCode: null, data: '',
+        : { sessionId: msg.sessionId, channel, active: true, exitCode: null, data: '',
             spaceId: source.spaceId, ownerId: userId };
       state.data = (state.data + msg.data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT);
       if (msg.seq !== undefined) state.seq = msg.seq;
-      terminalByWorktree.set(source.id, state);
+      map.set(source.id, state);
+      const activity = store.recordModeActivity(userId, msg.spaceId, msg.localWorktreeId, channel);
       const space = store.getSpaceById(source.spaceId);
       if (!space) return;
       for (const memberId of space.memberIds) {
@@ -793,10 +868,12 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
           type: 'pty.output',
           worktreeId: source.id,
           sessionId: msg.sessionId,
+          channel,
           ...(msg.seq !== undefined ? { seq: msg.seq } : {}),
           data: msg.data,
         });
       }
+      if (activity?.leadingChanged) broadcastStateToUsers(space.memberIds);
       return;
     }
 
@@ -805,8 +882,18 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!chatMsg) return;
       const space = store.getSpaceById(msg.spaceId);
       if (!space) return;
+      const author = store.getUserById(userId);
       for (const memberId of space.memberIds) {
-        sendToUser(memberId, { type: 'party.chat', message: chatMsg });
+        const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+        sendToUser(memberId, {
+          type: 'party.chat',
+          message: {
+            ...chatMsg,
+            authorHandle: author
+              ? store.getPublicHandle(author, viewerAnon)
+              : formatDisplayHandle(chatMsg.authorHandle, viewerAnon),
+          },
+        });
       }
       return;
     }
@@ -1407,11 +1494,13 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!voiceBySpace.has(space.id)) {
         voiceBySpace.set(space.id, new Map());
       }
+      const serverMuted = store.isVoiceServerMuted(space.id, userId);
       voiceBySpace.get(space.id)!.set(userId, {
         userId,
-        handle: `${user.username}#${user.tag}`,
+        handle: store.getPublicHandle(user),
         avatarColor: user.avatarColor,
-        muted: Boolean(msg.muted),
+        muted: Boolean(msg.muted) || serverMuted,
+        serverMuted,
       });
       broadcastVoicePeers(space.id);
       return;
@@ -1429,9 +1518,118 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     if (msg.type === 'voice.mute') {
       const p = voiceBySpace.get(msg.spaceId)?.get(userId);
       if (p) {
-        p.muted = msg.muted;
+        const serverMuted = store.isVoiceServerMuted(msg.spaceId, userId);
+        if (serverMuted && !msg.muted) {
+          p.muted = true;
+          p.serverMuted = true;
+          broadcastVoicePeers(msg.spaceId);
+          socket.send(JSON.stringify({ type: 'error', message: 'Микрофон отключён модератором' }));
+          return;
+        }
+        p.muted = msg.muted || serverMuted;
+        p.serverMuted = serverMuted;
         broadcastVoicePeers(msg.spaceId);
       }
+      return;
+    }
+
+    if (msg.type === 'voice.serverMute') {
+      const actor = store.getUserById(userId);
+      if (!actor) return;
+      const res = store.setVoiceServerMuted(userId, msg.spaceId, msg.targetUserId, msg.muted);
+      if (!res.ok || !res.space) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error ?? 'Недостаточно прав' }));
+        return;
+      }
+      const p = voiceBySpace.get(msg.spaceId)?.get(msg.targetUserId);
+      if (p) {
+        p.serverMuted = msg.muted;
+        if (msg.muted) {
+          p.muted = true;
+        }
+        broadcastVoicePeers(msg.spaceId);
+      }
+      sendToUser(msg.targetUserId, {
+        type: 'voice.serverMuted',
+        spaceId: msg.spaceId,
+        muted: msg.muted,
+        byHandle: `${actor.username}#${actor.tag}`,
+      });
+      broadcastStateToUsers(res.space.memberIds);
+      return;
+    }
+
+    if (msg.type === 'voice.kick') {
+      const space = store.getSpaceById(msg.spaceId);
+      const actor = store.getUserById(userId);
+      if (
+        !space ||
+        !actor ||
+        !space.memberIds.includes(userId) ||
+        userId === msg.targetUserId ||
+        !space.memberIds.includes(msg.targetUserId)
+      ) {
+        return;
+      }
+      const actorRole = store.getMemberRole(space.id, userId);
+      const targetRole = store.getMemberRole(space.id, msg.targetUserId);
+      if (!canModerateVoice(actorRole, targetRole)) {
+        socket.send(
+          JSON.stringify({
+            type: 'error',
+            message: 'Недостаточно прав для кика из голосового канала',
+          }),
+        );
+        return;
+      }
+      const room = voiceBySpace.get(space.id);
+      if (room?.delete(msg.targetUserId)) {
+        if (room.size === 0) voiceBySpace.delete(space.id);
+        broadcastVoicePeers(space.id);
+        sendToUser(msg.targetUserId, {
+          type: 'voice.kicked',
+          spaceId: space.id,
+          byHandle: `${actor.username}#${actor.tag}`,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'space.setRole') {
+      const res = store.setMemberRole(userId, msg.spaceId, msg.targetUserId, msg.role);
+      if (!res.ok || !res.space) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error ?? 'Недостаточно прав' }));
+        return;
+      }
+      broadcastStateToUsers(res.space.memberIds);
+      return;
+    }
+
+    if (msg.type === 'space.kick') {
+      const actor = store.getUserById(userId);
+      if (!actor) return;
+      const res = store.kickMemberFromSpace(userId, msg.spaceId, msg.targetUserId);
+      if (!res.ok || !res.affectedUserIds) {
+        socket.send(JSON.stringify({ type: 'error', message: res.error ?? 'Недостаточно прав' }));
+        return;
+      }
+      const watched = activeWorktreeByUser.get(msg.targetUserId);
+      if (watched && store.getWorktreeById(watched)?.spaceId === msg.spaceId) {
+        setUserWatching(msg.targetUserId, null);
+      }
+      const room = voiceBySpace.get(msg.spaceId);
+      if (room?.delete(msg.targetUserId)) {
+        if (room.size === 0) voiceBySpace.delete(msg.spaceId);
+        broadcastVoicePeers(msg.spaceId);
+      }
+      pruneLiveState();
+      sendToUser(msg.targetUserId, {
+        type: 'space.kicked',
+        spaceId: msg.spaceId,
+        spaceName: res.spaceName ?? 'пространство',
+        byHandle: `${actor.username}#${actor.tag}`,
+      });
+      broadcastStateToUsers(res.affectedUserIds);
       return;
     }
 
@@ -1462,16 +1660,19 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
         socket.send(JSON.stringify({ type: 'error', message: rate.error }));
         return;
       }
-      const event = {
-        spaceId: space.id,
-        soundId: msg.soundId,
-        senderId: author.id,
-        senderHandle: `${author.username}#${author.tag}`,
-        avatarColor: author.avatarColor,
-        playedAt: now,
-      };
       for (const memberId of space.memberIds) {
-        sendToUser(memberId, { type: 'soundboard.played', event });
+        const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+        sendToUser(memberId, {
+          type: 'soundboard.played',
+          event: {
+            spaceId: space.id,
+            soundId: msg.soundId,
+            senderId: author.id,
+            senderHandle: store.getPublicHandle(author, viewerAnon),
+            avatarColor: author.avatarColor,
+            playedAt: now,
+          },
+        });
       }
       return;
     }
