@@ -39,11 +39,13 @@ import {
   type RemoteExecRequest,
   type RemoteTerminalSnapshot,
   type RemoteWorktree,
+  type SessionMode,
   type SharedPort,
   type SideComment,
   type SoundboardPlayEvent,
   type SoundboardSoundId,
   type StreamInfo,
+  type UnifiedSessionRecord,
   type StreamQuality,
   type VoiceParticipant,
   type WatcherActivity,
@@ -121,8 +123,52 @@ export interface AgentChatSession {
   worktreeId: string;
   title: string;
   agentType: AgentType;
+  mode?: SessionMode;
+  handoffGroupId?: string;
+  parentSessionId?: string | null;
+  handoffSourceMode?: SessionMode | null;
+  handoffSourceTitle?: string | null;
+  handoffAt?: number | null;
   createdAt: number;
   updatedAt: number;
+}
+
+function toUnifiedSessionRecord(session: AgentChatSession): UnifiedSessionRecord {
+  return {
+    id: session.id,
+    worktreeId: session.worktreeId,
+    mode: session.mode ?? 'chat',
+    title: session.title || 'Новая сессия',
+    agentType: session.agentType,
+    threadId: session.threadId,
+    ...(session.privateChat ? { privateChat: true } : {}),
+    handoffGroupId: session.handoffGroupId ?? session.id,
+    parentSessionId: session.parentSessionId ?? null,
+    handoffSourceMode: session.handoffSourceMode ?? null,
+    handoffSourceTitle: session.handoffSourceTitle ?? null,
+    handoffAt: session.handoffAt ?? null,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  };
+}
+
+function fromUnifiedSessionRecord(rec: UnifiedSessionRecord): AgentChatSession {
+  return {
+    id: rec.id,
+    threadId: rec.threadId,
+    ...(rec.privateChat ? { privateChat: true } : {}),
+    worktreeId: rec.worktreeId,
+    title: rec.title,
+    agentType: rec.agentType,
+    mode: rec.mode,
+    handoffGroupId: rec.handoffGroupId,
+    parentSessionId: rec.parentSessionId ?? null,
+    handoffSourceMode: rec.handoffSourceMode ?? null,
+    handoffSourceTitle: rec.handoffSourceTitle ?? null,
+    handoffAt: rec.handoffAt ?? null,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
 }
 
 const SESSIONS_STORAGE_KEY = 'partyvibe:chatSessions:v1';
@@ -354,8 +400,25 @@ interface AdeState {
   createWorktree: (projectId: string, name: string) => Promise<void>;
   removeWorktree: (projectId: string, worktreePath: string) => Promise<void>;
   setWorktreeVisibility: (wt: WorktreeInfo, visibility: WorktreeVisibility) => Promise<void>;
-  selectWorktree: (wt: WorktreeInfo | null, chat?: 'new' | { id: string }) => Promise<void>;
-  createChatSession: (wt: WorktreeInfo) => Promise<void>;
+  selectWorktree: (
+    wt: WorktreeInfo | null,
+    chat?: 'new' | { id: string } | { newMode: SessionMode },
+  ) => Promise<void>;
+  createChatSession: (wt: WorktreeInfo, mode?: SessionMode) => Promise<void>;
+  handoffActiveSession: (targetMode: SessionMode, opts?: { forceNew?: boolean }) => Promise<void>;
+  ptyRuntimeIdBySession: Record<string, string>;
+  setPtyRuntimeId: (sessionId: string, runtimeId: string | null) => void;
+  applySessionsChanged: (payload: {
+    worktreeId: string;
+    sessions: UnifiedSessionRecord[];
+    activeSessionId?: string;
+  }) => void;
+  applySessionHandoff: (result: {
+    session: UnifiedSessionRecord;
+    events: AgentEvent[];
+    reused: boolean;
+    switchedInPlace: boolean;
+  }) => void;
   attachOpenCodeChat: (wt: WorktreeInfo, chatId: string, title: string) => void;
   setChatPrivate: (wt: WorktreeInfo, chatId: string, value: boolean) => void;
   selectChatSession: (wt: WorktreeInfo, sessionId: string) => Promise<void>;
@@ -773,6 +836,172 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
   toast: null,
   confirmDialog: null,
+  ptyRuntimeIdBySession: {},
+
+  setPtyRuntimeId: (sessionId, runtimeId) => {
+    set((s) => {
+      if (!runtimeId) {
+        if (!(sessionId in s.ptyRuntimeIdBySession)) return s;
+        const next = { ...s.ptyRuntimeIdBySession };
+        delete next[sessionId];
+        return { ptyRuntimeIdBySession: next };
+      }
+      if (s.ptyRuntimeIdBySession[sessionId] === runtimeId) return s;
+      return { ptyRuntimeIdBySession: { ...s.ptyRuntimeIdBySession, [sessionId]: runtimeId } };
+    });
+  },
+
+  applySessionsChanged: ({ worktreeId, sessions, activeSessionId }) => {
+    if (!worktreeId) return;
+    const mapped = sessions.map(fromUnifiedSessionRecord);
+    set((s) => {
+      const nextSessionsByWorktree = { ...s.sessionsByWorktree, [worktreeId]: mapped };
+      const currentActive = s.activeSessionIdByWorktree[worktreeId];
+      const nextActiveId =
+        activeSessionId && mapped.some((item) => item.id === activeSessionId)
+          ? activeSessionId
+          : currentActive && mapped.some((item) => item.id === currentActive)
+            ? currentActive
+            : mapped[0]?.id ?? '';
+      const nextActiveByWorktree = {
+        ...s.activeSessionIdByWorktree,
+        ...(nextActiveId ? { [worktreeId]: nextActiveId } : {}),
+      };
+      savePersistedSessions({
+        sessionsByWorktree: nextSessionsByWorktree,
+        activeSessionIdByWorktree: nextActiveByWorktree,
+        chatEventsBySession: s.chatEventsBySession,
+      });
+      return {
+        sessionsByWorktree: nextSessionsByWorktree,
+        activeSessionIdByWorktree: nextActiveByWorktree,
+      };
+    });
+  },
+
+  applySessionHandoff: (result) => {
+    const nextSession = fromUnifiedSessionRecord(result.session);
+    const wtId = nextSession.worktreeId;
+    const state = get();
+    const existingList = state.sessionsByWorktree[wtId] ?? [];
+    const filtered = existingList.filter((item) => item.id !== nextSession.id);
+    const nextList = [nextSession, ...filtered];
+    const nextSessionsByWorktree = { ...state.sessionsByWorktree, [wtId]: nextList };
+    const nextActiveByWorktree = { ...state.activeSessionIdByWorktree, [wtId]: nextSession.id };
+    const nextEventsBySession = { ...state.chatEventsBySession };
+    if (result.events.length > 0) {
+      nextEventsBySession[chatKey(nextSession.id, nextSession.agentType)] = result.events;
+      nextEventsBySession[nextSession.id] = result.events;
+    }
+    const worktreePrefsById = updateWorktreePrefs(
+      state.worktreePrefsById,
+      wtId,
+      (prev) => ({
+        ...prev,
+        centerMode: nextSession.mode ?? 'chat',
+        ...(nextSession.agentType !== 'pty' ? { chatAgent: nextSession.agentType } : {}),
+        ...(nextSession.mode === 'tui' && nextSession.agentType !== 'pty'
+          ? { tuiAgent: nextSession.agentType }
+          : {}),
+        ...(nextSession.mode === 'pty' ? { ptyAgent: nextSession.agentType } : {}),
+      }),
+      resolveFallbackAgent(state.agents, state.defaultAgent),
+      state.defaultOpenCodeModel,
+    );
+    savePersistedSessions({
+      sessionsByWorktree: nextSessionsByWorktree,
+      activeSessionIdByWorktree: nextActiveByWorktree,
+      chatEventsBySession: nextEventsBySession,
+    });
+    savePersistedWorktreePrefs({
+      byWorktree: worktreePrefsById,
+      lastAgent: state.defaultAgent,
+      lastOpenCodeModel: state.defaultOpenCodeModel,
+    });
+    const isActiveTarget = !state.activeRemoteWorktree && state.activeWorktree?.id === wtId;
+    set({
+      sessionsByWorktree: nextSessionsByWorktree,
+      activeSessionIdByWorktree: nextActiveByWorktree,
+      chatEventsBySession: nextEventsBySession,
+      worktreePrefsById,
+      ...(isActiveTarget
+        ? deriveActiveWorktreeView(worktreePrefsById[wtId]!, state.defaultOpenCodeModel)
+        : {}),
+    });
+    if (nextSession.mode === 'tui') {
+      void window.partyvibe.openTuiSession?.(wtId, nextSession.id)?.catch?.(() => {});
+    }
+    const modeLabel =
+      nextSession.mode === 'chat' ? 'ChatUI' : nextSession.mode === 'tui' ? 'TUI' : 'Терминал';
+    if (!result.reused && !result.switchedInPlace) {
+      get().setToast(`Сессия передана в ${modeLabel}`);
+    }
+  },
+
+  handoffActiveSession: async (targetMode, opts) => {
+    const state = get();
+    const wt = state.activeWorktree;
+    if (!wt || state.activeRemoteWorktree) {
+      set({ remoteCenterMode: targetMode === 'pty' ? 'pty' : 'chat' });
+      return;
+    }
+    const activeSid = state.activeSessionIdByWorktree[wt.id];
+    const sessions = state.sessionsByWorktree[wt.id] ?? [];
+    const current = sessions.find((s) => s.id === activeSid) ?? sessions[0];
+    if (!current) {
+      await get().createChatSession(wt, targetMode);
+      return;
+    }
+    const currentMode = current.mode ?? 'chat';
+    if (currentMode === targetMode && !opts?.forceNew) {
+      if (state.centerMode !== targetMode) get().setCenterMode(targetMode, wt.id);
+      return;
+    }
+    try {
+      await window.partyvibe.upsertSession?.(toUnifiedSessionRecord(current));
+      const localEvents =
+        state.chatEventsBySession[chatKey(current.id, current.agentType)] ??
+        state.chatEventsBySession[current.id] ??
+        [];
+      if (localEvents.length > 0) {
+        const storedEvents = await window.partyvibe.getSessionEvents?.(current.id).catch(() => []);
+        if (!storedEvents || storedEvents.length < localEvents.length) {
+          await window.partyvibe.replaceSessionEvents?.(current.id, localEvents);
+        }
+      }
+    } catch {
+      // continue to handoff
+    }
+
+    let terminalContextText: string | undefined;
+    if (currentMode === 'pty' && targetMode !== 'pty') {
+      const runtimeId = state.ptyRuntimeIdBySession[current.id];
+      if (runtimeId) {
+        try {
+          const captured = await window.partyvibe.capturePtyBuffer?.(runtimeId);
+          if (captured && captured.trim()) {
+            terminalContextText = captured.trim();
+          }
+        } catch {
+          // ignore buffer capture failure
+        }
+      }
+    }
+
+    const targetAgentType: AgentType =
+      targetMode === 'tui' && current.agentType === 'pty'
+        ? resolveTuiAgent(state.agents, state.defaultAgent)
+        : current.agentType;
+
+    const result = await window.partyvibe.handoffSession({
+      sourceSessionId: current.id,
+      targetMode,
+      targetAgentType,
+      ...(terminalContextText ? { terminalContextText } : {}),
+      ...(opts?.forceNew ? { forceNew: true } : {}),
+    });
+    get().applySessionHandoff(result);
+  },
 
   requestConfirm: (req) => {
     // In headless Node tests (no DOM / ConfirmDialog mounted), fall back to mocked confirmDialog.
@@ -1725,6 +1954,33 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
     }
     set({ worktreesByProject: wtMap });
+    try {
+      const localPersisted = get();
+      await window.partyvibe.migrateLegacySessions?.({
+        sessionsByWorktree: localPersisted.sessionsByWorktree,
+        chatEventsBySession: localPersisted.chatEventsBySession,
+      });
+      const unified = await window.partyvibe.listSessions?.();
+      if (unified && unified.length > 0) {
+        const grouped: Record<string, AgentChatSession[]> = {};
+        for (const rec of unified) {
+          const list = grouped[rec.worktreeId] ?? [];
+          list.push(fromUnifiedSessionRecord(rec));
+          grouped[rec.worktreeId] = list;
+        }
+        set((s) => {
+          const merged = { ...s.sessionsByWorktree, ...grouped };
+          savePersistedSessions({
+            sessionsByWorktree: merged,
+            activeSessionIdByWorktree: s.activeSessionIdByWorktree,
+            chatEventsBySession: s.chatEventsBySession,
+          });
+          return { sessionsByWorktree: merged };
+        });
+      }
+    } catch {
+      // Fall back to renderer localStorage if unified store IPC is unavailable.
+    }
     if (firstWt && !get().activeWorktree && !get().activeRemoteWorktree) {
       const lastId = localStorage.getItem('partyvibe:lastWorktree');
       await get().selectWorktree(Object.values(wtMap).flat().find((w) => w.id === lastId) ?? firstWt);
@@ -1994,10 +2250,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const tuiFallbackAgent = resolveTuiAgent(state.agents, fallbackAgent);
       const existingPrefs = worktreePrefsById[wt.id];
       const list = sessionsByWorktree[wt.id] ?? [];
-      const wanted = chat === 'new' ? undefined : chat?.id ?? activeSessionIdByWorktree[wt.id];
+      const createRequested = chat === 'new' || (typeof chat === 'object' && chat !== null && 'newMode' in chat);
+      const requestedNewMode: SessionMode | undefined =
+        typeof chat === 'object' && chat !== null && 'newMode' in chat ? chat.newMode : undefined;
+      const wanted = createRequested
+        ? undefined
+        : typeof chat === 'object' && chat !== null && 'id' in chat
+          ? chat.id
+          : activeSessionIdByWorktree[wt.id];
       let session = list.find((item) => item.id === wanted);
-      if (chat && chat !== 'new' && !session) return;
-      if (!session && chat !== 'new') session = list[0];
+      if (chat && !createRequested && !session) return;
+      if (!session && !createRequested) session = list[0];
 
       let prefs: WorktreePrefs = existingPrefs
         ? reconcileWorktreePrefsWithAgents(existingPrefs, state.agents, fallbackAgent)
@@ -2007,24 +2270,46 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             fallbackOpenCodeModel: state.defaultOpenCodeModel,
           });
 
+      let createdFresh = false;
       if (!session) {
         const now = Date.now();
+        const mode: SessionMode = requestedNewMode ?? prefs.centerMode ?? 'chat';
+        const initialAgent: AgentType =
+          mode === 'tui'
+            ? (prefs.tuiAgent !== 'pty' ? prefs.tuiAgent : tuiFallbackAgent)
+            : mode === 'pty'
+              ? prefs.ptyAgent
+              : prefs.chatAgent;
+        const newId = list.length ? `sess_${crypto.randomUUID()}` : wt.id;
         session = {
           // The first chat keeps the OpenCode mapping used before multi-session support.
-          id: list.length ? `sess_${crypto.randomUUID()}` : wt.id,
+          id: newId,
           threadId: crypto.randomUUID(),
-          worktreeId: wt.id, title: 'Новая сессия', agentType: prefs.chatAgent,
-          createdAt: now, updatedAt: now,
+          worktreeId: wt.id,
+          title: 'Новая сессия',
+          agentType: initialAgent,
+          mode,
+          handoffGroupId: newId,
+          createdAt: now,
+          updatedAt: now,
         };
         sessionsByWorktree = { ...sessionsByWorktree, [wt.id]: [session, ...list] };
-      } else if (chat && chat !== 'new') {
+        createdFresh = true;
+      } else if (chat && !createRequested) {
         const agent = sessionAgent(session, state.agents);
         if (agent && agent !== prefs.chatAgent) {
           prefs = syncWorktreeAgentsFromChat(prefs, agent);
         }
       }
 
-      if (chat && prefs.centerMode !== 'tui') {
+      const sessionMode: SessionMode = session.mode ?? 'chat';
+      if (session.mode !== undefined) {
+        if (chat && prefs.centerMode !== session.mode) {
+          prefs = { ...prefs, centerMode: session.mode };
+        } else if (!existingPrefs && prefs.centerMode !== session.mode) {
+          prefs = { ...prefs, centerMode: session.mode };
+        }
+      } else if (chat && prefs.centerMode !== 'tui') {
         prefs = { ...prefs, centerMode: 'chat' };
       }
 
@@ -2037,6 +2322,28 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         });
       }
       activePrefs = prefs;
+
+      if (createdFresh) {
+        void window.partyvibe.upsertSession?.(toUnifiedSessionRecord(session))?.catch?.(() => {});
+      }
+      if (sessionMode === 'tui') {
+        void window.partyvibe.openTuiSession?.(wt.id, session.id)?.catch?.(() => {});
+      } else if (sessionMode === 'chat') {
+        const key = chatKey(session.id, session.agentType);
+        if (!state.chatEventsBySession[key]?.length && !state.chatEventsBySession[session.id]?.length) {
+          const targetSessionId = session.id;
+          const targetAgent = session.agentType;
+          void window.partyvibe.getSessionEvents?.(targetSessionId).then((evs) => {
+            if (!evs || evs.length === 0) return;
+            set((s) => ({
+              chatEventsBySession: {
+                ...s.chatEventsBySession,
+                [chatKey(targetSessionId, targetAgent)]: evs,
+              },
+            }));
+          }).catch(() => {});
+        }
+      }
 
       if (activeSessionIdByWorktree[wt.id] !== session.id) {
         activeSessionIdByWorktree = { ...activeSessionIdByWorktree, [wt.id]: session.id };
@@ -2080,7 +2387,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (wt && get().activeWorktree?.id === wt.id) await get().refreshDiffAndFiles();
   },
 
-  createChatSession: (wt) => get().selectWorktree(wt, 'new'),
+  createChatSession: (wt, mode) =>
+    mode ? get().selectWorktree(wt, { newMode: mode }) : get().selectWorktree(wt, 'new'),
   attachOpenCodeChat: (wt, chatId, title) => {
     const state = get();
     if (state.activeWorktree?.id !== wt.id) return;
@@ -2135,6 +2443,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const active = get().activeWorktree?.id === worktreeId && get().activeSessionIdByWorktree[worktreeId] === sessionId;
     void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(formatUiError(err, { action: 'удалить сессию OpenCode', subject: 'OpenCode' })));
     void window.partyvibe.clearAgentSession?.(sessionId)?.catch?.(() => {});
+    void window.partyvibe.deleteSession?.(sessionId)?.catch?.(() => {});
     set((s) => {
       const remaining = (s.sessionsByWorktree[worktreeId] ?? []).filter((x) => x.id !== sessionId);
       const nextBySession = { ...s.chatEventsBySession };

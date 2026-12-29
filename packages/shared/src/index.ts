@@ -14,6 +14,36 @@ export const AgentTypeSchema = z.enum([
 ]);
 export type AgentType = z.infer<typeof AgentTypeSchema>;
 
+export const SessionModeSchema = z.enum(['chat', 'tui', 'pty']);
+export type SessionMode = z.infer<typeof SessionModeSchema>;
+
+export interface UnifiedSessionRecord {
+  id: string;
+  worktreeId: string;
+  mode: SessionMode;
+  title: string;
+  agentType: AgentType;
+  model?: string;
+  effort?: 'low' | 'medium' | 'high' | 'xhigh';
+  threadId: string;
+  privateChat?: boolean;
+  handoffGroupId: string;
+  parentSessionId?: string | null;
+  handoffSourceMode?: SessionMode | null;
+  handoffSourceTitle?: string | null;
+  handoffAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProviderSessionBinding {
+  sessionId: string;
+  agentType: Exclude<AgentType, 'pty'>;
+  providerSessionId: string;
+  cwd: string;
+  updatedAt: number;
+}
+
 export interface ComposerCommandOption {
   name: string;
   description?: string;
@@ -253,6 +283,15 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     ...agentEventFields,
     type: z.literal('background_tasks'),
     tasks: z.array(AgentBackgroundTaskSchema),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('handoff_marker'),
+    sourceMode: SessionModeSchema,
+    sourceSessionId: z.string(),
+    sourceTitle: z.string(),
+    hasProviderSession: z.boolean().optional(),
+    note: z.string().optional(),
   }),
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;

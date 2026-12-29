@@ -14,7 +14,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
     selectedAgent,
     setSelectedAgent,
     centerMode,
-    setCenterMode,
+    handoffActiveSession,
     remoteCenterMode,
     setRemoteCenterMode,
     agentStatusByWorktree,
@@ -169,7 +169,8 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
               type="button"
               role="tab"
               aria-selected={centerMode === 'chat'}
-              onClick={() => setCenterMode('chat')}
+              onClick={() => void handoffActiveSession('chat')}
+              title={centerMode === 'chat' ? 'ChatUI' : 'Перейти / продолжить эту сессию в ChatUI'}
               className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
                 centerMode === 'chat'
                   ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -183,8 +184,8 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
                 type="button"
                 role="tab"
                 aria-selected={isTui}
-                onClick={() => setCenterMode('tui')}
-                title="PartyVibe TUI · /agents и /models для смены провайдера и модели"
+                onClick={() => void handoffActiveSession('tui')}
+                title={isTui ? 'PartyVibe TUI · /agents, /models, /handoff' : 'Перейти / продолжить эту сессию в TUI'}
                 className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
                   isTui
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
@@ -199,8 +200,8 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
               role="tab"
               aria-selected={centerMode === 'pty'}
               disabled={!agents.length}
-              onClick={() => setCenterMode('pty')}
-              title="Терминал агента"
+              onClick={() => void handoffActiveSession('pty')}
+              title={centerMode === 'pty' ? 'Терминал агента' : 'Перейти / продолжить эту сессию в Терминале'}
               className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 disabled:opacity-40 ${
                 centerMode === 'pty'
                   ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'

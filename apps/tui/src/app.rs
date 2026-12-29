@@ -40,6 +40,7 @@ const COMMANDS: &[Command] = &[
     ("/detach", "Remove attachment(s)", ""),
     ("/demo", "New local demo", ""),
     ("/inspect", "Ask about files", ""),
+    ("/handoff", "Continue in chat / pty", ""),
     ("/help", "Keyboard guide", ""),
 ];
 
@@ -65,6 +66,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/effort", "Set reasoning effort"),
     ("/attach", "Attach file(s) or open picker"),
     ("/detach", "Remove last/index/all files"),
+    ("/handoff", "Continue session in chat or pty"),
     ("/inspect", "Ask about files"),
     ("", "Approve file reads"),
     ("", "for this turn only."),
@@ -939,6 +941,14 @@ impl App {
             "/help" => self.panel(Panel::Help),
             "/stop" => self.cancel(),
             "/new" => self.switch(Request::New),
+            "/handoff" => {
+                if self.drafts[&self.active].text.is_empty() {
+                    self.insert("/handoff ");
+                }
+                self.notify("Usage: /handoff chat | /handoff pty");
+            }
+            "/handoff chat" => self.handoff("chat"),
+            "/handoff pty" => self.handoff("pty"),
             "/demo" => self.switch(Request::Demo),
             "/themes" => self.panel(Panel::Themes),
             "/provider" => {
@@ -972,6 +982,27 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handoff(&mut self, target: &str) {
+        let normalized = match target.trim().to_ascii_lowercase().as_str() {
+            "chat" | "chatui" => "chat",
+            "pty" | "term" | "terminal" => "pty",
+            _ => {
+                self.notify("Usage: /handoff chat | /handoff pty");
+                return;
+            }
+        };
+        if self.active.is_empty() {
+            self.notify("No active session to hand off.");
+            return;
+        }
+        self.outbox.push(Request::Handoff {
+            session: self.active.clone(),
+            target: normalized.to_string(),
+        });
+        let label = if normalized == "chat" { "ChatUI" } else { "Terminal" };
+        self.notify(&format!("Continuing session in {label}…"));
     }
 
     fn detach_args(&mut self, args: &str) {
@@ -1048,6 +1079,14 @@ impl App {
                 let args = rest.to_string();
                 self.drafts.get_mut(&self.active).unwrap().clear();
                 self.submit_effort_args(&args);
+                return;
+            }
+            if let Some(rest) = text.strip_prefix("/handoff")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let args = rest.to_string();
+                self.drafts.get_mut(&self.active).unwrap().clear();
+                self.handoff(&args);
                 return;
             }
             let builtin = match text {

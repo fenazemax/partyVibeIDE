@@ -29,7 +29,8 @@ import { getAgentsUsage } from '../daemon/agent-usage-service';
 import { TuiInput } from '../daemon/tui/input';
 import type { RuntimeRequest, RuntimeResponse } from '../daemon/tui/worker';
 import workerPath from '../daemon/tui/worker?modulePath';
-import { AgentError, type RuntimeEvent, type TuiAttachmentMeta } from '../daemon/tui/runtime';
+import { AgentError, type Effort, type RuntimeEvent, type ToolCallRecord, type TuiAttachmentMeta } from '../daemon/tui/runtime';
+import type { UnifiedSessionStore } from '../daemon/session-store';
 import { providerMessage, TuiProvider } from './tui-provider';
 import { checkoutKey } from './tui-inspect';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
@@ -55,6 +56,25 @@ export interface TuiShareCallbacks {
   onExit(id: string, exitCode: number): void;
 }
 
+export interface TuiUnifiedBridge {
+  sessionStore: UnifiedSessionStore;
+  runCliTurn: (opts: {
+    worktreeId: string;
+    sessionId: string;
+    cwd: string;
+    agentType: Exclude<AgentType, 'pty'>;
+    model?: string;
+    effort?: Effort;
+    prompt: string;
+    attachments?: SavedAttachment[];
+    signal: AbortSignal;
+    onDelta: (text: string) => void;
+    onTool: (tool: ToolCallRecord) => void;
+  }) => Promise<void>;
+  onSessionsChanged: (worktreeId: string, activeSessionId?: string) => void;
+  onHandoffRequested: (worktreeId: string, sourceSessionId: string, targetMode: 'chat' | 'pty') => void;
+}
+
 interface Pane {
   term?: pty.IPty;
   channel?: TuiChannel;
@@ -66,6 +86,7 @@ interface Pane {
   tree: string;
   checkout?: string;
   initialAgent?: AgentType;
+  initialSessionId?: string;
   shared: boolean;
 }
 
@@ -77,6 +98,7 @@ export class TuiHost {
   private readonly cliWorktrees = new Map<number, { tree: string; cwd: string }>();
   private readonly cliSessions = new Map<string, string>();
   private readonly attachmentsById = new Map<string, SavedAttachment>();
+  private bridge?: TuiUnifiedBridge;
   private worker?: Electron.UtilityProcess;
   private provider?: TuiProvider;
   private running = false;
@@ -90,6 +112,10 @@ export class TuiHost {
     private readonly onTurnComplete?: (worktreeId: string, cwd: string) => void,
     private readonly openCodeCommands?: (cwd: string) => Promise<Array<{ name: string; description?: string }>>,
   ) {}
+
+  setUnifiedBridge(bridge: TuiUnifiedBridge): void {
+    this.bridge = bridge;
+  }
 
   get busy(): boolean { return this.running || this.submissions > 0; }
   private pendingTheme?: string;
@@ -172,7 +198,7 @@ export class TuiHost {
         this.cliControllers.set(id, controller);
         void (async () => {
           const agentType = parseCliAgentType(account);
-          if (!agentType) throw new AgentError('Unsupported CLI agent.');
+          if (!agentType || agentType === 'pty') throw new AgentError('Unsupported CLI agent.');
           const pane = Array.from(this.panes.values()).find((p) => p.checkout === tree);
           if (!pane) throw new AgentError('Open the worktree pane to run this agent.');
           this.cliWorktrees.set(id, { tree: pane.tree, cwd: pane.cwd });
@@ -180,36 +206,62 @@ export class TuiHost {
           if (resolvedTree.path !== pane.cwd || resolvedTree.id !== pane.tree) {
             throw new AgentError('Worktree changed.');
           }
+          const savedAttachments: SavedAttachment[] = [];
           const attachmentPaths: string[] = [];
           for (const att of attachments ?? []) {
             const saved = this.attachmentsById.get(att.id);
             if (!saved) {
               throw new AgentError(`Вложение «${att.name}» недоступно — прикрепите файл заново.`);
             }
+            savedAttachments.push(saved);
             attachmentPaths.push(saved.filePath);
           }
-          const sessionKey = `${session}:${agentType}`;
-          await runCliTurn({
-            agentType,
-            model,
-            effort,
-            cwd: resolvedTree.path,
-            prompt,
-            ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
-            sessionId: this.cliSessions.get(sessionKey),
-            signal: controller.signal,
-            onSessionId: (sid) => this.cliSessions.set(sessionKey, sid),
-            onDelta: (text) => {
-              if (worker === this.worker && !controller.signal.aborted) {
-                this.post({ type: 'cli-delta', id, text });
-              }
-            },
-            onTool: (tool) => {
-              if (worker === this.worker && !controller.signal.aborted) {
-                this.post({ type: 'cli-tool', id, tool });
-              }
-            },
-          });
+          if (this.bridge) {
+            await this.bridge.runCliTurn({
+              worktreeId: resolvedTree.id,
+              sessionId: session,
+              cwd: resolvedTree.path,
+              agentType,
+              model: model && model !== 'default' ? model : undefined,
+              effort,
+              prompt,
+              ...(savedAttachments.length > 0 ? { attachments: savedAttachments } : {}),
+              signal: controller.signal,
+              onDelta: (text) => {
+                if (worker === this.worker && !controller.signal.aborted) {
+                  this.post({ type: 'cli-delta', id, text });
+                }
+              },
+              onTool: (tool) => {
+                if (worker === this.worker && !controller.signal.aborted) {
+                  this.post({ type: 'cli-tool', id, tool });
+                }
+              },
+            });
+          } else {
+            const sessionKey = `${session}:${agentType}`;
+            await runCliTurn({
+              agentType,
+              model,
+              effort,
+              cwd: resolvedTree.path,
+              prompt,
+              ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
+              sessionId: this.cliSessions.get(sessionKey),
+              signal: controller.signal,
+              onSessionId: (sid) => this.cliSessions.set(sessionKey, sid),
+              onDelta: (text) => {
+                if (worker === this.worker && !controller.signal.aborted) {
+                  this.post({ type: 'cli-delta', id, text });
+                }
+              },
+              onTool: (tool) => {
+                if (worker === this.worker && !controller.signal.aborted) {
+                  this.post({ type: 'cli-tool', id, tool });
+                }
+              },
+            });
+          }
           this.onTurnComplete?.(resolvedTree.id, resolvedTree.path);
         })().then(
           () => {
@@ -247,6 +299,14 @@ export class TuiHost {
           const { active, account, model, modelName, effort, theme } = msg.event;
           const isInitial = !pane.state;
           pane.state = { active, account, model, modelName, effort, theme };
+          if (isInitial && pane.initialSessionId && pane.initialSessionId !== active) {
+            const targetSessionId = pane.initialSessionId;
+            pane.initialSessionId = undefined;
+            if (this.importUnifiedSessionToPane(msg.client, pane, targetSessionId)) {
+              return;
+            }
+          }
+          pane.initialSessionId = undefined;
           if (isInitial && !account && pane.initialAgent && pane.initialAgent !== 'pty') {
             const agentType = pane.initialAgent;
             pane.initialAgent = undefined;
@@ -262,6 +322,12 @@ export class TuiHost {
               },
             });
           }
+          this.syncTuiStateToUnifiedStore(pane, msg.event);
+        } else if (msg.event.type === 'delta' && msg.event.status === 'complete' && pane.state) {
+          // Sync completed native ChatGPT replies into UnifiedSessionStore so ChatUI handoff sees them.
+          if (pane.state.account && !isCliAccount(pane.state.account) && this.bridge) {
+            this.syncNativeChatGptCompletion(pane, msg.event.session, msg.event.id, msg.event.text);
+          }
         } else if (msg.event.type === 'theme' && pane.state) {
           pane.state.theme = msg.event.name;
         }
@@ -271,6 +337,7 @@ export class TuiHost {
             theme: pane.state?.theme,
             model: pane.state?.modelName,
             account: pane.state?.account,
+            sessionId: pane.state?.active,
           });
         }
         pane.channel?.send(msg.event);
@@ -329,6 +396,16 @@ export class TuiHost {
       if (safeUrl) {
         void shell.openExternal(safeUrl).catch(() => {});
       }
+      return;
+    }
+    if (input.type === 'handoff') {
+      const target = input.target === 'chat' || input.target === 'pty' ? input.target : null;
+      const sourceSessionId =
+        typeof input.session === 'string' && input.session ? input.session : pane.state.active;
+      if (!target || !this.bridge) {
+        return this.reject(pane, 'Handoff недоступен. Используй /handoff chat или /handoff pty.');
+      }
+      this.bridge.onHandoffRequested(pane.tree, sourceSessionId, target);
       return;
     }
     if (input.type === 'attach') {
@@ -657,8 +734,138 @@ export class TuiHost {
     });
   }
 
+  private syncTuiStateToUnifiedStore(
+    pane: Pane,
+    state: Extract<RuntimeEvent, { type: 'state' }>,
+  ): void {
+    if (!this.bridge) return;
+    const store = this.bridge.sessionStore;
+    const activeInfo = state.sessions.find((s) => s.id === state.active);
+    const parsedAgent = state.account ? parseCliAgentType(state.account) : null;
+    const agentType: AgentType = parsedAgent ?? pane.initialAgent ?? 'agy';
+    const existing = store.getSession(state.active);
+    const now = Date.now();
+    if (!existing) {
+      store.upsertSession({
+        id: state.active,
+        worktreeId: pane.tree,
+        mode: 'tui',
+        title: activeInfo?.title && activeInfo.title !== 'New session' ? activeInfo.title : 'Новая сессия',
+        agentType,
+        ...(state.model && state.model !== 'default' ? { model: state.model } : {}),
+        ...(state.effort ? { effort: state.effort } : {}),
+        threadId: randomUUID(),
+        handoffGroupId: state.active,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } else {
+      const nextTitle =
+        activeInfo?.title && activeInfo.title !== 'New session' ? activeInfo.title : existing.title;
+      store.updateSession(state.active, {
+        title: nextTitle,
+        ...(parsedAgent ? { agentType: parsedAgent } : {}),
+        ...(state.model && state.model !== 'default' ? { model: state.model } : {}),
+        ...(state.effort ? { effort: state.effort } : {}),
+      });
+    }
+    // Sync native ChatGPT messages into unified store so handoff to ChatUI preserves full history.
+    if (state.account && !isCliAccount(state.account) && state.messages.length > 0) {
+      const existingCount = store.countSessionEvents(state.active);
+      if (state.messages.length > existingCount) {
+        const events = state.messages
+          .filter((m) => m.text.trim().length > 0)
+          .map((m) =>
+            m.role === 'user'
+              ? {
+                  id: `tui-cgpt-u-${m.id}`,
+                  ts: now,
+                  type: 'user_message' as const,
+                  text: m.text,
+                }
+              : {
+                  id: `tui-cgpt-a-${m.id}`,
+                  ts: now,
+                  type: 'assistant_text' as const,
+                  messageId: `tui-cgpt-msg-${m.id}`,
+                  delta: m.text,
+                  done: m.status === 'complete',
+                },
+          );
+        if (events.length > 0) {
+          store.replaceSessionEvents(state.active, events);
+        }
+      }
+    }
+    this.bridge.onSessionsChanged(pane.tree, state.active);
+  }
+
+  private syncNativeChatGptCompletion(
+    pane: Pane,
+    sessionId: string,
+    messageId: number,
+    deltaText: string,
+  ): void {
+    if (!this.bridge) return;
+    const store = this.bridge.sessionStore;
+    if (!store.getSession(sessionId)) return;
+    store.appendEvent(sessionId, {
+      id: `tui-cgpt-done-${messageId}`,
+      ts: Date.now(),
+      type: 'assistant_text',
+      messageId: `tui-cgpt-msg-${messageId}`,
+      delta: deltaText,
+      done: true,
+    });
+    this.bridge.onSessionsChanged(pane.tree, sessionId);
+  }
+
+  private importUnifiedSessionToPane(client: string, pane: Pane, sessionId: string): boolean {
+    if (!this.bridge) return false;
+    const record = this.bridge.sessionStore.getSession(sessionId);
+    if (!record || record.worktreeId !== pane.tree) return false;
+    const turns = this.bridge.sessionStore.getConversationTurns(sessionId, 80);
+    const agentType = record.agentType !== 'pty' ? record.agentType : 'agy';
+    const model = record.model || 'default';
+    this.post({
+      type: 'import-session',
+      client,
+      id: record.id,
+      title: record.title,
+      binding: {
+        account: cliAccountId(agentType),
+        model,
+        modelName: resolveCliModelName(agentType, model),
+        effort: record.effort ?? 'medium',
+      },
+      messages: turns.map((t) => ({ role: t.role, text: t.text })),
+    });
+    return true;
+  }
+
+  openSession(worktreeId: string, sessionId: string): boolean {
+    for (const [client, pane] of this.panes.entries()) {
+      if (pane.tree !== worktreeId) continue;
+      if (pane.state?.active === sessionId) return true;
+      if (!pane.state) {
+        pane.initialSessionId = sessionId;
+        return true;
+      }
+      if (this.importUnifiedSessionToPane(client, pane, sessionId)) {
+        return true;
+      }
+      this.post({
+        type: 'command',
+        client,
+        input: { type: 'open', session: sessionId },
+      });
+      return true;
+    }
+    return false;
+  }
+
   async spawn(opts: TuiLaunch) {
-    const { id, cols, rows, worktreeId, cwd, agentType, shareWithParty } = opts;
+    const { id, cols, rows, worktreeId, cwd, agentType, shareWithParty, initialSessionId } = opts;
     if (typeof id !== 'string' || !/^tui:[\da-f-]{36}$/.test(id) || typeof worktreeId !== 'string' ||
         typeof cwd !== 'string' || !Number.isInteger(cols) || !Number.isInteger(rows) ||
         cols < 2 || rows < 1 || cols > 1024 || rows > 512 || this.panes.has(id) ||
@@ -670,6 +877,7 @@ export class TuiHost {
       cwd,
       dirty: false,
       initialAgent: agentType && agentType !== 'pty' ? agentType : undefined,
+      initialSessionId,
       shared: Boolean(shareWithParty),
       input: new TuiInput(
         text => pane.term?.write(text),
