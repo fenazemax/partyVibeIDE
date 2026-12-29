@@ -45,6 +45,7 @@ import {
   type SoundboardPlayEvent,
   type SoundboardSoundId,
   type StreamInfo,
+  type TerminalChannel,
   type UnifiedSessionRecord,
   type StreamQuality,
   type VoiceParticipant,
@@ -252,6 +253,91 @@ function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T
   return next;
 }
 
+function remoteEventIdentityKey(ev: AgentEvent): string {
+  const scope = `${ev.thread?.id ?? ''}:${ev.runId ?? ''}`;
+  if (ev.type === 'assistant_text' || ev.type === 'thinking') {
+    return `${ev.type}:${scope}:${ev.messageId}`;
+  }
+  if (ev.type === 'tool_call') {
+    return `tool_call:${scope}:${ev.callId}`;
+  }
+  if (ev.type === 'tool_result') {
+    return `tool_result:${scope}:${ev.callId}`;
+  }
+  if (ev.type === 'status') {
+    return `status:${scope}`;
+  }
+  return `${ev.type}:${scope}:${ev.id}`;
+}
+
+export function mergeRemoteHistoryEvents(
+  existing: AgentEvent[],
+  incoming: AgentEvent[],
+  limit = 500,
+): AgentEvent[] {
+  if (existing.length === 0) return incoming.slice(-limit);
+  if (incoming.length === 0) return existing.slice(-limit);
+  const byKey = new Map<string, number>();
+  const merged: AgentEvent[] = [];
+  const upsert = (ev: AgentEvent, fromIncoming: boolean) => {
+    const key = remoteEventIdentityKey(ev);
+    const prevIdx = byKey.get(key);
+    if (prevIdx === undefined) {
+      byKey.set(key, merged.length);
+      merged.push(ev);
+      return;
+    }
+    const prev = merged[prevIdx]!;
+    if (ev.type === 'assistant_text' && prev.type === 'assistant_text') {
+      // Keep whichever version has more complete text (incoming server snapshot vs local stream).
+      const preferIncoming =
+        fromIncoming && (ev.delta.length >= prev.delta.length || (ev.done && !prev.done));
+      merged[prevIdx] = preferIncoming ? ev : prev;
+    } else if (ev.type === 'thinking' && prev.type === 'thinking') {
+      merged[prevIdx] = fromIncoming && ev.delta.length >= prev.delta.length ? ev : prev;
+    } else if (fromIncoming) {
+      merged[prevIdx] = ev;
+    }
+  };
+  for (const ev of existing) upsert(ev, false);
+  for (const ev of incoming) upsert(ev, true);
+  return merged.length > limit ? merged.slice(-limit) : merged;
+}
+
+export function mergeSideComments(
+  existing: SideComment[],
+  incoming: SideComment[],
+): SideComment[] {
+  if (existing.length === 0) return incoming;
+  if (incoming.length === 0) return existing;
+  const byId = new Map<string, SideComment>();
+  for (const c of existing) byId.set(c.id, c);
+  for (const c of incoming) byId.set(c.id, c);
+  return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+export function pickBestRemoteCenterMode(
+  rwt: RemoteWorktree,
+  opts?: { hasTuiTerminal?: boolean; hasPtyTerminal?: boolean },
+): RemoteCenterMode {
+  if (!rwt.isOnline || rwt.visibility !== 'party') return 'chat';
+  const act = rwt.lastActivityByMode;
+  const scores: Array<{ mode: RemoteCenterMode; ts: number }> = [];
+  if (act?.chat) scores.push({ mode: 'chat', ts: act.chat });
+  if (act?.tui) scores.push({ mode: 'tui', ts: act.tui });
+  if (act?.pty) scores.push({ mode: 'pty', ts: act.pty });
+  if (scores.length > 0) {
+    scores.sort((a, b) => b.ts - a.ts);
+    return scores[0]!.mode;
+  }
+  const hasChatThreads = Boolean(rwt.threads && rwt.threads.length > 0);
+  if (!hasChatThreads) {
+    if (opts?.hasTuiTerminal) return 'tui';
+    if (opts?.hasPtyTerminal) return 'pty';
+  }
+  return 'chat';
+}
+
 function sessionAgent(session: AgentChatSession | undefined, agents: DetectedAgent[]) {
   if (!session || session.title === 'Новая сессия') return;
   return agents.find((agent) => agent.available && agent.type === session.agentType)?.type;
@@ -334,6 +420,8 @@ interface AdeState {
   pendingExecRequests: RemoteExecRequest[];
   remoteExecOutputByWorktree: Record<string, string>;
   remoteTerminalByWorktree: Record<string, RemoteTerminalSnapshot>;
+  remoteTuiTerminalByWorktree: Record<string, RemoteTerminalSnapshot>;
+  remoteUnreadModesByWorktree: Record<string, Partial<Record<RemoteCenterMode, boolean>>>;
   codeGraphByProjectRoot: Record<string, CodeGraphStatus>;
 
   party: PartySessionSnapshot | null;
@@ -801,6 +889,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   pendingExecRequests: [],
   remoteExecOutputByWorktree: {},
   remoteTerminalByWorktree: {},
+  remoteTuiTerminalByWorktree: {},
+  remoteUnreadModesByWorktree: {},
   codeGraphByProjectRoot: {},
 
   party: null,
@@ -1082,7 +1172,23 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       ...(isActiveTarget ? deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel) : {}),
     });
   },
-  setRemoteCenterMode: (remoteCenterMode) => set({ remoteCenterMode }),
+  setRemoteCenterMode: (remoteCenterMode) => {
+    set((s) => {
+      const wtId = s.activeRemoteWorktree?.id;
+      if (!wtId) return { remoteCenterMode };
+      const prevUnread = s.remoteUnreadModesByWorktree[wtId];
+      if (!prevUnread?.[remoteCenterMode]) return { remoteCenterMode };
+      const nextUnread = { ...prevUnread };
+      delete nextUnread[remoteCenterMode];
+      return {
+        remoteCenterMode,
+        remoteUnreadModesByWorktree: {
+          ...s.remoteUnreadModesByWorktree,
+          [wtId]: nextUnread,
+        },
+      };
+    });
+  },
   setRightTab: (rightTab) => set({ rightTab }),
   setSelectedAgent: (selectedAgent) => {
     const state = get();
@@ -1281,8 +1387,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
     }
     let remoteTerminalByWorktree = reset || roomChanged ? {} : state.remoteTerminalByWorktree;
+    let remoteTuiTerminalByWorktree = reset || roomChanged ? {} : state.remoteTuiTerminalByWorktree;
     if (currentRemote && (!updatedRemote?.isOnline || updatedRemote.visibility !== 'party')) {
       remoteTerminalByWorktree = withoutKey(remoteTerminalByWorktree, currentRemote.id);
+      remoteTuiTerminalByWorktree = withoutKey(remoteTuiTerminalByWorktree, currentRemote.id);
     }
     const shared = new Set(space?.worktrees.filter((wt) => wt.visibility === 'party').map((wt) => wt.id));
     const live = new Set(space?.worktrees.filter((wt) => wt.isOnline && shared.has(wt.id)).map((wt) => wt.id));
@@ -1297,14 +1405,19 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       audienceVersion: reset ? state.audienceVersion + 1 : state.audienceVersion,
       voicePeersBySpace: voiceMap,
       activeRemoteWorktree: updatedRemote,
-      chatEventsByWorktree: roomChanged || reconnected ? {} : Object.fromEntries(
+      // Preserve cached remote history across WS reconnects (#111); clear only on logout/room change or non-party visibility.
+      chatEventsByWorktree: reset || roomChanged ? {} : Object.fromEntries(
         Object.entries(state.chatEventsByWorktree).filter(([id]) => shared.has(id))),
+      sideCommentsByWorktree: reset || roomChanged ? {} : Object.fromEntries(
+        Object.entries(state.sideCommentsByWorktree).filter(([id]) => shared.has(id))),
       draftsByWorktree: reset ? {} : Object.fromEntries(
         Object.entries(state.draftsByWorktree).filter(([id]) => live.has(id))),
       remoteThreadId: roomChanged || updatedRemote?.visibility !== 'party' ? null : state.remoteThreadId,
       pinnedThread: !roomChanged && state.pinnedThread && shared.has(state.pinnedThread.worktreeId)
         ? state.pinnedThread : null,
       remoteTerminalByWorktree,
+      remoteTuiTerminalByWorktree,
+      ...(reset || roomChanged ? { remoteUnreadModesByWorktree: {} } : {}),
       pendingExecRequests: reset ? [] : state.pendingExecRequests.filter((req) =>
         space?.members.some((m) => m.id === req.requesterUserId) &&
         space.worktrees.some((w) => w.id === req.worktreeId && w.isOnline &&
@@ -1348,7 +1461,15 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const space = party?.spaces.find((sp) => sp.id === party.activeSpaceId);
       if (!party?.connected || pinnedThread?.worktreeId !== msg.worktreeId ||
           !space?.worktrees.some((wt) => wt.id === msg.worktreeId && wt.visibility === 'party')) return;
-      set((s) => ({ chatEventsByWorktree: { ...s.chatEventsByWorktree, [msg.worktreeId]: msg.events } }));
+      set((s) => ({
+        chatEventsByWorktree: {
+          ...s.chatEventsByWorktree,
+          [msg.worktreeId]: mergeRemoteHistoryEvents(
+            s.chatEventsByWorktree[msg.worktreeId] ?? [],
+            msg.events,
+          ),
+        },
+      }));
       return;
     }
     if (msg.type === 'agent.draft' || msg.type === 'agent.event') {
@@ -1374,6 +1495,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           set((s) => ({ draftsByWorktree: withoutKey(s.draftsByWorktree, wt.id) }));
         }
         get().pushAgentEvent(wt.id, msg.event);
+        if (
+          (msg.event.type === 'user_message' || msg.event.type === 'assistant_text') &&
+          get().activeRemoteWorktree?.id === wt.id &&
+          get().remoteCenterMode !== 'chat'
+        ) {
+          set((s) => ({
+            remoteUnreadModesByWorktree: {
+              ...s.remoteUnreadModesByWorktree,
+              [wt.id]: { ...s.remoteUnreadModesByWorktree[wt.id], chat: true },
+            },
+          }));
+        }
       }
       return;
     }
@@ -1383,27 +1516,55 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         ?.worktrees.find((item) => item.id === msg.worktreeId);
       if (party && !wt) return;
       set((s) => ({
-        chatEventsByWorktree: { ...s.chatEventsByWorktree,
-          [msg.worktreeId]: wt?.visibility === 'party' ? msg.events : [] },
-        sideCommentsByWorktree: { ...s.sideCommentsByWorktree, [msg.worktreeId]: msg.comments },
+        chatEventsByWorktree: {
+          ...s.chatEventsByWorktree,
+          [msg.worktreeId]:
+            wt?.visibility === 'party'
+              ? mergeRemoteHistoryEvents(
+                  s.chatEventsByWorktree[msg.worktreeId] ?? [],
+                  msg.events,
+                )
+              : [],
+        },
+        sideCommentsByWorktree: {
+          ...s.sideCommentsByWorktree,
+          [msg.worktreeId]: mergeSideComments(
+            s.sideCommentsByWorktree[msg.worktreeId] ?? [],
+            msg.comments,
+          ),
+        },
         canvasStrokesByWorktree: { ...s.canvasStrokesByWorktree, [msg.worktreeId]: msg.strokes },
         canvasPinsByWorktree: { ...s.canvasPinsByWorktree, [msg.worktreeId]: msg.pins ?? [] },
         remoteTerminalByWorktree: msg.terminal
           ? { ...s.remoteTerminalByWorktree, [msg.worktreeId]: msg.terminal }
           : withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
+        remoteTuiTerminalByWorktree: msg.tuiTerminal
+          ? { ...s.remoteTuiTerminalByWorktree, [msg.worktreeId]: msg.tuiTerminal }
+          : withoutKey(s.remoteTuiTerminalByWorktree, msg.worktreeId),
       }));
       emitRemoteTerminalStreamEvent({
         type: 'snapshot',
         worktreeId: msg.worktreeId,
+        channel: 'pty',
         terminal: msg.terminal ?? null,
+      });
+      emitRemoteTerminalStreamEvent({
+        type: 'snapshot',
+        worktreeId: msg.worktreeId,
+        channel: 'tui',
+        terminal: msg.tuiTerminal ?? null,
       });
       return;
     }
 
     if (msg.type === 'pty.state') {
+      const channel: TerminalChannel =
+        msg.channel ?? (msg.sessionId.startsWith('tui:') ? 'tui' : 'pty');
       let emitted: RemoteTerminalSnapshot | null = null;
       set((s) => {
-        const prev = s.remoteTerminalByWorktree[msg.worktreeId];
+        const map =
+          channel === 'tui' ? s.remoteTuiTerminalByWorktree : s.remoteTerminalByWorktree;
+        const prev = map[msg.worktreeId];
         const same = prev?.sessionId === msg.sessionId;
         const agentType = msg.agentType ?? (same ? prev?.agentType : undefined);
         const cols = msg.cols ?? (same ? prev?.cols : undefined);
@@ -1411,9 +1572,11 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const seq = msg.seq ?? (same ? prev?.seq : undefined);
         const snapshotData =
           msg.data !== undefined ? msg.data.slice(-REMOTE_TERMINAL_BUFFER_LIMIT) : undefined;
+        let next: RemoteTerminalSnapshot;
         if (msg.active) {
-          const next: RemoteTerminalSnapshot = {
+          next = {
             sessionId: msg.sessionId,
+            channel,
             ...(agentType ? { agentType } : {}),
             active: true,
             exitCode: null,
@@ -1422,31 +1585,30 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             ...(seq !== undefined ? { seq } : {}),
             data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
           };
-          emitted = next;
-          return {
-            remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
+        } else {
+          if (prev && !same) return s;
+          next = {
+            sessionId: msg.sessionId,
+            channel,
+            ...(agentType ? { agentType } : {}),
+            active: false,
+            exitCode: msg.exitCode ?? null,
+            ...(cols !== undefined ? { cols } : {}),
+            ...(rows !== undefined ? { rows } : {}),
+            ...(seq !== undefined ? { seq } : {}),
+            data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
           };
         }
-        if (prev && !same) return s;
-        const next: RemoteTerminalSnapshot = {
-          sessionId: msg.sessionId,
-          ...(agentType ? { agentType } : {}),
-          active: false,
-          exitCode: msg.exitCode ?? null,
-          ...(cols !== undefined ? { cols } : {}),
-          ...(rows !== undefined ? { rows } : {}),
-          ...(seq !== undefined ? { seq } : {}),
-          data: snapshotData !== undefined ? snapshotData : (same ? prev?.data ?? '' : ''),
-        };
         emitted = next;
-        return {
-          remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
-        };
+        return channel === 'tui'
+          ? { remoteTuiTerminalByWorktree: { ...map, [msg.worktreeId]: next } }
+          : { remoteTerminalByWorktree: { ...map, [msg.worktreeId]: next } };
       });
       if (emitted) {
         emitRemoteTerminalStreamEvent({
           type: 'state',
           worktreeId: msg.worktreeId,
+          channel,
           terminal: emitted,
           hasSnapshot: msg.data !== undefined,
         });
@@ -1455,11 +1617,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'pty.output') {
+      const channel: TerminalChannel =
+        msg.channel ?? (msg.sessionId.startsWith('tui:') ? 'tui' : 'pty');
       set((s) => {
-        const prev = s.remoteTerminalByWorktree[msg.worktreeId];
+        const map =
+          channel === 'tui' ? s.remoteTuiTerminalByWorktree : s.remoteTerminalByWorktree;
+        const prev = map[msg.worktreeId];
         const same = prev?.sessionId === msg.sessionId;
         const next: RemoteTerminalSnapshot = {
           sessionId: msg.sessionId,
+          channel,
           ...(same && prev.agentType ? { agentType: prev.agentType } : {}),
           active: true,
           exitCode: null,
@@ -1468,13 +1635,26 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           ...(msg.seq !== undefined ? { seq: msg.seq } : (same && prev.seq !== undefined ? { seq: prev.seq } : {})),
           data: ((same ? prev.data : '') + msg.data).slice(-REMOTE_TERMINAL_BUFFER_LIMIT),
         };
+        const markUnread =
+          s.activeRemoteWorktree?.id === msg.worktreeId && s.remoteCenterMode !== channel;
         return {
-          remoteTerminalByWorktree: { ...s.remoteTerminalByWorktree, [msg.worktreeId]: next },
+          ...(channel === 'tui'
+            ? { remoteTuiTerminalByWorktree: { ...map, [msg.worktreeId]: next } }
+            : { remoteTerminalByWorktree: { ...map, [msg.worktreeId]: next } }),
+          ...(markUnread
+            ? {
+                remoteUnreadModesByWorktree: {
+                  ...s.remoteUnreadModesByWorktree,
+                  [msg.worktreeId]: { ...s.remoteUnreadModesByWorktree[msg.worktreeId], [channel]: true },
+                },
+              }
+            : {}),
         };
       });
       emitRemoteTerminalStreamEvent({
         type: 'output',
         worktreeId: msg.worktreeId,
+        channel,
         sessionId: msg.sessionId,
         data: msg.data,
         seq: msg.seq,
@@ -1483,10 +1663,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     if (msg.type === 'pty.clear') {
+      const channels: TerminalChannel[] = msg.channel ? [msg.channel] : ['pty', 'tui'];
       set((s) => ({
-        remoteTerminalByWorktree: withoutKey(s.remoteTerminalByWorktree, msg.worktreeId),
+        ...(channels.includes('pty')
+          ? { remoteTerminalByWorktree: withoutKey(s.remoteTerminalByWorktree, msg.worktreeId) }
+          : {}),
+        ...(channels.includes('tui')
+          ? { remoteTuiTerminalByWorktree: withoutKey(s.remoteTuiTerminalByWorktree, msg.worktreeId) }
+          : {}),
       }));
-      emitRemoteTerminalStreamEvent({ type: 'clear', worktreeId: msg.worktreeId });
+      for (const ch of channels) {
+        emitRemoteTerminalStreamEvent({ type: 'clear', worktreeId: msg.worktreeId, channel: ch });
+      }
       return;
     }
 
@@ -2491,21 +2679,34 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   selectRemoteWorktree: async (rwt, threadId) => {
+    const initialMode: RemoteCenterMode = threadId
+      ? 'chat'
+      : pickBestRemoteCenterMode(rwt, {
+          hasTuiTerminal: Boolean(get().remoteTuiTerminalByWorktree[rwt.id]),
+          hasPtyTerminal: Boolean(get().remoteTerminalByWorktree[rwt.id]),
+        });
     if (get().activeRemoteWorktree?.id === rwt.id) {
-      set({ remoteThreadId: threadId ?? null, remoteCenterMode: 'chat' });
+      set((s) => ({
+        remoteThreadId: threadId ?? null,
+        remoteCenterMode: threadId ? 'chat' : s.remoteCenterMode,
+      }));
       return;
     }
     if (!(await canDiscardFile(get()))) return;
     fileRequest++;
     diffRequest++;
     refreshRequest++;
-    set({
+    set((s) => ({
       activeWorktree: null,
       activeRemoteWorktree: rwt,
       remoteThreadId: threadId ?? null,
-      remoteCenterMode: 'chat',
+      remoteCenterMode: initialMode,
+      remoteUnreadModesByWorktree: withoutKey(s.remoteUnreadModesByWorktree, rwt.id),
       ...(rwt.visibility !== 'party'
-        ? { remoteTerminalByWorktree: withoutKey(get().remoteTerminalByWorktree, rwt.id) }
+        ? {
+            remoteTerminalByWorktree: withoutKey(s.remoteTerminalByWorktree, rwt.id),
+            remoteTuiTerminalByWorktree: withoutKey(s.remoteTuiTerminalByWorktree, rwt.id),
+          }
         : {}),
       diffSummary: rwt.isOnline ? rwt.diffSummary : [],
       selectedDiffFile: null,
@@ -2516,7 +2717,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       openFileContent: '',
       openFileDirty: false,
       remoteFileError: null,
-    });
+    }));
     await window.partyvibe.watchWorktree(null);
     if (get().activeRemoteWorktree?.id !== rwt.id) return;
     await window.partyvibe.partyWatchWorktree(rwt.id);

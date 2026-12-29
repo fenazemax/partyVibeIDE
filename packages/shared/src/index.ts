@@ -298,8 +298,18 @@ export type AgentEvent = z.infer<typeof AgentEventSchema>;
 
 export const REMOTE_TERMINAL_BUFFER_LIMIT = 64 * 1024;
 
+export const TerminalChannelSchema = z.enum(['pty', 'tui']);
+export type TerminalChannel = z.infer<typeof TerminalChannelSchema>;
+
+export interface WorktreeActivityByMode {
+  chat?: number;
+  tui?: number;
+  pty?: number;
+}
+
 export interface RemoteTerminalSnapshot {
   sessionId: string;
+  channel?: TerminalChannel;
   agentType?: AgentType;
   active: boolean;
   exitCode?: number | null;
@@ -560,6 +570,7 @@ export interface RemoteWorktree {
   whitelistedScripts: string[];
   streamInfo?: StreamInfo | null;
   suggestionsPaused?: boolean;
+  lastActivityByMode?: WorktreeActivityByMode;
   watchers: WorktreeWatcher[];
   lastSeenAt: number;
 }
@@ -860,7 +871,13 @@ export type PartyWsClientMsg =
   | { type: 'worktree.publish'; spaceId: string; worktrees: PublishedWorktreePayload[] }
   | { type: 'worktree.watch'; worktreeId: string | null; activity?: WatcherActivity }
   | { type: 'agent.history'; worktreeId: string }
-  | { type: 'agent.event'; spaceId: string; localWorktreeId: string; event: AgentEvent }
+  | {
+      type: 'agent.event';
+      spaceId: string;
+      localWorktreeId: string;
+      event: AgentEvent;
+      sourceMode?: SessionMode;
+    }
   | { type: 'agent.draft'; spaceId: string; localWorktreeId: string; thread: PartyThread; text: string }
   | { type: 'diff.update'; spaceId: string; localWorktreeId: string; diffSummary: DiffFileSummary[] }
   | {
@@ -868,6 +885,7 @@ export type PartyWsClientMsg =
       spaceId: string;
       localWorktreeId: string;
       sessionId: string;
+      channel?: TerminalChannel;
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
@@ -881,6 +899,7 @@ export type PartyWsClientMsg =
       spaceId: string;
       localWorktreeId: string;
       sessionId: string;
+      channel?: TerminalChannel;
       seq?: number;
       data: string;
     }
@@ -1071,6 +1090,7 @@ export type PartyWsServerMsg =
       strokes: CanvasStroke[];
       pins: CanvasPin[];
       terminal?: RemoteTerminalSnapshot | null;
+      tuiTerminal?: RemoteTerminalSnapshot | null;
     }
   | { type: 'agent.event'; worktreeId: string; event: AgentEvent }
   | { type: 'agent.history'; worktreeId: string; events: AgentEvent[] }
@@ -1080,6 +1100,7 @@ export type PartyWsServerMsg =
       type: 'pty.state';
       worktreeId: string;
       sessionId: string;
+      channel?: TerminalChannel;
       agentType?: AgentType;
       active: boolean;
       exitCode?: number | null;
@@ -1088,8 +1109,15 @@ export type PartyWsServerMsg =
       seq?: number;
       data?: string;
     }
-  | { type: 'pty.output'; worktreeId: string; sessionId: string; seq?: number; data: string }
-  | { type: 'pty.clear'; worktreeId: string }
+  | {
+      type: 'pty.output';
+      worktreeId: string;
+      sessionId: string;
+      channel?: TerminalChannel;
+      seq?: number;
+      data: string;
+    }
+  | { type: 'pty.clear'; worktreeId: string; channel?: TerminalChannel }
   | { type: 'party.chat'; message: PartyChatMessage }
   | { type: 'side.comment'; comment: SideComment }
   | { type: 'canvas.stroke'; stroke: CanvasStroke }

@@ -17,6 +17,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
     handoffActiveSession,
     remoteCenterMode,
     setRemoteCenterMode,
+    remoteUnreadModesByWorktree,
     agentStatusByWorktree,
     sharedPortsByLocalId,
     broadcastingWorktreeId,
@@ -113,7 +114,11 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
   const remoteTerminalAvailable = Boolean(
     activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
   );
-  const showRemoteTerminal = isSpectator && remoteCenterMode === 'pty' && remoteTerminalAvailable;
+  const remoteMode =
+    isSpectator && remoteTerminalAvailable ? remoteCenterMode : 'chat';
+  const unreadRemoteModes = activeRemoteWorktree
+    ? remoteUnreadModesByWorktree[activeRemoteWorktree.id] ?? {}
+    : {};
 
   return (
     <div className="app-no-drag flex shrink-0 items-center gap-1.5">
@@ -126,20 +131,47 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
           <button
             type="button"
             role="tab"
-            aria-selected={!showRemoteTerminal}
+            aria-selected={remoteMode === 'chat'}
             onClick={() => setRemoteCenterMode('chat')}
-            className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
-              !showRemoteTerminal
+            className={`relative rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
+              remoteMode === 'chat'
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
             Чат
+            {unreadRemoteModes.chat && remoteMode !== 'chat' && (
+              <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)] align-middle" />
+            )}
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={showRemoteTerminal}
+            aria-selected={remoteMode === 'tui'}
+            disabled={!remoteTerminalAvailable}
+            onClick={() => setRemoteCenterMode('tui')}
+            title={
+              remoteTerminalAvailable
+                ? 'Смотреть TUI владельца (только просмотр)'
+                : activeRemoteWorktree.isOnline
+                  ? 'TUI недоступен в режиме «Только Diff»'
+                  : 'Владелец worktree сейчас офлайн'
+            }
+            className={`relative rounded px-2.5 py-0.5 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
+              remoteMode === 'tui'
+                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            TUI
+            {unreadRemoteModes.tui && remoteMode !== 'tui' && (
+              <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)] align-middle" />
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={remoteMode === 'pty'}
             disabled={!remoteTerminalAvailable}
             onClick={() => setRemoteCenterMode('pty')}
             title={
@@ -149,13 +181,16 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
                   ? 'Терминал недоступен в режиме «Только Diff»'
                   : 'Владелец worktree сейчас офлайн'
             }
-            className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
-              showRemoteTerminal
+            className={`relative rounded px-2.5 py-0.5 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
+              remoteMode === 'pty'
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
             Терминал
+            {unreadRemoteModes.pty && remoteMode !== 'pty' && (
+              <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)] align-middle" />
+            )}
           </button>
         </div>
       ) : (
