@@ -93,6 +93,23 @@ function killProcessTree(pid: number | undefined): void {
   }
 }
 
+export function formatCliSpawnArgs(
+  rawArgs: string[],
+  useShell: boolean,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (!useShell || platform !== 'win32') return rawArgs;
+  return rawArgs.map((arg) => {
+    // cmd.exe terminates a command line at literal CR/LF characters.
+    const singleLine = arg.replace(/\r?\n/g, ' ');
+    if (!/[\s"&|<>^()]/.test(singleLine)) return singleLine;
+    const escaped = singleLine
+      .replace(/(\\*)"/g, '$1$1\\"')
+      .replace(/(\\+)$/, '$1$1');
+    return `"${escaped}"`;
+  });
+}
+
 export async function runCliTurn(opts: {
   agentType: AgentType;
   model: string;
@@ -123,13 +140,14 @@ export async function runCliTurn(opts: {
   }
   if (opts.signal.aborted) throw new AgentError('Cancelled.');
   const modelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
-  const args = descriptor.buildPromptArgs(
+  const rawArgs = descriptor.buildPromptArgs(
     opts.prompt,
     modelArg,
     opts.effort,
     opts.attachmentPaths?.length ? opts.attachmentPaths : undefined,
     opts.sessionId,
   );
+  const args = formatCliSpawnArgs(rawArgs, launch.useShell);
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,

@@ -326,7 +326,7 @@ interface AdeState {
   setToast: (msg: string | null) => void;
   requestConfirm: (req: ConfirmDialogRequest) => Promise<boolean>;
   resolveConfirmDialog: (confirmed: boolean) => void;
-  setCenterMode: (mode: CenterMode) => void;
+  setCenterMode: (mode: CenterMode, worktreeId?: string) => void;
   setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
   setSelectedAgent: (agent: AgentType) => void;
@@ -803,20 +803,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
   },
 
-  setCenterMode: (mode) => {
+  setCenterMode: (mode, worktreeId) => {
     const state = get();
-    if (state.activeRemoteWorktree) {
+    if (!worktreeId && state.activeRemoteWorktree) {
       set({ remoteCenterMode: mode === 'pty' ? 'pty' : 'chat' });
       return;
     }
-    const wt = state.activeWorktree;
-    if (!wt) {
+    const targetId = worktreeId ?? state.activeWorktree?.id;
+    if (!targetId) {
       set({ centerMode: mode });
       return;
     }
     const worktreePrefsById = updateWorktreePrefs(
       state.worktreePrefsById,
-      wt.id,
+      targetId,
       (prev) => {
         const next: WorktreePrefs = { ...prev, centerMode: mode };
         if (mode === 'pty' && !prev.ptyAgentExplicit) {
@@ -834,15 +834,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       resolveFallbackAgent(state.agents, state.defaultAgent),
       state.defaultOpenCodeModel,
     );
-    const prefs = worktreePrefsById[wt.id]!;
+    const prefs = worktreePrefsById[targetId]!;
     savePersistedWorktreePrefs({
       byWorktree: worktreePrefsById,
       lastAgent: state.defaultAgent,
       lastOpenCodeModel: state.defaultOpenCodeModel,
     });
+    const isActiveTarget = !state.activeRemoteWorktree && state.activeWorktree?.id === targetId;
     set({
       worktreePrefsById,
-      ...deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel),
+      ...(isActiveTarget ? deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel) : {}),
     });
   },
   setRemoteCenterMode: (remoteCenterMode) => set({ remoteCenterMode }),
@@ -1918,10 +1919,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
 
   selectWorktree: async (wt, chat) => {
+    const initialState = get();
+    const initialSameWorktree = wt && initialState.activeWorktree?.id === wt.id;
+    if (initialSameWorktree && !chat) return;
+    if (!initialSameWorktree && !(await canDiscardFile(initialState))) return;
+
     const state = get();
     const sameWorktree = wt && state.activeWorktree?.id === wt.id;
     if (sameWorktree && !chat) return;
-    if (!sameWorktree && !(await canDiscardFile(state))) return;
 
     let sessionsByWorktree = state.sessionsByWorktree;
     let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
@@ -1963,7 +1968,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         }
       }
 
-      if (chat) {
+      if (chat && prefs.centerMode !== 'tui') {
         prefs = { ...prefs, centerMode: 'chat' };
       }
 
@@ -2711,8 +2716,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       : undefined;
     await get().selectWorktree(worktree, chat ? { id: chat.id } : undefined);
     if (!get().activeRemoteWorktree) {
-      if (get().centerMode !== 'chat') get().setCenterMode('chat');
+      if (get().centerMode === 'pty') get().setCenterMode('chat');
       if (
+        get().centerMode === 'chat' &&
         chat?.agentType &&
         chat.agentType !== 'pty' &&
         get().selectedAgent !== chat.agentType

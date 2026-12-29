@@ -131,9 +131,9 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
           tui={session.tui}
           shareWithParty={panel === 'agent'}
           onTuiAccountChange={session.tui ? (nextAgent) => setWorktreeTuiAgent(session.worktree, nextAgent) : undefined}
-          onBackToChat={panel === 'agent' ? () => setCenterMode('chat') : undefined}
+          onBackToChat={panel === 'agent' ? () => setCenterMode('chat', session.worktree) : undefined}
           onClose={() => {
-            if (panel === 'agent') setCenterMode('chat');
+            if (panel === 'agent') setCenterMode('chat', session.worktree);
             else setRightTab('diff');
             setSessions((prev) => prev.filter((s) => s.id !== session.id));
           }}
@@ -264,6 +264,7 @@ function TerminalView({
     if (tui) setAppearance(undefined);
     const term = new Terminal({
       cursorBlink: true,
+      scrollback: tui ? 0 : 1000,
       ...(tui && { cursorStyle: 'bar' as const, cursorWidth: 2 }),
       fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
       fontSize: 13,
@@ -321,6 +322,11 @@ function TerminalView({
     term.loadAddon(fit);
     term.open(container);
     if (container.clientWidth && container.clientHeight) fit.fit();
+    void document.fonts?.ready.then(() => {
+      if (active && container.clientWidth && container.clientHeight) {
+        fit.fit();
+      }
+    });
     termRef.current = term;
     fitRef.current = fit;
 
