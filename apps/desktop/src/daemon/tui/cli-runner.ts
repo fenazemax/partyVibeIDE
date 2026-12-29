@@ -5,6 +5,7 @@ import {
   extractAgentSessionId,
   fetchAgentModels,
   getAgentDescriptor,
+  getCachedAgentModels,
   parseAgentOutputLine,
   REGISTERED_AGENTS,
   resolveAgentLaunch,
@@ -76,7 +77,9 @@ export function resolveCliModelName(agentType: AgentType, slug: string): string 
   const descriptor = getAgentDescriptor(agentType);
   if (!descriptor) throw new AgentError(`Unknown agent: ${agentType}`);
   if (!slug || slug === 'default') return descriptor.label;
-  const found = descriptor.models.find((m) => m.id === slug);
+  const cached = getCachedAgentModels(agentType);
+  const found =
+    cached?.find((m) => m.id === slug) ?? descriptor.models.find((m) => m.id === slug);
   return `${descriptor.label} · ${found?.label ?? slug}`;
 }
 

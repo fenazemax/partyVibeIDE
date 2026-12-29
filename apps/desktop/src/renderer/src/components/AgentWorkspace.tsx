@@ -315,9 +315,13 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
         }
       })
       .catch((err) => {
-        if (request === modelsRequest.current) setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
+        if (request === modelsRequest.current) {
+          setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
+        }
       })
-      .finally(() => { if (request === modelsRequest.current) setLoadingModels(false); });
+      .finally(() => {
+        if (request === modelsRequest.current) setLoadingModels(false);
+      });
   };
 
   useEffect(() => {

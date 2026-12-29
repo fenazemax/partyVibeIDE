@@ -638,9 +638,6 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     interactiveArgs: [],
     models: [
       { id: '', label: 'По умолчанию' },
-      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
-      { id: 'claude-opus-4-1', label: 'Claude Opus 4.1' },
-      { id: 'claude-haiku-3-5', label: 'Claude Haiku 3.5' },
     ],
     buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
       ...(sessionId ? ['--resume', sessionId] : []),
@@ -661,9 +658,6 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     interactiveArgs: [],
     models: [
       { id: '', label: 'По умолчанию' },
-      { id: 'gpt-5-codex', label: 'GPT-5 Codex' },
-      { id: 'o3', label: 'o3' },
-      { id: 'o4-mini', label: 'o4-mini' },
     ],
     buildPromptArgs: (prompt, model, _effort, attachmentPaths, sessionId) => {
       const images = (attachmentPaths ?? []).filter(isImageFilePath);
@@ -710,7 +704,6 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     interactiveArgs: [],
     models: [
       { id: '', label: 'По умолчанию' },
-      { id: 'kimi-k2', label: 'Kimi K2' },
     ],
     buildPromptArgs: (prompt, model, _effort, imagePaths, _sessionId) => [
       ...(model ? ['--model', model] : []),
@@ -747,6 +740,262 @@ export function getAgentDescriptor(type: AgentType): AgentDescriptor | null {
 
 const modelsCache = new Map<string, { ts: number; models: AgentModelOption[] }>();
 const MODELS_TTL_MS = 5 * 60_000;
+const MODELS_FETCH_TIMEOUT_MS = 12_000;
+
+export function getCachedAgentModels(type: AgentType): AgentModelOption[] | null {
+  const cached = modelsCache.get(type);
+  if (!cached) return null;
+  if (Date.now() - cached.ts >= MODELS_TTL_MS) return null;
+  return cached.models;
+}
+
+export function clearAgentModelsCache(type?: AgentType): void {
+  if (type) modelsCache.delete(type);
+  else modelsCache.clear();
+}
+
+function extractJsonObject(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error('Empty output');
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf('{');
+    const end = trimmed.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    }
+    throw new Error('Invalid JSON output');
+  }
+}
+
+export function parseCodexModelsOutput(stdout: string): AgentModelOption[] {
+  const data = extractJsonObject(stdout) as {
+    models?: Array<{
+      slug?: unknown;
+      id?: unknown;
+      display_name?: unknown;
+      displayName?: unknown;
+      visibility?: unknown;
+    }>;
+  };
+  if (!data || !Array.isArray(data.models)) return [];
+  const seen = new Set<string>();
+  const out: AgentModelOption[] = [];
+  for (const item of data.models) {
+    if (!item || typeof item !== 'object') continue;
+    // Only surface publicly listed models; exclude hidden/internal entries.
+    if (item.visibility !== 'list') continue;
+    const id = typeof item.slug === 'string' && item.slug.trim()
+      ? item.slug.trim()
+      : typeof item.id === 'string' && item.id.trim()
+        ? item.id.trim()
+        : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label =
+      (typeof item.display_name === 'string' && item.display_name.trim()) ||
+      (typeof item.displayName === 'string' && item.displayName.trim()) ||
+      id;
+    out.push({ id, label });
+  }
+  return out;
+}
+
+export function parseKimiModelsOutput(stdout: string): AgentModelOption[] {
+  const data = extractJsonObject(stdout) as {
+    models?:
+      | Record<string, { displayName?: unknown; display_name?: unknown; name?: unknown; hidden?: unknown }>
+      | Array<{ id?: unknown; slug?: unknown; displayName?: unknown; display_name?: unknown; name?: unknown; hidden?: unknown }>;
+  };
+  if (!data || !data.models) return [];
+  const seen = new Set<string>();
+  const out: AgentModelOption[] = [];
+
+  if (Array.isArray(data.models)) {
+    for (const item of data.models) {
+      if (!item || typeof item !== 'object' || item.hidden === true) continue;
+      const id =
+        (typeof item.id === 'string' && item.id.trim()) ||
+        (typeof item.slug === 'string' && item.slug.trim()) ||
+        '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label =
+        (typeof item.displayName === 'string' && item.displayName.trim()) ||
+        (typeof item.display_name === 'string' && item.display_name.trim()) ||
+        (typeof item.name === 'string' && item.name.trim()) ||
+        id;
+      out.push({ id, label });
+    }
+    return out;
+  }
+
+  if (typeof data.models === 'object') {
+    for (const [alias, meta] of Object.entries(data.models)) {
+      const id = alias.trim();
+      if (!id || seen.has(id)) continue;
+      if (meta && typeof meta === 'object' && meta.hidden === true) continue;
+      seen.add(id);
+      const label =
+        meta && typeof meta === 'object'
+          ? (typeof meta.displayName === 'string' && meta.displayName.trim()) ||
+            (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
+            (typeof meta.name === 'string' && meta.name.trim()) ||
+            id
+          : id;
+      out.push({ id, label });
+    }
+  }
+  return out;
+}
+
+export function parseAnthropicModelsResponse(payload: unknown): AgentModelOption[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const list = (payload as { data?: unknown }).data;
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: AgentModelOption[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { id?: unknown; display_name?: unknown; displayName?: unknown };
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label =
+      (typeof rec.display_name === 'string' && rec.display_name.trim()) ||
+      (typeof rec.displayName === 'string' && rec.displayName.trim()) ||
+      id;
+    out.push({ id, label });
+  }
+  return out;
+}
+
+interface ClaudeAuthHeaders {
+  baseUrl: string;
+  headers: Record<string, string>;
+}
+
+async function resolveClaudeAuth(): Promise<ClaudeAuthHeaders | null> {
+  const claudeDir = join(homedir(), '.claude');
+  let baseUrl = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
+  let apiKey = process.env.ANTHROPIC_API_KEY?.trim() || '';
+  let apiKeyHelper = '';
+
+  const settingsPath = join(claudeDir, 'settings.json');
+  if (existsSync(settingsPath)) {
+    try {
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as {
+        env?: Record<string, unknown>;
+        apiKeyHelper?: unknown;
+      };
+      if (!apiKey && typeof settings.env?.ANTHROPIC_API_KEY === 'string') {
+        apiKey = settings.env.ANTHROPIC_API_KEY.trim();
+      }
+      if (
+        !process.env.ANTHROPIC_BASE_URL &&
+        typeof settings.env?.ANTHROPIC_BASE_URL === 'string' &&
+        settings.env.ANTHROPIC_BASE_URL.trim()
+      ) {
+        baseUrl = settings.env.ANTHROPIC_BASE_URL.trim().replace(/\/+$/, '');
+      }
+      if (typeof settings.apiKeyHelper === 'string') {
+        apiKeyHelper = settings.apiKeyHelper.trim();
+      }
+    } catch {
+      // ignore malformed settings.json
+    }
+  }
+
+  if (!apiKey && apiKeyHelper) {
+    try {
+      const { stdout } = await execFileAsync(apiKeyHelper, [], {
+        timeout: 5_000,
+        shell: true,
+        windowsHide: true,
+      });
+      apiKey = stdout.trim().split(/\r?\n/)[0]?.trim() || '';
+    } catch {
+      // ignore helper failure and fall through to OAuth credentials
+    }
+  }
+
+  if (apiKey) {
+    return {
+      baseUrl,
+      headers: {
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+    };
+  }
+
+  const credentialsPath = join(claudeDir, '.credentials.json');
+  if (existsSync(credentialsPath)) {
+    try {
+      const creds = JSON.parse(readFileSync(credentialsPath, 'utf8')) as {
+        claudeAiOauth?: { accessToken?: unknown; expiresAt?: unknown };
+      };
+      const token =
+        typeof creds.claudeAiOauth?.accessToken === 'string'
+          ? creds.claudeAiOauth.accessToken.trim()
+          : '';
+      const expiresAt =
+        typeof creds.claudeAiOauth?.expiresAt === 'number' ? creds.claudeAiOauth.expiresAt : null;
+      if (token && (expiresAt === null || expiresAt > Date.now())) {
+        return {
+          baseUrl,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'anthropic-version': '2023-06-01',
+            'anthropic-beta': 'oauth-2025-04-20',
+          },
+        };
+      }
+    } catch {
+      // ignore malformed credentials
+    }
+  }
+
+  return null;
+}
+
+async function fetchClaudeModels(): Promise<AgentModelOption[]> {
+  const auth = await resolveClaudeAuth();
+  if (!auth) {
+    throw new Error(
+      'Нет доступной авторизации Claude Code для загрузки каталога моделей. Выберите «По умолчанию» или введите ID модели вручную.',
+    );
+  }
+  const response = await fetch(`${auth.baseUrl}/v1/models?limit=100`, {
+    method: 'GET',
+    headers: auth.headers,
+    signal: AbortSignal.timeout(MODELS_FETCH_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    throw new Error(`Anthropic API вернул HTTP ${response.status} при запросе /v1/models.`);
+  }
+  const json = await response.json();
+  const parsed = parseAnthropicModelsResponse(json);
+  if (parsed.length === 0) {
+    throw new Error('Провайдер Claude вернул пустой список моделей.');
+  }
+  return parsed;
+}
+
+function describeModelFetchError(label: string, error: unknown): Error {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ENOENT') {
+    return new Error(`${label} не найден в PATH.`);
+  }
+  if ((error as { killed?: boolean; name?: string } | undefined)?.killed || (error as { name?: string } | undefined)?.name === 'TimeoutError') {
+    return new Error(`Превышен таймаут загрузки моделей у ${label}.`);
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error;
+  }
+  return new Error(`Не удалось загрузить список моделей у ${label}.`);
+}
 
 export async function fetchAgentModels(
   type: AgentType,
@@ -755,23 +1004,23 @@ export async function fetchAgentModels(
   const descriptor = getAgentDescriptor(type);
   if (!descriptor) return [];
 
-  const cached = modelsCache.get(type);
-  if (!forceRefresh && cached && Date.now() - cached.ts < MODELS_TTL_MS) {
-    return cached.models;
+  if (!forceRefresh) {
+    const cached = getCachedAgentModels(type);
+    if (cached) return cached;
   }
 
   const base: AgentModelOption[] = [{ id: '', label: 'По умолчанию' }];
+  let parsed: AgentModelOption[] = [];
 
-  if (type === 'agy') {
-    try {
+  try {
+    if (type === 'agy') {
       const resolved = await resolveAgentLaunch(descriptor.command);
       const { stdout } = await execFileAsync(resolved.file, ['models'], {
-        timeout: 12_000,
+        timeout: MODELS_FETCH_TIMEOUT_MS,
         shell: resolved.useShell,
         windowsHide: true,
         env: resolved.env,
       });
-      const parsed: AgentModelOption[] = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith('Fetching')) continue;
@@ -784,26 +1033,14 @@ export async function fetchAgentModels(
           parsed.push({ id: line, label: line });
         }
       }
-      if (parsed.length > 0) {
-        const result = [...base, ...parsed];
-        modelsCache.set(type, { ts: Date.now(), models: result });
-        return result;
-      }
-    } catch {
-      // fall through to fallback
-    }
-  }
-
-  if (type === 'opencode') {
-    try {
+    } else if (type === 'opencode') {
       const resolved = await resolveAgentLaunch(descriptor.command);
       const { stdout } = await execFileAsync(resolved.file, ['models'], {
-        timeout: 12_000,
+        timeout: MODELS_FETCH_TIMEOUT_MS,
         shell: resolved.useShell,
         windowsHide: true,
         env: resolved.env,
       });
-      const parsed: AgentModelOption[] = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith('Fetching') || line.includes(' ')) continue;
@@ -811,26 +1048,14 @@ export async function fetchAgentModels(
           parsed.push({ id: line, label: line });
         }
       }
-      if (parsed.length > 0) {
-        const result = [...base, ...parsed];
-        modelsCache.set(type, { ts: Date.now(), models: result });
-        return result;
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  if (type === 'cursor') {
-    try {
+    } else if (type === 'cursor') {
       const resolved = await resolveAgentLaunch(descriptor.command);
       const { stdout } = await execFileAsync(resolved.file, ['models'], {
-        timeout: 12_000,
+        timeout: MODELS_FETCH_TIMEOUT_MS,
         shell: resolved.useShell,
         windowsHide: true,
         env: resolved.env,
       });
-      const parsed: AgentModelOption[] = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || /^available models|^fetching/i.test(line)) continue;
@@ -848,19 +1073,39 @@ export async function fetchAgentModels(
           parsed.push({ id: line, label: line });
         }
       }
-      if (parsed.length > 0) {
-        const result = [...base, ...parsed];
-        modelsCache.set(type, { ts: Date.now(), models: result });
-        return result;
-      }
-    } catch {
-      // fall through to fallback
+    } else if (type === 'codex') {
+      const resolved = await resolveAgentLaunch(descriptor.command);
+      const { stdout } = await execFileAsync(resolved.file, ['debug', 'models'], {
+        timeout: MODELS_FETCH_TIMEOUT_MS,
+        shell: resolved.useShell,
+        windowsHide: true,
+        env: resolved.env,
+      });
+      parsed = parseCodexModelsOutput(stdout);
+    } else if (type === 'kimi') {
+      const resolved = await resolveAgentLaunch(descriptor.command);
+      const { stdout } = await execFileAsync(resolved.file, ['provider', 'list', '--json'], {
+        timeout: MODELS_FETCH_TIMEOUT_MS,
+        shell: resolved.useShell,
+        windowsHide: true,
+        env: resolved.env,
+      });
+      parsed = parseKimiModelsOutput(stdout);
+    } else if (type === 'claude') {
+      parsed = await fetchClaudeModels();
     }
+  } catch (error) {
+    // Never cache failures; surface a clear error so UI keeps "По умолчанию" + manual input.
+    throw describeModelFetchError(descriptor.label, error);
   }
 
-  const fallback = descriptor.models.length > 0 ? [...descriptor.models] : base;
-  modelsCache.set(type, { ts: Date.now(), models: fallback });
-  return fallback;
+  if (parsed.length === 0) {
+    throw new Error(`Провайдер ${descriptor.label} не вернул доступных моделей.`);
+  }
+
+  const result = [...base, ...parsed];
+  modelsCache.set(type, { ts: Date.now(), models: result });
+  return result;
 }
 
 export async function detectInstalledAgents(): Promise<DetectedAgent[]> {

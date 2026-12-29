@@ -6,122 +6,88 @@ interface ProviderIconProps {
   className?: string;
 }
 
+export interface ProviderBrandAsset {
+  source: string;
+  license: string;
+  paths: readonly string[];
+}
+
 /**
- * Monochrome brand icons (currentColor) for AI agent providers.
+ * Official monochrome (currentColor) brand marks vendored from
+ * `@lobehub/icons-static-svg@1.107.0` (MIT).
+ * Raw SVG files are stored alongside in `src/renderer/src/assets/providers/`.
+ */
+export const PROVIDER_BRAND_ASSETS: Record<string, ProviderBrandAsset> = {
+  claude: {
+    source: '@lobehub/icons-static-svg@1.107.0/icons/claude.svg',
+    license: 'MIT',
+    paths: [
+      'M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z',
+    ],
+  },
+  codex: {
+    source: '@lobehub/icons-static-svg@1.107.0/icons/openai.svg',
+    license: 'MIT',
+    paths: [
+      'M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z',
+    ],
+  },
+  opencode: {
+    source: '@lobehub/icons-static-svg@1.107.0/icons/opencode.svg',
+    license: 'MIT',
+    paths: ['M16 6H8v12h8V6zm4 16H4V2h16v20z'],
+  },
+  agy: {
+    source: '@lobehub/icons-static-svg@1.107.0/icons/antigravity.svg',
+    license: 'MIT',
+    paths: [
+      'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z',
+    ],
+  },
+  kimi: {
+    source: '@lobehub/icons-static-svg@1.107.0/icons/kimi.svg',
+    license: 'MIT',
+    paths: [
+      'M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z',
+      'M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z',
+    ],
+  },
+  cursor: {
+    source: '@lobehub/icons-static-svg@1.107.0/icons/cursor.svg',
+    license: 'MIT',
+    paths: [
+      'M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z',
+    ],
+  },
+  gemini: {
+    source: '@lobehub/icons-static-svg@1.107.0/icons/gemini.svg',
+    license: 'MIT',
+    paths: [
+      'M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z',
+    ],
+  },
+};
+
+/**
+ * Renders official monochrome brand marks (currentColor) for AI providers.
  * Falls back to a neutral Cpu icon for unknown/custom providers.
  */
 export function ProviderIcon({ provider, className = 'h-4 w-4' }: ProviderIconProps) {
-  switch (provider) {
-    case 'claude':
-      // Anthropic / Claude starburst mark
-      return (
-        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
-          <path d="M11.2 2h1.6l.6 6.7 5-4.5 1.1 1.1-4.5 5 6.7.6v1.6l-6.7.6 4.5 5-1.1 1.1-5-4.5-.6 6.7h-1.6l-.6-6.7-5 4.5-1.1-1.1 4.5-5-6.7-.6v-1.6l6.7-.6-4.5-5 1.1-1.1 5 4.5.6-6.7Z" />
-        </svg>
-      );
-
-    case 'codex':
-      // OpenAI / Codex hexagonal blossom knot
-      return (
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-          className={className}
-        >
-          <path d="M12 3.2a4.3 4.3 0 0 1 3.9 2.5l-3.9 2.25V3.2Z" />
-          <path d="M19.6 7.6a4.3 4.3 0 0 1-.2 4.6l-3.9-2.25 4.1-2.35Z" />
-          <path d="M19.6 16.4a4.3 4.3 0 0 1-3.9 2.4v-4.5l3.9 2.1Z" />
-          <path d="M12 20.8a4.3 4.3 0 0 1-3.9-2.5l3.9-2.25v4.75Z" />
-          <path d="M4.4 16.4a4.3 4.3 0 0 1 .2-4.6l3.9 2.25-4.1 2.35Z" />
-          <path d="M4.4 7.6a4.3 4.3 0 0 1 3.9-2.4v4.5L4.4 7.6Z" />
-          <circle cx="12" cy="12" r="2.2" />
-        </svg>
-      );
-
-    case 'opencode':
-      // OpenCode nested geometric square mark
-      return (
-        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-          <rect
-            x="3.5"
-            y="3.5"
-            width="17"
-            height="17"
-            rx="3"
-            stroke="currentColor"
-            strokeWidth="2"
-          />
-          <rect x="8.25" y="8.25" width="7.5" height="7.5" rx="1" fill="currentColor" />
-        </svg>
-      );
-
-    case 'agy':
-      // Antigravity rising delta / orbital arc
-      return (
-        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-          <path
-            d="M12 3.5 19.5 19h-3.4l-1.6-3.5H9.5L7.9 19H4.5L12 3.5Z"
-            stroke="currentColor"
-            strokeWidth="1.9"
-            strokeLinejoin="round"
-          />
-          <path
-            d="M3.5 13.8c3.6-2.8 13.4-5.4 17-3.4"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-          />
-        </svg>
-      );
-
-    case 'kimi':
-      // Kimi stylized K with crescent spark
-      return (
-        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-          <path
-            d="M6.5 4.5v15M16.5 4.5 9 12l8 7.5"
-            stroke="currentColor"
-            strokeWidth="2.1"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-          <circle cx="18.2" cy="6.2" r="1.7" fill="currentColor" />
-        </svg>
-      );
-
-    case 'cursor':
-      // Cursor 3D isometric pointer cube
-      return (
-        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-          <path
-            d="M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinejoin="round"
-          />
-          <path
-            d="M12 2.5v9.5l8-5M12 12l-8-5M12 12v9.5"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-
-    case 'gemini':
-      // Gemini 4-point sparkle star
-      return (
-        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
-          <path d="M12 2c.6 5.2 4.8 9.4 10 10-5.2.6-9.4 4.8-10 10-.6-5.2-4.8-9.4-10-10 5.2-.6 9.4-4.8 10-10Z" />
-        </svg>
-      );
-
-    default:
-      return <Cpu aria-hidden="true" className={className} />;
+  const asset = PROVIDER_BRAND_ASSETS[provider];
+  if (!asset) {
+    return <Cpu aria-hidden="true" className={className} />;
   }
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      fillRule="evenodd"
+      aria-hidden="true"
+      className={className}
+    >
+      {asset.paths.map((d, idx) => (
+        <path key={idx} d={d} />
+      ))}
+    </svg>
+  );
 }

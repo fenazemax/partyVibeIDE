@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   Lock,
@@ -123,6 +124,8 @@ export function ProviderModelPopover({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const onLoadModelsRef = useRef(onLoadModels);
+  onLoadModelsRef.current = onLoadModels;
   const [pos, setPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
 
   const chatProviders = useMemo(
@@ -148,6 +151,7 @@ export function ProviderModelPopover({
     setCustomOpen(false);
     setCustomDraft(selectedModel);
     updatePos();
+    onLoadModelsRef.current(selectedAgent, true);
     requestAnimationFrame(() => searchInputRef.current?.focus());
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -192,6 +196,9 @@ export function ProviderModelPopover({
         f.baseId === selectedModel ||
         Object.values(f.variants).includes(selectedModel),
     ) ?? null;
+  const isSelectedModelMissing = Boolean(
+    selectedModel && activeModels.length > 1 && !activeFamily,
+  );
 
   const previewModels = modelsByAgent[previewAgent] ?? DEFAULT_MODELS;
   const previewFamilies = useMemo(
@@ -220,9 +227,7 @@ export function ProviderModelPopover({
     setPreviewAgent(agent);
     setCustomOpen(false);
     setCustomDraft(agent === selectedAgent ? selectedModel : '');
-    if (!modelsByAgent[agent]) {
-      onLoadModels(agent, false);
-    }
+    onLoadModels(agent, true);
   };
 
   const handleSelectFamily = (fam: ModelFamily) => {
@@ -285,12 +290,30 @@ export function ProviderModelPopover({
         className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border px-2 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
           open
             ? 'border-[var(--accent)] bg-[var(--bg-canvas)] text-[var(--text-primary)]'
-            : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
+            : isSelectedModelMissing
+              ? 'border-[var(--sem-warn)]/70 bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--sem-warn)]'
+              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
         }`}
-        title={`${triggerProviderLabel} · ${selectedModel || 'По умолчанию'}${selectedAgent !== 'opencode' ? ` · ${activeEffortShort}` : ''}`}
+        title={
+          isSelectedModelMissing
+            ? `${triggerProviderLabel} · Модель «${selectedModel}» не найдена в актуальном списке провайдера`
+            : `${triggerProviderLabel} · ${selectedModel || 'По умолчанию'}${selectedAgent !== 'opencode' ? ` · ${activeEffortShort}` : ''}`
+        }
       >
         <ProviderIcon provider={selectedAgent} className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-        <span className="min-w-0 truncate text-[var(--text-secondary)]">{triggerModelLabel}</span>
+        <span
+          className={`min-w-0 truncate ${
+            isSelectedModelMissing ? 'text-[var(--sem-warn)]' : 'text-[var(--text-secondary)]'
+          }`}
+        >
+          {triggerModelLabel}
+        </span>
+        {isSelectedModelMissing && (
+          <AlertTriangle
+            aria-hidden="true"
+            className="h-3.5 w-3.5 shrink-0 text-[var(--sem-warn)]"
+          />
+        )}
         {selectedAgent !== 'opencode' && (
           <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1 py-0.2 font-mono-code text-[10.5px] text-[var(--text-muted)]">
             {activeEffortShort}
@@ -391,9 +414,36 @@ export function ProviderModelPopover({
 
             {/* Model list */}
             <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+              {!isPreviewDifferentProvider && isSelectedModelMissing && (
+                <div className="mb-1.5 flex items-start justify-between gap-2 rounded-md bg-[var(--sem-warn)]/12 px-2 py-1.5 text-[11.5px] text-[var(--sem-warn)]">
+                  <div className="flex min-w-0 items-start gap-1.5">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0 break-words">
+                      Модель <span className="font-mono-code">{selectedModel}</span> не найдена у провайдера
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCommitSelection(selectedAgent, '');
+                      setOpen(false);
+                    }}
+                    className="shrink-0 rounded bg-[var(--sem-warn)]/20 px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--sem-warn)]/30"
+                  >
+                    По умолчанию
+                  </button>
+                </div>
+              )}
+
               {modelError && (
                 <div className="mb-1 rounded-md bg-[var(--sem-warn)]/10 px-2 py-1 text-[11.5px] text-[var(--sem-warn)]">
                   {modelError}
+                </div>
+              )}
+
+              {loadingModels && previewModels.length <= 1 && (
+                <div className="mb-1 px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
+                  Загрузка актуальных моделей…
                 </div>
               )}
 
