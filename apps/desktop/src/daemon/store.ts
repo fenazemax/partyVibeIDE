@@ -36,6 +36,7 @@ export interface PersistedState {
   preferredEditor: 'code' | 'cursor';
   minimizeToTray: boolean;
   partyChatWindowBounds?: WindowBounds;
+  streamPopoutWindowBounds?: WindowBounds;
   party: PartyPersistedConfig;
 }
 
@@ -292,6 +293,32 @@ export class LocalStateStore {
 
   setPartyChatWindowBounds(bounds: WindowBounds): void {
     this.state.partyChatWindowBounds = {
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.round(bounds.width),
+      height: Math.round(bounds.height),
+    };
+    this.save();
+  }
+
+  getStreamPopoutWindowBounds(): WindowBounds | undefined {
+    const b = this.state.streamPopoutWindowBounds;
+    if (
+      b &&
+      Number.isFinite(b.x) &&
+      Number.isFinite(b.y) &&
+      Number.isFinite(b.width) &&
+      Number.isFinite(b.height) &&
+      b.width >= 420 &&
+      b.height >= 260
+    ) {
+      return { ...b };
+    }
+    return undefined;
+  }
+
+  setStreamPopoutWindowBounds(bounds: WindowBounds): void {
+    this.state.streamPopoutWindowBounds = {
       x: Math.round(bounds.x),
       y: Math.round(bounds.y),
       width: Math.round(bounds.width),

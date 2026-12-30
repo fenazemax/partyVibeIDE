@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DesktopUpdateState } from './desktop-update';
 import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
+import type { StreamDisplayInfo, StreamWindowState } from './stream-window';
 import type {
   AgentEvent,
   AgentNotificationPayload,
@@ -69,6 +70,15 @@ export interface PartyVibeAPI {
   getPartyChatWindowState: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
   setPartyChatAlwaysOnTop: (enabled: boolean) => Promise<{ open: boolean; alwaysOnTop: boolean }>;
   onPartyChatWindowState: (cb: (state: { open: boolean; alwaysOnTop: boolean }) => void) => () => void;
+  listStreamDisplays: () => Promise<StreamDisplayInfo[]>;
+  getStreamWindowState: () => Promise<StreamWindowState>;
+  moveStreamWindowToDisplay: (opts: {
+    displayId?: number;
+    fullscreen?: boolean;
+  }) => Promise<StreamWindowState>;
+  setStreamWindowFullscreen: (enabled: boolean) => Promise<StreamWindowState>;
+  setStreamWindowAlwaysOnTop: (enabled: boolean) => Promise<StreamWindowState>;
+  onStreamWindowState: (cb: (state: StreamWindowState) => void) => () => void;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
   openDesktopRelease: () => Promise<void>;
@@ -556,6 +566,18 @@ const api: PartyVibeAPI = {
     ) => cb(state);
     ipcRenderer.on('party-chat:windowState', listener);
     return () => ipcRenderer.removeListener('party-chat:windowState', listener);
+  },
+  listStreamDisplays: () => ipcRenderer.invoke('stream-window:listDisplays'),
+  getStreamWindowState: () => ipcRenderer.invoke('stream-window:getState'),
+  moveStreamWindowToDisplay: (opts) => ipcRenderer.invoke('stream-window:moveToDisplay', opts),
+  setStreamWindowFullscreen: (enabled) =>
+    ipcRenderer.invoke('stream-window:setFullscreen', enabled === true),
+  setStreamWindowAlwaysOnTop: (enabled) =>
+    ipcRenderer.invoke('stream-window:setAlwaysOnTop', enabled === true),
+  onStreamWindowState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: StreamWindowState) => cb(state);
+    ipcRenderer.on('stream-window:state', listener);
+    return () => ipcRenderer.removeListener('stream-window:state', listener);
   },
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
