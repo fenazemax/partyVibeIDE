@@ -108,7 +108,7 @@ let stateStore: LocalStateStore;
 let sessionStore: UnifiedSessionStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
-const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
+const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
 let activeWatchedWorktreeId: string | null = null;
@@ -814,9 +814,11 @@ function submitOpenCode(
         delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` }, true);
     }).finally(() => {
       resolve({ ok: false });
-      nativeRuns.delete(worktreeId);
+      if (nativeRuns.get(chatId)?.done === run) {
+        nativeRuns.delete(chatId);
+      }
     });
-    nativeRuns.set(worktreeId, { chatId, done: run });
+    nativeRuns.set(chatId, { worktreeId, chatId, done: run });
   });
 }
 
@@ -982,8 +984,8 @@ function registerIpcHandlers(): void {
       tui.stopWorktree(wtId, worktreePath),
     ];
 
-    const native = nativeRuns.get(wtId);
-    if (native) {
+    for (const native of [...nativeRuns.values()]) {
+      if (native.worktreeId !== wtId) continue;
       openCode.stop(native.chatId);
       cleanupTasks.push(native.done.catch(() => {}));
     }
@@ -1256,7 +1258,8 @@ function registerIpcHandlers(): void {
     openCode.sessions((await localWorktree(cwd)).path, archived, search));
   handleIpc('opencode:manage', async (_e, cwd: string, input: OpenCodeSessionAction) => {
     const tree = await localWorktree(cwd);
-    if (nativeRuns.has(tree.id)) throw new Error('Сначала дождись ответа OpenCode');
+    const hasNativeInWorktree = [...nativeRuns.values()].some((r) => r.worktreeId === tree.id);
+    if (hasNativeInWorktree) throw new Error('Сначала дождись ответа OpenCode');
     return openCode.manage(tree.path, input);
   });
   handleIpc('opencode:new', (_e, id: string) => openCode.reset(id));
@@ -1416,6 +1419,7 @@ function registerIpcHandlers(): void {
         targetAgentType?: AgentType;
         terminalContextText?: string;
         forceNew?: boolean;
+        hasActiveProcess?: boolean;
       },
     ) => {
       const result = sessionStore.handoffSession(opts);
@@ -1493,13 +1497,9 @@ function registerIpcHandlers(): void {
         throw new Error('Введите сообщение или прикрепите файл');
       }
       const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
-      const existingNative = nativeRuns.get(opts.worktreeId);
+      const existingNative = nativeRuns.get(opts.chatId);
       if (existingNative) {
-        if (
-          opts.agentType === 'opencode' &&
-          existingNative.chatId === opts.chatId &&
-          opts.delivery
-        ) {
+        if (opts.agentType === 'opencode' && opts.delivery) {
           const submitted = await openCode.submitToRunning(
             opts.chatId,
             opts.prompt,
@@ -1509,7 +1509,7 @@ function registerIpcHandlers(): void {
           );
           return { ok: true, inboxId: submitted.inboxId, delivery: submitted.delivery };
         }
-        throw new Error('OpenCode ещё работает в этом worktree');
+        throw new Error('OpenCode ещё работает в этой сессии');
       }
       if (opts.agentType === 'opencode' && opts.delivery) {
         // Never turn a stale inbox submission into a new, independently published run.
@@ -1532,8 +1532,8 @@ function registerIpcHandlers(): void {
         }
       };
       if (opts.agentType === 'opencode') {
-        agentManager.stop(opts.worktreeId);
-        agyAcp.stop(opts.worktreeId);
+        agentManager.stop(opts.worktreeId, opts.chatId);
+        agyAcp.stop(opts.worktreeId, opts.chatId);
         const existingOc = sessionStore?.getAgentSession('opencode', opts.chatId);
         if (existingOc?.sessionId && !stateStore.getState().openCodeSessions[opts.chatId]) {
           stateStore.setOpenCodeSession(opts.chatId, existingOc.sessionId);
@@ -1555,7 +1555,7 @@ function registerIpcHandlers(): void {
         return res;
       }
       if (opts.agentType === 'agy') {
-        agentManager.stop(opts.worktreeId);
+        agentManager.stop(opts.worktreeId, opts.chatId);
         const ok = agyAcp.runPrompt({
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
@@ -1569,7 +1569,7 @@ function registerIpcHandlers(): void {
         });
         return { ok };
       }
-      agyAcp.stop(opts.worktreeId);
+      agyAcp.stop(opts.worktreeId, opts.chatId);
       const effectiveContextTurns =
         opts.contextTurns && opts.contextTurns.length > 0
           ? opts.contextTurns
@@ -1589,14 +1589,29 @@ function registerIpcHandlers(): void {
     },
   );
 
-  handleIpc('agents:stop', async (_e, worktreeId: string) => {
-    const run = nativeRuns.get(worktreeId);
-    if (run) {
+  handleIpc('agents:stop', async (_e, worktreeId: string, chatId?: string) => {
+    if (chatId) {
+      const run = nativeRuns.get(chatId);
+      if (run) {
+        openCode.stop(run.chatId);
+        await run.done;
+      } else if (agyAcp.stop(worktreeId, chatId)) {
+        partyClient.endAgentRun(worktreeId);
+      } else if (agentManager.stop(worktreeId, chatId)) {
+        partyClient.endAgentRun(worktreeId);
+      }
+      return { ok: true };
+    }
+    const matchingNative = [...nativeRuns.values()].filter((r) => r.worktreeId === worktreeId);
+    for (const run of matchingNative) {
       openCode.stop(run.chatId);
-      await run.done;
-    } else if (agyAcp.stop(worktreeId)) {
-      partyClient.endAgentRun(worktreeId);
-    } else if (agentManager.stop(worktreeId)) {
+    }
+    if (matchingNative.length > 0) {
+      await Promise.all(matchingNative.map((r) => r.done.catch(() => {})));
+    }
+    const stoppedAgy = agyAcp.stop(worktreeId);
+    const stoppedCli = agentManager.stop(worktreeId);
+    if (stoppedAgy || stoppedCli) {
       partyClient.endAgentRun(worktreeId);
     }
     return { ok: true };

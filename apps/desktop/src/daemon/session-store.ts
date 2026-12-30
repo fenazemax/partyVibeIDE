@@ -55,6 +55,7 @@ export interface HandoffSessionOptions {
   targetAgentType?: AgentType;
   terminalContextText?: string;
   forceNew?: boolean;
+  hasActiveProcess?: boolean;
 }
 
 export interface HandoffSessionResult {
@@ -284,9 +285,20 @@ export class UnifiedSessionStore implements AgentSessionStore {
   }
 
   deleteSession(sessionId: string): boolean {
-    this.db.prepare('DELETE FROM provider_sessions WHERE session_id = ?').run(sessionId);
-    const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
-    return Number(res.changes) > 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Promote direct children to root sessions so deleting a parent never orphans or hides them.
+      this.db
+        .prepare('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?')
+        .run(sessionId);
+      this.db.prepare('DELETE FROM provider_sessions WHERE session_id = ?').run(sessionId);
+      const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+      this.db.exec('COMMIT');
+      return Number(res.changes) > 0;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   getSessionEvents(sessionId: string, limit = 400): AgentEvent[] {
@@ -515,17 +527,33 @@ export class UnifiedSessionStore implements AgentSessionStore {
 
   // --- Handoff (Typed sessions + Fork/Snapshot) ---
 
-  findLinkedSession(sessionId: string, targetMode: SessionMode): UnifiedSessionRecord | null {
+  findLinkedSession(
+    sessionId: string,
+    targetMode: SessionMode,
+    targetAgentType?: AgentType,
+  ): UnifiedSessionRecord | null {
     const source = this.getSession(sessionId);
     if (!source) return null;
-    if (source.mode === targetMode) return source;
-    const row = this.db
-      .prepare(
-        `SELECT * FROM sessions
-         WHERE worktree_id = ? AND handoff_group_id = ? AND mode = ?
-         ORDER BY updated_at DESC LIMIT 1`,
-      )
-      .get(source.worktreeId, source.handoffGroupId, targetMode) as RawSessionRow | undefined;
+    if (source.mode === targetMode && (!targetAgentType || source.agentType === targetAgentType)) {
+      return source;
+    }
+    const row = targetAgentType
+      ? (this.db
+          .prepare(
+            `SELECT * FROM sessions
+             WHERE worktree_id = ? AND handoff_group_id = ? AND mode = ? AND agent_type = ?
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(source.worktreeId, source.handoffGroupId, targetMode, targetAgentType) as
+          | RawSessionRow
+          | undefined)
+      : (this.db
+          .prepare(
+            `SELECT * FROM sessions
+             WHERE worktree_id = ? AND handoff_group_id = ? AND mode = ?
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(source.worktreeId, source.handoffGroupId, targetMode) as RawSessionRow | undefined);
     return row ? mapSessionRow(row) : null;
   }
 
@@ -534,7 +562,14 @@ export class UnifiedSessionStore implements AgentSessionStore {
     if (!source) {
       throw new Error(`Session not found: ${opts.sourceSessionId}`);
     }
-    if (source.mode === opts.targetMode && !opts.forceNew) {
+    const nextAgent: AgentType =
+      opts.targetAgentType && !(opts.targetMode === 'tui' && opts.targetAgentType === 'pty')
+        ? opts.targetAgentType
+        : opts.targetMode === 'tui' && source.agentType === 'pty'
+          ? 'agy'
+          : source.agentType;
+
+    if (source.mode === opts.targetMode && source.agentType === nextAgent && !opts.forceNew) {
       return {
         session: source,
         events: this.getSessionEvents(source.id),
@@ -543,18 +578,14 @@ export class UnifiedSessionStore implements AgentSessionStore {
       };
     }
 
-    // 1. Reuse already-linked session in the same handoff group unless forceNew is requested.
+    // 1. Reuse already-linked session in the same handoff group ONLY when both mode and agentType match.
+    // Never silently overwrite another session's agentType.
     if (!opts.forceNew) {
-      const linked = this.findLinkedSession(source.id, opts.targetMode);
+      const linked = this.findLinkedSession(source.id, opts.targetMode, nextAgent);
       if (linked) {
-        const nextAgent =
-          opts.targetAgentType && !(opts.targetMode === 'tui' && opts.targetAgentType === 'pty')
-            ? opts.targetAgentType
-            : undefined;
         const touched =
           this.updateSession(linked.id, {
             updatedAt: Date.now(),
-            ...(nextAgent && nextAgent !== linked.agentType ? { agentType: nextAgent } : {}),
           }) ?? linked;
         return {
           session: touched,
@@ -569,16 +600,16 @@ export class UnifiedSessionStore implements AgentSessionStore {
     const providerBindings = this.listProviderSessions(source.id);
     const trimmedTerminalContext = opts.terminalContextText?.trim() ?? '';
 
-    // 2. If source session is completely empty/untouched, switch its mode in-place to avoid clutter.
+    // 2. If source session is completely empty/untouched (no events, no provider bindings, no running process)
+    // and keeps the same agentType, switch its mode in-place to avoid clutter.
     if (
       !opts.forceNew &&
       sourceEvents.length === 0 &&
       providerBindings.length === 0 &&
-      !trimmedTerminalContext
+      !trimmedTerminalContext &&
+      !opts.hasActiveProcess &&
+      nextAgent === source.agentType
     ) {
-      const nextAgent =
-        opts.targetAgentType ??
-        (opts.targetMode === 'tui' && source.agentType === 'pty' ? 'agy' : source.agentType);
       const updated = this.updateSession(source.id, {
         mode: opts.targetMode,
         agentType: nextAgent,
@@ -595,9 +626,6 @@ export class UnifiedSessionStore implements AgentSessionStore {
     // 3. Create a forked handoff session with snapshot of events + copied provider session bindings.
     const now = Date.now();
     const newId = `sess_${randomUUID()}`;
-    const nextAgent =
-      opts.targetAgentType ??
-      (opts.targetMode === 'tui' && source.agentType === 'pty' ? 'agy' : source.agentType);
 
     const forkedSession: UnifiedSessionRecord = {
       id: newId,

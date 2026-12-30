@@ -104,6 +104,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     backgroundTasksByChat,
     createChatSession,
     agentStatusByWorktree,
+    agentStatusBySession,
     sideCommentsByWorktree,
     canvasStrokesByWorktree,
     canvasCursorsByWorktree,
@@ -430,15 +431,16 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const status = currentWorktreeId
     ? activeRemoteWorktree
       ? activeRemoteWorktree.agentStatus
-      : agentStatusByWorktree[currentWorktreeId] ?? 'idle'
+      : (chatId ? agentStatusBySession[chatId] : undefined) ?? 'idle'
     : 'idle';
   const isRunning =
     status === 'thinking' ||
     status === 'tool_running' ||
     status === 'waiting_approval' ||
     status === 'waiting_input';
-  const runningElsewhere = isRunning && (activeWorktree ? runningChatByWorktree[activeWorktree.id] !== chatId
-    : Boolean(activeRemoteWorktree && threadList(activeRemoteWorktree, remoteEvents)[0]?.id !== threadId));
+  const runningElsewhere = activeRemoteWorktree
+    ? isRunning && threadList(activeRemoteWorktree, remoteEvents)[0]?.id !== threadId
+    : false;
   const canSubmit = activeRemoteWorktree
     ? party?.connected
     : Boolean(agents.length && !runningElsewhere && selectedAgent !== 'pty');

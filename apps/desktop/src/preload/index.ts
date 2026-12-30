@@ -221,7 +221,7 @@ export interface PartyVibeAPI {
     contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
     delivery?: PromptDelivery;
   }) => Promise<{ ok: boolean; inboxId?: string; delivery?: PromptDelivery }>;
-  stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
+  stopAgent: (worktreeId: string, chatId?: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
     cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
   ) => () => void;
@@ -253,6 +253,7 @@ export interface PartyVibeAPI {
     targetAgentType?: AgentType;
     terminalContextText?: string;
     forceNew?: boolean;
+    hasActiveProcess?: boolean;
   }) => Promise<{
     session: UnifiedSessionRecord;
     events: AgentEvent[];
@@ -637,7 +638,7 @@ const api: PartyVibeAPI = {
   replyAgentQuestion: (opts) => ipcRenderer.invoke('agents:replyQuestion', opts),
   clearAgentSession: (chatId) => ipcRenderer.invoke('agents:clearSession', chatId),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
-  stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
+  stopAgent: (worktreeId, chatId) => ipcRenderer.invoke('agents:stop', worktreeId, chatId),
   onAgentEvent: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,

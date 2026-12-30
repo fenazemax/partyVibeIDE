@@ -42,6 +42,7 @@ export interface RunPromptOptions {
 export class AgentSessionManager {
   private activeProcs = new Map<string, ChildProcess>();
   private preparing = new Map<string, symbol>();
+  private runWorktree = new Map<string, string>();
   private sessionStore?: AgentSessionStore;
 
   constructor(sessionStore?: AgentSessionStore) {
@@ -56,8 +57,17 @@ export class AgentSessionManager {
     return this.activeProcs.size > 0 || this.preparing.size > 0;
   }
 
-  isRunning(worktreeId: string): boolean {
-    return this.activeProcs.has(worktreeId) || this.preparing.has(worktreeId);
+  isRunning(worktreeId: string, chatId?: string): boolean {
+    if (chatId) {
+      return this.activeProcs.has(chatId) || this.preparing.has(chatId);
+    }
+    if (this.activeProcs.has(worktreeId) || this.preparing.has(worktreeId)) return true;
+    for (const [key, wtId] of this.runWorktree.entries()) {
+      if (wtId === worktreeId && (this.activeProcs.has(key) || this.preparing.has(key))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async runPrompt(
@@ -71,7 +81,8 @@ export class AgentSessionManager {
     attachments?: SavedAttachment[],
     options?: RunPromptOptions,
   ): Promise<boolean> {
-    this.stop(worktreeId);
+    const runKey = options?.chatId || worktreeId;
+    this.stop(worktreeId, options?.chatId);
 
     const descriptor = getAgentDescriptor(agentType);
     if (!descriptor) {
@@ -108,17 +119,21 @@ export class AgentSessionManager {
 
     // A local prepare hook may still be running when the user stops or replaces this turn.
     const launch = Symbol();
-    this.preparing.set(worktreeId, launch);
+    this.preparing.set(runKey, launch);
+    this.runWorktree.set(runKey, worktreeId);
     let resolved: Awaited<ReturnType<typeof resolveAgentLaunch>>;
     try {
       resolved = await resolveAgentLaunch(descriptor.command);
-      if (this.preparing.get(worktreeId) !== launch) return false;
+      if (this.preparing.get(runKey) !== launch) return false;
     } catch (error) {
-      if (this.preparing.get(worktreeId) !== launch) return false;
+      if (this.preparing.get(runKey) !== launch) return false;
       emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
       throw error;
     } finally {
-      if (this.preparing.get(worktreeId) === launch) this.preparing.delete(worktreeId);
+      if (this.preparing.get(runKey) === launch) {
+        this.preparing.delete(runKey);
+        if (!this.activeProcs.has(runKey)) this.runWorktree.delete(runKey);
+      }
     }
 
     const spawnAttempt = (sessionId: string | undefined, isRetry: boolean): boolean => {
@@ -154,7 +169,8 @@ export class AgentSessionManager {
         throw error;
       }
 
-      this.activeProcs.set(worktreeId, child);
+      this.activeProcs.set(runKey, child);
+      this.runWorktree.set(runKey, worktreeId);
       if (!isRetry) {
         emit(worktreeId, {
           id: makeId(),
@@ -263,7 +279,7 @@ export class AgentSessionManager {
       };
 
       child.stdout?.on('data', (chunk: Buffer) => {
-        if (this.activeProcs.get(worktreeId) !== child) return;
+        if (this.activeProcs.get(runKey) !== child) return;
         stdoutBuf += chunk.toString('utf8');
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? '';
@@ -273,7 +289,7 @@ export class AgentSessionManager {
       });
 
       child.stderr?.on('data', (chunk: Buffer) => {
-        if (this.activeProcs.get(worktreeId) !== child) return;
+        if (this.activeProcs.get(runKey) !== child) return;
         const text = chunk.toString('utf8').trim();
         if (!text) return;
         recordDiagnostic(text);
@@ -291,8 +307,9 @@ export class AgentSessionManager {
       });
 
       child.on('error', (err) => {
-        if (this.activeProcs.get(worktreeId) !== child) return;
-        this.activeProcs.delete(worktreeId);
+        if (this.activeProcs.get(runKey) !== child) return;
+        this.activeProcs.delete(runKey);
+        if (!this.preparing.has(runKey)) this.runWorktree.delete(runKey);
         flushBufferedStderr();
         emit(worktreeId, {
           id: makeId(),
@@ -311,11 +328,12 @@ export class AgentSessionManager {
       });
 
       child.on('close', (code) => {
-        if (this.activeProcs.get(worktreeId) !== child) return;
+        if (this.activeProcs.get(runKey) !== child) return;
         if (stdoutBuf.trim()) {
           processLine(stdoutBuf);
         }
-        this.activeProcs.delete(worktreeId);
+        this.activeProcs.delete(runKey);
+        if (!this.preparing.has(runKey)) this.runWorktree.delete(runKey);
 
         const combinedDiagnostic = diagnosticLines.join('\n');
         if (
@@ -386,30 +404,53 @@ export class AgentSessionManager {
     return spawnAttempt(savedSession?.sessionId, false);
   }
 
-  stop(worktreeId: string): boolean {
-    if (this.preparing.delete(worktreeId)) return true;
-    const proc = this.activeProcs.get(worktreeId);
-    if (proc) {
-      this.activeProcs.delete(worktreeId);
-      void terminateChildAndWait(proc);
-      return true;
+  private keysForWorktree(worktreeId: string, chatId?: string): string[] {
+    if (chatId) return [chatId];
+    const keys = new Set<string>();
+    if (this.activeProcs.has(worktreeId) || this.preparing.has(worktreeId)) {
+      keys.add(worktreeId);
     }
-    return false;
+    for (const [key, wtId] of this.runWorktree.entries()) {
+      if (wtId === worktreeId) keys.add(key);
+    }
+    return Array.from(keys);
   }
 
-  async stopAndWait(worktreeId: string): Promise<boolean> {
-    const wasPreparing = this.preparing.delete(worktreeId);
-    const proc = this.activeProcs.get(worktreeId);
-    if (proc) {
-      this.activeProcs.delete(worktreeId);
-      await terminateChildAndWait(proc);
-      return true;
+  stop(worktreeId: string, chatId?: string): boolean {
+    let stopped = false;
+    for (const key of this.keysForWorktree(worktreeId, chatId)) {
+      if (this.preparing.delete(key)) stopped = true;
+      const proc = this.activeProcs.get(key);
+      if (proc) {
+        this.activeProcs.delete(key);
+        void terminateChildAndWait(proc);
+        stopped = true;
+      }
+      this.runWorktree.delete(key);
     }
-    return wasPreparing;
+    return stopped;
+  }
+
+  async stopAndWait(worktreeId: string, chatId?: string): Promise<boolean> {
+    let stopped = false;
+    const waits: Promise<void>[] = [];
+    for (const key of this.keysForWorktree(worktreeId, chatId)) {
+      if (this.preparing.delete(key)) stopped = true;
+      const proc = this.activeProcs.get(key);
+      if (proc) {
+        this.activeProcs.delete(key);
+        waits.push(terminateChildAndWait(proc));
+        stopped = true;
+      }
+      this.runWorktree.delete(key);
+    }
+    if (waits.length > 0) await Promise.all(waits);
+    return stopped;
   }
 
   stopAll(): void {
     this.preparing.clear();
+    this.runWorktree.clear();
     for (const proc of this.activeProcs.values()) {
       proc.kill();
     }

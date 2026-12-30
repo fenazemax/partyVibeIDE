@@ -18,7 +18,8 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
     remoteCenterMode,
     setRemoteCenterMode,
     remoteUnreadModesByWorktree,
-    agentStatusByWorktree,
+    activeSessionIdByWorktree,
+    agentStatusBySession,
     sharedPortsByLocalId,
     broadcastingWorktreeId,
     broadcastingInfo,
@@ -100,10 +101,11 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
   const isBroadcastingThisWt = Boolean(
     activeWorktree && broadcastingWorktreeId === activeWorktree.id && broadcastingInfo?.active,
   );
+  const activeSessionId = activeWorktree ? activeSessionIdByWorktree[activeWorktree.id] : undefined;
   const status = currentWorktreeId
     ? activeRemoteWorktree
       ? activeRemoteWorktree.agentStatus
-      : agentStatusByWorktree[currentWorktreeId] ?? 'idle'
+      : (activeSessionId ? agentStatusBySession[activeSessionId] : undefined) ?? 'idle'
     : 'idle';
   const isRunning =
     status === 'thinking' ||
