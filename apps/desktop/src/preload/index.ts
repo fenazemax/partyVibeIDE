@@ -267,7 +267,12 @@ export interface PartyVibeAPI {
       updatedAt?: number;
     }>>;
     chatEventsBySession: Record<string, AgentEvent[]>;
-  }) => Promise<{ importedSessions: number }>;
+    worktreePrefsById?: Record<
+      string,
+      { chatAgent?: AgentType; tuiAgent?: AgentType; ptyAgent?: AgentType }
+    >;
+    activeSessionIdByWorktree?: Record<string, string>;
+  }) => Promise<{ importedSessions: number; reconciledSessions?: number }>;
   onSessionsChanged: (
     cb: (payload: { worktreeId: string; sessions: UnifiedSessionRecord[]; activeSessionId?: string }) => void,
   ) => () => void;

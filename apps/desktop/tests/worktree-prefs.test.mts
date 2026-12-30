@@ -487,3 +487,148 @@ test('issue #67: ChatUI provider syncs to PTY and TUI until explicitly overridde
     }
   }
 });
+
+test('adeStore syncs active session agentType on setSelectedAgent and preserves chosen agent across handoff (#128)', async () => {
+  const { storage } = createMemoryStorage();
+  const prevWindow = (globalThis as unknown as Record<string, unknown>).window;
+  const prevLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+
+  const updatedSessions: Array<{ sessionId: string; patch: Record<string, unknown> }> = [];
+  const handoffCalls: Array<Record<string, unknown>> = [];
+
+  (globalThis as unknown as Record<string, unknown>).localStorage = storage;
+  (globalThis as unknown as Record<string, unknown>).window = {
+    confirm: () => true,
+    partyvibe: {
+      partyWatchWorktree: async () => undefined,
+      watchWorktree: async () => undefined,
+      getDiffSummary: async () => [],
+      getFileTree: async () => [],
+      partyRemoteDiffSummary: async () => [],
+      partyRemoteFileTree: async () => [],
+      removeWorktree: async () => [],
+      partyPublishWorktrees: async () => undefined,
+      confirmDialog: async () => true,
+      upsertSession: async (s: unknown) => s,
+      updateSession: async (sessionId: string, patch: Record<string, unknown>) => {
+        updatedSessions.push({ sessionId, patch });
+        return null;
+      },
+      getSessionEvents: async () => [],
+      handoffSession: async (opts: {
+        sourceSessionId: string;
+        targetMode: 'chat' | 'tui' | 'pty';
+        targetAgentType?: string;
+      }) => {
+        handoffCalls.push(opts);
+        const now = Date.now();
+        return {
+          session: {
+            id: `handoff-${opts.targetMode}`,
+            worktreeId: 'wt-old',
+            mode: opts.targetMode,
+            title: 'Старый чат',
+            agentType: opts.targetAgentType ?? 'agy',
+            threadId: 'thr-1',
+            handoffGroupId: 'wt-old',
+            createdAt: now,
+            updatedAt: now,
+          },
+          events: [],
+          reused: false,
+          switchedInPlace: false,
+        };
+      },
+    },
+  };
+
+  try {
+    const { useAdeStore } = await import('../src/renderer/src/store/adeStore.ts');
+    const wtOld: WorktreeInfo = {
+      id: 'wt-old',
+      projectId: 'proj-1',
+      name: 'old',
+      path: '/repo/old',
+      branch: 'feat/old',
+      isMain: false,
+      visibility: 'private',
+    };
+
+    const now = Date.now();
+    useAdeStore.setState({
+      agents: SAMPLE_AGENTS,
+      worktreesByProject: { 'proj-1': [wtOld] },
+      activeWorktree: wtOld,
+      activeRemoteWorktree: null,
+      worktreePrefsById: {
+        'wt-old': {
+          centerMode: 'chat',
+          chatAgent: 'agy',
+          tuiAgent: 'agy',
+          ptyAgent: 'agy',
+          modelByAgent: {},
+          effort: 'medium',
+        },
+      },
+      defaultAgent: 'agy',
+      defaultOpenCodeModel: '',
+      selectedAgent: 'agy',
+      selectedModel: '',
+      selectedEffort: 'medium',
+      centerMode: 'chat',
+      remoteCenterMode: 'chat',
+      sessionsByWorktree: {
+        'wt-old': [
+          {
+            id: 'wt-old',
+            threadId: 'thr-old',
+            worktreeId: 'wt-old',
+            title: 'Старый чат',
+            agentType: 'agy',
+            mode: 'chat',
+            handoffGroupId: 'wt-old',
+            createdAt: now - 5000,
+            updatedAt: now - 1000,
+          },
+        ],
+      },
+      activeSessionIdByWorktree: { 'wt-old': 'wt-old' },
+      chatEventsBySession: {},
+    });
+
+    // 1. Selecting OpenCode in header updates both worktreePrefs and active session (store + IPC).
+    useAdeStore.getState().setSelectedAgent('opencode');
+    assert.equal(useAdeStore.getState().selectedAgent, 'opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-old']?.chatAgent, 'opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-old']?.ptyAgent, 'opencode');
+    assert.equal(useAdeStore.getState().sessionsByWorktree['wt-old']?.[0]?.agentType, 'opencode');
+    assert.deepEqual(updatedSessions[0], {
+      sessionId: 'wt-old',
+      patch: { agentType: 'opencode' },
+    });
+
+    // 2. Handoff to PTY passes 'opencode' (not stale 'agy') and keeps worktreePrefs on 'opencode'.
+    await useAdeStore.getState().handoffActiveSession('pty');
+    assert.equal(handoffCalls[0]?.targetMode, 'pty');
+    assert.equal(handoffCalls[0]?.targetAgentType, 'opencode');
+    assert.equal(useAdeStore.getState().centerMode, 'pty');
+    assert.equal(useAdeStore.getState().selectedAgent, 'opencode');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-old']?.ptyAgent, 'opencode');
+
+    // 3. Switching agent while in PTY updates both ptyAgent and the active PTY session's agentType.
+    useAdeStore.getState().setSelectedAgent('claude');
+    assert.equal(useAdeStore.getState().worktreePrefsById['wt-old']?.ptyAgent, 'claude');
+    assert.equal(useAdeStore.getState().sessionsByWorktree['wt-old']?.[0]?.agentType, 'claude');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).window;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).localStorage;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
+  }
+});

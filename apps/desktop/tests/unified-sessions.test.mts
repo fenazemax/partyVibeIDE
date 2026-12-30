@@ -292,3 +292,88 @@ test('TuiRuntime importSession opens forked session and keeps session when switc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('UnifiedSessionStore handoff updates reused linked session agentType and reconciles legacy worktreePrefs once', () => {
+  const store = new UnifiedSessionStore(':memory:');
+  try {
+    const wtId = 'proj1:/repo/old-wt';
+    const now = Date.now();
+
+    // 1. Legacy migration ran earlier (0.9.11) with stale agentType='agy'
+    const firstMig = store.migrateFromRendererLocalStorage({
+      sessionsByWorktree: {
+        [wtId]: [
+          {
+            id: wtId,
+            worktreeId: wtId,
+            title: 'Старый чат',
+            agentType: 'agy',
+            createdAt: now - 5000,
+            updatedAt: now - 1000,
+          },
+          {
+            id: 'sess-other',
+            worktreeId: wtId,
+            title: 'Другая сессия',
+            agentType: 'claude',
+            createdAt: now - 6000,
+            updatedAt: now - 2000,
+          },
+        ],
+      },
+      chatEventsBySession: {
+        [wtId]: [{ id: 'u1', ts: now - 1000, type: 'user_message', text: 'Привет' }],
+      },
+    });
+    assert.equal(firstMig.importedSessions, 2);
+    assert.equal(firstMig.reconciledSessions, 0);
+    assert.equal(store.getSession(wtId)?.agentType, 'agy');
+
+    // 2. One-time reconciliation runs even though migrated_renderer_localstorage_v1 is already '1'
+    const rec = store.migrateFromRendererLocalStorage({
+      sessionsByWorktree: {},
+      chatEventsBySession: {},
+      worktreePrefsById: {
+        [wtId]: { chatAgent: 'opencode', tuiAgent: 'opencode', ptyAgent: 'opencode' },
+      },
+      activeSessionIdByWorktree: { [wtId]: wtId },
+    });
+    assert.equal(rec.importedSessions, 0);
+    assert.equal(rec.reconciledSessions, 1);
+    assert.equal(store.getSession(wtId)?.agentType, 'opencode');
+    // Other sessions in the same worktree keep their own agentType.
+    assert.equal(store.getSession('sess-other')?.agentType, 'claude');
+
+    // 3. Subsequent calls do NOT re-overwrite user changes (idempotent meta flag).
+    store.updateSession(wtId, { agentType: 'codex' });
+    const rec2 = store.migrateFromRendererLocalStorage({
+      sessionsByWorktree: {},
+      chatEventsBySession: {},
+      worktreePrefsById: {
+        [wtId]: { chatAgent: 'opencode', tuiAgent: 'opencode', ptyAgent: 'opencode' },
+      },
+      activeSessionIdByWorktree: { [wtId]: wtId },
+    });
+    assert.equal(rec2.reconciledSessions, 0);
+    assert.equal(store.getSession(wtId)?.agentType, 'codex');
+
+    // 4. Handoff reusing an already-linked session updates its agentType to targetAgentType.
+    const ptyFork = store.handoffSession({
+      sourceSessionId: wtId,
+      targetMode: 'pty',
+      targetAgentType: 'agy',
+    });
+    assert.equal(ptyFork.session.agentType, 'agy');
+
+    const ptyReused = store.handoffSession({
+      sourceSessionId: wtId,
+      targetMode: 'pty',
+      targetAgentType: 'opencode',
+    });
+    assert.equal(ptyReused.reused, true);
+    assert.equal(ptyReused.session.id, ptyFork.session.id);
+    assert.equal(ptyReused.session.agentType, 'opencode');
+  } finally {
+    store.close();
+  }
+});
