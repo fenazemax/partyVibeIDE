@@ -1058,9 +1058,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       if (state.centerMode !== targetMode) get().setCenterMode(targetMode, wt.id);
       return;
     }
+    const activePrefs = state.worktreePrefsById[wt.id];
+    const currentSelectedAgent = activePrefs
+      ? getActiveAgentForMode(activePrefs)
+      : state.selectedAgent;
+    const effectiveAgent: AgentType = currentSelectedAgent || current.agentType;
+    const syncedCurrent =
+      current.agentType === effectiveAgent ? current : { ...current, agentType: effectiveAgent };
+
     try {
-      await window.partyvibe.upsertSession?.(toUnifiedSessionRecord(current));
+      await window.partyvibe.upsertSession?.(toUnifiedSessionRecord(syncedCurrent));
       const localEvents =
+        state.chatEventsBySession[chatKey(current.id, effectiveAgent)] ??
         state.chatEventsBySession[chatKey(current.id, current.agentType)] ??
         state.chatEventsBySession[current.id] ??
         [];
@@ -1090,9 +1099,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     }
 
     const targetAgentType: AgentType =
-      targetMode === 'tui' && current.agentType === 'pty'
+      targetMode === 'tui' && effectiveAgent === 'pty'
         ? resolveTuiAgent(state.agents, state.defaultAgent)
-        : current.agentType;
+        : effectiveAgent;
 
     const result = await window.partyvibe.handoffSession({
       sourceSessionId: current.id,
@@ -1244,9 +1253,38 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       lastAgent: nextDefaultAgent,
       lastOpenCodeModel: state.defaultOpenCodeModel,
     });
+    const activeSessionId = state.activeSessionIdByWorktree[wt.id];
+    const currentList = state.sessionsByWorktree[wt.id] ?? [];
+    const activeSession =
+      currentList.find((item) => item.id === activeSessionId) ?? currentList[0];
+    const resolvedSessionAgent = getActiveAgentForMode(prefs);
+    let nextSessionsByWorktree = state.sessionsByWorktree;
+    if (activeSession && activeSession.agentType !== resolvedSessionAgent) {
+      const updatedSession: AgentChatSession = {
+        ...activeSession,
+        agentType: resolvedSessionAgent,
+      };
+      nextSessionsByWorktree = {
+        ...state.sessionsByWorktree,
+        [wt.id]: currentList.map((item) =>
+          item.id === activeSession.id ? updatedSession : item,
+        ),
+      };
+      savePersistedSessions({
+        sessionsByWorktree: nextSessionsByWorktree,
+        activeSessionIdByWorktree: state.activeSessionIdByWorktree,
+        chatEventsBySession: state.chatEventsBySession,
+      });
+      void window.partyvibe
+        .updateSession?.(activeSession.id, { agentType: resolvedSessionAgent })
+        ?.catch?.(() => {});
+    }
     set({
       worktreePrefsById,
       defaultAgent: nextDefaultAgent,
+      ...(nextSessionsByWorktree !== state.sessionsByWorktree
+        ? { sessionsByWorktree: nextSessionsByWorktree }
+        : {}),
       ...deriveActiveWorktreeView(prefs, state.defaultOpenCodeModel),
     });
   },
@@ -1266,9 +1304,30 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       lastAgent: state.defaultAgent,
       lastOpenCodeModel: state.defaultOpenCodeModel,
     });
+    const activeSessionId = state.activeSessionIdByWorktree[worktreeId];
+    const currentList = state.sessionsByWorktree[worktreeId] ?? [];
+    const activeSession =
+      currentList.find((item) => item.id === activeSessionId) ?? currentList[0];
+    let nextSessionsByWorktree = state.sessionsByWorktree;
+    if (activeSession && activeSession.mode === 'tui' && activeSession.agentType !== agent) {
+      nextSessionsByWorktree = {
+        ...state.sessionsByWorktree,
+        [worktreeId]: currentList.map((item) =>
+          item.id === activeSession.id ? { ...item, agentType: agent } : item,
+        ),
+      };
+      savePersistedSessions({
+        sessionsByWorktree: nextSessionsByWorktree,
+        activeSessionIdByWorktree: state.activeSessionIdByWorktree,
+        chatEventsBySession: state.chatEventsBySession,
+      });
+    }
     const isActiveTui = state.activeWorktree?.id === worktreeId && !state.activeRemoteWorktree;
     set({
       worktreePrefsById,
+      ...(nextSessionsByWorktree !== state.sessionsByWorktree
+        ? { sessionsByWorktree: nextSessionsByWorktree }
+        : {}),
       ...(isActiveTui
         ? deriveActiveWorktreeView(worktreePrefsById[worktreeId]!, state.defaultOpenCodeModel)
         : {}),
@@ -2158,6 +2217,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       await window.partyvibe.migrateLegacySessions?.({
         sessionsByWorktree: localPersisted.sessionsByWorktree,
         chatEventsBySession: localPersisted.chatEventsBySession,
+        worktreePrefsById: localPersisted.worktreePrefsById,
+        activeSessionIdByWorktree: localPersisted.activeSessionIdByWorktree,
       });
       const unified = await window.partyvibe.listSessions?.();
       if (unified && unified.length > 0) {

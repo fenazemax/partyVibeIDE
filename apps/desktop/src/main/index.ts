@@ -1302,6 +1302,11 @@ function registerIpcHandlers(): void {
           }>
         >;
         chatEventsBySession: Record<string, AgentEvent[]>;
+        worktreePrefsById?: Record<
+          string,
+          { chatAgent?: AgentType; tuiAgent?: AgentType; ptyAgent?: AgentType }
+        >;
+        activeSessionIdByWorktree?: Record<string, string>;
       },
     ) => {
       return sessionStore.migrateFromRendererLocalStorage(payload);

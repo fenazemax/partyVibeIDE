@@ -19,6 +19,16 @@ function isCliAgent(value: unknown): value is CliAgentType {
   return typeof value === 'string' && VALID_CLI_AGENTS.has(value);
 }
 
+function isValidAgentType(value: unknown): value is AgentType {
+  return value === 'pty' || isCliAgent(value);
+}
+
+export interface LegacyWorktreePrefsInput {
+  chatAgent?: AgentType;
+  tuiAgent?: AgentType;
+  ptyAgent?: AgentType;
+}
+
 function normalizeMode(value: unknown): SessionMode {
   return typeof value === 'string' && VALID_MODES.has(value) ? (value as SessionMode) : 'chat';
 }
@@ -537,7 +547,15 @@ export class UnifiedSessionStore implements AgentSessionStore {
     if (!opts.forceNew) {
       const linked = this.findLinkedSession(source.id, opts.targetMode);
       if (linked) {
-        const touched = this.updateSession(linked.id, { updatedAt: Date.now() }) ?? linked;
+        const nextAgent =
+          opts.targetAgentType && !(opts.targetMode === 'tui' && opts.targetAgentType === 'pty')
+            ? opts.targetAgentType
+            : undefined;
+        const touched =
+          this.updateSession(linked.id, {
+            updatedAt: Date.now(),
+            ...(nextAgent && nextAgent !== linked.agentType ? { agentType: nextAgent } : {}),
+          }) ?? linked;
         return {
           session: touched,
           events: this.getSessionEvents(touched.id),
@@ -815,46 +833,94 @@ export class UnifiedSessionStore implements AgentSessionStore {
   migrateFromRendererLocalStorage(payload: {
     sessionsByWorktree: Record<string, LegacyRendererSessionInput[]>;
     chatEventsBySession: Record<string, AgentEvent[]>;
-  }): { importedSessions: number } {
-    if (this.getMeta('migrated_renderer_localstorage_v1') === '1') {
-      return { importedSessions: 0 };
-    }
+    worktreePrefsById?: Record<string, LegacyWorktreePrefsInput>;
+    activeSessionIdByWorktree?: Record<string, string>;
+  }): { importedSessions: number; reconciledSessions: number } {
     let importedSessions = 0;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      for (const [worktreeId, sessions] of Object.entries(payload.sessionsByWorktree ?? {})) {
-        if (!Array.isArray(sessions)) continue;
-        for (const s of sessions) {
-          if (!s?.id || this.getSession(s.id)) continue;
-          const now = Date.now();
-          this.upsertSession({
-            id: s.id,
-            worktreeId: s.worktreeId || worktreeId,
-            mode: normalizeMode(s.mode ?? 'chat'),
-            title: s.title || 'Новая сессия',
-            agentType: s.agentType || 'claude',
-            threadId: s.threadId || randomUUID(),
-            ...(s.privateChat ? { privateChat: true } : {}),
-            handoffGroupId: s.id,
-            createdAt: s.createdAt || now,
-            updatedAt: s.updatedAt || now,
-          });
-          const events =
-            payload.chatEventsBySession?.[s.id] ??
-            payload.chatEventsBySession?.[`opencode:${s.id}`] ??
-            [];
-          if (events.length > 0) {
-            this.replaceSessionEventsUnwrapped(s.id, events);
+    if (this.getMeta('migrated_renderer_localstorage_v1') !== '1') {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const [worktreeId, sessions] of Object.entries(payload.sessionsByWorktree ?? {})) {
+          if (!Array.isArray(sessions)) continue;
+          for (const s of sessions) {
+            if (!s?.id || this.getSession(s.id)) continue;
+            const now = Date.now();
+            this.upsertSession({
+              id: s.id,
+              worktreeId: s.worktreeId || worktreeId,
+              mode: normalizeMode(s.mode ?? 'chat'),
+              title: s.title || 'Новая сессия',
+              agentType: s.agentType || 'claude',
+              threadId: s.threadId || randomUUID(),
+              ...(s.privateChat ? { privateChat: true } : {}),
+              handoffGroupId: s.id,
+              createdAt: s.createdAt || now,
+              updatedAt: s.updatedAt || now,
+            });
+            const events =
+              payload.chatEventsBySession?.[s.id] ??
+              payload.chatEventsBySession?.[`opencode:${s.id}`] ??
+              [];
+            if (events.length > 0) {
+              this.replaceSessionEventsUnwrapped(s.id, events);
+            }
+            importedSessions++;
           }
-          importedSessions++;
         }
+        this.setMeta('migrated_renderer_localstorage_v1', '1');
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
       }
-      this.setMeta('migrated_renderer_localstorage_v1', '1');
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
     }
-    return { importedSessions };
+
+    let reconciledSessions = 0;
+    if (
+      payload.worktreePrefsById !== undefined &&
+      this.getMeta('reconciled_worktree_prefs_v1') !== '1'
+    ) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const [worktreeId, pref] of Object.entries(payload.worktreePrefsById ?? {})) {
+          if (!worktreeId || !pref) continue;
+          const activeId = payload.activeSessionIdByWorktree?.[worktreeId];
+          const activeCandidate = activeId ? this.getSession(activeId) : null;
+          const target =
+            activeCandidate && activeCandidate.worktreeId === worktreeId
+              ? activeCandidate
+              : this.listSessions(worktreeId)[0] ?? null;
+          if (!target) continue;
+
+          const preferredAgent =
+            target.mode === 'tui'
+              ? isCliAgent(pref.tuiAgent)
+                ? pref.tuiAgent
+                : null
+              : target.mode === 'pty'
+                ? isValidAgentType(pref.ptyAgent)
+                  ? pref.ptyAgent
+                  : null
+                : isValidAgentType(pref.chatAgent)
+                  ? pref.chatAgent
+                  : null;
+
+          if (preferredAgent && preferredAgent !== target.agentType) {
+            this.updateSession(target.id, {
+              agentType: preferredAgent,
+              updatedAt: target.updatedAt,
+            });
+            reconciledSessions++;
+          }
+        }
+        this.setMeta('reconciled_worktree_prefs_v1', '1');
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
+
+    return { importedSessions, reconciledSessions };
   }
 }
