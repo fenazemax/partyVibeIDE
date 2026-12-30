@@ -1,7 +1,8 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, screen, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, protocol, screen, shell, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
+import { Readable } from 'node:stream';
 import {
   buildInteractiveLaunchArgs,
   detectInstalledAgents,
@@ -11,6 +12,7 @@ import {
   resolveTerminalAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import {
+  MAX_AGENT_MEDIA_PREVIEW_LENGTH,
   redactSecrets,
   sensitivePrompt,
   type AgentEvent,
@@ -21,6 +23,8 @@ import {
   type CanvasStroke,
   type DesktopCaptureSource,
   type DiffFileStatus,
+  type MediaReadRpcParams,
+  type MediaReadRpcResult,
   type ProjectRecord,
   type PromptAttachment,
   type PromptDelivery,
@@ -43,6 +47,7 @@ import {
   validateAndSaveAttachments,
   type SavedAttachment,
 } from '../daemon/attachments';
+import { AgentMediaStore, type ResolvedAgentMedia } from '../daemon/agent-media';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
 import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
@@ -102,6 +107,19 @@ const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && request
 if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 if (process.platform === 'win32') app.setAppUserModelId('dev.partyvibe.ide');
 
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'partyvibe-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+]);
+
 let mainWindow: BrowserWindow | null = null;
 let partyChatWindow: BrowserWindow | null = null;
 let lastWindowTheme: { themeId?: string; bg?: string; sym?: string } = {};
@@ -110,9 +128,11 @@ let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let sessionStore: UnifiedSessionStore;
+let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
 let helperBridge: HelperBridge | null = null;
+const activeChatTurnEmitters = new Map<string, (event: AgentEvent) => void>();
 const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
@@ -827,6 +847,94 @@ async function localWorktree(cwd: string, worktreeId?: string) {
   throw new Error('Выбери локальный worktree проекта');
 }
 
+async function resolveLocalWorktreePathById(worktreeId: string): Promise<string | null> {
+  if (!worktreeId) return null;
+  for (const project of stateStore.getState().projects) {
+    const trees = await listWorktrees(project.rootPath, project.id, (path) =>
+      stateStore.getWorktreeVisibility(path)).catch(() => []);
+    const tree = trees.find((item) => item.id === worktreeId);
+    if (tree) return tree.path;
+  }
+  return null;
+}
+
+function registerAgentMediaProtocol(): void {
+  protocol.handle('partyvibe-media', async (request) => {
+    try {
+      const url = new URL(request.url);
+      let resolved: ResolvedAgentMedia;
+
+      if (url.hostname === 'item') {
+        const mediaId = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+        resolved = agentMediaStore.resolveRegisteredMedia(mediaId);
+      } else if (url.hostname === 'worktree') {
+        const rawPath = url.pathname.replace(/^\/+/, '');
+        const slashIdx = rawPath.indexOf('/');
+        if (slashIdx <= 0) {
+          return new Response('Bad media URL', { status: 400 });
+        }
+        const worktreeId = decodeURIComponent(rawPath.slice(0, slashIdx));
+        const relPath = rawPath
+          .slice(slashIdx + 1)
+          .split('/')
+          .map((seg) => decodeURIComponent(seg))
+          .join('/');
+        const wtPath = await resolveLocalWorktreePathById(worktreeId);
+        if (!wtPath) {
+          return new Response('Worktree not found', { status: 404 });
+        }
+        resolved = agentMediaStore.resolveWorktreeMedia(wtPath, relPath);
+      } else {
+        return new Response('Not found', { status: 404 });
+      }
+
+      const totalSize = resolved.sizeBytes;
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (!match) {
+          return new Response('Invalid Range', {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${totalSize}` },
+          });
+        }
+        const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(Number.parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
+          return new Response('Range Not Satisfiable', {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${totalSize}` },
+          });
+        }
+        const stream = createReadStream(resolved.filePath, { start, end });
+        return new Response(Readable.toWeb(stream) as unknown as BodyInit, {
+          status: 206,
+          headers: {
+            'Content-Type': resolved.mimeType,
+            'Content-Length': String(end - start + 1),
+            'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'private, max-age=60',
+          },
+        });
+      }
+
+      const stream = createReadStream(resolved.filePath);
+      return new Response(Readable.toWeb(stream) as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          'Content-Type': resolved.mimeType,
+          'Content-Length': String(totalSize),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=60',
+        },
+      });
+    } catch {
+      return new Response('Media unavailable', { status: 404 });
+    }
+  });
+}
+
 function registerIpcHandlers(): void {
   handleIpc('system:info', () => ({
     platform: process.platform,
@@ -1164,6 +1272,25 @@ function registerIpcHandlers(): void {
     if (errMsg) throw new Error(errMsg);
     return { ok: true };
   });
+
+  handleIpc(
+    'media:openLocal',
+    async (_e, opts: { mediaId?: string; worktreeId?: string; relPath?: string }) => {
+      let resolved: ResolvedAgentMedia;
+      if (opts.mediaId) {
+        resolved = agentMediaStore.resolveRegisteredMedia(opts.mediaId);
+      } else if (opts.worktreeId && opts.relPath) {
+        const wtPath = await resolveLocalWorktreePathById(opts.worktreeId);
+        if (!wtPath) throw new Error('Worktree не найден');
+        resolved = agentMediaStore.resolveWorktreeMedia(wtPath, opts.relPath);
+      } else {
+        throw new Error('Не указан медиафайл');
+      }
+      const errMsg = await shell.openPath(resolved.filePath);
+      if (errMsg) throw new Error(errMsg);
+      return { ok: true };
+    },
+  );
 
   handleIpc('shell:openExternal', async (_e, url: string) => {
     let parsed: URL;
@@ -1562,11 +1689,18 @@ function registerIpcHandlers(): void {
           });
         }
         if (!localOnly) publish(event);
+        if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {
+          if (activeChatTurnEmitters.get(opts.chatId) === turnEmitter) {
+            activeChatTurnEmitters.delete(opts.chatId);
+          }
+        }
         if (opts.worktreeId !== activeWatchedWorktreeId && (event.type === 'tool_result' ||
             (event.type === 'status' && (event.state === 'idle' || event.state === 'error')))) {
           partyClient.refreshPublishedDiff(opts.worktreeId, opts.cwd);
         }
       };
+      const turnEmitter = (event: AgentEvent) => emit(event);
+      activeChatTurnEmitters.set(opts.chatId, turnEmitter);
       const baseContextTurns =
         opts.contextTurns && opts.contextTurns.length > 0
           ? opts.contextTurns
@@ -2302,6 +2436,21 @@ function registerIpcHandlers(): void {
       partyClient.callRpc(opts.targetWorktreeId, 'fs.read', { relPath: opts.relPath }),
   );
   handleIpc(
+    'party:remoteReadMedia',
+    (_e, opts: { targetWorktreeId: string } & MediaReadRpcParams) =>
+      partyClient.callRpc<MediaReadRpcResult>(
+        opts.targetWorktreeId,
+        'media.read',
+        {
+          ...(opts.mediaId ? { mediaId: opts.mediaId } : {}),
+          ...(opts.relPath ? { relPath: opts.relPath } : {}),
+          ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+          ...(opts.length !== undefined ? { length: opts.length } : {}),
+        },
+        15000,
+      ),
+  );
+  handleIpc(
     'party:remoteFileDiff',
     (_e, opts: { targetWorktreeId: string; relPath: string; status: DiffFileStatus }) =>
       partyClient.callRpc(opts.targetWorktreeId, 'git.fileDiff', {
@@ -2508,6 +2657,23 @@ app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
   stateStore = new LocalStateStore(app.getPath('userData'));
   sessionStore = new UnifiedSessionStore(join(app.getPath('userData'), 'partyvibe-sessions.sqlite'));
+  agentMediaStore = new AgentMediaStore(app.getPath('userData'), {
+    createImagePreview: (filePath, mimeType) => {
+      if (mimeType === 'image/gif') return undefined;
+      const img = nativeImage.createFromPath(filePath);
+      if (img.isEmpty()) return undefined;
+      const { width, height } = img.getSize();
+      const maxSide = 480;
+      const resized =
+        Math.max(width, height) > maxSide
+          ? img.resize(width >= height ? { width: maxSide } : { height: maxSide })
+          : img;
+      const jpg = resized.toJPEG(76);
+      const dataUrl = `data:image/jpeg;base64,${jpg.toString('base64')}`;
+      return dataUrl.length <= MAX_AGENT_MEDIA_PREVIEW_LENGTH ? dataUrl : undefined;
+    },
+  });
+  registerAgentMediaProtocol();
   sessionStore.migrateFromLocalState(stateStore.getState());
   sessionStore.migrateFromTuiSqlite(join(app.getPath('userData'), 'tui', 'sessions.sqlite'));
 
@@ -2695,6 +2861,53 @@ app.whenReady().then(() => {
         cwd: target,
         prompt: wakePrompt,
       });
+    },
+    sendAgentMedia: async ({ sessionId, worktreeId, rawPath, caption }) => {
+      const worktreePath = (await resolveLocalWorktreePathById(worktreeId)) ?? undefined;
+      const saved = agentMediaStore.saveAgentMedia({
+        worktreeId,
+        worktreePath,
+        sessionId,
+        rawPath,
+        caption,
+      });
+      const session = sessionStore.getSession(sessionId);
+      const agentType: AgentType = session?.agentType ?? 'claude';
+      const event: Extract<AgentEvent, { type: 'agent_media' }> = {
+        id: `media-${crypto.randomUUID()}`,
+        ts: Date.now(),
+        type: 'agent_media',
+        mediaId: saved.mediaId,
+        kind: saved.kind,
+        name: saved.name,
+        mimeType: saved.mimeType,
+        sizeBytes: saved.sizeBytes,
+        ...(saved.caption ? { caption: saved.caption } : {}),
+        ...(saved.previewDataUrl ? { previewDataUrl: saved.previewDataUrl } : {}),
+        ...(saved.relPath ? { relPath: saved.relPath } : {}),
+      };
+      const activeEmit = activeChatTurnEmitters.get(sessionId);
+      if (activeEmit) {
+        activeEmit(event);
+      } else {
+        sessionStore?.appendEvent(sessionId, event);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('agents:event', {
+            worktreeId,
+            chatId: sessionId,
+            source: agentType,
+            event,
+          });
+        }
+      }
+      return {
+        mediaId: saved.mediaId,
+        kind: saved.kind,
+        name: saved.name,
+        mimeType: saved.mimeType,
+        sizeBytes: saved.sizeBytes,
+        ...(saved.caption ? { caption: saved.caption } : {}),
+      };
     },
   });
   void helperBridge.start(app.getPath('userData')).catch((err) => {
@@ -2906,6 +3119,7 @@ app.whenReady().then(() => {
     },
     announceSharedPtys,
   );
+  partyClient.setAgentMediaStore(agentMediaStore);
   desktopUpdates = registerDesktopUpdates(() => mainWindow, () => {
     if (nativeRuns.size || agyAcp.hasActiveRun() || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
     if (tui.dirtyWorktrees.length) return 'Отправьте или очистите черновики TUI во всех проектах.';

@@ -1,10 +1,13 @@
+import { inferAgentMediaFromPath, type AgentMediaKind } from '@partyvibe/shared';
+
 export type InlineNode =
   | { type: 'text'; text: string }
   | { type: 'code'; code: string }
   | { type: 'strong'; children: InlineNode[] }
   | { type: 'em'; children: InlineNode[] }
   | { type: 'del'; children: InlineNode[] }
-  | { type: 'link'; href: string; children: InlineNode[] };
+  | { type: 'link'; href: string; children: InlineNode[] }
+  | { type: 'image'; src: string; alt: string };
 
 export type MarkdownBlock =
   | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
@@ -54,6 +57,47 @@ export function toWorktreeRelativePath(filePath: string, worktreeRoot: string): 
   const rel = normFile.slice(normRoot.length + 1);
   if (!rel || rel.startsWith('..') || rel.includes('/../')) return null;
   return rel;
+}
+
+/**
+ * Resolves a Markdown image source (`![alt](src)`) to a safe worktree-relative media path.
+ * External URLs (`http(s)://`, `data:`, etc.) and paths escaping the worktree return `null`.
+ */
+export function resolveMarkdownMediaTarget(
+  rawSrc: string,
+  worktreeRoot?: string,
+): { kind: AgentMediaKind; relPath: string } | null {
+  const trimmed = rawSrc.trim().replace(/^<|>$/g, '').trim();
+  if (!trimmed) return null;
+  if (/^(https?:|mailto:|data:|blob:|javascript:)/i.test(trimmed)) return null;
+
+  let relPath: string | null = null;
+  if (/^file:/i.test(trimmed)) {
+    const parsed = parseFileUri(trimmed);
+    if (!parsed || !worktreeRoot) return null;
+    relPath = toWorktreeRelativePath(parsed.filePath, worktreeRoot);
+  } else {
+    const normalized = trimmed.replace(/\\/g, '/');
+    if (normalized.startsWith('/') || /^[a-zA-Z]:\//.test(normalized)) {
+      if (!worktreeRoot) return null;
+      relPath = toWorktreeRelativePath(normalized, worktreeRoot);
+    } else {
+      const stripped = normalized.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+      const parts = stripped.split('/');
+      if (
+        !stripped ||
+        parts.some((seg) => !seg || seg === '.' || seg === '..' || seg.includes('\0') || seg.toLowerCase() === '.git')
+      ) {
+        return null;
+      }
+      relPath = stripped;
+    }
+  }
+
+  if (!relPath) return null;
+  const media = inferAgentMediaFromPath(relPath);
+  if (!media) return null;
+  return { kind: media.kind, relPath };
 }
 
 function splitTableRow(line: string): string[] {
@@ -304,6 +348,33 @@ export function parseInlineMarkdown(text: string, depth = 0): InlineNode[] {
         nodes.push({ type: 'code', code: text.slice(i + 1, end) });
         i = end + 1;
         continue;
+      }
+    }
+
+    // Image ![alt](src)
+    if (text[i] === '!' && text[i + 1] === '[') {
+      const closeBracket = findMatchingBracket(text, i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === '(') {
+        const closeParen = findMatchingParen(text, closeBracket + 1);
+        if (closeParen > closeBracket + 2) {
+          const alt = text.slice(i + 2, closeBracket).trim();
+          const rawTarget = text.slice(closeBracket + 2, closeParen).trim();
+          let src = rawTarget;
+          if (rawTarget.startsWith('<')) {
+            const endAngle = rawTarget.indexOf('>');
+            if (endAngle > 1) src = rawTarget.slice(1, endAngle).trim();
+          } else {
+            // Strip optional markdown title: path.png "Title"
+            const titleMatch = rawTarget.match(/^(\S+)\s+(?:"[^"]*"|'[^']*')$/);
+            if (titleMatch) src = titleMatch[1]!;
+          }
+          if (src) {
+            flushPlain();
+            nodes.push({ type: 'image', src, alt });
+            i = closeParen + 1;
+            continue;
+          }
+        }
       }
     }
 

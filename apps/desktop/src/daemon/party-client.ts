@@ -29,6 +29,7 @@ import {
   type WatcherActivity,
 } from '@partyvibe/shared';
 import { listFileTree, readWorktreeFile } from './fs-service';
+import type { AgentMediaStore } from './agent-media';
 import {
   exportWorktreeSnapshot,
   getDiffSummary,
@@ -71,6 +72,7 @@ export class PartyNetworkClient {
   private readonly diffRefreshes = new Map<string, NodeJS.Timeout>();
   private snapshot: PartySessionSnapshot;
   private restart: DesktopRestart | null = null;
+  private agentMediaStore: AgentMediaStore | null = null;
 
   constructor(
     private readonly stateStore: LocalStateStore,
@@ -93,6 +95,10 @@ export class PartyNetworkClient {
 
   getSnapshot(): PartySessionSnapshot {
     return this.snapshot;
+  }
+
+  setAgentMediaStore(store: AgentMediaStore): void {
+    this.agentMediaStore = store;
   }
 
   desktopUpdateBlocker(): string | undefined {
@@ -1293,6 +1299,7 @@ export class PartyNetworkClient {
     targetWorktreeId: string,
     method: RpcMethod,
     params: Record<string, unknown>,
+    timeoutMs = 8000,
   ): Promise<T> {
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -1303,7 +1310,7 @@ export class PartyNetworkClient {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(reqId);
         reject(new Error('Таймаут ответа от владельца worktree'));
-      }, 8000);
+      }, timeoutMs);
 
       this.pendingRpcs.set(reqId, {
         resolve: resolve as (data: unknown) => void,
@@ -1392,6 +1399,56 @@ export class PartyNetworkClient {
             content: redactSecrets(file.content),
             isBinary: file.isBinary,
           },
+        });
+        return;
+      }
+
+      if (msg.method === 'media.read') {
+        if (!this.agentMediaStore) {
+          this.sendWs({
+            type: 'rpc.response',
+            reqId: msg.reqId,
+            requesterUserId: msg.requesterUserId,
+            ok: false,
+            error: 'Медиахранилище недоступно',
+          });
+          return;
+        }
+        const mediaId = typeof msg.params.mediaId === 'string' ? msg.params.mediaId.trim() : '';
+        const relPath = typeof msg.params.relPath === 'string' ? msg.params.relPath.trim() : '';
+        const offset = typeof msg.params.offset === 'number' ? msg.params.offset : 0;
+        const length = typeof msg.params.length === 'number' ? msg.params.length : undefined;
+
+        const resolved = mediaId
+          ? this.agentMediaStore.resolveRegisteredMedia(mediaId, msg.localWorktreeId)
+          : relPath
+            ? this.agentMediaStore.resolveWorktreeMedia(wtPath, relPath)
+            : null;
+        if (!resolved) {
+          this.sendWs({
+            type: 'rpc.response',
+            reqId: msg.reqId,
+            requesterUserId: msg.requesterUserId,
+            ok: false,
+            error: 'Укажите mediaId или relPath',
+          });
+          return;
+        }
+        const chunk = this.agentMediaStore.readMediaChunk(resolved, offset, length);
+        if (
+          this.ws !== socket ||
+          this.snapshot.activeSpaceId !== spaceId ||
+          this.worktreeMetaByLocalId.get(msg.localWorktreeId)?.path !== wtPath ||
+          this.stateStore.getWorktreeVisibility(wtPath) !== 'party'
+        ) {
+          return;
+        }
+        this.sendWs({
+          type: 'rpc.response',
+          reqId: msg.reqId,
+          requesterUserId: msg.requesterUserId,
+          ok: true,
+          data: chunk,
         });
         return;
       }

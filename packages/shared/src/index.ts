@@ -161,6 +161,10 @@ export const MAX_FILE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_TOTAL_ATTACHMENTS_BYTES = 25 * 1024 * 1024;
 export const MAX_PARTY_ATTACHMENT_LENGTH = 180 * 1024;
 export const MAX_PARTY_ATTACHMENTS_TOTAL_LENGTH = 360 * 1024;
+export const MAX_AGENT_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_AGENT_VIDEO_BYTES = 25 * 1024 * 1024;
+export const MAX_AGENT_MEDIA_PREVIEW_LENGTH = 120 * 1024;
+export const AGENT_MEDIA_RPC_CHUNK_BYTES = 2 * 1024 * 1024;
 
 export const ALLOWED_IMAGE_MIME_TYPES = [
   'image/png',
@@ -169,6 +173,58 @@ export const ALLOWED_IMAGE_MIME_TYPES = [
   'image/gif',
 ] as const;
 export type AllowedImageMimeType = (typeof ALLOWED_IMAGE_MIME_TYPES)[number];
+
+export const ALLOWED_VIDEO_MIME_TYPES = [
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+] as const;
+export type AllowedVideoMimeType = (typeof ALLOWED_VIDEO_MIME_TYPES)[number];
+
+export const ALLOWED_AGENT_MEDIA_MIME_TYPES = [
+  ...ALLOWED_IMAGE_MIME_TYPES,
+  ...ALLOWED_VIDEO_MIME_TYPES,
+] as const;
+export type AllowedAgentMediaMimeType = (typeof ALLOWED_AGENT_MEDIA_MIME_TYPES)[number];
+export type AgentMediaKind = 'image' | 'video';
+
+const AGENT_MEDIA_EXT_MAP: Record<string, { kind: AgentMediaKind; mimeType: AllowedAgentMediaMimeType }> = {
+  '.png': { kind: 'image', mimeType: 'image/png' },
+  '.jpg': { kind: 'image', mimeType: 'image/jpeg' },
+  '.jpeg': { kind: 'image', mimeType: 'image/jpeg' },
+  '.webp': { kind: 'image', mimeType: 'image/webp' },
+  '.gif': { kind: 'image', mimeType: 'image/gif' },
+  '.mp4': { kind: 'video', mimeType: 'video/mp4' },
+  '.webm': { kind: 'video', mimeType: 'video/webm' },
+  '.mov': { kind: 'video', mimeType: 'video/quicktime' },
+};
+
+export function inferAgentMediaFromPath(
+  filePath: string,
+): { kind: AgentMediaKind; mimeType: AllowedAgentMediaMimeType } | null {
+  const clean = filePath.split(/[?#]/)[0]?.trim() ?? '';
+  const dotIdx = clean.lastIndexOf('.');
+  if (dotIdx < 0) return null;
+  const ext = clean.slice(dotIdx).toLowerCase();
+  return AGENT_MEDIA_EXT_MAP[ext] ?? null;
+}
+
+export interface MediaReadRpcParams {
+  mediaId?: string;
+  relPath?: string;
+  offset?: number;
+  length?: number;
+}
+
+export interface MediaReadRpcResult {
+  kind: AgentMediaKind;
+  name: string;
+  mimeType: AllowedAgentMediaMimeType;
+  sizeBytes: number;
+  offset: number;
+  chunkBase64: string;
+  hasMore: boolean;
+}
 
 export interface PromptImageAttachment {
   kind?: 'image';
@@ -310,6 +366,18 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     status: z.enum(['running', 'completed', 'failed', 'blocked', 'closed']),
     summary: z.string().optional(),
     durationMs: z.number().optional(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('agent_media'),
+    mediaId: CollaborationIdSchema,
+    kind: z.enum(['image', 'video']),
+    name: z.string(),
+    mimeType: z.enum(ALLOWED_AGENT_MEDIA_MIME_TYPES),
+    sizeBytes: z.number().int().nonnegative(),
+    caption: z.string().optional(),
+    previewDataUrl: z.string().optional(),
+    relPath: z.string().optional(),
   }),
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
@@ -879,7 +947,7 @@ export interface RelayRestart {
   total: number;
 }
 
-export type RpcMethod = 'fs.tree' | 'fs.read' | 'git.fileDiff' | 'git.exportSnapshot';
+export type RpcMethod = 'fs.tree' | 'fs.read' | 'git.fileDiff' | 'git.exportSnapshot' | 'media.read';
 
 export interface PublishedWorktreePayload {
   localId: string;
@@ -1423,6 +1491,20 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
           ...(task.command !== undefined ? { command: redactText(task.command) } : {}),
           ...(task.progress !== undefined ? { progress: redactText(task.progress) } : {}),
         })),
+      };
+    }
+    case 'agent_media': {
+      const preview =
+        event.previewDataUrl &&
+        isSafeImageDataUrl(event.previewDataUrl) &&
+        event.previewDataUrl.length <= MAX_AGENT_MEDIA_PREVIEW_LENGTH
+          ? event.previewDataUrl
+          : undefined;
+      const { previewDataUrl: _dropped, ...rest } = event;
+      return {
+        ...rest,
+        ...(event.caption !== undefined ? { caption: redactAssignments(redactSecrets(event.caption)) } : {}),
+        ...(preview ? { previewDataUrl: preview } : {}),
       };
     }
     default:
