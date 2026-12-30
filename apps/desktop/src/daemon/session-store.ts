@@ -5,7 +5,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentEvent,
   AgentType,
+  HelperStatus,
   ProviderSessionBinding,
+  SessionKind,
   SessionMode,
   UnifiedSessionRecord,
 } from '@partyvibe/shared';
@@ -75,6 +77,9 @@ interface RawSessionRow {
   effort: string | null;
   thread_id: string;
   private_chat: number;
+  session_kind: string | null;
+  helper_status: string | null;
+  helper_summary: string | null;
   handoff_group_id: string;
   parent_session_id: string | null;
   handoff_source_mode: string | null;
@@ -97,6 +102,15 @@ function mapSessionRow(row: RawSessionRow): UnifiedSessionRecord {
       : {}),
     threadId: String(row.thread_id),
     ...(row.private_chat ? { privateChat: true } : {}),
+    ...(row.session_kind === 'helper' ? { sessionKind: 'helper' as SessionKind } : {}),
+    ...(row.helper_status === 'running' ||
+    row.helper_status === 'completed' ||
+    row.helper_status === 'failed' ||
+    row.helper_status === 'blocked' ||
+    row.helper_status === 'closed'
+      ? { helperStatus: row.helper_status as HelperStatus }
+      : {}),
+    ...(row.helper_summary != null ? { helperSummary: String(row.helper_summary) } : {}),
     handoffGroupId: String(row.handoff_group_id),
     parentSessionId: row.parent_session_id ? String(row.parent_session_id) : null,
     handoffSourceMode: row.handoff_source_mode ? normalizeMode(row.handoff_source_mode) : null,
@@ -129,6 +143,9 @@ export class UnifiedSessionStore implements AgentSessionStore {
           effort TEXT,
           thread_id TEXT NOT NULL,
           private_chat INTEGER NOT NULL DEFAULT 0,
+          session_kind TEXT DEFAULT 'normal',
+          helper_status TEXT,
+          helper_summary TEXT,
           handoff_group_id TEXT NOT NULL,
           parent_session_id TEXT,
           handoff_source_mode TEXT,
@@ -166,6 +183,17 @@ export class UnifiedSessionStore implements AgentSessionStore {
           value TEXT NOT NULL
         ) STRICT;
       `);
+      const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has('session_kind')) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN session_kind TEXT DEFAULT 'normal'");
+      }
+      if (!colNames.has('helper_status')) {
+        this.db.exec('ALTER TABLE sessions ADD COLUMN helper_status TEXT');
+      }
+      if (!colNames.has('helper_summary')) {
+        this.db.exec('ALTER TABLE sessions ADD COLUMN helper_summary TEXT');
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -220,9 +248,10 @@ export class UnifiedSessionStore implements AgentSessionStore {
       .prepare(
         `INSERT INTO sessions(
           id, worktree_id, mode, title, agent_type, model, effort, thread_id,
-          private_chat, handoff_group_id, parent_session_id, handoff_source_mode,
+          private_chat, session_kind, helper_status, helper_summary,
+          handoff_group_id, parent_session_id, handoff_source_mode,
           handoff_source_title, handoff_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           worktree_id = excluded.worktree_id,
           mode = excluded.mode,
@@ -232,6 +261,9 @@ export class UnifiedSessionStore implements AgentSessionStore {
           effort = excluded.effort,
           thread_id = excluded.thread_id,
           private_chat = excluded.private_chat,
+          session_kind = excluded.session_kind,
+          helper_status = excluded.helper_status,
+          helper_summary = excluded.helper_summary,
           handoff_group_id = excluded.handoff_group_id,
           parent_session_id = excluded.parent_session_id,
           handoff_source_mode = excluded.handoff_source_mode,
@@ -249,6 +281,9 @@ export class UnifiedSessionStore implements AgentSessionStore {
         record.effort ?? null,
         record.threadId,
         record.privateChat ? 1 : 0,
+        record.sessionKind ?? 'normal',
+        record.helperStatus ?? null,
+        record.helperSummary ?? null,
         record.handoffGroupId,
         record.parentSessionId ?? null,
         record.handoffSourceMode ?? null,
@@ -265,7 +300,16 @@ export class UnifiedSessionStore implements AgentSessionStore {
     patch: Partial<
       Pick<
         UnifiedSessionRecord,
-        'title' | 'mode' | 'agentType' | 'model' | 'effort' | 'privateChat' | 'updatedAt'
+        | 'title'
+        | 'mode'
+        | 'agentType'
+        | 'model'
+        | 'effort'
+        | 'privateChat'
+        | 'sessionKind'
+        | 'helperStatus'
+        | 'helperSummary'
+        | 'updatedAt'
       >
     >,
   ): UnifiedSessionRecord | null {
@@ -279,6 +323,9 @@ export class UnifiedSessionStore implements AgentSessionStore {
       ...(patch.model !== undefined ? { model: patch.model } : {}),
       ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
       ...(patch.privateChat !== undefined ? { privateChat: patch.privateChat } : {}),
+      ...(patch.sessionKind !== undefined ? { sessionKind: patch.sessionKind } : {}),
+      ...(patch.helperStatus !== undefined ? { helperStatus: patch.helperStatus } : {}),
+      ...(patch.helperSummary !== undefined ? { helperSummary: patch.helperSummary } : {}),
       updatedAt: patch.updatedAt ?? Date.now(),
     };
     return this.upsertSession(next);

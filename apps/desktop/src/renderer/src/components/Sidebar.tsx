@@ -781,22 +781,32 @@ export function Sidebar() {
                                   {buildSessionTree(sessions).map(({ session: sess, depth }) => {
                                     const isSessActive = isActive && activeSid === sess.id;
                                     const mode = sess.mode ?? 'chat';
+                                    const isHelper = sess.sessionKind === 'helper';
                                     const sessStatus = agentStatusBySession[sess.id] ?? 'idle';
                                     const isSessRunning =
                                       sessStatus === 'thinking' ||
                                       sessStatus === 'tool_running' ||
-                                      sessStatus === 'waiting_input';
-                                    const ModeIcon =
-                                      mode === 'tui'
+                                      sessStatus === 'waiting_input' ||
+                                      (isHelper && sess.helperStatus === 'running');
+                                    const ModeIcon = isHelper
+                                      ? Users
+                                      : mode === 'tui'
                                         ? SquareTerminal
                                         : mode === 'pty'
                                           ? Terminal
                                           : MessageSquare;
-                                    const modeLabel =
-                                      mode === 'tui' ? 'TUI' : mode === 'pty' ? 'Терминал' : 'ChatUI';
-                                    const tooltip = sess.handoffSourceMode
-                                      ? `${modeLabel} (${sess.agentType}) · передано из ${sess.handoffSourceMode.toUpperCase()}`
-                                      : `${modeLabel} (${sess.agentType})`;
+                                    const modeLabel = isHelper
+                                      ? 'Напарник'
+                                      : mode === 'tui'
+                                        ? 'TUI'
+                                        : mode === 'pty'
+                                          ? 'Терминал'
+                                          : 'ChatUI';
+                                    const tooltip = isHelper
+                                      ? `Напарник (${sess.agentType}) · ${sess.helperStatus ?? 'running'}${sess.helperSummary ? ` — ${sess.helperSummary.slice(0, 120)}` : ''}`
+                                      : sess.handoffSourceMode
+                                        ? `${modeLabel} (${sess.agentType}) · передано из ${sess.handoffSourceMode.toUpperCase()}`
+                                        : `${modeLabel} (${sess.agentType})`;
                                     const indentPx = Math.min(depth, 3) * 14;
                                     return (
                                       <div

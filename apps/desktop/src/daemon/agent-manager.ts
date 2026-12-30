@@ -37,6 +37,7 @@ export interface RunPromptOptions {
   chatId?: string;
   contextTurns?: ConversationTurn[];
   delivery?: PromptDelivery;
+  extraEnv?: Record<string, string>;
 }
 
 export class AgentSessionManager {
@@ -162,7 +163,7 @@ export class AgentSessionManager {
           shell: resolved.useShell,
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
-          env: resolved.env,
+          env: options?.extraEnv ? { ...resolved.env, ...options.extraEnv } : resolved.env,
         });
       } catch (error) {
         emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });

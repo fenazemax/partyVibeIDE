@@ -85,6 +85,10 @@ import { UnifiedSessionStore } from '../daemon/session-store';
 import { LocalStateStore } from '../daemon/store';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 import { AgyAcpSessionManager } from '../daemon/agy-acp-sessions';
+import {
+  HelperBridge,
+  buildParentHelpersInstruction,
+} from '../daemon/helper-bridge';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
@@ -108,6 +112,7 @@ let stateStore: LocalStateStore;
 let sessionStore: UnifiedSessionStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
+let helperBridge: HelperBridge | null = null;
 const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
@@ -739,6 +744,7 @@ function cleanupRuntimeResources() {
   tui.close();
   agentManager.stopAll();
   agyAcp?.stopAll();
+  void helperBridge?.stop();
   openCode.stopAll();
   tunnelProxy.closeAll();
   partyClient?.disconnectWs();
@@ -1414,6 +1420,31 @@ function registerIpcHandlers(): void {
       return result;
     },
   );
+  handleIpc('helpers:list', (_e, parentSessionId: string) => {
+    return helperBridge ? helperBridge.getHelperStatuses(parentSessionId) : [];
+  });
+  handleIpc('helpers:close', async (_e, opts: { parentSessionId?: string; helperId: string }) => {
+    if (!helperBridge) return { ok: false };
+    return helperBridge.closeHelper(opts);
+  });
+  handleIpc(
+    'helpers:spawn',
+    async (
+      _e,
+      opts: {
+        parentSessionId: string;
+        title: string;
+        prompt: string;
+        agentType?: AgentType;
+        model?: string;
+        isolated?: boolean;
+      },
+    ) => {
+      if (!helperBridge) throw new Error('Helper bridge is not initialized');
+      return helperBridge.spawnHelper(opts);
+    },
+  );
+
   handleIpc('sessions:providerSessions', (_e, sessionId: string) => {
     return sessionStore.listProviderSessions(sessionId);
   });
@@ -1511,10 +1542,20 @@ function registerIpcHandlers(): void {
           partyClient.refreshPublishedDiff(opts.worktreeId, opts.cwd);
         }
       };
-      const effectiveContextTurns =
+      const baseContextTurns =
         opts.contextTurns && opts.contextTurns.length > 0
           ? opts.contextTurns
           : sessionStore?.getConversationTurns(opts.chatId, 12);
+      const isFirstTurnOfNormalSession =
+        Boolean(helperBridge?.apiUrl) &&
+        !helperBridge?.isHelperSession(opts.chatId) &&
+        (sessionStore?.countSessionEvents(opts.chatId) ?? 0) === 0;
+      const effectiveContextTurns = isFirstTurnOfNormalSession
+        ? [
+            { role: 'assistant' as const, text: buildParentHelpersInstruction() },
+            ...(baseContextTurns ?? []),
+          ]
+        : baseContextTurns;
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId, opts.chatId);
         agyAcp.stop(opts.worktreeId, opts.chatId);
@@ -1565,7 +1606,12 @@ function registerIpcHandlers(): void {
         opts.model,
         opts.effort,
         savedAttachments,
-        { chatId: opts.chatId, contextTurns: effectiveContextTurns, delivery: opts.delivery },
+        {
+          chatId: opts.chatId,
+          contextTurns: effectiveContextTurns,
+          delivery: opts.delivery,
+          extraEnv: helperBridge?.getEnvForSession(opts.chatId, opts.worktreeId),
+        },
       );
       return { ok };
     },
@@ -1783,7 +1829,17 @@ function registerIpcHandlers(): void {
         args = descriptor ? ['-c', `${agentCommand}; exec "${chosenShell.executable}"`] : [];
       }
 
-      const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+      const helperEnv = helperBridge?.getEnvForSession(
+        opts.chatSessionId || opts.id,
+        opts.localWorktreeId || '',
+        process.env,
+      );
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(helperEnv ?? {}),
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor',
+      };
       if (descriptor && chosenShell.id !== 'wsl') {
         const { file: executable } = await resolveTerminalAgentExecutable(descriptor.command);
         if (isAbsolute(executable)) env.PATH = `${dirname(executable)}${delimiter}${env.PATH ?? ''}`;
@@ -2470,6 +2526,154 @@ app.whenReady().then(() => {
       },
     },
   );
+  const runInternalSessionTurn = async (opts: {
+    session: UnifiedSessionRecord;
+    cwd: string;
+    prompt: string;
+    onEvent?: (event: AgentEvent) => void;
+  }) => {
+    const { session, cwd, prompt } = opts;
+    const runId = crypto.randomUUID();
+    const emit = (event: AgentEvent) => {
+      const enriched = { ...event, runId };
+      sessionStore?.appendEvent(session.id, enriched);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('agents:event', {
+          worktreeId: session.worktreeId,
+          chatId: session.id,
+          source: session.agentType,
+          event: enriched,
+        });
+      }
+      opts.onEvent?.(enriched);
+    };
+    if (session.agentType === 'opencode') {
+      await submitOpenCode(session.worktreeId, session.id, cwd, prompt, emit, session.model);
+      const ocSessionId = stateStore.getState().openCodeSessions[session.id];
+      if (ocSessionId) sessionStore?.setAgentSession('opencode', session.id, ocSessionId, cwd);
+      return;
+    }
+    if (session.agentType === 'agy') {
+      agyAcp.runPrompt({
+        worktreeId: session.worktreeId,
+        chatId: session.id,
+        cwd,
+        prompt,
+        emit,
+        model: session.model,
+        effort: session.effort,
+      });
+      return;
+    }
+    await agentManager.runPrompt(
+      session.worktreeId,
+      cwd,
+      session.agentType,
+      prompt,
+      (_wtId, ev) => emit(ev),
+      session.model,
+      session.effort,
+      undefined,
+      {
+        chatId: session.id,
+        extraEnv: helperBridge?.getEnvForSession(session.id, session.worktreeId),
+      },
+    );
+  };
+  helperBridge = new HelperBridge(sessionStore, {
+    resolveWorktreeCwd: async (worktreeId, isolated) => {
+      for (const project of stateStore.getState().projects) {
+        const trees = await listWorktrees(project.rootPath, project.id, (p) =>
+          stateStore.getWorktreeVisibility(p),
+        ).catch(() => []);
+        const found = trees.find((t) => t.id === worktreeId);
+        if (found) {
+          if (isolated) {
+            const branchName = `helper/${Date.now().toString(36)}`;
+            const created = await createWorktree(project.rootPath, branchName);
+            return { worktreeId: `${project.id}:${created.path.toLowerCase()}`, cwd: created.path };
+          }
+          return { worktreeId: found.id, cwd: found.path };
+        }
+      }
+      throw new Error(`Worktree не найден: ${worktreeId}`);
+    },
+    startHelperTurn: async ({ helperSession, cwd, prompt }) => {
+      let lastText = '';
+      await runInternalSessionTurn({
+        session: helperSession,
+        cwd,
+        prompt,
+        onEvent: (ev) => {
+          helperBridge?.onHelperActivity(helperSession.id);
+          if (ev.type === 'assistant_text' && ev.delta) {
+            lastText = (lastText + ev.delta).slice(-2000);
+          }
+          if (ev.type === 'status' && (ev.state === 'idle' || ev.state === 'error')) {
+            void helperBridge?.onHelperTurnFinished(helperSession.id, ev.state, lastText);
+          }
+        },
+      });
+    },
+    stopHelperTurn: async (worktreeId, helperSessionId) => {
+      const native = nativeRuns.get(helperSessionId);
+      if (native) {
+        openCode.stop(native.chatId);
+        await native.done.catch(() => {});
+      }
+      agyAcp.stop(worktreeId, helperSessionId);
+      agentManager.stop(worktreeId, helperSessionId);
+    },
+    emitEventToSession: (worktreeId, sessionId, agentType, event) => {
+      sessionStore?.appendEvent(sessionId, event);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('agents:event', {
+          worktreeId,
+          chatId: sessionId,
+          source: agentType,
+          event,
+        });
+      }
+    },
+    notifySessionsChanged: (worktreeId) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sessions:changed', {
+          worktreeId,
+          sessions: sessionStore.listSessions(worktreeId),
+        });
+      }
+    },
+    wakeParentSession: async ({ parentSession, helperSession, status, summary }) => {
+      const target = await (async () => {
+        for (const project of stateStore.getState().projects) {
+          const trees = await listWorktrees(project.rootPath, project.id, (p) =>
+            stateStore.getWorktreeVisibility(p),
+          ).catch(() => []);
+          const found = trees.find((t) => t.id === parentSession.worktreeId);
+          if (found) return found.path;
+        }
+        return null;
+      })();
+      if (!target) return;
+      const statusRu =
+        status === 'completed'
+          ? 'завершил работу'
+          : status === 'failed'
+            ? 'завершился с ошибкой'
+            : status === 'blocked'
+              ? 'заблокирован'
+              : status;
+      const wakePrompt = `[Напарник «${helperSession.title}» (${helperSession.id}) ${statusRu}]\nИтог:\n${summary}\n\nПроверь результат напарника и выпиши итоговый ответ пользователю.`;
+      await runInternalSessionTurn({
+        session: parentSession,
+        cwd: target,
+        prompt: wakePrompt,
+      });
+    },
+  });
+  void helperBridge.start(app.getPath('userData')).catch((err) => {
+    console.error('[helper-bridge] failed to start:', err);
+  });
   tui.setUnifiedBridge({
     sessionStore,
     onSessionsChanged: (worktreeId, activeSessionId) => {
