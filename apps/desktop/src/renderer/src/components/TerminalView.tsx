@@ -117,18 +117,20 @@ export function WorktreeTerminals({ panel }: { panel: 'agent' | 'shell' }) {
     ? (sessionsByWorktree[activeWorktree.id] ?? []).find((s) => s.id === activeChatSessionId)
     : undefined;
   const agent = panel === 'agent' && !tui
-    ? (activeChatSession?.agentType ??
-      (activeWorktree ? (worktreePrefsById[activeWorktree.id]?.ptyAgent ?? selectedAgent) : selectedAgent))
+    ? (activeWorktree
+        ? (worktreePrefsById[activeWorktree.id]?.ptyAgent ?? activeChatSession?.agentType ?? selectedAgent)
+        : selectedAgent)
     : undefined;
   const visible = panel === 'agent' ? Boolean(activeWorktree) && (tui || centerMode === 'pty') : rightTab === 'terminal';
   const worktree = visible ? activeWorktree?.id : undefined;
   // TUI keeps 1 process per worktree and switches active session via RPC `open`;
-  // PTY gets its own node-pty process keyed per `chatSessionId`.
+  // PTY gets its own node-pty process keyed per `chatSessionId` and `agent` so
+  // switching the agent in the header immediately opens a terminal for the new agent.
   const current = worktree
     ? tui
       ? `${panel}:tui:${worktree}`
       : panel === 'agent' && activeChatSessionId
-        ? `${panel}:pty:${activeChatSessionId}`
+        ? `${panel}:pty:${activeChatSessionId}:${agent ?? 'shell'}`
         : `${panel}:${agent ?? 'shell'}:${worktree}`
     : null;
   useEffect(() => {
@@ -253,6 +255,11 @@ function TerminalView({
     if (!tui || !chatSessionId || !visible) return;
     void window.partyvibe.openTuiSession?.(localWorktreeId, chatSessionId)?.catch?.(() => {});
   }, [tui, localWorktreeId, chatSessionId, visible]);
+
+  useEffect(() => {
+    if (tui || !visible || !chatSessionId || !sessionIdRef.current) return;
+    useAdeStore.getState().setPtyRuntimeId(chatSessionId, sessionIdRef.current);
+  }, [tui, visible, chatSessionId]);
 
   useEffect(() => {
     if (tui || !visible || !chatSessionId || !agentType || agentType === 'pty') {

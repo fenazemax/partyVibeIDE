@@ -242,6 +242,20 @@ impl Draft {
         true
     }
 
+    pub fn replace(&mut self, raw: &str) {
+        let mut text = clean(raw, true);
+        if text.len() > MAX_BYTES {
+            let mut end = MAX_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        self.text = text;
+        let end = self.text.len();
+        self.changed(end);
+    }
+
     fn changed(&mut self, byte: usize) {
         self.revision += 1;
         self.preferred_column = None;

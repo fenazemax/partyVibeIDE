@@ -292,3 +292,138 @@ test('TuiRuntime importSession opens forked session and keeps session when switc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('UnifiedSessionStore handoff updates reused linked session agentType and reconciles legacy worktreePrefs once', () => {
+  const store = new UnifiedSessionStore(':memory:');
+  try {
+    const wtId = 'proj1:/repo/old-wt';
+    const now = Date.now();
+
+    // 1. Legacy migration ran earlier (0.9.11) with stale agentType='agy'
+    const firstMig = store.migrateFromRendererLocalStorage({
+      sessionsByWorktree: {
+        [wtId]: [
+          {
+            id: wtId,
+            worktreeId: wtId,
+            title: 'Старый чат',
+            agentType: 'agy',
+            createdAt: now - 5000,
+            updatedAt: now - 1000,
+          },
+          {
+            id: 'sess-other',
+            worktreeId: wtId,
+            title: 'Другая сессия',
+            agentType: 'claude',
+            createdAt: now - 6000,
+            updatedAt: now - 2000,
+          },
+        ],
+      },
+      chatEventsBySession: {
+        [wtId]: [{ id: 'u1', ts: now - 1000, type: 'user_message', text: 'Привет' }],
+      },
+    });
+    assert.equal(firstMig.importedSessions, 2);
+    assert.equal(firstMig.reconciledSessions, 0);
+    assert.equal(store.getSession(wtId)?.agentType, 'agy');
+
+    // 2. One-time reconciliation runs even though migrated_renderer_localstorage_v1 is already '1'
+    const rec = store.migrateFromRendererLocalStorage({
+      sessionsByWorktree: {},
+      chatEventsBySession: {},
+      worktreePrefsById: {
+        [wtId]: { chatAgent: 'opencode', tuiAgent: 'opencode', ptyAgent: 'opencode' },
+      },
+      activeSessionIdByWorktree: { [wtId]: wtId },
+    });
+    assert.equal(rec.importedSessions, 0);
+    assert.equal(rec.reconciledSessions, 1);
+    assert.equal(store.getSession(wtId)?.agentType, 'opencode');
+    // Other sessions in the same worktree keep their own agentType.
+    assert.equal(store.getSession('sess-other')?.agentType, 'claude');
+
+    // 3. Subsequent calls do NOT re-overwrite user changes (idempotent meta flag).
+    store.updateSession(wtId, { agentType: 'codex' });
+    const rec2 = store.migrateFromRendererLocalStorage({
+      sessionsByWorktree: {},
+      chatEventsBySession: {},
+      worktreePrefsById: {
+        [wtId]: { chatAgent: 'opencode', tuiAgent: 'opencode', ptyAgent: 'opencode' },
+      },
+      activeSessionIdByWorktree: { [wtId]: wtId },
+    });
+    assert.equal(rec2.reconciledSessions, 0);
+    assert.equal(store.getSession(wtId)?.agentType, 'codex');
+
+    // 4. Handoff NEVER silently overwrites an already-linked session's agentType:
+    //    different targetAgentType forks a new child session, same targetAgentType reuses it.
+    const ptyFork = store.handoffSession({
+      sourceSessionId: wtId,
+      targetMode: 'pty',
+      targetAgentType: 'agy',
+    });
+    assert.equal(ptyFork.session.agentType, 'agy');
+
+    const ptyDifferentAgent = store.handoffSession({
+      sourceSessionId: wtId,
+      targetMode: 'pty',
+      targetAgentType: 'opencode',
+    });
+    assert.equal(ptyDifferentAgent.reused, false);
+    assert.notEqual(ptyDifferentAgent.session.id, ptyFork.session.id);
+    assert.equal(ptyDifferentAgent.session.agentType, 'opencode');
+    // Original agy session keeps its agentType untouched.
+    assert.equal(store.getSession(ptyFork.session.id)?.agentType, 'agy');
+
+    const ptySameAgent = store.handoffSession({
+      sourceSessionId: wtId,
+      targetMode: 'pty',
+      targetAgentType: 'agy',
+    });
+    assert.equal(ptySameAgent.reused, true);
+    assert.equal(ptySameAgent.session.id, ptyFork.session.id);
+  } finally {
+    store.close();
+  }
+});
+
+test('UnifiedSessionStore protects active processes from in-place handoff and promotes children on parent delete (#137)', () => {
+  const store = new UnifiedSessionStore(':memory:');
+  try {
+    const wtId = 'proj1:/repo/wt-iso';
+    const now = Date.now();
+    store.upsertSession({
+      id: 'root-pty',
+      worktreeId: wtId,
+      mode: 'pty',
+      title: 'Терминал OpenCode',
+      agentType: 'opencode',
+      threadId: 'thr-root',
+      handoffGroupId: 'root-pty',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // Even with zero recorded events, hasActiveProcess prevents mutating the PTY session in-place.
+    const forked = store.handoffSession({
+      sourceSessionId: 'root-pty',
+      targetMode: 'chat',
+      targetAgentType: 'opencode',
+      hasActiveProcess: true,
+    });
+    assert.equal(forked.switchedInPlace, false);
+    assert.notEqual(forked.session.id, 'root-pty');
+    assert.equal(forked.session.parentSessionId, 'root-pty');
+    assert.equal(store.getSession('root-pty')?.mode, 'pty');
+
+    // Deleting the parent session promotes its child to a root session instead of orphaning it.
+    assert.equal(store.deleteSession('root-pty'), true);
+    const promoted = store.getSession(forked.session.id);
+    assert.ok(promoted);
+    assert.equal(promoted.parentSessionId, null);
+  } finally {
+    store.close();
+  }
+});

@@ -301,6 +301,17 @@ export async function runCliTurn(opts: {
             opts.onDelta(`\n[${detail}]\n`);
           }
         }
+      } else if (!emitted) {
+        const rawDetail = redactSecrets(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' ').trim());
+        if (rawDetail) {
+          return finish(new AgentError(cliFailureMessage(rawDetail, descriptor.label, code)));
+        }
+        const modelSuffix = modelArg ? ` (${modelArg})` : '';
+        return finish(
+          new AgentError(
+            `${descriptor.label} завершил запрос без ответа${modelSuffix}. Попробуй повторить запрос или выбрать другую модель.`,
+          ),
+        );
       }
       finish();
     });

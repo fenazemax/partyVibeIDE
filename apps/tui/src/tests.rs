@@ -2031,3 +2031,112 @@ fn handoff_slash_commands_emit_handoff_requests() {
     key(&mut app, KeyCode::Enter);
     assert!(wire(&mut app).is_empty());
 }
+
+#[test]
+fn prompt_history_navigation_with_ctrl_and_alt_arrows_preserves_draft_and_deduplicates() {
+    let mut app = app();
+    let user_msg = |id: u64, text: &str| Message {
+        role: Role::User,
+        ..message(id, text)
+    };
+    app.receive(state(
+        "a",
+        vec![
+            user_msg(1, "first prompt"),
+            message(2, "reply 1"),
+            user_msg(3, "second prompt"),
+            user_msg(4, "second prompt"), // consecutive duplicate should be collapsed
+            Message {
+                id: 5,
+                run: "r2".into(),
+                seq: 0,
+                role: Role::User,
+                status: Status::Complete,
+                model: None,
+                text: "with file".into(),
+                tools: vec![],
+                attachments: vec![crate::protocol::Attachment {
+                    id: "att-1".into(),
+                    name: "shot.png".into(),
+                    mime: "image/png".into(),
+                    size: 1024,
+                }],
+            },
+        ],
+    ));
+
+    // Type an unfinished draft
+    app.input(Event::Paste("my unfinished".into()));
+    assert_eq!(app.drafts["a"].text, "my unfinished");
+
+    // Ctrl+Up cycles backward and strips attachment display prefix
+    app.input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)));
+    assert_eq!(app.drafts["a"].text, "with file");
+
+    // Alt+Up works as macOS-friendly alias
+    app.input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+    assert_eq!(app.drafts["a"].text, "second prompt");
+
+    // Next Ctrl+Up skips consecutive duplicate and reaches "first prompt"
+    app.input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)));
+    assert_eq!(app.drafts["a"].text, "first prompt");
+
+    // At oldest entry, extra Ctrl+Up is a no-op
+    assert!(!app.input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL))));
+    assert_eq!(app.drafts["a"].text, "first prompt");
+
+    // Ctrl+Down steps forward and restores saved draft past newest
+    app.input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)));
+    assert_eq!(app.drafts["a"].text, "second prompt");
+    app.input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+    assert_eq!(app.drafts["a"].text, "with file");
+    app.input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)));
+    assert_eq!(app.drafts["a"].text, "my unfinished");
+
+    // Editing a recalled prompt exits history mode so Ctrl+Down does not overwrite edits
+    app.input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)));
+    assert_eq!(app.drafts["a"].text, "with file");
+    key(&mut app, KeyCode::Char('!'));
+    assert_eq!(app.drafts["a"].text, "with file!");
+    assert!(!app.input(Event::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::CONTROL
+    ))));
+    assert_eq!(app.drafts["a"].text, "with file!");
+
+    // Plain Up/Down still moves within multiline text without touching prompt history
+    ctrl(&mut app, 'u');
+    app.input(Event::Paste("line1\nline2".into()));
+    key(&mut app, KeyCode::Up);
+    assert_eq!(app.drafts["a"].text, "line1\nline2");
+}
+
+#[test]
+fn conpty_decodes_ctrl_and_alt_up_down_csi_sequences() {
+    let mut dec = crate::conpty::Decoder::default();
+    let feed = |dec: &mut crate::conpty::Decoder, s: &str| -> Option<Event> {
+        let mut last = None;
+        for u in s.encode_utf16() {
+            if let Some(ev) = dec.unit(true, u) {
+                last = Some(ev);
+            }
+        }
+        last
+    };
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;5A"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;5B"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;3A"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)))
+    );
+    assert_eq!(
+        feed(&mut dec, "\x1b[1;3B"),
+        Some(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)))
+    );
+}

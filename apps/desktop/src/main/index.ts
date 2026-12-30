@@ -1,7 +1,8 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, protocol, screen, shell, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
+import { Readable } from 'node:stream';
 import {
   buildInteractiveLaunchArgs,
   detectInstalledAgents,
@@ -11,6 +12,7 @@ import {
   resolveTerminalAgentExecutable,
 } from '@partyvibe/agent-adapters';
 import {
+  MAX_AGENT_MEDIA_PREVIEW_LENGTH,
   redactSecrets,
   sensitivePrompt,
   type AgentEvent,
@@ -21,6 +23,8 @@ import {
   type CanvasStroke,
   type DesktopCaptureSource,
   type DiffFileStatus,
+  type MediaReadRpcParams,
+  type MediaReadRpcResult,
   type ProjectRecord,
   type PromptAttachment,
   type PromptDelivery,
@@ -43,6 +47,13 @@ import {
   validateAndSaveAttachments,
   type SavedAttachment,
 } from '../daemon/attachments';
+import { AgentMediaStore, type ResolvedAgentMedia } from '../daemon/agent-media';
+import {
+  computeCenteredBoundsOnDisplay,
+  isBoundsVisibleOnDisplays,
+  type StreamDisplayInfo,
+  type StreamWindowState,
+} from '../daemon/stream-window-geometry';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
 import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
@@ -85,6 +96,10 @@ import { UnifiedSessionStore } from '../daemon/session-store';
 import { LocalStateStore } from '../daemon/store';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 import { AgyAcpSessionManager } from '../daemon/agy-acp-sessions';
+import {
+  HelperBridge,
+  buildParentHelpersInstruction,
+} from '../daemon/helper-bridge';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
@@ -98,15 +113,34 @@ const CDP_PORT = Number.isInteger(requestedPort) && requestedPort > 0 && request
 if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
 if (process.platform === 'win32') app.setAppUserModelId('dev.partyvibe.ide');
 
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'partyvibe-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+]);
+
 let mainWindow: BrowserWindow | null = null;
+let partyChatWindow: BrowserWindow | null = null;
+let streamPopoutWindow: BrowserWindow | null = null;
+let lastWindowTheme: { themeId?: string; bg?: string; sym?: string } = {};
 let tray: Tray | null = null;
 let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let sessionStore: UnifiedSessionStore;
+let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
-const nativeRuns = new Map<string, { chatId: string; done: Promise<void> }>();
+let helperBridge: HelperBridge | null = null;
+const activeChatTurnEmitters = new Map<string, (event: AgentEvent) => void>();
+const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
 let desktopUpdates: ReturnType<typeof registerDesktopUpdates>;
 let activeWatchedWorktreeId: string | null = null;
@@ -119,35 +153,23 @@ const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 const ptyCwds = new Map<string, string>();
-const ptyTextBuffers = new Map<string, string>();
+const ptyMirrors = new Map<string, SharedTerminalMirror>();
 const ptyAttentionDetectors = new Map<string, PtyAttentionDetector>();
-const MAX_PTY_TEXT_BUFFER = 16_384;
+const removingWorktreePaths = new Set<string>();
 
-// eslint-disable-next-line no-control-regex
-const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
-
-function appendPtyTextBuffer(id: string, chunk: string): void {
-  const prev = ptyTextBuffers.get(id) ?? '';
-  const combined = prev + chunk;
-  ptyTextBuffers.set(
-    id,
-    combined.length > MAX_PTY_TEXT_BUFFER ? combined.slice(-MAX_PTY_TEXT_BUFFER) : combined,
-  );
+function isPathBeingRemoved(candidatePath?: string | null): boolean {
+  if (!candidatePath || removingWorktreePaths.size === 0) return false;
+  for (const root of removingWorktreePaths) {
+    if (isPathInside(candidatePath, root)) return true;
+  }
+  return false;
 }
 
-function readPtyTextBuffer(id: string): string {
-  const raw = ptyTextBuffers.get(id) ?? '';
-  if (!raw) return '';
-  const cleaned = raw
-    .replace(ANSI_ESCAPE_RE, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .split('\n')
-    .map((line) => line.trimEnd())
-    .filter((line) => line.length > 0)
-    .slice(-80)
-    .join('\n');
-  return redactSecrets(cleaned).slice(-4000);
+function disposePtyMirror(id: string): void {
+  const mirror = ptyMirrors.get(id);
+  if (!mirror) return;
+  ptyMirrors.delete(id);
+  mirror.dispose();
 }
 const tuiEnabled = process.env.PARTYVIBE_TUI !== '0';
 const tui = new TuiHost(
@@ -571,6 +593,49 @@ function createWindow(): void {
     }
     return { action: 'deny' };
   });
+  mainWindow.webContents.on('did-create-window', (childWindow, details) => {
+    if (details.frameName !== 'partyvibe-stream-popout') return;
+    streamPopoutWindow = childWindow;
+    const saved = stateStore?.getStreamPopoutWindowBounds();
+    if (saved) {
+      const workAreas = screen.getAllDisplays().map((d) => d.workArea);
+      if (isBoundsVisibleOnDisplays(saved, workAreas)) {
+        childWindow.setBounds(saved);
+      }
+    }
+    let boundsTimer: ReturnType<typeof setTimeout> | null = null;
+    const persistStreamBounds = () => {
+      if (boundsTimer) clearTimeout(boundsTimer);
+      boundsTimer = setTimeout(() => {
+        boundsTimer = null;
+        if (
+          !streamPopoutWindow ||
+          streamPopoutWindow.isDestroyed() ||
+          streamPopoutWindow.isMinimized() ||
+          streamPopoutWindow.isFullScreen()
+        ) {
+          return;
+        }
+        stateStore?.setStreamPopoutWindowBounds(streamPopoutWindow.getBounds());
+      }, 250);
+    };
+    childWindow.on('move', () => {
+      persistStreamBounds();
+      broadcastStreamWindowState();
+    });
+    childWindow.on('resize', persistStreamBounds);
+    childWindow.on('enter-full-screen', () => broadcastStreamWindowState());
+    childWindow.on('leave-full-screen', () => broadcastStreamWindowState());
+    childWindow.on('always-on-top-changed', () => broadcastStreamWindowState());
+    childWindow.on('closed', () => {
+      if (boundsTimer) clearTimeout(boundsTimer);
+      if (streamPopoutWindow === childWindow) {
+        streamPopoutWindow = null;
+      }
+      broadcastStreamWindowState();
+    });
+    broadcastStreamWindowState();
+  });
   mainWindow.webContents.on('render-process-gone', () => tui.detachAll());
   mainWindow.webContents.on('did-start-navigation', ({ isSameDocument, isMainFrame }) => {
     if (isMainFrame && !isSameDocument) tui.detachAll();
@@ -624,11 +689,240 @@ function createWindow(): void {
   desktopUpdates.refresh();
 }
 
+function broadcastParty(channel: 'party:event' | 'party:snapshot', payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.webContents.send(channel, payload);
+  }
+}
+
+function getPartyChatWindowState(): { open: boolean; alwaysOnTop: boolean } {
+  const open = Boolean(partyChatWindow && !partyChatWindow.isDestroyed());
+  return {
+    open,
+    alwaysOnTop: open ? Boolean(partyChatWindow?.isAlwaysOnTop()) : false,
+  };
+}
+
+function broadcastPartyChatWindowState(): void {
+  const state = getPartyChatWindowState();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('party-chat:windowState', state);
+  }
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.webContents.send('party-chat:windowState', state);
+  }
+}
+
+function getStreamWindowState(): StreamWindowState {
+  const open = Boolean(streamPopoutWindow && !streamPopoutWindow.isDestroyed());
+  if (!open || !streamPopoutWindow) {
+    return { open: false, fullscreen: false, alwaysOnTop: false, displayId: null };
+  }
+  const display = screen.getDisplayMatching(streamPopoutWindow.getBounds());
+  return {
+    open: true,
+    fullscreen: Boolean(streamPopoutWindow.isFullScreen()),
+    alwaysOnTop: Boolean(streamPopoutWindow.isAlwaysOnTop()),
+    displayId: display.id,
+  };
+}
+
+function broadcastStreamWindowState(): void {
+  const state = getStreamWindowState();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('stream-window:state', state);
+  }
+}
+
+function listStreamDisplays(): StreamDisplayInfo[] {
+  const displays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay();
+  const currentWindow =
+    streamPopoutWindow && !streamPopoutWindow.isDestroyed()
+      ? streamPopoutWindow
+      : mainWindow && !mainWindow.isDestroyed()
+        ? mainWindow
+        : null;
+  const currentDisplayId = currentWindow
+    ? screen.getDisplayMatching(currentWindow.getBounds()).id
+    : primary.id;
+  return displays.map((d, idx) => ({
+    id: d.id,
+    label: d.label?.trim() || `Монитор ${idx + 1}`,
+    bounds: { ...d.bounds },
+    workArea: { ...d.workArea },
+    isPrimary: d.id === primary.id,
+    isCurrent: d.id === currentDisplayId,
+  }));
+}
+
+async function moveStreamPopoutToDisplay(
+  displayId?: number,
+  fullscreen?: boolean,
+): Promise<StreamWindowState> {
+  const win = streamPopoutWindow;
+  if (!win || win.isDestroyed()) return getStreamWindowState();
+
+  const displays = screen.getAllDisplays();
+  const fallbackDisplay =
+    mainWindow && !mainWindow.isDestroyed()
+      ? screen.getDisplayMatching(mainWindow.getBounds())
+      : screen.getPrimaryDisplay();
+  const target =
+    (displayId !== undefined ? displays.find((d) => d.id === displayId) : undefined) ??
+    fallbackDisplay;
+  const currentDisplay = screen.getDisplayMatching(win.getBounds());
+  const wasFullscreen = win.isFullScreen();
+
+  if (wasFullscreen && currentDisplay.id !== target.id) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        win.removeListener('leave-full-screen', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 250);
+      win.once('leave-full-screen', done);
+      win.setFullScreen(false);
+    });
+  }
+
+  if (!win.isDestroyed()) {
+    const saved = stateStore?.getStreamPopoutWindowBounds();
+    const nextBounds = computeCenteredBoundsOnDisplay(
+      target.workArea,
+      saved?.width ?? 960,
+      saved?.height ?? 540,
+    );
+    if (!win.isFullScreen()) {
+      if (win.isMinimized()) win.restore();
+      win.setBounds(nextBounds);
+    }
+    if (fullscreen !== undefined && win.isFullScreen() !== fullscreen) {
+      win.setFullScreen(fullscreen);
+    }
+    win.show();
+    win.focus();
+  }
+
+  broadcastStreamWindowState();
+  return getStreamWindowState();
+}
+
+function openPartyChatWindow(): { open: boolean; alwaysOnTop: boolean } {
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    if (partyChatWindow.isMinimized()) partyChatWindow.restore();
+    partyChatWindow.show();
+    partyChatWindow.focus();
+    return getPartyChatWindowState();
+  }
+
+  const saved = stateStore?.getPartyChatWindowBounds();
+  let initialBounds: { x?: number; y?: number; width: number; height: number } = {
+    width: 400,
+    height: 740,
+  };
+  if (saved) {
+    const displays = screen.getAllDisplays();
+    const visibleOnAnyDisplay = displays.some(({ workArea }) => {
+      const overlapX = Math.min(saved.x + saved.width, workArea.x + workArea.width) - Math.max(saved.x, workArea.x);
+      const overlapY = Math.min(saved.y + saved.height, workArea.y + workArea.height) - Math.max(saved.y, workArea.y);
+      return overlapX >= 80 && overlapY >= 80;
+    });
+    if (visibleOnAnyDisplay) {
+      initialBounds = saved;
+    } else {
+      initialBounds = { width: saved.width, height: saved.height };
+    }
+  }
+
+  const bg = lastWindowTheme.bg ?? '#111210';
+  const sym = lastWindowTheme.sym ?? '#f3f1ea';
+
+  partyChatWindow = new BrowserWindow({
+    ...initialBounds,
+    minWidth: 320,
+    minHeight: 460,
+    backgroundColor: bg,
+    title: 'PartyVibe · Пати-чат',
+    icon: resolveWindowIcon(),
+    autoHideMenuBar: true,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    ...(process.platform !== 'darwin'
+      ? {
+          titleBarOverlay: {
+            color: bg,
+            symbolColor: sym,
+            height: TITLEBAR_OVERLAY_HEIGHT,
+          },
+        }
+      : {}),
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  partyChatWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  partyChatWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+
+  let boundsTimer: ReturnType<typeof setTimeout> | null = null;
+  const persistBounds = () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      if (!partyChatWindow || partyChatWindow.isDestroyed() || partyChatWindow.isMinimized()) return;
+      stateStore?.setPartyChatWindowBounds(partyChatWindow.getBounds());
+    }, 250);
+  };
+  partyChatWindow.on('move', persistBounds);
+  partyChatWindow.on('resize', persistBounds);
+  partyChatWindow.on('closed', () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
+    partyChatWindow = null;
+    broadcastPartyChatWindowState();
+  });
+
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
+    const devBase = process.env.ELECTRON_RENDERER_URL.replace('://localhost:', '://127.0.0.1:');
+    const url = new URL(devBase);
+    url.searchParams.set('window', 'party-chat');
+    void partyChatWindow.loadURL(url.toString()).catch(() => {});
+  } else {
+    void partyChatWindow.loadFile(join(__dirname, '../renderer/index.html'), {
+      query: { window: 'party-chat' },
+    });
+  }
+
+  broadcastPartyChatWindowState();
+  return getPartyChatWindowState();
+}
+
+function closePartyChatWindow(): { open: boolean; alwaysOnTop: boolean } {
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.close();
+  }
+  return getPartyChatWindowState();
+}
+
 function cleanupRuntimeResources() {
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.destroy();
+    partyChatWindow = null;
+  }
   worktreeWatcher.stop();
   tui.close();
   agentManager.stopAll();
   agyAcp?.stopAll();
+  void helperBridge?.stop();
   openCode.stopAll();
   tunnelProxy.closeAll();
   partyClient?.disconnectWs();
@@ -660,6 +954,7 @@ function submitOpenCode(
   model?: string,
   attachments?: SavedAttachment[],
   share?: ThreadTarget,
+  contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>,
 ) {
   // Keep the draft until OpenCode accepts this prompt. The live event feed
   // continues independently, but stop must wait for its final status.
@@ -671,7 +966,7 @@ function submitOpenCode(
         resolve({ ok: true });
       }
       emit(event);
-    }, attachments, share).catch((err: unknown) => {
+    }, attachments, share, contextTurns).catch((err: unknown) => {
       if (err instanceof Error && err.name === 'AbortError') return;
       const detail = err instanceof Error ? err.message : String(err);
       if (!submitted) {
@@ -683,9 +978,11 @@ function submitOpenCode(
         delta: `OpenCode: ${detail}\nПроверь OpenCode v2 и модель или открой терминал агента.` }, true);
     }).finally(() => {
       resolve({ ok: false });
-      nativeRuns.delete(worktreeId);
+      if (nativeRuns.get(chatId)?.done === run) {
+        nativeRuns.delete(chatId);
+      }
     });
-    nativeRuns.set(worktreeId, { chatId, done: run });
+    nativeRuns.set(chatId, { worktreeId, chatId, done: run });
   });
 }
 
@@ -697,6 +994,94 @@ async function localWorktree(cwd: string, worktreeId?: string) {
     if (tree) return tree;
   }
   throw new Error('Выбери локальный worktree проекта');
+}
+
+async function resolveLocalWorktreePathById(worktreeId: string): Promise<string | null> {
+  if (!worktreeId) return null;
+  for (const project of stateStore.getState().projects) {
+    const trees = await listWorktrees(project.rootPath, project.id, (path) =>
+      stateStore.getWorktreeVisibility(path)).catch(() => []);
+    const tree = trees.find((item) => item.id === worktreeId);
+    if (tree) return tree.path;
+  }
+  return null;
+}
+
+function registerAgentMediaProtocol(): void {
+  protocol.handle('partyvibe-media', async (request) => {
+    try {
+      const url = new URL(request.url);
+      let resolved: ResolvedAgentMedia;
+
+      if (url.hostname === 'item') {
+        const mediaId = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+        resolved = agentMediaStore.resolveRegisteredMedia(mediaId);
+      } else if (url.hostname === 'worktree') {
+        const rawPath = url.pathname.replace(/^\/+/, '');
+        const slashIdx = rawPath.indexOf('/');
+        if (slashIdx <= 0) {
+          return new Response('Bad media URL', { status: 400 });
+        }
+        const worktreeId = decodeURIComponent(rawPath.slice(0, slashIdx));
+        const relPath = rawPath
+          .slice(slashIdx + 1)
+          .split('/')
+          .map((seg) => decodeURIComponent(seg))
+          .join('/');
+        const wtPath = await resolveLocalWorktreePathById(worktreeId);
+        if (!wtPath) {
+          return new Response('Worktree not found', { status: 404 });
+        }
+        resolved = agentMediaStore.resolveWorktreeMedia(wtPath, relPath);
+      } else {
+        return new Response('Not found', { status: 404 });
+      }
+
+      const totalSize = resolved.sizeBytes;
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (!match) {
+          return new Response('Invalid Range', {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${totalSize}` },
+          });
+        }
+        const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(Number.parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
+          return new Response('Range Not Satisfiable', {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${totalSize}` },
+          });
+        }
+        const stream = createReadStream(resolved.filePath, { start, end });
+        return new Response(Readable.toWeb(stream) as unknown as BodyInit, {
+          status: 206,
+          headers: {
+            'Content-Type': resolved.mimeType,
+            'Content-Length': String(end - start + 1),
+            'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'private, max-age=60',
+          },
+        });
+      }
+
+      const stream = createReadStream(resolved.filePath);
+      return new Response(Readable.toWeb(stream) as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          'Content-Type': resolved.mimeType,
+          'Content-Length': String(totalSize),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=60',
+        },
+      });
+    } catch {
+      return new Response('Media unavailable', { status: 404 });
+    }
+  });
 }
 
 function registerIpcHandlers(): void {
@@ -851,10 +1236,19 @@ function registerIpcHandlers(): void {
       tui.stopWorktree(wtId, worktreePath),
     ];
 
-    const native = nativeRuns.get(wtId);
-    if (native) {
+    for (const native of [...nativeRuns.values()]) {
+      if (native.worktreeId !== wtId) continue;
       openCode.stop(native.chatId);
       cleanupTasks.push(native.done.catch(() => {}));
+    }
+
+    if (helperBridge && sessionStore) {
+      const helpers = sessionStore
+        .listSessions(wtId)
+        .filter((s) => s.sessionKind === 'helper');
+      for (const h of helpers) {
+        cleanupTasks.push(helperBridge.closeHelper({ helperId: h.id }).catch(() => {}));
+      }
     }
 
     let stoppedPtys = 0;
@@ -863,7 +1257,7 @@ function registerIpcHandlers(): void {
         const term = ptySessions.get(ptyId);
         ptySessions.delete(ptyId);
         ptyCwds.delete(ptyId);
-        ptyTextBuffers.delete(ptyId);
+        disposePtyMirror(ptyId);
         ptyAttentionDetectors.get(ptyId)?.dispose();
         ptyAttentionDetectors.delete(ptyId);
         unsharePty(ptyId, null);
@@ -881,6 +1275,8 @@ function registerIpcHandlers(): void {
     }
 
     await Promise.allSettled(cleanupTasks);
+    // Release Windows directory handles held by the idle OpenCode background server.
+    await openCode.releaseIdleServer().catch(() => {});
     return { stoppedPtys, stoppedWatcher };
   }
 
@@ -901,12 +1297,17 @@ function registerIpcHandlers(): void {
       if (!project) throw new Error('Project not found');
 
       // Release all file/dir locks (watchers, agents, Antigravity ACP, TUI, OpenCode, PTYs)
-      // and wait for child process trees to exit before removing the worktree on Windows.
-      await stopWorktreeProcessesAndSessions(opts.projectId, opts.worktreePath);
-      await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
-      return listWorktrees(project.rootPath, project.id, (wtPath) =>
-        stateStore.getWorktreeVisibility(wtPath),
-      );
+      // and prevent renderer from re-spawning watchers/PTYs while removing on Windows.
+      removingWorktreePaths.add(opts.worktreePath);
+      try {
+        await stopWorktreeProcessesAndSessions(opts.projectId, opts.worktreePath);
+        await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
+        return listWorktrees(project.rootPath, project.id, (wtPath) =>
+          stateStore.getWorktreeVisibility(wtPath),
+        );
+      } finally {
+        removingWorktreePaths.delete(opts.worktreePath);
+      }
     },
   );
 
@@ -928,7 +1329,7 @@ function registerIpcHandlers(): void {
       activeWatchedWorktreeId =
         typeof payload === 'object' && payload !== null ? payload.worktreeId ?? null : null;
 
-      if (!worktreePath) {
+      if (!worktreePath || isPathBeingRemoved(worktreePath)) {
         worktreeWatcher.stop();
         activeWatchedWorktreePath = null;
         return { ok: true };
@@ -1020,6 +1421,25 @@ function registerIpcHandlers(): void {
     if (errMsg) throw new Error(errMsg);
     return { ok: true };
   });
+
+  handleIpc(
+    'media:openLocal',
+    async (_e, opts: { mediaId?: string; worktreeId?: string; relPath?: string }) => {
+      let resolved: ResolvedAgentMedia;
+      if (opts.mediaId) {
+        resolved = agentMediaStore.resolveRegisteredMedia(opts.mediaId);
+      } else if (opts.worktreeId && opts.relPath) {
+        const wtPath = await resolveLocalWorktreePathById(opts.worktreeId);
+        if (!wtPath) throw new Error('Worktree не найден');
+        resolved = agentMediaStore.resolveWorktreeMedia(wtPath, opts.relPath);
+      } else {
+        throw new Error('Не указан медиафайл');
+      }
+      const errMsg = await shell.openPath(resolved.filePath);
+      if (errMsg) throw new Error(errMsg);
+      return { ok: true };
+    },
+  );
 
   handleIpc('shell:openExternal', async (_e, url: string) => {
     let parsed: URL;
@@ -1125,7 +1545,8 @@ function registerIpcHandlers(): void {
     openCode.sessions((await localWorktree(cwd)).path, archived, search));
   handleIpc('opencode:manage', async (_e, cwd: string, input: OpenCodeSessionAction) => {
     const tree = await localWorktree(cwd);
-    if (nativeRuns.has(tree.id)) throw new Error('Сначала дождись ответа OpenCode');
+    const hasNativeInWorktree = [...nativeRuns.values()].some((r) => r.worktreeId === tree.id);
+    if (hasNativeInWorktree) throw new Error('Сначала дождись ответа OpenCode');
     return openCode.manage(tree.path, input);
   });
   handleIpc('opencode:new', (_e, id: string) => openCode.reset(id));
@@ -1187,8 +1608,8 @@ function registerIpcHandlers(): void {
     (_e, opts: { themeId?: string; backgroundColor?: string; symbolColor?: string }) => {
       if (typeof opts?.themeId === 'string') {
         tui.setTheme(opts.themeId);
+        lastWindowTheme.themeId = opts.themeId;
       }
-      if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
       const hex = /^#[0-9a-fA-F]{6}$/;
       const bg = typeof opts?.backgroundColor === 'string' && hex.test(opts.backgroundColor)
         ? opts.backgroundColor
@@ -1196,19 +1617,61 @@ function registerIpcHandlers(): void {
       const sym = typeof opts?.symbolColor === 'string' && hex.test(opts.symbolColor)
         ? opts.symbolColor
         : null;
-      if (bg) {
-        mainWindow.setBackgroundColor(bg);
-      }
-      if (process.platform !== 'darwin' && bg && sym && typeof mainWindow.setTitleBarOverlay === 'function') {
-        try {
-          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: TITLEBAR_OVERLAY_HEIGHT });
-        } catch {
-          // ignore on platforms without titleBarOverlay support
+      if (bg) lastWindowTheme.bg = bg;
+      if (sym) lastWindowTheme.sym = sym;
+
+      const applyChrome = (win: BrowserWindow | null) => {
+        if (!win || win.isDestroyed()) return;
+        if (bg) win.setBackgroundColor(bg);
+        if (process.platform !== 'darwin' && bg && sym && typeof win.setTitleBarOverlay === 'function') {
+          try {
+            win.setTitleBarOverlay({ color: bg, symbolColor: sym, height: TITLEBAR_OVERLAY_HEIGHT });
+          } catch {
+            // ignore on platforms without titleBarOverlay support
+          }
         }
+      };
+
+      applyChrome(mainWindow);
+      applyChrome(partyChatWindow);
+      if (partyChatWindow && !partyChatWindow.isDestroyed() && typeof opts?.themeId === 'string') {
+        partyChatWindow.webContents.send('window:themeChanged', opts.themeId);
       }
-      return { ok: true };
+      return { ok: Boolean(mainWindow && !mainWindow.isDestroyed()) };
     },
   );
+  handleIpc('party-chat:openWindow', () => openPartyChatWindow());
+  handleIpc('party-chat:closeWindow', () => closePartyChatWindow());
+  handleIpc('party-chat:getWindowState', () => getPartyChatWindowState());
+  handleIpc('party-chat:setAlwaysOnTop', (_e, enabled: boolean) => {
+    if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+      partyChatWindow.setAlwaysOnTop(Boolean(enabled));
+    }
+    broadcastPartyChatWindowState();
+    return getPartyChatWindowState();
+  });
+  handleIpc('stream-window:listDisplays', () => listStreamDisplays());
+  handleIpc('stream-window:getState', () => getStreamWindowState());
+  handleIpc(
+    'stream-window:moveToDisplay',
+    (_e, opts: { displayId?: number; fullscreen?: boolean }) =>
+      moveStreamPopoutToDisplay(opts?.displayId, opts?.fullscreen),
+  );
+  handleIpc('stream-window:setFullscreen', (_e, enabled: boolean) => {
+    if (streamPopoutWindow && !streamPopoutWindow.isDestroyed()) {
+      streamPopoutWindow.setFullScreen(Boolean(enabled));
+      streamPopoutWindow.focus();
+    }
+    broadcastStreamWindowState();
+    return getStreamWindowState();
+  });
+  handleIpc('stream-window:setAlwaysOnTop', (_e, enabled: boolean) => {
+    if (streamPopoutWindow && !streamPopoutWindow.isDestroyed()) {
+      streamPopoutWindow.setAlwaysOnTop(Boolean(enabled));
+    }
+    broadcastStreamWindowState();
+    return getStreamWindowState();
+  });
   handleIpc('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);
     sessionStore?.clearAgentSession(chatId);
@@ -1265,6 +1728,7 @@ function registerIpcHandlers(): void {
         targetAgentType?: AgentType;
         terminalContextText?: string;
         forceNew?: boolean;
+        hasActiveProcess?: boolean;
       },
     ) => {
       const result = sessionStore.handoffSession(opts);
@@ -1279,6 +1743,31 @@ function registerIpcHandlers(): void {
       return result;
     },
   );
+  handleIpc('helpers:list', (_e, parentSessionId: string) => {
+    return helperBridge ? helperBridge.getHelperStatuses(parentSessionId) : [];
+  });
+  handleIpc('helpers:close', async (_e, opts: { parentSessionId?: string; helperId: string }) => {
+    if (!helperBridge) return { ok: false };
+    return helperBridge.closeHelper(opts);
+  });
+  handleIpc(
+    'helpers:spawn',
+    async (
+      _e,
+      opts: {
+        parentSessionId: string;
+        title: string;
+        prompt: string;
+        agentType?: AgentType;
+        model?: string;
+        isolated?: boolean;
+      },
+    ) => {
+      if (!helperBridge) throw new Error('Helper bridge is not initialized');
+      return helperBridge.spawnHelper(opts);
+    },
+  );
+
   handleIpc('sessions:providerSessions', (_e, sessionId: string) => {
     return sessionStore.listProviderSessions(sessionId);
   });
@@ -1302,6 +1791,11 @@ function registerIpcHandlers(): void {
           }>
         >;
         chatEventsBySession: Record<string, AgentEvent[]>;
+        worktreePrefsById?: Record<
+          string,
+          { chatAgent?: AgentType; tuiAgent?: AgentType; ptyAgent?: AgentType }
+        >;
+        activeSessionIdByWorktree?: Record<string, string>;
       },
     ) => {
       return sessionStore.migrateFromRendererLocalStorage(payload);
@@ -1337,13 +1831,9 @@ function registerIpcHandlers(): void {
         throw new Error('Введите сообщение или прикрепите файл');
       }
       const share = sensitivePrompt(opts.prompt) ? undefined : opts.share;
-      const existingNative = nativeRuns.get(opts.worktreeId);
+      const existingNative = nativeRuns.get(opts.chatId);
       if (existingNative) {
-        if (
-          opts.agentType === 'opencode' &&
-          existingNative.chatId === opts.chatId &&
-          opts.delivery
-        ) {
+        if (opts.agentType === 'opencode' && opts.delivery) {
           const submitted = await openCode.submitToRunning(
             opts.chatId,
             opts.prompt,
@@ -1353,7 +1843,7 @@ function registerIpcHandlers(): void {
           );
           return { ok: true, inboxId: submitted.inboxId, delivery: submitted.delivery };
         }
-        throw new Error('OpenCode ещё работает в этом worktree');
+        throw new Error('OpenCode ещё работает в этой сессии');
       }
       if (opts.agentType === 'opencode' && opts.delivery) {
         // Never turn a stale inbox submission into a new, independently published run.
@@ -1370,14 +1860,35 @@ function registerIpcHandlers(): void {
           });
         }
         if (!localOnly) publish(event);
+        if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {
+          if (activeChatTurnEmitters.get(opts.chatId) === turnEmitter) {
+            activeChatTurnEmitters.delete(opts.chatId);
+          }
+        }
         if (opts.worktreeId !== activeWatchedWorktreeId && (event.type === 'tool_result' ||
             (event.type === 'status' && (event.state === 'idle' || event.state === 'error')))) {
           partyClient.refreshPublishedDiff(opts.worktreeId, opts.cwd);
         }
       };
+      const turnEmitter = (event: AgentEvent) => emit(event);
+      activeChatTurnEmitters.set(opts.chatId, turnEmitter);
+      const baseContextTurns =
+        opts.contextTurns && opts.contextTurns.length > 0
+          ? opts.contextTurns
+          : sessionStore?.getConversationTurns(opts.chatId, 12);
+      const isFirstTurnOfNormalSession =
+        Boolean(helperBridge?.apiUrl) &&
+        !helperBridge?.isHelperSession(opts.chatId) &&
+        (sessionStore?.countSessionEvents(opts.chatId) ?? 0) === 0;
+      const effectiveContextTurns = isFirstTurnOfNormalSession
+        ? [
+            { role: 'assistant' as const, text: buildParentHelpersInstruction() },
+            ...(baseContextTurns ?? []),
+          ]
+        : baseContextTurns;
       if (opts.agentType === 'opencode') {
-        agentManager.stop(opts.worktreeId);
-        agyAcp.stop(opts.worktreeId);
+        agentManager.stop(opts.worktreeId, opts.chatId);
+        agyAcp.stop(opts.worktreeId, opts.chatId);
         const existingOc = sessionStore?.getAgentSession('opencode', opts.chatId);
         if (existingOc?.sessionId && !stateStore.getState().openCodeSessions[opts.chatId]) {
           stateStore.setOpenCodeSession(opts.chatId, existingOc.sessionId);
@@ -1391,6 +1902,7 @@ function registerIpcHandlers(): void {
           opts.model,
           savedAttachments,
           share,
+          effectiveContextTurns,
         );
         const ocSessionId = stateStore.getState().openCodeSessions[opts.chatId];
         if (ocSessionId) {
@@ -1399,7 +1911,7 @@ function registerIpcHandlers(): void {
         return res;
       }
       if (opts.agentType === 'agy') {
-        agentManager.stop(opts.worktreeId);
+        agentManager.stop(opts.worktreeId, opts.chatId);
         const ok = agyAcp.runPrompt({
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
@@ -1409,15 +1921,12 @@ function registerIpcHandlers(): void {
           model: opts.model,
           effort: opts.effort,
           attachments: savedAttachments,
+          contextTurns: effectiveContextTurns,
           delivery: opts.delivery,
         });
         return { ok };
       }
-      agyAcp.stop(opts.worktreeId);
-      const effectiveContextTurns =
-        opts.contextTurns && opts.contextTurns.length > 0
-          ? opts.contextTurns
-          : sessionStore?.getConversationTurns(opts.chatId, 12);
+      agyAcp.stop(opts.worktreeId, opts.chatId);
       const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
@@ -1427,20 +1936,40 @@ function registerIpcHandlers(): void {
         opts.model,
         opts.effort,
         savedAttachments,
-        { chatId: opts.chatId, contextTurns: effectiveContextTurns, delivery: opts.delivery },
+        {
+          chatId: opts.chatId,
+          contextTurns: effectiveContextTurns,
+          delivery: opts.delivery,
+          extraEnv: helperBridge?.getEnvForSession(opts.chatId, opts.worktreeId),
+        },
       );
       return { ok };
     },
   );
 
-  handleIpc('agents:stop', async (_e, worktreeId: string) => {
-    const run = nativeRuns.get(worktreeId);
-    if (run) {
+  handleIpc('agents:stop', async (_e, worktreeId: string, chatId?: string) => {
+    if (chatId) {
+      const run = nativeRuns.get(chatId);
+      if (run) {
+        openCode.stop(run.chatId);
+        await run.done;
+      } else if (agyAcp.stop(worktreeId, chatId)) {
+        partyClient.endAgentRun(worktreeId);
+      } else if (agentManager.stop(worktreeId, chatId)) {
+        partyClient.endAgentRun(worktreeId);
+      }
+      return { ok: true };
+    }
+    const matchingNative = [...nativeRuns.values()].filter((r) => r.worktreeId === worktreeId);
+    for (const run of matchingNative) {
       openCode.stop(run.chatId);
-      await run.done;
-    } else if (agyAcp.stop(worktreeId)) {
-      partyClient.endAgentRun(worktreeId);
-    } else if (agentManager.stop(worktreeId)) {
+    }
+    if (matchingNative.length > 0) {
+      await Promise.all(matchingNative.map((r) => r.done.catch(() => {})));
+    }
+    const stoppedAgy = agyAcp.stop(worktreeId);
+    const stoppedCli = agentManager.stop(worktreeId);
+    if (stoppedAgy || stoppedCli) {
       partyClient.endAgentRun(worktreeId);
     }
     return { ok: true };
@@ -1555,9 +2084,11 @@ function registerIpcHandlers(): void {
     if (typeof text === 'string') tui.input(id, text, true);
   });
 
-  handleIpc('pty:captureBuffer', (event, id: string) => {
+  handleIpc('pty:captureBuffer', async (event, id: string) => {
     if (!fromDesktop(event) || typeof id !== 'string') return '';
-    return readPtyTextBuffer(id);
+    const mirror = ptyMirrors.get(id);
+    if (!mirror) return '';
+    return mirror.readCleanText();
   });
 
   handleIpc(
@@ -1579,12 +2110,13 @@ function registerIpcHandlers(): void {
     ) => {
       desktopUpdates.assertCanStartWork();
       if (opts.id.startsWith('tui:')) throw new Error('Reserved terminal ID');
+      if (isPathBeingRemoved(opts.cwd)) throw new Error('Worktree сейчас удаляется');
       const existing = ptySessions.get(opts.id);
       if (existing) {
         existing.kill();
         ptySessions.delete(opts.id);
         ptyCwds.delete(opts.id);
-        ptyTextBuffers.delete(opts.id);
+        disposePtyMirror(opts.id);
         unsharePty(opts.id, null);
       }
 
@@ -1628,7 +2160,17 @@ function registerIpcHandlers(): void {
         args = descriptor ? ['-c', `${agentCommand}; exec "${chosenShell.executable}"`] : [];
       }
 
-      const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+      const helperEnv = helperBridge?.getEnvForSession(
+        opts.chatSessionId || opts.id,
+        opts.localWorktreeId || '',
+        process.env,
+      );
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(helperEnv ?? {}),
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor',
+      };
       if (descriptor && chosenShell.id !== 'wsl') {
         const { file: executable } = await resolveTerminalAgentExecutable(descriptor.command);
         if (isAbsolute(executable)) env.PATH = `${dirname(executable)}${delimiter}${env.PATH ?? ''}`;
@@ -1645,6 +2187,8 @@ function registerIpcHandlers(): void {
 
       ptySessions.set(opts.id, term);
       ptyCwds.set(opts.id, opts.cwd || process.cwd());
+      const mirror = new SharedTerminalMirror(spawnCols, spawnRows);
+      ptyMirrors.set(opts.id, mirror);
 
       if (opts.localWorktreeId && opts.agentType) {
         const wtIdForNotify = opts.localWorktreeId;
@@ -1667,7 +2211,6 @@ function registerIpcHandlers(): void {
       }
 
       if (opts.shareWithParty && opts.localWorktreeId) {
-        const mirror = new SharedTerminalMirror(spawnCols, spawnRows);
         const info: SharedPtyInfo = {
           localWorktreeId: opts.localWorktreeId,
           sessionId: opts.id,
@@ -1693,14 +2236,13 @@ function registerIpcHandlers(): void {
 
       term.onData((data) => {
         if (ptySessions.get(opts.id) !== term) return;
-        appendPtyTextBuffer(opts.id, data);
+        ptyMirrors.get(opts.id)?.write(data);
         ptyAttentionDetectors.get(opts.id)?.feed(data);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
         const shared = sharedPtySessions.get(opts.id);
         if (shared) {
-          shared.mirror.write(data);
           const slot = sharedPtySlotKey(shared.localWorktreeId, shared.channel);
           if (sharedPtyBySlot.get(slot) === shared.sessionId) {
             queueSharedPtyOutput(shared, data);
@@ -1712,7 +2254,7 @@ function registerIpcHandlers(): void {
         if (ptySessions.get(opts.id) !== term) return;
         ptySessions.delete(opts.id);
         ptyCwds.delete(opts.id);
-        ptyTextBuffers.delete(opts.id);
+        disposePtyMirror(opts.id);
         const detector = ptyAttentionDetectors.get(opts.id);
         ptyAttentionDetectors.delete(opts.id);
         detector?.notifyExit(exitCode);
@@ -1750,8 +2292,10 @@ function registerIpcHandlers(): void {
       if (term && (term.cols !== payload.cols || term.rows !== payload.rows)) {
         term.resize(payload.cols, payload.rows);
       }
+      const mirror = ptyMirrors.get(payload.id);
+      const resized = mirror ? mirror.resize(payload.cols, payload.rows) : false;
       const shared = sharedPtySessions.get(payload.id);
-      if (shared && shared.mirror.resize(payload.cols, payload.rows)) {
+      if (shared && (resized || shared.mirror.resize(payload.cols, payload.rows))) {
         const slot = sharedPtySlotKey(shared.localWorktreeId, shared.channel);
         if (sharedPtyBySlot.get(slot) === shared.sessionId) {
           publishSharedPtySnapshot(shared, true);
@@ -1774,7 +2318,7 @@ function registerIpcHandlers(): void {
       term.kill();
       ptySessions.delete(id);
       ptyCwds.delete(id);
-      ptyTextBuffers.delete(id);
+      disposePtyMirror(id);
       unsharePty(id, null);
     }
   });
@@ -2063,6 +2607,21 @@ function registerIpcHandlers(): void {
       partyClient.callRpc(opts.targetWorktreeId, 'fs.read', { relPath: opts.relPath }),
   );
   handleIpc(
+    'party:remoteReadMedia',
+    (_e, opts: { targetWorktreeId: string } & MediaReadRpcParams) =>
+      partyClient.callRpc<MediaReadRpcResult>(
+        opts.targetWorktreeId,
+        'media.read',
+        {
+          ...(opts.mediaId ? { mediaId: opts.mediaId } : {}),
+          ...(opts.relPath ? { relPath: opts.relPath } : {}),
+          ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+          ...(opts.length !== undefined ? { length: opts.length } : {}),
+        },
+        15000,
+      ),
+  );
+  handleIpc(
     'party:remoteFileDiff',
     (_e, opts: { targetWorktreeId: string; relPath: string; status: DiffFileStatus }) =>
       partyClient.callRpc(opts.targetWorktreeId, 'git.fileDiff', {
@@ -2269,6 +2828,23 @@ app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
   stateStore = new LocalStateStore(app.getPath('userData'));
   sessionStore = new UnifiedSessionStore(join(app.getPath('userData'), 'partyvibe-sessions.sqlite'));
+  agentMediaStore = new AgentMediaStore(app.getPath('userData'), {
+    createImagePreview: (filePath, mimeType) => {
+      if (mimeType === 'image/gif') return undefined;
+      const img = nativeImage.createFromPath(filePath);
+      if (img.isEmpty()) return undefined;
+      const { width, height } = img.getSize();
+      const maxSide = 480;
+      const resized =
+        Math.max(width, height) > maxSide
+          ? img.resize(width >= height ? { width: maxSide } : { height: maxSide })
+          : img;
+      const jpg = resized.toJPEG(76);
+      const dataUrl = `data:image/jpeg;base64,${jpg.toString('base64')}`;
+      return dataUrl.length <= MAX_AGENT_MEDIA_PREVIEW_LENGTH ? dataUrl : undefined;
+    },
+  });
+  registerAgentMediaProtocol();
   sessionStore.migrateFromLocalState(stateStore.getState());
   sessionStore.migrateFromTuiSqlite(join(app.getPath('userData'), 'tui', 'sessions.sqlite'));
 
@@ -2313,6 +2889,201 @@ app.whenReady().then(() => {
       },
     },
   );
+  const runInternalSessionTurn = async (opts: {
+    session: UnifiedSessionRecord;
+    cwd: string;
+    prompt: string;
+    onEvent?: (event: AgentEvent) => void;
+  }) => {
+    const { session, cwd, prompt } = opts;
+    const runId = crypto.randomUUID();
+    const emit = (event: AgentEvent) => {
+      const enriched = { ...event, runId };
+      sessionStore?.appendEvent(session.id, enriched);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('agents:event', {
+          worktreeId: session.worktreeId,
+          chatId: session.id,
+          source: session.agentType,
+          event: enriched,
+        });
+      }
+      opts.onEvent?.(enriched);
+    };
+    if (session.agentType === 'opencode') {
+      await submitOpenCode(session.worktreeId, session.id, cwd, prompt, emit, session.model);
+      const ocSessionId = stateStore.getState().openCodeSessions[session.id];
+      if (ocSessionId) sessionStore?.setAgentSession('opencode', session.id, ocSessionId, cwd);
+      return;
+    }
+    if (session.agentType === 'agy') {
+      agyAcp.runPrompt({
+        worktreeId: session.worktreeId,
+        chatId: session.id,
+        cwd,
+        prompt,
+        emit,
+        model: session.model,
+        effort: session.effort,
+      });
+      return;
+    }
+    await agentManager.runPrompt(
+      session.worktreeId,
+      cwd,
+      session.agentType,
+      prompt,
+      (_wtId, ev) => emit(ev),
+      session.model,
+      session.effort,
+      undefined,
+      {
+        chatId: session.id,
+        extraEnv: helperBridge?.getEnvForSession(session.id, session.worktreeId),
+      },
+    );
+  };
+  helperBridge = new HelperBridge(sessionStore, {
+    resolveWorktreeCwd: async (worktreeId, isolated) => {
+      for (const project of stateStore.getState().projects) {
+        const trees = await listWorktrees(project.rootPath, project.id, (p) =>
+          stateStore.getWorktreeVisibility(p),
+        ).catch(() => []);
+        const found = trees.find((t) => t.id === worktreeId);
+        if (found) {
+          if (isolated) {
+            const branchName = `helper/${Date.now().toString(36)}`;
+            const created = await createWorktree(project.rootPath, branchName);
+            return { worktreeId: `${project.id}:${created.path.toLowerCase()}`, cwd: created.path };
+          }
+          return { worktreeId: found.id, cwd: found.path };
+        }
+      }
+      throw new Error(`Worktree не найден: ${worktreeId}`);
+    },
+    startHelperTurn: async ({ helperSession, cwd, prompt }) => {
+      let lastText = '';
+      await runInternalSessionTurn({
+        session: helperSession,
+        cwd,
+        prompt,
+        onEvent: (ev) => {
+          helperBridge?.onHelperActivity(helperSession.id);
+          if (ev.type === 'assistant_text' && ev.delta) {
+            lastText = (lastText + ev.delta).slice(-2000);
+          }
+          if (ev.type === 'status' && (ev.state === 'idle' || ev.state === 'error')) {
+            void helperBridge?.onHelperTurnFinished(helperSession.id, ev.state, lastText);
+          }
+        },
+      });
+    },
+    stopHelperTurn: async (worktreeId, helperSessionId) => {
+      const native = nativeRuns.get(helperSessionId);
+      if (native) {
+        openCode.stop(native.chatId);
+        await native.done.catch(() => {});
+      }
+      agyAcp.stop(worktreeId, helperSessionId);
+      agentManager.stop(worktreeId, helperSessionId);
+    },
+    emitEventToSession: (worktreeId, sessionId, agentType, event) => {
+      sessionStore?.appendEvent(sessionId, event);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('agents:event', {
+          worktreeId,
+          chatId: sessionId,
+          source: agentType,
+          event,
+        });
+      }
+    },
+    notifySessionsChanged: (worktreeId) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sessions:changed', {
+          worktreeId,
+          sessions: sessionStore.listSessions(worktreeId),
+        });
+      }
+    },
+    wakeParentSession: async ({ parentSession, helperSession, status, summary }) => {
+      const target = await (async () => {
+        for (const project of stateStore.getState().projects) {
+          const trees = await listWorktrees(project.rootPath, project.id, (p) =>
+            stateStore.getWorktreeVisibility(p),
+          ).catch(() => []);
+          const found = trees.find((t) => t.id === parentSession.worktreeId);
+          if (found) return found.path;
+        }
+        return null;
+      })();
+      if (!target) return;
+      const statusRu =
+        status === 'completed'
+          ? 'завершил работу'
+          : status === 'failed'
+            ? 'завершился с ошибкой'
+            : status === 'blocked'
+              ? 'заблокирован'
+              : status;
+      const wakePrompt = `[Напарник «${helperSession.title}» (${helperSession.id}) ${statusRu}]\nИтог:\n${summary}\n\nПроверь результат напарника и выпиши итоговый ответ пользователю.`;
+      await runInternalSessionTurn({
+        session: parentSession,
+        cwd: target,
+        prompt: wakePrompt,
+      });
+    },
+    sendAgentMedia: async ({ sessionId, worktreeId, rawPath, caption }) => {
+      const worktreePath = (await resolveLocalWorktreePathById(worktreeId)) ?? undefined;
+      const saved = agentMediaStore.saveAgentMedia({
+        worktreeId,
+        worktreePath,
+        sessionId,
+        rawPath,
+        caption,
+      });
+      const session = sessionStore.getSession(sessionId);
+      const agentType: AgentType = session?.agentType ?? 'claude';
+      const event: Extract<AgentEvent, { type: 'agent_media' }> = {
+        id: `media-${crypto.randomUUID()}`,
+        ts: Date.now(),
+        type: 'agent_media',
+        mediaId: saved.mediaId,
+        kind: saved.kind,
+        name: saved.name,
+        mimeType: saved.mimeType,
+        sizeBytes: saved.sizeBytes,
+        ...(saved.caption ? { caption: saved.caption } : {}),
+        ...(saved.previewDataUrl ? { previewDataUrl: saved.previewDataUrl } : {}),
+        ...(saved.relPath ? { relPath: saved.relPath } : {}),
+      };
+      const activeEmit = activeChatTurnEmitters.get(sessionId);
+      if (activeEmit) {
+        activeEmit(event);
+      } else {
+        sessionStore?.appendEvent(sessionId, event);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('agents:event', {
+            worktreeId,
+            chatId: sessionId,
+            source: agentType,
+            event,
+          });
+        }
+      }
+      return {
+        mediaId: saved.mediaId,
+        kind: saved.kind,
+        name: saved.name,
+        mimeType: saved.mimeType,
+        sizeBytes: saved.sizeBytes,
+        ...(saved.caption ? { caption: saved.caption } : {}),
+      };
+    },
+  });
+  void helperBridge.start(app.getPath('userData')).catch((err) => {
+    console.error('[helper-bridge] failed to start:', err);
+  });
   tui.setUnifiedBridge({
     sessionStore,
     onSessionsChanged: (worktreeId, activeSessionId) => {
@@ -2510,19 +3281,16 @@ app.whenReady().then(() => {
       if (msg.type === 'desktop.release') {
         desktopUpdates?.forceRefresh();
       }
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('party:event', msg);
-      }
+      broadcastParty('party:event', msg);
     },
     (snapshot) => {
       if (snapshot.connected && !connected) desktopUpdates.refresh();
       connected = snapshot.connected;
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('party:snapshot', snapshot);
-      }
+      broadcastParty('party:snapshot', snapshot);
     },
     announceSharedPtys,
   );
+  partyClient.setAgentMediaStore(agentMediaStore);
   desktopUpdates = registerDesktopUpdates(() => mainWindow, () => {
     if (nativeRuns.size || agyAcp.hasActiveRun() || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
     if (tui.dirtyWorktrees.length) return 'Отправьте или очистите черновики TUI во всех проектах.';

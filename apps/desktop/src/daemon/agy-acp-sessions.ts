@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { terminateChildAndWait } from './process-utils';
 import type { AgentBackgroundTask, AgentEvent, AgentTodoItem, PromptDelivery } from '@partyvibe/shared';
 import {
+  buildPromptWithConversationContext,
   DEFAULT_IMAGE_ONLY_PROMPT,
   extractBackgroundTaskFromToolCall,
   extractQuestionFromToolInput,
@@ -10,6 +11,7 @@ import {
   resolveAgentLaunch,
   summarizeToolInput,
   type AgentEffort,
+  type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import { splitSavedAttachmentsForEvent, type SavedAttachment } from './attachments';
 import type { AgentSessionStore } from './agent-manager';
@@ -223,6 +225,72 @@ export function parseAcpSessionUpdate(
     return events;
   }
 
+  if (kind === 'usage_update') {
+    const usedRaw =
+      typeof update.used === 'number'
+        ? update.used
+        : typeof update.usedTokens === 'number'
+          ? update.usedTokens
+          : typeof update.totalTokens === 'number'
+            ? update.totalTokens
+            : undefined;
+    const sizeRaw =
+      typeof update.size === 'number'
+        ? update.size
+        : typeof update.contextWindow === 'number'
+          ? update.contextWindow
+          : undefined;
+    if (usedRaw !== undefined && Number.isFinite(usedRaw) && usedRaw >= 0) {
+      events.push({
+        id: makeId(),
+        ts,
+        type: 'context_usage',
+        usedTokens: Math.round(usedRaw),
+        ...(sizeRaw !== undefined && Number.isFinite(sizeRaw) && sizeRaw > 0
+          ? { contextWindow: Math.round(sizeRaw) }
+          : {}),
+      });
+    }
+    return events;
+  }
+
+  if (kind === 'compaction' || kind === 'context_compacted' || kind === 'session_compacted') {
+    const preTokens =
+      typeof update.preTokens === 'number' && Number.isFinite(update.preTokens)
+        ? Math.max(0, Math.round(update.preTokens))
+        : typeof update.pre_tokens === 'number' && Number.isFinite(update.pre_tokens)
+          ? Math.max(0, Math.round(update.pre_tokens))
+          : undefined;
+    const postTokens =
+      typeof update.postTokens === 'number' && Number.isFinite(update.postTokens)
+        ? Math.max(0, Math.round(update.postTokens))
+        : typeof update.post_tokens === 'number' && Number.isFinite(update.post_tokens)
+          ? Math.max(0, Math.round(update.post_tokens))
+          : undefined;
+    const summary =
+      typeof update.summary === 'string' && update.summary.trim()
+        ? update.summary.trim()
+        : undefined;
+    events.push({
+      id: makeId(),
+      ts,
+      type: 'context_compaction',
+      trigger: update.trigger === 'manual' ? 'manual' : 'auto',
+      ...(preTokens !== undefined ? { preTokens } : {}),
+      ...(postTokens !== undefined ? { postTokens } : {}),
+      ...(summary ? { summary } : {}),
+    });
+    if (postTokens !== undefined) {
+      events.push({
+        id: makeId(),
+        ts,
+        type: 'context_usage',
+        usedTokens: postTokens,
+      });
+    }
+    return events;
+  }
+
   return events;
 }
 
@@ -270,14 +338,15 @@ export class AgyAcpSessionManager {
   private nextRpcId = 1;
   private pendingRpcs = new Map<number, PendingRpc>();
   private stdoutBuf = '';
-  private activeByWorktree = new Map<string, ActiveRun>();
+  private activeByChat = new Map<string, ActiveRun>();
+  private latestRunByChat = new Map<string, symbol>();
   private activeBySession = new Map<string, ActiveRun>();
   private pendingPermissions = new Map<string, PendingPermission>();
 
   constructor(private readonly sessionStore?: AgentSessionStore) {}
 
   hasActiveRun(): boolean {
-    return this.activeByWorktree.size > 0;
+    return this.activeByChat.size > 0;
   }
 
   hasPendingPermission(chatId: string, requestId: string): boolean {
@@ -313,28 +382,43 @@ export class AgyAcpSessionManager {
     return true;
   }
 
-  stop(worktreeId: string): boolean {
-    const active = this.activeByWorktree.get(worktreeId);
-    if (!active) return false;
-    if (active.sessionId) {
-      this.sendJson({
-        jsonrpc: '2.0',
-        method: 'session/cancel',
-        params: { sessionId: active.sessionId },
-      });
+  stop(worktreeId: string, chatId?: string): boolean {
+    if (chatId) {
+      const active = this.activeByChat.get(chatId);
+      if (!active) return false;
+      if (active.sessionId) {
+        this.sendJson({
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId: active.sessionId },
+        });
+      }
+      return true;
     }
-    return true;
+    let stopped = false;
+    for (const active of this.activeByChat.values()) {
+      if (active.worktreeId !== worktreeId) continue;
+      stopped = true;
+      if (active.sessionId) {
+        this.sendJson({
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId: active.sessionId },
+        });
+      }
+    }
+    return stopped;
   }
 
   /**
    * Release any ACP session/process locks before deleting a worktree.
-   * Cancels and removes the target worktree's session; if no other worktree
+   * Cancels and removes all active sessions for the target worktree; if no other worktree
    * has an active ACP turn, terminates the shared ACP process so Windows
    * directory handles are released (it will respawn lazily on the next prompt).
    */
   async releaseWorktree(worktreeId: string): Promise<void> {
-    const active = this.activeByWorktree.get(worktreeId);
-    if (active) {
+    for (const [chatId, active] of [...this.activeByChat.entries()]) {
+      if (active.worktreeId !== worktreeId) continue;
       if (active.sessionId) {
         this.sendJson({
           jsonrpc: '2.0',
@@ -343,7 +427,8 @@ export class AgyAcpSessionManager {
         });
         this.activeBySession.delete(active.sessionId);
       }
-      this.activeByWorktree.delete(worktreeId);
+      this.activeByChat.delete(chatId);
+      this.latestRunByChat.delete(chatId);
       for (const [reqId, perm] of [...this.pendingPermissions.entries()]) {
         if (perm.chatId === active.chatId) {
           this.pendingPermissions.delete(reqId);
@@ -351,7 +436,7 @@ export class AgyAcpSessionManager {
       }
     }
 
-    if (this.activeByWorktree.size === 0 && this.proc) {
+    if (this.activeByChat.size === 0 && this.proc) {
       const proc = this.proc;
       this.proc = null;
       this.initialized = null;
@@ -364,7 +449,7 @@ export class AgyAcpSessionManager {
   }
 
   stopAll(): void {
-    for (const active of this.activeByWorktree.values()) {
+    for (const active of this.activeByChat.values()) {
       if (active.sessionId) {
         this.sendJson({
           jsonrpc: '2.0',
@@ -373,7 +458,8 @@ export class AgyAcpSessionManager {
         });
       }
     }
-    this.activeByWorktree.clear();
+    this.activeByChat.clear();
+    this.latestRunByChat.clear();
     this.activeBySession.clear();
     this.pendingPermissions.clear();
     for (const rpc of this.pendingRpcs.values()) {
@@ -548,11 +634,15 @@ export class AgyAcpSessionManager {
     model?: string;
     effort?: AgentEffort;
     attachments?: SavedAttachment[];
+    contextTurns?: ConversationTurn[];
     delivery?: PromptDelivery;
   }): boolean {
-    if (this.activeByWorktree.has(opts.worktreeId)) {
-      this.stop(opts.worktreeId);
+    if (this.activeByChat.has(opts.chatId)) {
+      this.stop(opts.worktreeId, opts.chatId);
     }
+
+    const runToken = Symbol('agy-run');
+    this.latestRunByChat.set(opts.chatId, runToken);
 
     const messageId = `msg-${makeId()}`;
     const { imagePreviews: previewAttachments, fileAttachments } = splitSavedAttachmentsForEvent(opts.attachments);
@@ -567,7 +657,7 @@ export class AgyAcpSessionManager {
     });
     opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'thinking' });
 
-    void this.executePrompt(opts, messageId);
+    void this.executePrompt(opts, messageId, runToken);
     return true;
   }
 
@@ -581,11 +671,15 @@ export class AgyAcpSessionManager {
       model?: string;
       effort?: AgentEffort;
       attachments?: SavedAttachment[];
+      contextTurns?: ConversationTurn[];
     },
     messageId: string,
+    runToken: symbol,
   ): Promise<void> {
+    const isSuperseded = () => this.latestRunByChat.get(opts.chatId) !== runToken;
     try {
       await this.ensureProcess();
+      if (isSuperseded()) return;
 
       const savedSessionId = this.sessionStore?.getAgentSession('agy', opts.chatId)?.sessionId;
       let sessionId: string | undefined;
@@ -639,7 +733,7 @@ export class AgyAcpSessionManager {
         state: createAcpTurnState(),
         emit: opts.emit,
       };
-      this.activeByWorktree.set(opts.worktreeId, active);
+      this.activeByChat.set(opts.chatId, active);
       this.activeBySession.set(sessionId, active);
 
       const promptBlocks: Array<Record<string, unknown>> = [];
@@ -651,8 +745,12 @@ export class AgyAcpSessionManager {
             ? DEFAULT_IMAGE_ONLY_PROMPT
             : 'Посмотри прикреплённые файлы.'
           : '');
-      if (cleanText) {
-        promptBlocks.push({ type: 'text', text: cleanText });
+      const effectiveText =
+        !savedSessionId && opts.contextTurns?.length && cleanText
+          ? buildPromptWithConversationContext(cleanText, opts.contextTurns)
+          : cleanText;
+      if (effectiveText) {
+        promptBlocks.push({ type: 'text', text: effectiveText });
       }
       const nonImageFiles: SavedAttachment[] = [];
       for (const att of opts.attachments ?? []) {
@@ -679,17 +777,43 @@ export class AgyAcpSessionManager {
         });
       }
 
+      let promptResult: unknown;
       try {
-        await this.request('session/prompt', {
+        promptResult = await this.request('session/prompt', {
           sessionId,
           prompt: promptBlocks,
         });
       } finally {
-        if (this.activeByWorktree.get(opts.worktreeId) === active) {
-          this.activeByWorktree.delete(opts.worktreeId);
+        if (this.activeByChat.get(opts.chatId) === active) {
+          this.activeByChat.delete(opts.chatId);
         }
         if (this.activeBySession.get(sessionId) === active) {
           this.activeBySession.delete(sessionId);
+        }
+      }
+
+      if (isSuperseded()) return;
+
+      if (promptResult && typeof promptResult === 'object') {
+        const usageObj = (promptResult as Record<string, unknown>).usage;
+        if (usageObj && typeof usageObj === 'object') {
+          const u = usageObj as Record<string, unknown>;
+          const inp = typeof u.inputTokens === 'number' ? u.inputTokens : typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+          const out = typeof u.outputTokens === 'number' ? u.outputTokens : typeof u.output_tokens === 'number' ? u.output_tokens : 0;
+          const cacheRead = typeof u.cachedReadTokens === 'number' ? u.cachedReadTokens : typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0;
+          const total = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out + cacheRead;
+          if (Number.isFinite(total) && total > 0) {
+            opts.emit({
+              id: makeId(),
+              ts: Date.now(),
+              type: 'context_usage',
+              usedTokens: Math.round(total),
+              ...(inp > 0 ? { inputTokens: Math.round(inp) } : {}),
+              ...(out > 0 ? { outputTokens: Math.round(out) } : {}),
+              ...(cacheRead > 0 ? { cacheReadTokens: Math.round(cacheRead) } : {}),
+              ...(opts.model ? { model: opts.model } : {}),
+            });
+          }
         }
       }
 
@@ -700,6 +824,7 @@ export class AgyAcpSessionManager {
         opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'waiting_input' });
       }
     } catch (err) {
+      if (isSuperseded()) return;
       const msg = err instanceof Error ? err.message : String(err);
       opts.emit({
         id: makeId(),

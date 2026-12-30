@@ -8,14 +8,17 @@ import {
   type SessionMessageInfo,
 } from '@opencode/client';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { terminateChildAndWait } from './process-utils';
 import {
   buildPromptWithAttachments,
+  buildPromptWithConversationContext,
   DEFAULT_ATTACHMENT_ONLY_PROMPT,
   DEFAULT_IMAGE_ONLY_PROMPT,
   extractBackgroundTaskFromToolCall,
   extractTodoItemsFromToolInput,
   resolveAgentLaunch,
   summarizeToolInput,
+  type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import {
   isSafeImageDataUrl,
@@ -185,6 +188,16 @@ export class PrivateOpenCodeServer {
     this.starting = null;
     killServerProcess(child);
   }
+
+  async stopAndWait(): Promise<void> {
+    const child = this.child;
+    this.child = null;
+    this.client = null;
+    this.starting = null;
+    if (child) {
+      await terminateChildAndWait(child);
+    }
+  }
 }
 
 async function fetchEnabledChatModels(
@@ -248,8 +261,25 @@ export function modelRef(value: string): ModelRef {
   return { providerID: name.slice(0, slash), id: name.slice(slash + 1), ...(variant && { variant }) };
 }
 
+function tokenUsageTotal(tokens?: {
+  input?: number;
+  output?: number;
+  reasoning?: number;
+  cache?: { read?: number; write?: number };
+}): number | undefined {
+  if (!tokens) return undefined;
+  const total =
+    (tokens.input ?? 0) +
+    (tokens.cache?.read ?? 0) +
+    (tokens.cache?.write ?? 0) +
+    (tokens.output ?? 0) +
+    (tokens.reasoning ?? 0);
+  return Number.isFinite(total) && total > 0 ? Math.round(total) : undefined;
+}
+
 export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
   const events: AgentEvent[] = [];
+  let lastUsageEvent: Extract<AgentEvent, { type: 'context_usage' }> | null = null;
   for (const msg of messages) {
     const ts = msg.time.created;
     if (msg.type === 'user') {
@@ -268,6 +298,34 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
         text: msg.text,
         ...(attachments.length > 0 ? { attachments } : {}),
       });
+      continue;
+    }
+    if (msg.type === 'compaction' && msg.status === 'completed') {
+      const postTokens = tokenUsageTotal(msg.tokens);
+      const preTokens = lastUsageEvent?.usedTokens;
+      events.push({
+        type: 'context_compaction',
+        id: msg.id,
+        ts,
+        trigger: msg.reason === 'manual' ? 'manual' : 'auto',
+        ...(preTokens !== undefined ? { preTokens } : {}),
+        ...(postTokens !== undefined ? { postTokens } : {}),
+        ...(msg.summary?.trim() ? { summary: msg.summary.trim() } : {}),
+      });
+      if (postTokens !== undefined) {
+        lastUsageEvent = {
+          type: 'context_usage',
+          id: `${msg.id}:usage`,
+          ts,
+          usedTokens: postTokens,
+          ...(msg.tokens?.input !== undefined ? { inputTokens: Math.round(msg.tokens.input) } : {}),
+          ...(msg.tokens?.output !== undefined ? { outputTokens: Math.round(msg.tokens.output) } : {}),
+          ...(msg.tokens?.cache?.read !== undefined ? { cacheReadTokens: Math.round(msg.tokens.cache.read) } : {}),
+          ...(msg.tokens?.cache?.write !== undefined ? { cacheWriteTokens: Math.round(msg.tokens.cache.write) } : {}),
+          ...(msg.tokens?.reasoning !== undefined ? { reasoningTokens: Math.round(msg.tokens.reasoning) } : {}),
+        };
+      }
+      continue;
     }
     if (msg.type !== 'assistant') continue;
     msg.content.forEach((part, index) => {
@@ -279,7 +337,22 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
           status: part.state.status === 'completed' ? 'done' : part.state.status === 'error' ? 'error' : 'running' });
       }
     });
+    const total = tokenUsageTotal(msg.tokens);
+    if (total !== undefined) {
+      lastUsageEvent = {
+        type: 'context_usage',
+        id: `${msg.id}:usage`,
+        ts,
+        usedTokens: total,
+        ...(msg.tokens?.input !== undefined ? { inputTokens: Math.round(msg.tokens.input) } : {}),
+        ...(msg.tokens?.output !== undefined ? { outputTokens: Math.round(msg.tokens.output) } : {}),
+        ...(msg.tokens?.cache?.read !== undefined ? { cacheReadTokens: Math.round(msg.tokens.cache.read) } : {}),
+        ...(msg.tokens?.cache?.write !== undefined ? { cacheWriteTokens: Math.round(msg.tokens.cache.write) } : {}),
+        ...(msg.tokens?.reasoning !== undefined ? { reasoningTokens: Math.round(msg.tokens.reasoning) } : {}),
+      };
+    }
   }
+  if (lastUsageEvent) events.push(lastUsageEvent);
   return events;
 }
 
@@ -664,13 +737,19 @@ export class OpenCodeSessions {
     const signal = AbortSignal.timeout(15_000);
     const models = await fetchEnabledChatModels(client, directory, signal);
     if (!models.length) throw new Error('Подключи провайдера в OpenCode и обнови список моделей.');
-    const options = [{ id: '', label: 'OpenCode · по умолчанию' }];
+    const options: Array<{ id: string; label: string; contextWindow?: number }> = [
+      { id: '', label: 'OpenCode · по умолчанию' },
+    ];
     for (const m of models) {
       const id = `${m.providerID}/${m.id}`;
-      options.push({ id, label: id });
+      const contextWindow =
+        typeof m.limit?.context === 'number' && m.limit.context > 0
+          ? Math.round(m.limit.context)
+          : undefined;
+      options.push({ id, label: id, ...(contextWindow ? { contextWindow } : {}) });
       for (const variant of m.variants) {
         const key = `${id}#${variant.id}`;
-        options.push({ id: key, label: key });
+        options.push({ id: key, label: key, ...(contextWindow ? { contextWindow } : {}) });
       }
     }
     return options;
@@ -794,6 +873,7 @@ export class OpenCodeSessions {
     emit: (event: AgentEvent) => void,
     attachments?: SavedAttachment[],
     share?: ThreadTarget,
+    contextTurns?: ConversationTurn[],
   ): Promise<void> {
     const saved = this.store.getState().openCodeSessions[chatId];
     if (this.runs.has(chatId) || this.attaching.has(chatId) || (saved && this.inUse(saved))) {
@@ -863,6 +943,11 @@ export class OpenCodeSessions {
       }
       const tools = new Map<string, string>();
       const lengths = new Map<string, number>();
+      let hasTextOutput = false;
+      let hasToolActivity = false;
+      let hasReasoningOutput = false;
+      let lastKnownContextTokens: number | undefined;
+      const modelIdStr = `${model.providerID}/${model.id}`;
       // The feed opens on iteration. Bound the handshake, then watch transport
       // activity (including keepalives), not the duration of a model response.
       const watch = (ms: number) => {
@@ -875,6 +960,7 @@ export class OpenCodeSessions {
         onActivity: () => { if (run.sessionID) watch(STREAM_IDLE_TIMEOUT); },
         types: [
           'session.text.delta', 'session.text.ended', 'session.reasoning.delta',
+          'session.usage.updated', 'session.compaction.ended',
           'session.tool.input.started',
           'session.tool.called', 'session.tool.success', 'session.tool.failed',
           'permission.asked', 'permission.replied',
@@ -904,10 +990,22 @@ export class OpenCodeSessions {
           const nonImagePaths = attachments
             ?.filter((att) => att.kind === 'file')
             .map((att) => att.filePath) ?? [];
-          const promptText =
+          const basePromptText =
             nonImagePaths.length > 0
               ? buildPromptWithAttachments(text, nonImagePaths)
               : text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : attachments?.length ? DEFAULT_ATTACHMENT_ONLY_PROMPT : text);
+          const promptText =
+            !previous && contextTurns?.length && basePromptText
+              ? buildPromptWithConversationContext(basePromptText, contextTurns)
+              : basePromptText;
+          const isManualCompact =
+            text.trim().toLowerCase() === '/compact' && !files && nonImagePaths.length === 0;
+          if (isManualCompact) {
+            await client.session.compact({ sessionID }, request());
+            signal.throwIfAborted();
+            executing = true;
+            continue;
+          }
           const message = command && !files && nonImagePaths.length === 0
             ? await client.session.command({ sessionID, ...command }, request())
             : await client.session.prompt(
@@ -927,6 +1025,58 @@ export class OpenCodeSessions {
           });
           continue;
         }
+        if (event.type === 'session.usage.updated') {
+          if (event.data.sessionID !== sessionID || !run.sessionID) continue;
+          const total = tokenUsageTotal(event.data.tokens);
+          if (total !== undefined) {
+            lastKnownContextTokens = total;
+            emit({
+              id: event.id,
+              ts: event.created,
+              type: 'context_usage',
+              usedTokens: total,
+              inputTokens: Math.round(event.data.tokens.input),
+              outputTokens: Math.round(event.data.tokens.output),
+              cacheReadTokens: Math.round(event.data.tokens.cache.read),
+              cacheWriteTokens: Math.round(event.data.tokens.cache.write),
+              reasoningTokens: Math.round(event.data.tokens.reasoning),
+              model: modelIdStr,
+            });
+          }
+          continue;
+        }
+        if (event.type === 'session.compaction.ended') {
+          if (event.data.sessionID !== sessionID || !run.sessionID) continue;
+          const postTokens = tokenUsageTotal(event.data.tokens);
+          const preTokens = lastKnownContextTokens;
+          if (postTokens !== undefined) lastKnownContextTokens = postTokens;
+          emit({
+            id: event.id,
+            ts: event.created,
+            type: 'context_compaction',
+            trigger: event.data.reason === 'manual' ? 'manual' : 'auto',
+            ...(preTokens !== undefined ? { preTokens } : {}),
+            ...(postTokens !== undefined ? { postTokens } : {}),
+            ...(event.data.text?.trim() ? { summary: event.data.text.trim() } : {}),
+          });
+          if (postTokens !== undefined) {
+            emit({
+              id: `${event.id}:usage`,
+              ts: event.created,
+              type: 'context_usage',
+              usedTokens: postTokens,
+              ...(event.data.tokens ? {
+                inputTokens: Math.round(event.data.tokens.input),
+                outputTokens: Math.round(event.data.tokens.output),
+                cacheReadTokens: Math.round(event.data.tokens.cache.read),
+                cacheWriteTokens: Math.round(event.data.tokens.cache.write),
+                reasoningTokens: Math.round(event.data.tokens.reasoning),
+              } : {}),
+              model: modelIdStr,
+            });
+          }
+          continue;
+        }
         if (event.type === 'experimental.job.updated') {
           if (event.data.info.sessionID !== sessionID || !run.sessionID) continue;
           const mapped = mapJobToBackgroundTask(event.data.info);
@@ -941,6 +1091,7 @@ export class OpenCodeSessions {
         }
         if (event.type === 'form.created') {
           if (event.data.form.sessionID !== sessionID || !run.sessionID) continue;
+          hasToolActivity = true;
           const qEvent = mapFormToQuestionEvent(event.data.form, { id: event.id, ts: event.created });
           run.pendingForms.set(event.data.form.id, { title: event.data.form.title || qEvent.question });
           status('waiting_input');
@@ -957,6 +1108,7 @@ export class OpenCodeSessions {
             const length = lengths.get(messageId) ?? 0;
             const delta = 'delta' in part ? part.delta : part.text.slice(length);
             lengths.set(messageId, length + delta.length);
+            if (delta.trim().length > 0) hasTextOutput = true;
             emit({ ...base, type: 'assistant_text', messageId, delta, done: 'text' in part });
             break;
           }
@@ -964,6 +1116,7 @@ export class OpenCodeSessions {
             const part = event.data;
             const messageId = `${part.assistantMessageID}:r:${part.ordinal}`;
             if (part.delta) {
+              if (part.delta.trim().length > 0) hasReasoningOutput = true;
               emit({ ...base, type: 'thinking', messageId, delta: part.delta, collapsed: true });
             }
             break;
@@ -972,6 +1125,7 @@ export class OpenCodeSessions {
             tools.set(event.data.id, event.data.name);
             break;
           case 'session.tool.called': {
+            hasToolActivity = true;
             status('tool_running');
             const toolName = tools.get(event.data.id) ?? 'tool';
             const inputSummary = summarizeToolInput(event.data.input);
@@ -1022,6 +1176,7 @@ export class OpenCodeSessions {
             break;
           }
           case 'permission.asked': {
+            hasToolActivity = true;
             status('waiting_approval');
             if (this.options.interactiveQuestions) {
               run.pendingPermissions.set(event.data.id, {
@@ -1150,8 +1305,22 @@ export class OpenCodeSessions {
             executing = false;
             throw new Error(event.data.error.message);
           case 'session.execution.interrupted':
-          case 'session.execution.succeeded':
             return;
+          case 'session.execution.succeeded': {
+            if (!hasTextOutput && !hasToolActivity) {
+              const fallbackMsg = hasReasoningOutput
+                ? 'OpenCode завершил ход только с рассуждениями без итогового текста. Попробуй уточнить запрос или выбрать другую модель.'
+                : 'OpenCode завершил запрос без ответа (модель не вернула содержимое). Попробуй повторить запрос или выбрать другую модель.';
+              emit({
+                ...base,
+                type: 'assistant_text',
+                messageId: `empty-${event.id}`,
+                delta: fallbackMsg,
+                done: true,
+              });
+            }
+            return;
+          }
         }
       }
       throw new Error('Связь с OpenCode прервана');
@@ -1181,6 +1350,11 @@ export class OpenCodeSessions {
       run.interrupting ??= run.client.session.interrupt({ sessionID: run.sessionID },
         { signal: AbortSignal.timeout(5_000) }).catch(() => {});
     }
+  }
+
+  async releaseIdleServer(): Promise<void> {
+    if (this.runs.size > 0 || this.attaching.size > 0 || !this.privateServer) return;
+    await this.privateServer.stopAndWait();
   }
 
   stopAll(): void {

@@ -181,7 +181,7 @@ const clientMessage = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('rpc.request'), reqId: id, ...target,
-    method: z.enum(['fs.tree', 'fs.read', 'git.fileDiff', 'git.exportSnapshot']),
+    method: z.enum(['fs.tree', 'fs.read', 'git.fileDiff', 'git.exportSnapshot', 'media.read']),
     params: payload(32 * KiB).pipe(z.record(z.unknown())),
   }),
   z.object({ type: z.literal('rpc.response'), ...reply, ok: z.boolean(), data: payload(8 * MiB).optional(), error }),

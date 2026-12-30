@@ -3,7 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
-import { getAgentDescriptor, resolveAgentExecutable } from '@partyvibe/agent-adapters';
+import {
+  getAgentDescriptor,
+  parseAgentOutputLine,
+  resolveAgentExecutable,
+} from '@partyvibe/agent-adapters';
 
 function withWindowsEnv(
   t: { after: (fn: () => void) => void },
@@ -104,4 +108,34 @@ test('agy runs with --dangerously-skip-permissions in print and interactive mode
   assert.ok(args.includes('--dangerously-skip-permissions'));
   assert.ok(agy.interactiveArgs.includes('--dangerously-skip-permissions'));
   assert.deepEqual(args.slice(0, 2), ['-p', 'fix the bug']);
+});
+
+test('parseAgentOutputLine surfaces OpenCode V2 JSON events and structured error objects (#136)', () => {
+  const errLine = JSON.stringify({
+    type: 'error',
+    error: { name: 'APIError', data: { message: 'Model opencode-go/deepseek-v4.1-flash rate limited' } },
+  });
+  const errEvents = parseAgentOutputLine(errLine, 'm1');
+  assert.equal(errEvents.length, 1);
+  assert.equal(errEvents[0]?.type, 'assistant_text');
+  if (errEvents[0]?.type === 'assistant_text') {
+    assert.ok(errEvents[0].delta.includes('rate limited'));
+  }
+
+  const v2Delta = parseAgentOutputLine(
+    JSON.stringify({ type: 'session.text.delta', data: { delta: 'Привет из V2' } }),
+    'm2',
+  );
+  assert.equal(v2Delta.length, 1);
+  assert.equal(v2Delta[0]?.type === 'assistant_text' && v2Delta[0].delta, 'Привет из V2');
+
+  const v2Fail = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'session.execution.failed',
+      data: { error: { message: 'Provider returned 500' } },
+    }),
+    'm3',
+  );
+  assert.equal(v2Fail.length, 1);
+  assert.ok(v2Fail[0]?.type === 'assistant_text' && v2Fail[0].delta.includes('Provider returned 500'));
 });

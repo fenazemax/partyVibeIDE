@@ -46,13 +46,15 @@ import {
 } from '@partyvibe/shared';
 import { voiceManager } from '../services/voiceManager';
 import { SOUNDBOARD_SOUND_BY_ID } from '../services/soundboard';
-import { useAdeStore } from '../store/adeStore';
+import { useAdeStore, type AgentChatSession } from '../store/adeStore';
 import { linkedPeers } from '../store/threads';
+import { ProviderIcon } from './ProviderIcon';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { FriendsSection } from './FriendsSection';
 import { UsageSection, getMaxUsagePercent } from './UsageSection';
 import { UserAvatar } from './UserAvatar';
 import { FriendThreads } from './PartyThreads';
+import { PartyChatPanel } from './PartyChatPanel';
 import {
   expandActiveProjects,
   friendProjectGroupKey,
@@ -90,6 +92,45 @@ function formatRelativeTime(ts: number): string {
   return `${Math.floor(h / 24)} д`;
 }
 
+function buildSessionTree(
+  sessions: AgentChatSession[],
+): Array<{ session: AgentChatSession; depth: number }> {
+  const byId = new Map<string, AgentChatSession>();
+  for (const s of sessions) byId.set(s.id, s);
+
+  const childrenByParent = new Map<string, AgentChatSession[]>();
+  const roots: AgentChatSession[] = [];
+  for (const s of sessions) {
+    const pid = s.parentSessionId;
+    if (pid && pid !== s.id && byId.has(pid)) {
+      const list = childrenByParent.get(pid) ?? [];
+      list.push(s);
+      childrenByParent.set(pid, list);
+    } else {
+      roots.push(s);
+    }
+  }
+
+  const result: Array<{ session: AgentChatSession; depth: number }> = [];
+  const visited = new Set<string>();
+  const visit = (sess: AgentChatSession, depth: number) => {
+    if (visited.has(sess.id)) return;
+    visited.add(sess.id);
+    result.push({ session: sess, depth });
+    const kids = childrenByParent.get(sess.id);
+    if (kids) {
+      for (const child of kids) visit(child, depth + 1);
+    }
+  };
+
+  for (const root of roots) visit(root, 0);
+  // Fallback for any disconnected cycle
+  for (const s of sessions) {
+    if (!visited.has(s.id)) visit(s, 0);
+  }
+  return result;
+}
+
 export function Sidebar() {
   const {
     projects,
@@ -102,6 +143,7 @@ export function Sidebar() {
     activeSessionIdByWorktree,
     agentUsage,
     agentStatusByWorktree,
+    agentStatusBySession,
     party,
     voiceSpaceId,
     voiceMuted,
@@ -151,9 +193,14 @@ export function Sidebar() {
     soundboardSettings,
     soundboardLastEvent,
     setToast,
+    sidebarSection,
+    setSidebarSection,
+    partyChatPoppedOut,
+    partyChatUnread,
   } = useAdeStore();
 
-  const [section, setSection] = useState<'local' | 'party'>('local');
+  const section = sidebarSection;
+  const setSection = setSidebarSection;
   const [creatingForProject, setCreatingForProject] = useState<string | null>(null);
   const [newWtName, setNewWtName] = useState('');
   const [showNewProjInput, setShowNewProjInput] = useState(false);
@@ -385,6 +432,38 @@ export function Sidebar() {
               <span className="tabular text-[12px] text-[var(--accent)]">{incomingCount}</span>
             )}
           </button>
+          {!partyChatPoppedOut && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={section === 'chat'}
+              onClick={() => setSection('chat')}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded py-1 font-medium transition-colors duration-150 ${
+                section === 'chat'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {(() => {
+                const pred = activeSpace?.predictionState?.prediction;
+                const livePred = Boolean(
+                  pred && (pred.status === 'open' || pred.status === 'locked'),
+                );
+                const liveStream = (activeSpace?.worktrees ?? []).some(
+                  (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party?.user?.id,
+                );
+                return (livePred || liveStream) ? (
+                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" />
+                ) : null;
+              })()}
+              <span>Чат</span>
+              {partyChatUnread > 0 && section !== 'chat' && (
+                <span className="tabular text-[11.5px] font-semibold text-[var(--accent)]">
+                  {partyChatUnread > 99 ? '99+' : partyChatUnread}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {section === 'local' && (
@@ -696,29 +775,48 @@ export function Sidebar() {
                                 </div>
                               )}
 
-                              {/* Agent chat sessions list inside worktree card */}
+                              {/* Agent chat sessions tree inside worktree card */}
                               {sessions.length > 0 && (
                                 <div className="space-y-0.5 border-t border-[var(--border-hairline)] px-1.5 py-1.5">
-                                  {sessions.map((sess) => {
+                                  {buildSessionTree(sessions).map(({ session: sess, depth }) => {
                                     const isSessActive = isActive && activeSid === sess.id;
                                     const mode = sess.mode ?? 'chat';
-                                    const ModeIcon =
-                                      mode === 'tui'
+                                    const isHelper = sess.sessionKind === 'helper';
+                                    const sessStatus = agentStatusBySession[sess.id] ?? 'idle';
+                                    const isSessRunning =
+                                      sessStatus === 'thinking' ||
+                                      sessStatus === 'tool_running' ||
+                                      sessStatus === 'waiting_input' ||
+                                      (isHelper && sess.helperStatus === 'running');
+                                    const ModeIcon = isHelper
+                                      ? Users
+                                      : mode === 'tui'
                                         ? SquareTerminal
                                         : mode === 'pty'
                                           ? Terminal
                                           : MessageSquare;
-                                    const modeLabel =
-                                      mode === 'tui' ? 'TUI' : mode === 'pty' ? 'Терминал' : 'ChatUI';
-                                    const tooltip = sess.handoffSourceMode
-                                      ? `${modeLabel} · передано из ${sess.handoffSourceMode.toUpperCase()}`
-                                      : modeLabel;
+                                    const modeLabel = isHelper
+                                      ? 'Напарник'
+                                      : mode === 'tui'
+                                        ? 'TUI'
+                                        : mode === 'pty'
+                                          ? 'Терминал'
+                                          : 'ChatUI';
+                                    const tooltip = isHelper
+                                      ? `Напарник (${sess.agentType}) · ${sess.helperStatus ?? 'running'}${sess.helperSummary ? ` — ${sess.helperSummary.slice(0, 120)}` : ''}`
+                                      : sess.handoffSourceMode
+                                        ? `${modeLabel} (${sess.agentType}) · передано из ${sess.handoffSourceMode.toUpperCase()}`
+                                        : `${modeLabel} (${sess.agentType})`;
+                                    const indentPx = Math.min(depth, 3) * 14;
                                     return (
                                       <div
                                         key={sess.id}
                                         onClick={() => void selectChatSession(wt, sess.id)}
                                         title={tooltip}
-                                        className={`group/sess flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
+                                        style={indentPx > 0 ? { marginLeft: `${indentPx}px` } : undefined}
+                                        className={`group/sess flex cursor-pointer items-center justify-between gap-1.5 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
+                                          depth > 0 ? 'border-l border-[var(--border-strong)] pl-2' : ''
+                                        } ${
                                           isSessActive
                                             ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)]'
                                             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -728,7 +826,22 @@ export function Sidebar() {
                                           <ModeIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                                           <span className="truncate">{sess.title}</span>
                                         </span>
-                                        <div className="flex shrink-0 items-center gap-1">
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                          <ProviderIcon
+                                            provider={sess.agentType}
+                                            className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
+                                          />
+                                          {isSessRunning ? (
+                                            <span
+                                              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent)]"
+                                              title="Агент работает"
+                                            />
+                                          ) : sessStatus === 'error' ? (
+                                            <span
+                                              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--sem-del)]"
+                                              title="Ошибка"
+                                            />
+                                          ) : null}
                                           <span className="tabular text-[11px] text-[var(--text-muted)] group-hover/sess:hidden">
                                             {formatRelativeTime(sess.updatedAt)}
                                           </span>
@@ -764,6 +877,16 @@ export function Sidebar() {
             )}
           </div>
         </>
+      )}
+
+      {/* ================= PARTY CHAT TAB ================= */}
+      {section === 'chat' && !partyChatPoppedOut && (
+        <PartyChatPanel
+          mode="sidebar"
+          onPopout={() => {
+            void window.partyvibe.openPartyChatWindow?.().catch(() => {});
+          }}
+        />
       )}
 
       {/* ================= PARTY TAB ================= */}

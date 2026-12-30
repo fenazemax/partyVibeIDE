@@ -18,14 +18,34 @@ import {
   Search,
   ShieldCheck,
   Terminal,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
-import { isSafeImageDataUrl, type AgentEvent, type SideComment } from '@partyvibe/shared';
+import {
+  formatTokenCount,
+  isSafeImageDataUrl,
+  type AgentEvent,
+  type SideComment,
+} from '@partyvibe/shared';
+import { ProviderIcon } from './ProviderIcon';
+import {
+  AgentMediaCard,
+  type AgentMediaContext,
+  type AgentMediaDescriptor,
+} from './AgentMediaCard';
+import { MediaLightboxModal, type LightboxMediaItem } from './MediaLightboxModal';
+import {
+  buildLocalAgentMediaUrl,
+  buildLocalWorktreeMediaUrl,
+  loadRemoteAgentMedia,
+} from '../utils/agentMediaClient';
 import { formatFileSize, getFileCategory, type FileCategory } from '../utils/imageAttachments';
 import {
+  isSafeMarkdownHref,
   parseInlineMarkdown,
   parseMarkdownBlocks,
+  resolveMarkdownMediaTarget,
   type InlineNode,
   type MarkdownBlock,
 } from '../utils/markdown';
@@ -36,6 +56,7 @@ const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
 export interface AgentTurn {
   id: string;
   handoffMarker?: Extract<AgentEvent, { type: 'handoff_marker' }>;
+  compactionMarker?: Extract<AgentEvent, { type: 'context_compaction' }>;
   userMessage?: Extract<AgentEvent, { type: 'user_message' }>;
   steps: Array<
     | { kind: 'thinking'; event: Extract<AgentEvent, { type: 'thinking' }> }
@@ -46,6 +67,8 @@ export interface AgentTurn {
       }
     | { kind: 'question_resolved'; event: Extract<AgentEvent, { type: 'question_resolved' }> }
   >;
+  helperUpdates?: Array<Extract<AgentEvent, { type: 'helper_update' }>>;
+  agentMedia?: Array<Extract<AgentEvent, { type: 'agent_media' }>>;
   assistantTexts: Extract<AgentEvent, { type: 'assistant_text' }>[];
   startedAt: number;
   endedAt: number;
@@ -130,6 +153,18 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       current = null;
       continue;
     }
+    if (ev.type === 'context_compaction') {
+      turns.push({
+        id: ev.id,
+        compactionMarker: ev,
+        steps: [],
+        assistantTexts: [],
+        startedAt: ev.ts,
+        endedAt: ev.ts,
+      });
+      current = null;
+      continue;
+    }
     // Late tool calls and partial history may arrive after the next prompt.
     if (ev.runId) current = byRun.get(ev.runId) ?? null;
     if (ev.type === 'user_message') {
@@ -152,7 +187,8 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       ev.type === 'tool_result' ||
       ev.type === 'todo_list' ||
       ev.type === 'background_tasks' ||
-      ev.type === 'question'
+      ev.type === 'question' ||
+      ev.type === 'context_usage'
     ) {
       if (current && ev.ts > current.endedAt) current.endedAt = ev.ts;
       continue;
@@ -172,6 +208,21 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       });
     } else if (ev.type === 'question_resolved') {
       turn.steps.push({ kind: 'question_resolved', event: ev });
+    } else if (ev.type === 'helper_update') {
+      const list = turn.helperUpdates ?? [];
+      const existingIdx = list.findIndex((h) => h.helperSessionId === ev.helperSessionId);
+      if (existingIdx >= 0) {
+        list[existingIdx] = ev;
+      } else {
+        list.push(ev);
+      }
+      turn.helperUpdates = list;
+    } else if (ev.type === 'agent_media') {
+      const list = turn.agentMedia ?? [];
+      if (!list.some((m) => m.mediaId === ev.mediaId && m.id === ev.id)) {
+        list.push(ev);
+      }
+      turn.agentMedia = list;
     } else if (ev.type === 'assistant_text') {
       turn.assistantTexts.push(ev);
     }
@@ -196,10 +247,73 @@ function pluralizeActions(n: number): string {
   return `${n} действий`;
 }
 
+interface MarkdownRenderMediaOptions {
+  mediaContext?: AgentMediaContext;
+  onOpenMedia?: (mediaId: string) => void;
+}
+
+function collectMarkdownMediaFromInline(
+  nodes: InlineNode[],
+  worktreePath: string | undefined,
+  out: AgentMediaDescriptor[],
+  seen: Set<string>,
+): void {
+  for (const node of nodes) {
+    if (node.type === 'image') {
+      const target = resolveMarkdownMediaTarget(node.src, worktreePath);
+      if (target) {
+        const id = `md:${target.relPath}`;
+        if (!seen.has(id)) {
+          seen.add(id);
+          const name = target.relPath.split('/').pop() || target.relPath;
+          out.push({
+            id,
+            kind: target.kind,
+            name,
+            ...(node.alt ? { caption: node.alt } : {}),
+            relPath: target.relPath,
+          });
+        }
+      }
+    } else if (node.type === 'strong' || node.type === 'em' || node.type === 'del' || node.type === 'link') {
+      collectMarkdownMediaFromInline(node.children, worktreePath, out, seen);
+    }
+  }
+}
+
+function collectMarkdownMediaFromBlocks(
+  blocks: MarkdownBlock[],
+  worktreePath: string | undefined,
+  out: AgentMediaDescriptor[],
+  seen: Set<string>,
+): void {
+  for (const block of blocks) {
+    if (block.type === 'paragraph' || block.type === 'heading') {
+      collectMarkdownMediaFromInline(parseInlineMarkdown(block.text), worktreePath, out, seen);
+    } else if (block.type === 'blockquote') {
+      collectMarkdownMediaFromBlocks(block.blocks, worktreePath, out, seen);
+    } else if (block.type === 'list') {
+      for (const item of block.items) {
+        collectMarkdownMediaFromInline(parseInlineMarkdown(item), worktreePath, out, seen);
+      }
+    } else if (block.type === 'table') {
+      for (const h of block.headers) {
+        collectMarkdownMediaFromInline(parseInlineMarkdown(h), worktreePath, out, seen);
+      }
+      for (const row of block.rows) {
+        for (const cell of row) {
+          collectMarkdownMediaFromInline(parseInlineMarkdown(cell), worktreePath, out, seen);
+        }
+      }
+    }
+  }
+}
+
 function renderInlineNodes(
   nodes: InlineNode[],
   onOpenLink?: (href: string) => void,
   keyPrefix = 'in',
+  mediaOpts?: MarkdownRenderMediaOptions,
 ): React.ReactNode[] {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
@@ -218,19 +332,19 @@ function renderInlineNodes(
       case 'strong':
         return (
           <strong key={key} className="font-semibold text-[var(--text-primary)]">
-            {renderInlineNodes(node.children, onOpenLink, key)}
+            {renderInlineNodes(node.children, onOpenLink, key, mediaOpts)}
           </strong>
         );
       case 'em':
         return (
           <em key={key} className="italic">
-            {renderInlineNodes(node.children, onOpenLink, key)}
+            {renderInlineNodes(node.children, onOpenLink, key, mediaOpts)}
           </em>
         );
       case 'del':
         return (
           <del key={key} className="line-through opacity-75">
-            {renderInlineNodes(node.children, onOpenLink, key)}
+            {renderInlineNodes(node.children, onOpenLink, key, mediaOpts)}
           </del>
         );
       case 'link':
@@ -245,9 +359,52 @@ function renderInlineNodes(
             }}
             className="cursor-pointer text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 transition-colors hover:decoration-[var(--accent)]"
           >
-            {renderInlineNodes(node.children, onOpenLink, key)}
+            {renderInlineNodes(node.children, onOpenLink, key, mediaOpts)}
           </a>
         );
+      case 'image': {
+        const ctx = mediaOpts?.mediaContext;
+        const canRenderMedia = Boolean(ctx?.localWorktreeId || ctx?.remoteWorktreeId);
+        const target = canRenderMedia
+          ? resolveMarkdownMediaTarget(node.src, ctx?.localWorktreePath)
+          : null;
+        if (target) {
+          const id = `md:${target.relPath}`;
+          const name = target.relPath.split('/').pop() || target.relPath;
+          return (
+            <span key={key} className="block">
+              <AgentMediaCard
+                media={{
+                  id,
+                  kind: target.kind,
+                  name,
+                  ...(node.alt ? { caption: node.alt } : {}),
+                  relPath: target.relPath,
+                }}
+                context={ctx}
+                onOpen={() => mediaOpts?.onOpenMedia?.(id)}
+              />
+            </span>
+          );
+        }
+        if (isSafeMarkdownHref(node.src)) {
+          return (
+            <a
+              key={key}
+              href={node.src}
+              title={node.src}
+              onClick={(e) => {
+                e.preventDefault();
+                onOpenLink?.(node.src);
+              }}
+              className="cursor-pointer text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 transition-colors hover:decoration-[var(--accent)]"
+            >
+              {node.alt || node.src}
+            </a>
+          );
+        }
+        return node.alt || node.src;
+      }
     }
   });
 }
@@ -314,12 +471,13 @@ function renderMarkdownBlocks(
   blocks: MarkdownBlock[],
   onOpenLink?: (href: string) => void,
   keyPrefix = 'blk',
+  mediaOpts?: MarkdownRenderMediaOptions,
 ): React.ReactNode[] {
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-${idx}`;
     switch (block.type) {
       case 'heading': {
-        const children = renderInlineNodes(parseInlineMarkdown(block.text), onOpenLink, key);
+        const children = renderInlineNodes(parseInlineMarkdown(block.text), onOpenLink, key, mediaOpts);
         const cls = HEADING_CLASSES[block.level];
         if (block.level === 1) return <h1 key={key} className={cls}>{children}</h1>;
         if (block.level === 2) return <h2 key={key} className={cls}>{children}</h2>;
@@ -338,7 +496,7 @@ function renderMarkdownBlocks(
             key={key}
             className="space-y-1.5 border-l-2 border-[var(--accent)]/60 bg-[var(--bg-elevated)]/30 py-1 pl-3 pr-2 text-[var(--text-secondary)]"
           >
-            {renderMarkdownBlocks(block.blocks, onOpenLink, key)}
+            {renderMarkdownBlocks(block.blocks, onOpenLink, key, mediaOpts)}
           </blockquote>
         );
       case 'list': {
@@ -351,7 +509,7 @@ function renderMarkdownBlocks(
           >
             {block.items.map((item, itemIdx) => (
               <li key={`${key}-li-${itemIdx}`} className="whitespace-pre-wrap pl-0.5">
-                {renderInlineNodes(parseInlineMarkdown(item), onOpenLink, `${key}-li-${itemIdx}`)}
+                {renderInlineNodes(parseInlineMarkdown(item), onOpenLink, `${key}-li-${itemIdx}`, mediaOpts)}
               </li>
             ))}
           </Tag>
@@ -371,7 +529,7 @@ function renderMarkdownBlocks(
                       key={`${key}-th-${hIdx}`}
                       className="border-b border-[var(--border-hairline)] px-3 py-1.5 font-semibold text-[var(--text-primary)]"
                     >
-                      {renderInlineNodes(parseInlineMarkdown(header), onOpenLink, `${key}-th-${hIdx}`)}
+                      {renderInlineNodes(parseInlineMarkdown(header), onOpenLink, `${key}-th-${hIdx}`, mediaOpts)}
                     </th>
                   ))}
                 </tr>
@@ -388,6 +546,7 @@ function renderMarkdownBlocks(
                           parseInlineMarkdown(row[cIdx] ?? ''),
                           onOpenLink,
                           `${key}-td-${rIdx}-${cIdx}`,
+                          mediaOpts,
                         )}
                       </td>
                     ))}
@@ -399,9 +558,9 @@ function renderMarkdownBlocks(
         );
       case 'paragraph':
         return (
-          <p key={key} className="whitespace-pre-wrap">
-            {renderInlineNodes(parseInlineMarkdown(block.text), onOpenLink, key)}
-          </p>
+          <div key={key} className="whitespace-pre-wrap">
+            {renderInlineNodes(parseInlineMarkdown(block.text), onOpenLink, key, mediaOpts)}
+          </div>
         );
     }
   });
@@ -410,14 +569,16 @@ function renderMarkdownBlocks(
 function MarkdownPreview({
   text,
   onOpenLink,
+  mediaOpts,
 }: {
   text: string;
   onOpenLink?: (href: string) => void;
+  mediaOpts?: MarkdownRenderMediaOptions;
 }) {
   const blocks = parseMarkdownBlocks(text);
   return (
     <div className="space-y-2 text-[14px] leading-[1.65] text-[var(--text-primary)]">
-      {renderMarkdownBlocks(blocks, onOpenLink)}
+      {renderMarkdownBlocks(blocks, onOpenLink, 'blk', mediaOpts)}
     </div>
   );
 }
@@ -434,6 +595,9 @@ interface AgentTurnBlockProps {
   setCommentText: (text: string) => void;
   onSendSideComment: (anchorId: string, text: string, emoji?: string) => Promise<boolean>;
   onOpenLink?: (href: string) => void;
+  onOpenHelperSession?: (helperSessionId: string) => void;
+  onCloseHelperSession?: (helperSessionId: string) => void;
+  mediaContext?: AgentMediaContext;
 }
 
 export function AgentTurnBlock({
@@ -448,6 +612,9 @@ export function AgentTurnBlock({
   setCommentText,
   onSendSideComment,
   onOpenLink,
+  onOpenHelperSession,
+  onCloseHelperSession,
+  mediaContext,
 }: AgentTurnBlockProps) {
   const scopeKey = `${threadId}:${turn.id}`;
   const turnKey = `turn:${scopeKey}`;
@@ -457,16 +624,10 @@ export function AgentTurnBlock({
   const expanded = savedTurnExpanded !== undefined ? savedTurnExpanded : isLiveTurn;
   const [nowTs, setNowTs] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
-  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!lightboxSrc) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightboxSrc(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxSrc]);
+  const [lightboxState, setLightboxState] = useState<{
+    items: LightboxMediaItem[];
+    initialIndex: number;
+  } | null>(null);
 
   useEffect(() => {
     if (!isLiveTurn) return;
@@ -483,7 +644,88 @@ export function AgentTurnBlock({
     .map((t) => t.delta)
     .join('')
     .trim();
+  const agentMediaEvents = turn.agentMedia ?? [];
   const hasStepsOrLive = turn.steps.length > 0 || isLiveTurn;
+
+  const openAgentMediaLightbox = (targetId: string) => {
+    const descriptors: AgentMediaDescriptor[] = [];
+    const seen = new Set<string>();
+    if (finalText && (mediaContext?.localWorktreeId || mediaContext?.remoteWorktreeId)) {
+      collectMarkdownMediaFromBlocks(
+        parseMarkdownBlocks(finalText),
+        mediaContext?.localWorktreePath,
+        descriptors,
+        seen,
+      );
+    }
+    for (const ev of agentMediaEvents) {
+      const id = `ev:${ev.mediaId}`;
+      if (!seen.has(id)) {
+        seen.add(id);
+        descriptors.push({
+          id,
+          kind: ev.kind,
+          name: ev.name,
+          caption: ev.caption,
+          sizeBytes: ev.sizeBytes,
+          mediaId: ev.mediaId,
+          relPath: ev.relPath,
+          previewDataUrl: ev.previewDataUrl,
+        });
+      }
+    }
+    if (descriptors.length === 0) return;
+
+    const isRemote = Boolean(mediaContext?.remoteWorktreeId);
+    const items: LightboxMediaItem[] = descriptors.map((desc) => {
+      if (isRemote && mediaContext?.remoteWorktreeId) {
+        const remoteId = mediaContext.remoteWorktreeId;
+        const ref = desc.mediaId ? { mediaId: desc.mediaId } : { relPath: desc.relPath };
+        return {
+          id: desc.id,
+          kind: desc.kind,
+          name: desc.name,
+          caption: desc.caption,
+          sizeBytes: desc.sizeBytes,
+          previewSrc: desc.previewDataUrl,
+          offline: mediaContext.remoteIsOnline === false,
+          loadSrc: async () => {
+            const loaded = await loadRemoteAgentMedia(remoteId, ref);
+            return { src: loaded.url, name: loaded.name, sizeBytes: loaded.sizeBytes };
+          },
+        };
+      }
+      const localSrc = desc.mediaId
+        ? buildLocalAgentMediaUrl(desc.mediaId)
+        : mediaContext?.localWorktreeId && desc.relPath
+          ? buildLocalWorktreeMediaUrl(mediaContext.localWorktreeId, desc.relPath)
+          : undefined;
+      return {
+        id: desc.id,
+        kind: desc.kind,
+        name: desc.name,
+        caption: desc.caption,
+        sizeBytes: desc.sizeBytes,
+        src: localSrc,
+        previewSrc: desc.previewDataUrl,
+        onOpenLocal: () => {
+          void window.partyvibe
+            .openAgentMedia(
+              desc.mediaId
+                ? { mediaId: desc.mediaId }
+                : { worktreeId: mediaContext?.localWorktreeId, relPath: desc.relPath },
+            )
+            .catch(() => {});
+        },
+      };
+    });
+
+    const initialIndex = Math.max(
+      0,
+      items.findIndex((it) => it.id === targetId),
+    );
+    setLightboxState({ items, initialIndex });
+  };
 
   const userAnchorId = turn.userMessage?.id ?? turn.id;
   const assistantAnchorId = turn.assistantTexts[0]?.messageId ?? `${turn.id}-ans`;
@@ -496,6 +738,42 @@ export function AgentTurnBlock({
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
+
+  if (turn.compactionMarker) {
+    const marker = turn.compactionMarker;
+    const tokenTransition =
+      marker.preTokens !== undefined && marker.postTokens !== undefined
+        ? `${formatTokenCount(marker.preTokens)} → ${formatTokenCount(marker.postTokens)} токенов`
+        : marker.preTokens !== undefined
+          ? `было ${formatTokenCount(marker.preTokens)} токенов`
+          : marker.postTokens !== undefined
+            ? `стало ${formatTokenCount(marker.postTokens)} токенов`
+            : null;
+    const triggerLabel = marker.trigger === 'manual' ? 'вручную' : 'авто';
+    return (
+      <div className="my-3 space-y-2">
+        <div className="flex items-center gap-3 text-[12px] text-[var(--text-muted)]">
+          <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+          <span className="shrink-0 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-rail)] px-2.5 py-0.5 font-medium text-[var(--text-secondary)]">
+            Контекст скомпактизирован
+            {tokenTransition ? ` · ${tokenTransition}` : ''}
+            {` (${triggerLabel})`}
+          </span>
+          <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+        </div>
+        {marker.summary && (
+          <details className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
+            <summary className="cursor-pointer select-none font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+              Сводка компактизации
+            </summary>
+            <div className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--text-muted)]">
+              {marker.summary}
+            </div>
+          </details>
+        )}
+      </div>
+    );
+  }
 
   if (turn.handoffMarker) {
     const marker = turn.handoffMarker;
@@ -514,16 +792,42 @@ export function AgentTurnBlock({
           </span>
           <div className="h-px flex-1 bg-[var(--border-hairline)]" />
         </div>
-        {marker.note && (
-          <details className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
-            <summary className="cursor-pointer select-none font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-              Контекст из терминала
-            </summary>
-            <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap font-mono-code text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-              {marker.note}
-            </pre>
-          </details>
-        )}
+        {marker.note && (() => {
+          const lineCount = marker.note.split('\n').filter((l) => l.trim().length > 0).length;
+          return (
+            <details className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
+              <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                <span>
+                  Контекст из терминала
+                  {lineCount > 0 && (
+                    <span className="ml-1.5 font-normal text-[var(--text-muted)]">
+                      · {lineCount} {lineCount === 1 ? 'строка' : lineCount < 5 ? 'строки' : 'строк'}
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void navigator.clipboard?.writeText(marker.note ?? '').then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1400);
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-normal text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="Скопировать контекст из терминала"
+                >
+                  {copied ? <Check className="h-3 w-3 text-[var(--sem-add)]" /> : <Copy className="h-3 w-3" />}
+                  <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+                </button>
+              </summary>
+              <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap font-mono-code text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                {marker.note}
+              </pre>
+            </details>
+          );
+        })()}
       </div>
     );
   }
@@ -559,7 +863,17 @@ export function AgentTurnBlock({
                     <button
                       key={`${turn.userMessage!.id}-att-${idx}`}
                       type="button"
-                      onClick={() => setLightboxSrc(src)}
+                      onClick={() =>
+                        setLightboxState({
+                          items: imageAttachments.map((imgSrc, imgIdx) => ({
+                            id: `user-att-${imgIdx}`,
+                            kind: 'image',
+                            name: `Вложение ${imgIdx + 1}`,
+                            src: imgSrc,
+                          })),
+                          initialIndex: idx,
+                        })
+                      }
                       className="group/img relative overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] transition-colors hover:border-[var(--accent)]"
                       title="Нажмите, чтобы увеличить"
                     >
@@ -803,21 +1117,145 @@ export function AgentTurnBlock({
         </div>
       )}
 
-      {/* 3. Final Assistant Answer — ALWAYS rendered AFTER all tool steps */}
-      {finalText && (
+      {/* 2b. Helper (Напарник) pill-cards */}
+      {turn.helperUpdates && turn.helperUpdates.length > 0 && (
+        <div className="space-y-1.5">
+          {turn.helperUpdates.map((hlp) => {
+            const isHelperRunning = hlp.status === 'running';
+            const isHelperDone = hlp.status === 'completed';
+            const isHelperFailed = hlp.status === 'failed';
+            const isHelperClosed = hlp.status === 'closed';
+            const statusText = isHelperRunning
+              ? 'работает'
+              : isHelperDone
+                ? 'завершён'
+                : isHelperFailed
+                  ? 'ошибка'
+                  : hlp.status === 'blocked'
+                    ? 'заблокирован'
+                    : 'закрыт';
+            const canOpen = !isHelperClosed && Boolean(onOpenHelperSession);
+            return (
+              <div
+                key={hlp.helperSessionId}
+                className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/55 px-2.5 py-2 text-[12.5px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {isHelperRunning ? (
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                    ) : isHelperDone ? (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--sem-add)]" />
+                    ) : isHelperFailed ? (
+                      <X className="h-3.5 w-3.5 shrink-0 text-[var(--sem-del)]" />
+                    ) : (
+                      <Users className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <button
+                      type="button"
+                      disabled={!canOpen}
+                      onClick={() => canOpen && onOpenHelperSession?.(hlp.helperSessionId)}
+                      className={`truncate font-medium underline-offset-2 ${
+                        canOpen
+                          ? 'cursor-pointer text-[var(--text-primary)] underline decoration-[var(--border-strong)] hover:decoration-[var(--accent)]'
+                          : 'cursor-default text-[var(--text-secondary)]'
+                      }`}
+                      title={canOpen ? `Открыть тред напарника: ${hlp.title}` : hlp.title}
+                    >
+                      {hlp.title}
+                    </button>
+                    <span className="shrink-0 text-[11.5px] text-[var(--text-muted)]">
+                      {statusText}
+                      {hlp.durationMs ? ` · ${formatDuration(hlp.durationMs)}` : ''}
+                    </span>
+                  </div>
+                  {!isSpectator && !isHelperClosed && onCloseHelperSession && (
+                    <button
+                      type="button"
+                      onClick={() => onCloseHelperSession(hlp.helperSessionId)}
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                      title="Остановить и закрыть напарника"
+                    >
+                      Закрыть
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 border-l border-[var(--border-strong)] pl-2.5">
+                  <button
+                    type="button"
+                    disabled={!canOpen}
+                    onClick={() => canOpen && onOpenHelperSession?.(hlp.helperSessionId)}
+                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[12px] text-[var(--text-primary)] transition-colors ${
+                      canOpen ? 'cursor-pointer hover:border-[var(--accent)]' : 'cursor-default opacity-75'
+                    }`}
+                  >
+                    <Users className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate">{hlp.title}</span>
+                    <ProviderIcon provider={hlp.agentType} className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  </button>
+                  {hlp.summary && (
+                    <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-secondary)]" title={hlp.summary}>
+                      {hlp.summary}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 3. Final Assistant Answer & Agent Media — ALWAYS rendered AFTER all tool steps */}
+      {(finalText || agentMediaEvents.length > 0) && (
         <div className="group space-y-2">
-          <MarkdownPreview text={finalText} onOpenLink={onOpenLink} />
+          {finalText && (
+            <MarkdownPreview
+              text={finalText}
+              onOpenLink={onOpenLink}
+              mediaOpts={{
+                mediaContext,
+                onOpenMedia: openAgentMediaLightbox,
+              }}
+            />
+          )}
+
+          {agentMediaEvents.length > 0 && (
+            <div className="flex flex-wrap gap-3">
+              {agentMediaEvents.map((ev) => {
+                const id = `ev:${ev.mediaId}`;
+                return (
+                  <AgentMediaCard
+                    key={`${ev.id}-${ev.mediaId}`}
+                    media={{
+                      id,
+                      kind: ev.kind,
+                      name: ev.name,
+                      caption: ev.caption,
+                      sizeBytes: ev.sizeBytes,
+                      mediaId: ev.mediaId,
+                      relPath: ev.relPath,
+                      previewDataUrl: ev.previewDataUrl,
+                    }}
+                    context={mediaContext}
+                    onOpen={() => openAgentMediaLightbox(id)}
+                  />
+                );
+              })}
+            </div>
+          )}
 
           <div className="flex items-center gap-2 pt-0.5">
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-              title="Копировать ответ"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-[var(--sem-add)]" /> : <Copy className="h-3.5 w-3.5" />}
-              <span>{copied ? 'Скопировано' : 'Копировать'}</span>
-            </button>
+            {finalText && (
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                title="Копировать ответ"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-[var(--sem-add)]" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+              </button>
+            )}
 
             {isSpectator && (
               <div className="flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
@@ -895,29 +1333,12 @@ export function AgentTurnBlock({
           )}
         </div>
       )}
-      {lightboxSrc && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Просмотр изображения"
-          onClick={() => setLightboxSrc(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-[2px]"
-        >
-          <button
-            type="button"
-            onClick={() => setLightboxSrc(null)}
-            aria-label="Закрыть просмотр"
-            className="absolute top-4 right-4 rounded-full bg-[var(--bg-elevated)] p-2 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-          >
-            <X className="h-5 w-5" />
-          </button>
-          <img
-            src={lightboxSrc}
-            alt="Увеличенное вложение"
-            onClick={(e) => e.stopPropagation()}
-            className="max-h-[90vh] max-w-[90vw] rounded-lg border border-[var(--border-strong)] object-contain shadow-2xl"
-          />
-        </div>
+      {lightboxState && (
+        <MediaLightboxModal
+          items={lightboxState.items}
+          initialIndex={lightboxState.initialIndex}
+          onClose={() => setLightboxState(null)}
+        />
       )}
     </div>
   );

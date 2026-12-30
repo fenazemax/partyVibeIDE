@@ -77,7 +77,11 @@ test('switching chats keeps the editor and routes late native, CLI and spectator
   assert.equal(state().sessionsByWorktree.other, undefined, 'declining to discard edits cancels the switch');
   const saved = JSON.parse(storage.get('partyvibe:chatSessions:v1')!);
   assert.equal(saved.activeSessionIdByWorktree[wt.id], first);
-  assert.deepEqual(Object.keys(saved.chatEventsBySession), [second], 'OpenCode manages its own transcripts');
+  assert.deepEqual(
+    Object.keys(saved.chatEventsBySession).sort(),
+    [first, second].sort(),
+    'unified session history is keyed by sessionId regardless of provider',
+  );
   state().deleteChatSession(wt.id, first);
   assert.deepEqual(resets, [first]);
   assert.equal(state().activeSessionIdByWorktree[wt.id], second);
@@ -123,4 +127,162 @@ test('a stopped CLI prompt cannot launch after its local prepare hook finishes',
   assert.equal(await pending, false);
   assert.equal(manager.stop(wt.id), false);
   assert.deepEqual(events.map((event) => event.type), ['status']);
+});
+
+test('sessions in the same worktree isolate agentType, model, per-session status, and unified history (#137)', async (t) => {
+  const storage = new Map<string, string>();
+  const prevStorage = globalThis.localStorage;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  let resolvePendingUpsert: (() => void) | null = null;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      partyvibe: {
+        partyWatchWorktree: async () => {},
+        watchWorktree: async () => {},
+        getDiffSummary: async () => [],
+        getFileTree: async () => [],
+        listFiles: async () => [],
+        openCodeHistory: async () => [],
+        newOpenCodeSession: async () => {},
+        upsertSession: () =>
+          new Promise<void>((resolve) => {
+            resolvePendingUpsert = resolve;
+          }),
+        updateSession: async () => null,
+        deleteSession: async () => ({ ok: true }),
+      },
+    },
+  });
+  t.after(() => {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+  });
+
+  const { useAdeStore, chatKey } = await import('../src/renderer/src/store/adeStore.ts');
+  const isoWt = { ...wt, id: 'project:/work/iso-137', path: '/work/iso-137' };
+  useAdeStore.setState({
+    agents: [
+      { type: 'agy', name: 'Antigravity', command: 'agy', installed: true },
+      { type: 'opencode', name: 'OpenCode', command: 'opencode', installed: true },
+    ],
+    activeWorktree: null,
+    sessionsByWorktree: {},
+    activeSessionIdByWorktree: {},
+    chatEventsBySession: {},
+    agentStatusByWorktree: {},
+    agentStatusBySession: {},
+    runningChatByWorktree: {},
+    defaultAgent: 'agy',
+    selectedAgent: 'agy',
+    selectedModel: 'gemini-neon',
+  });
+
+  // 1. Create Session 1 with agy / gemini-neon and add messages
+  await useAdeStore.getState().selectWorktree(isoWt);
+  const s1 = useAdeStore.getState().activeSessionIdByWorktree[isoWt.id]!;
+  useAdeStore.getState().setSelectedAgent('agy');
+  useAdeStore.getState().setSelectedModel('gemini-neon');
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'u1', ts: 1, type: 'user_message', text: 'Привет Neon' },
+    s1,
+    'agy',
+  );
+  // Session 1 starts running
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'st1', ts: 2, type: 'status', state: 'thinking' },
+    s1,
+    'agy',
+  );
+  assert.equal(useAdeStore.getState().agentStatusBySession[s1], 'thinking');
+  assert.equal(useAdeStore.getState().agentStatusByWorktree[isoWt.id], 'thinking');
+
+  // 2. Create Session 2 in PTY with OpenCode; a racing sessions:changed must NOT wipe pending Session 2
+  await useAdeStore.getState().createChatSession(isoWt, 'pty');
+  const s2 = useAdeStore.getState().activeSessionIdByWorktree[isoWt.id]!;
+  assert.notEqual(s2, s1);
+  useAdeStore.getState().applySessionsChanged({
+    worktreeId: isoWt.id,
+    sessions: [
+      {
+        id: s1,
+        worktreeId: isoWt.id,
+        mode: 'chat',
+        title: 'Привет Neon',
+        agentType: 'agy',
+        model: 'gemini-neon',
+        threadId: 't1',
+        handoffGroupId: s1,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ],
+  });
+  assert.equal(
+    useAdeStore.getState().sessionsByWorktree[isoWt.id]?.some((s) => s.id === s2),
+    true,
+    'pending newly-created session must not be wiped by concurrent sessions:changed',
+  );
+  resolvePendingUpsert?.();
+
+  // Session 2 is idle even while Session 1 is thinking
+  assert.equal(useAdeStore.getState().agentStatusBySession[s2], undefined);
+  assert.equal(useAdeStore.getState().agentStatusByWorktree[isoWt.id], 'thinking');
+
+  // Changing Session 2 to opencode + custom model does NOT mutate Session 1
+  useAdeStore.getState().setSelectedAgent('opencode');
+  useAdeStore.getState().setSelectedModel('opencode-go/deepseek-v4.1-flash');
+  await useAdeStore.getState().selectChatSession(isoWt, s1);
+  assert.equal(useAdeStore.getState().selectedAgent, 'agy');
+  assert.equal(useAdeStore.getState().selectedModel, 'gemini-neon');
+  assert.equal(useAdeStore.getState().centerMode, 'chat');
+  assert.equal(useAdeStore.getState().chatEventsBySession[chatKey(s1, 'agy')]?.length, 1);
+
+  // Switching provider inside Session 1 keeps its unified history intact
+  useAdeStore.getState().setSelectedAgent('opencode');
+  assert.equal(useAdeStore.getState().chatEventsBySession[chatKey(s1, 'opencode')]?.length, 1);
+
+  // Late terminal status from a superseded run (e.g. after steer) must NOT flip active turn to idle (#139)
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r1-start', ts: 10, type: 'status', state: 'thinking', runId: 'run-1' },
+    s1,
+    'agy',
+  );
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r2-start', ts: 11, type: 'status', state: 'thinking', runId: 'run-2' },
+    s1,
+    'agy',
+  );
+  // Stale idle from run-1 arrives after run-2 has started
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r1-idle', ts: 12, type: 'status', state: 'idle', runId: 'run-1' },
+    s1,
+    'agy',
+  );
+  assert.equal(
+    useAdeStore.getState().agentStatusBySession[s1],
+    'thinking',
+    'late idle from superseded run-1 must not mark active run-2 as idle',
+  );
+  // Terminal idle from active run-2 DOES transition back to idle
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r2-idle', ts: 13, type: 'status', state: 'idle', runId: 'run-2' },
+    s1,
+    'agy',
+  );
+  assert.equal(useAdeStore.getState().agentStatusBySession[s1], 'idle');
 });

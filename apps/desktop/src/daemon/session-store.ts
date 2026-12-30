@@ -5,7 +5,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentEvent,
   AgentType,
+  HelperStatus,
   ProviderSessionBinding,
+  SessionKind,
   SessionMode,
   UnifiedSessionRecord,
 } from '@partyvibe/shared';
@@ -17,6 +19,16 @@ const VALID_MODES = new Set<string>(['chat', 'tui', 'pty']);
 
 function isCliAgent(value: unknown): value is CliAgentType {
   return typeof value === 'string' && VALID_CLI_AGENTS.has(value);
+}
+
+function isValidAgentType(value: unknown): value is AgentType {
+  return value === 'pty' || isCliAgent(value);
+}
+
+export interface LegacyWorktreePrefsInput {
+  chatAgent?: AgentType;
+  tuiAgent?: AgentType;
+  ptyAgent?: AgentType;
 }
 
 function normalizeMode(value: unknown): SessionMode {
@@ -45,6 +57,7 @@ export interface HandoffSessionOptions {
   targetAgentType?: AgentType;
   terminalContextText?: string;
   forceNew?: boolean;
+  hasActiveProcess?: boolean;
 }
 
 export interface HandoffSessionResult {
@@ -64,6 +77,9 @@ interface RawSessionRow {
   effort: string | null;
   thread_id: string;
   private_chat: number;
+  session_kind: string | null;
+  helper_status: string | null;
+  helper_summary: string | null;
   handoff_group_id: string;
   parent_session_id: string | null;
   handoff_source_mode: string | null;
@@ -86,6 +102,15 @@ function mapSessionRow(row: RawSessionRow): UnifiedSessionRecord {
       : {}),
     threadId: String(row.thread_id),
     ...(row.private_chat ? { privateChat: true } : {}),
+    ...(row.session_kind === 'helper' ? { sessionKind: 'helper' as SessionKind } : {}),
+    ...(row.helper_status === 'running' ||
+    row.helper_status === 'completed' ||
+    row.helper_status === 'failed' ||
+    row.helper_status === 'blocked' ||
+    row.helper_status === 'closed'
+      ? { helperStatus: row.helper_status as HelperStatus }
+      : {}),
+    ...(row.helper_summary != null ? { helperSummary: String(row.helper_summary) } : {}),
     handoffGroupId: String(row.handoff_group_id),
     parentSessionId: row.parent_session_id ? String(row.parent_session_id) : null,
     handoffSourceMode: row.handoff_source_mode ? normalizeMode(row.handoff_source_mode) : null,
@@ -118,6 +143,9 @@ export class UnifiedSessionStore implements AgentSessionStore {
           effort TEXT,
           thread_id TEXT NOT NULL,
           private_chat INTEGER NOT NULL DEFAULT 0,
+          session_kind TEXT DEFAULT 'normal',
+          helper_status TEXT,
+          helper_summary TEXT,
           handoff_group_id TEXT NOT NULL,
           parent_session_id TEXT,
           handoff_source_mode TEXT,
@@ -155,6 +183,17 @@ export class UnifiedSessionStore implements AgentSessionStore {
           value TEXT NOT NULL
         ) STRICT;
       `);
+      const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has('session_kind')) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN session_kind TEXT DEFAULT 'normal'");
+      }
+      if (!colNames.has('helper_status')) {
+        this.db.exec('ALTER TABLE sessions ADD COLUMN helper_status TEXT');
+      }
+      if (!colNames.has('helper_summary')) {
+        this.db.exec('ALTER TABLE sessions ADD COLUMN helper_summary TEXT');
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -209,9 +248,10 @@ export class UnifiedSessionStore implements AgentSessionStore {
       .prepare(
         `INSERT INTO sessions(
           id, worktree_id, mode, title, agent_type, model, effort, thread_id,
-          private_chat, handoff_group_id, parent_session_id, handoff_source_mode,
+          private_chat, session_kind, helper_status, helper_summary,
+          handoff_group_id, parent_session_id, handoff_source_mode,
           handoff_source_title, handoff_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           worktree_id = excluded.worktree_id,
           mode = excluded.mode,
@@ -221,6 +261,9 @@ export class UnifiedSessionStore implements AgentSessionStore {
           effort = excluded.effort,
           thread_id = excluded.thread_id,
           private_chat = excluded.private_chat,
+          session_kind = excluded.session_kind,
+          helper_status = excluded.helper_status,
+          helper_summary = excluded.helper_summary,
           handoff_group_id = excluded.handoff_group_id,
           parent_session_id = excluded.parent_session_id,
           handoff_source_mode = excluded.handoff_source_mode,
@@ -238,6 +281,9 @@ export class UnifiedSessionStore implements AgentSessionStore {
         record.effort ?? null,
         record.threadId,
         record.privateChat ? 1 : 0,
+        record.sessionKind ?? 'normal',
+        record.helperStatus ?? null,
+        record.helperSummary ?? null,
         record.handoffGroupId,
         record.parentSessionId ?? null,
         record.handoffSourceMode ?? null,
@@ -254,7 +300,16 @@ export class UnifiedSessionStore implements AgentSessionStore {
     patch: Partial<
       Pick<
         UnifiedSessionRecord,
-        'title' | 'mode' | 'agentType' | 'model' | 'effort' | 'privateChat' | 'updatedAt'
+        | 'title'
+        | 'mode'
+        | 'agentType'
+        | 'model'
+        | 'effort'
+        | 'privateChat'
+        | 'sessionKind'
+        | 'helperStatus'
+        | 'helperSummary'
+        | 'updatedAt'
       >
     >,
   ): UnifiedSessionRecord | null {
@@ -268,15 +323,29 @@ export class UnifiedSessionStore implements AgentSessionStore {
       ...(patch.model !== undefined ? { model: patch.model } : {}),
       ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
       ...(patch.privateChat !== undefined ? { privateChat: patch.privateChat } : {}),
+      ...(patch.sessionKind !== undefined ? { sessionKind: patch.sessionKind } : {}),
+      ...(patch.helperStatus !== undefined ? { helperStatus: patch.helperStatus } : {}),
+      ...(patch.helperSummary !== undefined ? { helperSummary: patch.helperSummary } : {}),
       updatedAt: patch.updatedAt ?? Date.now(),
     };
     return this.upsertSession(next);
   }
 
   deleteSession(sessionId: string): boolean {
-    this.db.prepare('DELETE FROM provider_sessions WHERE session_id = ?').run(sessionId);
-    const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
-    return Number(res.changes) > 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Promote direct children to root sessions so deleting a parent never orphans or hides them.
+      this.db
+        .prepare('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?')
+        .run(sessionId);
+      this.db.prepare('DELETE FROM provider_sessions WHERE session_id = ?').run(sessionId);
+      const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+      this.db.exec('COMMIT');
+      return Number(res.changes) > 0;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   getSessionEvents(sessionId: string, limit = 400): AgentEvent[] {
@@ -505,17 +574,33 @@ export class UnifiedSessionStore implements AgentSessionStore {
 
   // --- Handoff (Typed sessions + Fork/Snapshot) ---
 
-  findLinkedSession(sessionId: string, targetMode: SessionMode): UnifiedSessionRecord | null {
+  findLinkedSession(
+    sessionId: string,
+    targetMode: SessionMode,
+    targetAgentType?: AgentType,
+  ): UnifiedSessionRecord | null {
     const source = this.getSession(sessionId);
     if (!source) return null;
-    if (source.mode === targetMode) return source;
-    const row = this.db
-      .prepare(
-        `SELECT * FROM sessions
-         WHERE worktree_id = ? AND handoff_group_id = ? AND mode = ?
-         ORDER BY updated_at DESC LIMIT 1`,
-      )
-      .get(source.worktreeId, source.handoffGroupId, targetMode) as RawSessionRow | undefined;
+    if (source.mode === targetMode && (!targetAgentType || source.agentType === targetAgentType)) {
+      return source;
+    }
+    const row = targetAgentType
+      ? (this.db
+          .prepare(
+            `SELECT * FROM sessions
+             WHERE worktree_id = ? AND handoff_group_id = ? AND mode = ? AND agent_type = ?
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(source.worktreeId, source.handoffGroupId, targetMode, targetAgentType) as
+          | RawSessionRow
+          | undefined)
+      : (this.db
+          .prepare(
+            `SELECT * FROM sessions
+             WHERE worktree_id = ? AND handoff_group_id = ? AND mode = ?
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(source.worktreeId, source.handoffGroupId, targetMode) as RawSessionRow | undefined);
     return row ? mapSessionRow(row) : null;
   }
 
@@ -524,7 +609,14 @@ export class UnifiedSessionStore implements AgentSessionStore {
     if (!source) {
       throw new Error(`Session not found: ${opts.sourceSessionId}`);
     }
-    if (source.mode === opts.targetMode && !opts.forceNew) {
+    const nextAgent: AgentType =
+      opts.targetAgentType && !(opts.targetMode === 'tui' && opts.targetAgentType === 'pty')
+        ? opts.targetAgentType
+        : opts.targetMode === 'tui' && source.agentType === 'pty'
+          ? 'agy'
+          : source.agentType;
+
+    if (source.mode === opts.targetMode && source.agentType === nextAgent && !opts.forceNew) {
       return {
         session: source,
         events: this.getSessionEvents(source.id),
@@ -533,11 +625,15 @@ export class UnifiedSessionStore implements AgentSessionStore {
       };
     }
 
-    // 1. Reuse already-linked session in the same handoff group unless forceNew is requested.
+    // 1. Reuse already-linked session in the same handoff group ONLY when both mode and agentType match.
+    // Never silently overwrite another session's agentType.
     if (!opts.forceNew) {
-      const linked = this.findLinkedSession(source.id, opts.targetMode);
+      const linked = this.findLinkedSession(source.id, opts.targetMode, nextAgent);
       if (linked) {
-        const touched = this.updateSession(linked.id, { updatedAt: Date.now() }) ?? linked;
+        const touched =
+          this.updateSession(linked.id, {
+            updatedAt: Date.now(),
+          }) ?? linked;
         return {
           session: touched,
           events: this.getSessionEvents(touched.id),
@@ -551,16 +647,16 @@ export class UnifiedSessionStore implements AgentSessionStore {
     const providerBindings = this.listProviderSessions(source.id);
     const trimmedTerminalContext = opts.terminalContextText?.trim() ?? '';
 
-    // 2. If source session is completely empty/untouched, switch its mode in-place to avoid clutter.
+    // 2. If source session is completely empty/untouched (no events, no provider bindings, no running process)
+    // and keeps the same agentType, switch its mode in-place to avoid clutter.
     if (
       !opts.forceNew &&
       sourceEvents.length === 0 &&
       providerBindings.length === 0 &&
-      !trimmedTerminalContext
+      !trimmedTerminalContext &&
+      !opts.hasActiveProcess &&
+      nextAgent === source.agentType
     ) {
-      const nextAgent =
-        opts.targetAgentType ??
-        (opts.targetMode === 'tui' && source.agentType === 'pty' ? 'agy' : source.agentType);
       const updated = this.updateSession(source.id, {
         mode: opts.targetMode,
         agentType: nextAgent,
@@ -577,9 +673,6 @@ export class UnifiedSessionStore implements AgentSessionStore {
     // 3. Create a forked handoff session with snapshot of events + copied provider session bindings.
     const now = Date.now();
     const newId = `sess_${randomUUID()}`;
-    const nextAgent =
-      opts.targetAgentType ??
-      (opts.targetMode === 'tui' && source.agentType === 'pty' ? 'agy' : source.agentType);
 
     const forkedSession: UnifiedSessionRecord = {
       id: newId,
@@ -815,46 +908,94 @@ export class UnifiedSessionStore implements AgentSessionStore {
   migrateFromRendererLocalStorage(payload: {
     sessionsByWorktree: Record<string, LegacyRendererSessionInput[]>;
     chatEventsBySession: Record<string, AgentEvent[]>;
-  }): { importedSessions: number } {
-    if (this.getMeta('migrated_renderer_localstorage_v1') === '1') {
-      return { importedSessions: 0 };
-    }
+    worktreePrefsById?: Record<string, LegacyWorktreePrefsInput>;
+    activeSessionIdByWorktree?: Record<string, string>;
+  }): { importedSessions: number; reconciledSessions: number } {
     let importedSessions = 0;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      for (const [worktreeId, sessions] of Object.entries(payload.sessionsByWorktree ?? {})) {
-        if (!Array.isArray(sessions)) continue;
-        for (const s of sessions) {
-          if (!s?.id || this.getSession(s.id)) continue;
-          const now = Date.now();
-          this.upsertSession({
-            id: s.id,
-            worktreeId: s.worktreeId || worktreeId,
-            mode: normalizeMode(s.mode ?? 'chat'),
-            title: s.title || 'Новая сессия',
-            agentType: s.agentType || 'claude',
-            threadId: s.threadId || randomUUID(),
-            ...(s.privateChat ? { privateChat: true } : {}),
-            handoffGroupId: s.id,
-            createdAt: s.createdAt || now,
-            updatedAt: s.updatedAt || now,
-          });
-          const events =
-            payload.chatEventsBySession?.[s.id] ??
-            payload.chatEventsBySession?.[`opencode:${s.id}`] ??
-            [];
-          if (events.length > 0) {
-            this.replaceSessionEventsUnwrapped(s.id, events);
+    if (this.getMeta('migrated_renderer_localstorage_v1') !== '1') {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const [worktreeId, sessions] of Object.entries(payload.sessionsByWorktree ?? {})) {
+          if (!Array.isArray(sessions)) continue;
+          for (const s of sessions) {
+            if (!s?.id || this.getSession(s.id)) continue;
+            const now = Date.now();
+            this.upsertSession({
+              id: s.id,
+              worktreeId: s.worktreeId || worktreeId,
+              mode: normalizeMode(s.mode ?? 'chat'),
+              title: s.title || 'Новая сессия',
+              agentType: s.agentType || 'claude',
+              threadId: s.threadId || randomUUID(),
+              ...(s.privateChat ? { privateChat: true } : {}),
+              handoffGroupId: s.id,
+              createdAt: s.createdAt || now,
+              updatedAt: s.updatedAt || now,
+            });
+            const events =
+              payload.chatEventsBySession?.[s.id] ??
+              payload.chatEventsBySession?.[`opencode:${s.id}`] ??
+              [];
+            if (events.length > 0) {
+              this.replaceSessionEventsUnwrapped(s.id, events);
+            }
+            importedSessions++;
           }
-          importedSessions++;
         }
+        this.setMeta('migrated_renderer_localstorage_v1', '1');
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
       }
-      this.setMeta('migrated_renderer_localstorage_v1', '1');
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
     }
-    return { importedSessions };
+
+    let reconciledSessions = 0;
+    if (
+      payload.worktreePrefsById !== undefined &&
+      this.getMeta('reconciled_worktree_prefs_v1') !== '1'
+    ) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const [worktreeId, pref] of Object.entries(payload.worktreePrefsById ?? {})) {
+          if (!worktreeId || !pref) continue;
+          const activeId = payload.activeSessionIdByWorktree?.[worktreeId];
+          const activeCandidate = activeId ? this.getSession(activeId) : null;
+          const target =
+            activeCandidate && activeCandidate.worktreeId === worktreeId
+              ? activeCandidate
+              : this.listSessions(worktreeId)[0] ?? null;
+          if (!target) continue;
+
+          const preferredAgent =
+            target.mode === 'tui'
+              ? isCliAgent(pref.tuiAgent)
+                ? pref.tuiAgent
+                : null
+              : target.mode === 'pty'
+                ? isValidAgentType(pref.ptyAgent)
+                  ? pref.ptyAgent
+                  : null
+                : isValidAgentType(pref.chatAgent)
+                  ? pref.chatAgent
+                  : null;
+
+          if (preferredAgent && preferredAgent !== target.agentType) {
+            this.updateSession(target.id, {
+              agentType: preferredAgent,
+              updatedAt: target.updatedAt,
+            });
+            reconciledSessions++;
+          }
+        }
+        this.setMeta('reconciled_worktree_prefs_v1', '1');
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
+
+    return { importedSessions, reconciledSessions };
   }
 }

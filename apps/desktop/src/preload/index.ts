@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DesktopUpdateState } from './desktop-update';
 import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
+import type { StreamDisplayInfo, StreamWindowState } from './stream-window';
 import type {
   AgentEvent,
   AgentNotificationPayload,
@@ -22,6 +23,7 @@ import type {
   GitCommitResult,
   GitCommitSummary,
   IceServerConfig,
+  MediaReadRpcResult,
   PartySessionSnapshot,
   PartyWsServerMsg,
   PredictionOutcomeKey,
@@ -62,6 +64,21 @@ export interface PartyVibeAPI {
   getMinimizeToTray: () => Promise<boolean>;
   setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
+  onWindowThemeChanged: (cb: (themeId: string) => void) => () => void;
+  openPartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  closePartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  getPartyChatWindowState: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  setPartyChatAlwaysOnTop: (enabled: boolean) => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  onPartyChatWindowState: (cb: (state: { open: boolean; alwaysOnTop: boolean }) => void) => () => void;
+  listStreamDisplays: () => Promise<StreamDisplayInfo[]>;
+  getStreamWindowState: () => Promise<StreamWindowState>;
+  moveStreamWindowToDisplay: (opts: {
+    displayId?: number;
+    fullscreen?: boolean;
+  }) => Promise<StreamWindowState>;
+  setStreamWindowFullscreen: (enabled: boolean) => Promise<StreamWindowState>;
+  setStreamWindowAlwaysOnTop: (enabled: boolean) => Promise<StreamWindowState>;
+  onStreamWindowState: (cb: (state: StreamWindowState) => void) => () => void;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
   openDesktopRelease: () => Promise<void>;
@@ -140,6 +157,11 @@ export interface PartyVibeAPI {
   openInEditor: (path: string, editor?: 'code' | 'cursor') => Promise<{ ok: boolean }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;
   openAttachment: (targetPath: string) => Promise<{ ok: boolean }>;
+  openAgentMedia: (opts: {
+    mediaId?: string;
+    worktreeId?: string;
+    relPath?: string;
+  }) => Promise<{ ok: boolean }>;
   getPathForFile: (file: File) => string;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
   confirmDialog: (opts: {
@@ -159,7 +181,7 @@ export interface PartyVibeAPI {
     agentType: AgentType,
     forceRefresh?: boolean,
     cwd?: string,
-  ) => Promise<Array<{ id: string; label: string }>>;
+  ) => Promise<Array<{ id: string; label: string; contextWindow?: number }>>;
   openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
   openCodeCommands: (cwd: string) => Promise<Array<{ name: string; description?: string }>>;
   composerCommands: (
@@ -215,7 +237,7 @@ export interface PartyVibeAPI {
     contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
     delivery?: PromptDelivery;
   }) => Promise<{ ok: boolean; inboxId?: string; delivery?: PromptDelivery }>;
-  stopAgent: (worktreeId: string) => Promise<{ ok: boolean }>;
+  stopAgent: (worktreeId: string, chatId?: string) => Promise<{ ok: boolean }>;
   onAgentEvent: (
     cb: (payload: { worktreeId: string; chatId: string; event: AgentEvent; source?: AgentType }) => void,
   ) => () => void;
@@ -247,6 +269,7 @@ export interface PartyVibeAPI {
     targetAgentType?: AgentType;
     terminalContextText?: string;
     forceNew?: boolean;
+    hasActiveProcess?: boolean;
   }) => Promise<{
     session: UnifiedSessionRecord;
     events: AgentEvent[];
@@ -254,6 +277,28 @@ export interface PartyVibeAPI {
     switchedInPlace: boolean;
   }>;
   listProviderSessions: (sessionId: string) => Promise<ProviderSessionBinding[]>;
+  listHelpers: (parentSessionId: string) => Promise<Array<{
+    id: string;
+    parentSessionId: string;
+    worktreeId: string;
+    title: string;
+    agentType: AgentType;
+    model?: string;
+    status: 'running' | 'completed' | 'failed' | 'blocked' | 'closed';
+    running: boolean;
+    idleSeconds: number;
+    possiblyStuck: boolean;
+    summary?: string;
+  }>>;
+  closeHelper: (opts: { parentSessionId?: string; helperId: string }) => Promise<{ ok: boolean; closedId?: string }>;
+  spawnHelper: (opts: {
+    parentSessionId: string;
+    title: string;
+    prompt: string;
+    agentType?: AgentType;
+    model?: string;
+    isolated?: boolean;
+  }) => Promise<{ id: string; title: string; status: string }>;
   migrateLegacySessions: (payload: {
     sessionsByWorktree: Record<string, Array<{
       id: string;
@@ -267,7 +312,12 @@ export interface PartyVibeAPI {
       updatedAt?: number;
     }>>;
     chatEventsBySession: Record<string, AgentEvent[]>;
-  }) => Promise<{ importedSessions: number }>;
+    worktreePrefsById?: Record<
+      string,
+      { chatAgent?: AgentType; tuiAgent?: AgentType; ptyAgent?: AgentType }
+    >;
+    activeSessionIdByWorktree?: Record<string, string>;
+  }) => Promise<{ importedSessions: number; reconciledSessions?: number }>;
   onSessionsChanged: (
     cb: (payload: { worktreeId: string; sessions: UnifiedSessionRecord[]; activeSessionId?: string }) => void,
   ) => () => void;
@@ -430,6 +480,13 @@ export interface PartyVibeAPI {
     targetWorktreeId: string,
     relPath: string,
   ) => Promise<{ content: string; isBinary: boolean }>;
+  partyRemoteReadMedia: (opts: {
+    targetWorktreeId: string;
+    mediaId?: string;
+    relPath?: string;
+    offset?: number;
+    length?: number;
+  }) => Promise<MediaReadRpcResult>;
   partyRemoteFileDiff: (
     targetWorktreeId: string,
     relPath: string,
@@ -493,6 +550,35 @@ const api: PartyVibeAPI = {
   setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
     ipcRenderer.invoke('window:setTheme', opts),
+  onWindowThemeChanged: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, themeId: string) => cb(themeId);
+    ipcRenderer.on('window:themeChanged', listener);
+    return () => ipcRenderer.removeListener('window:themeChanged', listener);
+  },
+  openPartyChatWindow: () => ipcRenderer.invoke('party-chat:openWindow'),
+  closePartyChatWindow: () => ipcRenderer.invoke('party-chat:closeWindow'),
+  getPartyChatWindowState: () => ipcRenderer.invoke('party-chat:getWindowState'),
+  setPartyChatAlwaysOnTop: (enabled) => ipcRenderer.invoke('party-chat:setAlwaysOnTop', enabled),
+  onPartyChatWindowState: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      state: { open: boolean; alwaysOnTop: boolean },
+    ) => cb(state);
+    ipcRenderer.on('party-chat:windowState', listener);
+    return () => ipcRenderer.removeListener('party-chat:windowState', listener);
+  },
+  listStreamDisplays: () => ipcRenderer.invoke('stream-window:listDisplays'),
+  getStreamWindowState: () => ipcRenderer.invoke('stream-window:getState'),
+  moveStreamWindowToDisplay: (opts) => ipcRenderer.invoke('stream-window:moveToDisplay', opts),
+  setStreamWindowFullscreen: (enabled) =>
+    ipcRenderer.invoke('stream-window:setFullscreen', enabled === true),
+  setStreamWindowAlwaysOnTop: (enabled) =>
+    ipcRenderer.invoke('stream-window:setAlwaysOnTop', enabled === true),
+  onStreamWindowState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: StreamWindowState) => cb(state);
+    ipcRenderer.on('stream-window:state', listener);
+    return () => ipcRenderer.removeListener('stream-window:state', listener);
+  },
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
   openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),
@@ -563,6 +649,7 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('shell:openInEditor', { path, editor }),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
   openAttachment: (targetPath) => ipcRenderer.invoke('shell:openAttachment', targetPath),
+  openAgentMedia: (opts) => ipcRenderer.invoke('media:openLocal', opts),
   getPathForFile: (file) => {
     try {
       return webUtils.getPathForFile(file);
@@ -609,7 +696,7 @@ const api: PartyVibeAPI = {
   replyAgentQuestion: (opts) => ipcRenderer.invoke('agents:replyQuestion', opts),
   clearAgentSession: (chatId) => ipcRenderer.invoke('agents:clearSession', chatId),
   runAgentPrompt: (opts) => ipcRenderer.invoke('agents:runPrompt', opts),
-  stopAgent: (worktreeId) => ipcRenderer.invoke('agents:stop', worktreeId),
+  stopAgent: (worktreeId, chatId) => ipcRenderer.invoke('agents:stop', worktreeId, chatId),
   onAgentEvent: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
@@ -643,6 +730,9 @@ const api: PartyVibeAPI = {
   replaceSessionEvents: (sessionId, events) => ipcRenderer.invoke('sessions:replaceEvents', { sessionId, events }),
   handoffSession: (opts) => ipcRenderer.invoke('sessions:handoff', opts),
   listProviderSessions: (sessionId) => ipcRenderer.invoke('sessions:providerSessions', sessionId),
+  listHelpers: (parentSessionId) => ipcRenderer.invoke('helpers:list', parentSessionId),
+  closeHelper: (opts) => ipcRenderer.invoke('helpers:close', opts),
+  spawnHelper: (opts) => ipcRenderer.invoke('helpers:spawn', opts),
   migrateLegacySessions: (payload) => ipcRenderer.invoke('sessions:migrateLegacy', payload),
   onSessionsChanged: (cb) => {
     const listener = (
@@ -782,6 +872,7 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:remoteFileTree', targetWorktreeId),
   partyRemoteReadFile: (targetWorktreeId, relPath) =>
     ipcRenderer.invoke('party:remoteReadFile', { targetWorktreeId, relPath }),
+  partyRemoteReadMedia: (opts) => ipcRenderer.invoke('party:remoteReadMedia', opts),
   partyRemoteFileDiff: (targetWorktreeId, relPath, status) =>
     ipcRenderer.invoke('party:remoteFileDiff', { targetWorktreeId, relPath, status }),
   partyGetSharedPorts: (localWorktreeId) =>

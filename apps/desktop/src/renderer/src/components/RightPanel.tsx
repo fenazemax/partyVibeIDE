@@ -5,16 +5,16 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  ExternalLink,
   FileCode2,
   Folder,
   FolderOpen,
   Lock,
-  Maximize2,
+  Maximize,
   PictureInPicture2,
   Radio,
   RefreshCw,
   Save,
-  Send,
   Volume2,
   VolumeX,
   Wrench,
@@ -22,20 +22,16 @@ import {
 } from 'lucide-react';
 import { formatDisplayHandle, type BrowserState, type FileTreeEntry } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
+import { streamPopout } from '../services/streamPopout';
 import { useAdeStore, type RightTab } from '../store/adeStore';
-import { useUpdateDraft } from '../store/updateDrafts';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
+import { StreamDisplayMenu } from './StreamDisplayMenu';
 import { BranchHealth } from './BranchHealth';
 import { DiffChangesTree } from './DiffChangesTree';
 import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
 import { WorktreeTerminals } from './TerminalView';
-import { PinnedActivity } from './PartyThreads';
-import { PredictionPanel } from './PredictionWidget';
-import { BingoDrawer } from './BingoWidget';
-import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
 import { linkedPeers, overlappingFiles } from '../store/threads';
-import { formatUiError } from '../utils/errors';
 
 const LazyCodeEditor = lazy(() => import('./CodeEditor'));
 
@@ -143,15 +139,12 @@ export function RightPanel({ visible }: { visible: boolean }) {
     openFile,
     setOpenFileContent,
     saveOpenFile,
-    partySendChat,
   } = useAdeStore();
 
   const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
   const diffOnly = activeRemoteWorktree?.visibility === 'diff_only';
   const overlaps = overlappingFiles(diffSummary,
     activeWorktree ? linkedPeers(party, projectLinks, activeWorktree.projectId) : []);
-  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
-  useUpdateDraft('party', Object.values(chatDrafts).some(Boolean));
   const [diffListHeight, setDiffListHeight] = useState<number>(() => {
     try {
       const n = Number(localStorage.getItem('partyvibe:diffListHeight'));
@@ -243,18 +236,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
   });
   const [urlInput, setUrlInput] = useState('http://localhost:5173');
   const browserSlotRef = useRef<HTMLDivElement | null>(null);
-  const chatBottomRef = useRef<HTMLDivElement | null>(null);
 
   const isSpectator = Boolean(activeRemoteWorktree);
   const hasAnyWorktree = Boolean(activeWorktree || activeRemoteWorktree);
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
-  const room = `${party?.serverUrl}:${party?.user?.id}:${activeSpace?.id}`;
-  const chatInput = chatDrafts[room] ?? '';
-  const setChatInput = (value: string) => setChatDrafts((prev) => ({ ...prev, [room]: value }));
-
-  useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSpace?.chatMessages.at(-1)?.id, rightTab]);
 
   useEffect(() => {
     if (rightTab === 'stream' && !streamPiPMode && streamVideoRef.current) {
@@ -266,11 +251,25 @@ export function RightPanel({ visible }: { visible: boolean }) {
     }
   }, [rightTab, streamPiPMode, remoteVideoStream]);
 
+  const [streamPoppedOut, setStreamPoppedOut] = useState(() => streamPopout.isOpen());
+
   useEffect(() => {
-    if (rightTab === 'stream' && !streamPiPMode) {
+    return streamPopout.subscribe((open) => setStreamPoppedOut(open));
+  }, []);
+
+  useEffect(() => {
+    if (!remoteVideoStream) {
+      streamPopout.close();
+    } else if (streamPoppedOut) {
+      streamPopout.updateStream(remoteVideoStream, watchingStreamTitle ?? 'Трансляция');
+    }
+  }, [remoteVideoStream, watchingStreamTitle, streamPoppedOut]);
+
+  useEffect(() => {
+    if (rightTab === 'stream' && !streamPiPMode && !streamPoppedOut) {
       streamManager.applyAudioSettings(streamVideoRef.current);
     }
-  }, [rightTab, streamPiPMode, streamVolume, streamMuted]);
+  }, [rightTab, streamPiPMode, streamPoppedOut, streamVolume, streamMuted]);
 
   useEffect(() => {
     void window.partyvibe.getBrowserState().then((st) => {
@@ -340,23 +339,12 @@ export function RightPanel({ visible }: { visible: boolean }) {
       setRightTab('diff');
     }
   }, [rightTab, hasLiveStream, setRightTab]);
-  const activePrediction = activeSpace?.predictionState?.prediction ?? null;
-  const hasActivePrediction = Boolean(
-    activePrediction &&
-      (activePrediction.status === 'open' || activePrediction.status === 'locked'),
-  );
   const tabs: { id: RightTab; label: string; count?: number; pulse?: boolean }[] = [
     { id: 'diff', label: 'Diff', count: diffSummary.length },
     { id: 'files', label: 'Файлы' },
     { id: 'browser', label: 'Браузер' },
     { id: 'terminal', label: 'Терминал' },
     ...(hasLiveStream ? [{ id: 'stream' as const, label: 'Стрим', pulse: true }] : []),
-    {
-      id: 'party',
-      label: 'Пати',
-      count: activeSpace?.chatMessages.length,
-      pulse: activeSpaceLiveStreams.length > 0 || hasActivePrediction,
-    },
   ];
 
   return (
@@ -815,6 +803,41 @@ export function RightPanel({ visible }: { visible: boolean }) {
                       </span>
                     )}
                   </button>
+                  <StreamDisplayMenu
+                    buttonClassName="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    onSelectDisplay={(displayId, fs) => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        displayId,
+                        fullscreen: fs,
+                      });
+                    }}
+                    onOpenWindowed={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: false,
+                      });
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: false,
+                      });
+                    }}
+                    className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    title="Вынести в отдельное окно"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => setStreamPiPMode(true)}
@@ -825,15 +848,25 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void streamVideoRef.current?.requestFullscreen?.()}
+                    onClick={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: true,
+                      });
+                    }}
                     className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                    title="На весь экран"
+                    title="На весь экран (или двойной клик по видео)"
                   >
-                    <Maximize2 className="h-3.5 w-3.5" />
+                    <Maximize className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={stopWatchingStream}
+                    onClick={() => {
+                      streamPopout.close();
+                      stopWatchingStream();
+                    }}
                     className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
                     title="Отключиться от стрима"
                   >
@@ -841,28 +874,65 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   </button>
                 </div>
               </div>
-              <div
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setStreamMenu({
-                    title: watchingStreamTitle ?? 'Трансляция',
-                    pos: { x: e.clientX, y: e.clientY },
-                  });
-                }}
-                className="flex min-h-0 flex-1 items-center justify-center bg-black"
-              >
-                <video
-                  ref={streamVideoRef}
-                  autoPlay
-                  playsInline
-                  muted={streamMuted}
-                  onLoadedMetadata={(e) => {
-                    streamManager.applyAudioSettings(e.currentTarget);
-                    void e.currentTarget.play().catch(() => {});
+              {streamPoppedOut ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
+                  <p>Стрим открыт в отдельном окне.</p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => streamPopout.focus()}
+                      className="rounded-md bg-[var(--bg-elevated)] px-3 py-1.5 text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                    >
+                      Показать окно
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => streamPopout.close()}
+                      className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      Вернуть во вкладку
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setStreamMenu({
+                      title: watchingStreamTitle ?? 'Трансляция',
+                      pos: { x: e.clientX, y: e.clientY },
+                    });
                   }}
-                  className="h-full w-full object-contain"
-                />
-              </div>
+                  className="flex min-h-0 flex-1 items-center justify-center bg-black"
+                >
+                  <video
+                    ref={streamVideoRef}
+                    autoPlay
+                    playsInline
+                    controls={false}
+                    disablePictureInPicture
+                    muted={streamMuted}
+                    onDoubleClick={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: true,
+                      });
+                    }}
+                    onPause={(e) => {
+                      if (remoteVideoStream?.active && !streamPoppedOut && !streamPiPMode) {
+                        void e.currentTarget.play().catch(() => {});
+                      }
+                    }}
+                    onLoadedMetadata={(e) => {
+                      streamManager.applyAudioSettings(e.currentTarget);
+                      void e.currentTarget.play().catch(() => {});
+                    }}
+                    className="h-full w-full object-contain"
+                  />
+                </div>
+              )}
             </>
           ) : remoteVideoStream && streamPiPMode ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
@@ -947,112 +1017,6 @@ export function RightPanel({ visible }: { visible: boolean }) {
         </div>
       )}
 
-      {/* PARTY CHAT TAB */}
-      {rightTab === 'party' && (
-        <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-          {!activeSpace ? (
-            <div className="p-5 text-[13px] text-[var(--text-secondary)]">
-              Войди во вкладку «Пати» слева, чтобы открыть общий чат пространства.
-            </div>
-          ) : (
-            <>
-              {activeSpaceLiveStreams.length > 0 && (
-                <div className="shrink-0 space-y-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/70 px-3.5 py-2.5">
-                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--accent)]">
-                    <Radio className="h-3.5 w-3.5 animate-pulse" />
-                    <span>Активные стримы ({activeSpaceLiveStreams.length})</span>
-                  </div>
-                  {activeSpaceLiveStreams.map((wt) => {
-                    const streamLabel = `${wt.ownerHandle.split('#')[0]} · ${wt.streamInfo!.title}`;
-                    return (
-                      <div
-                        key={wt.id}
-                        className="flex items-center justify-between gap-2 rounded-md border border-[var(--accent)]/30 bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 text-[12.5px]"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-[var(--text-primary)]">
-                            {streamLabel}
-                          </div>
-                          <div className="truncate text-[11px] text-[var(--text-muted)]">
-                            {wt.projectName} ({wt.branch}) · {wt.streamInfo!.quality}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => watchRemoteStream(wt.id, streamLabel, true)}
-                          className="shrink-0 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
-                        >
-                          Смотреть
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-              <PredictionPanel space={activeSpace} />
-              <BingoDrawer space={activeSpace} />
-              <ChallengeWheelDrawer space={activeSpace} />
-              <PinnedActivity />
-              <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 space-y-3">
-                {activeSpace.chatMessages.length === 0 ? (
-                  <div className="text-[13px] text-[var(--text-muted)]">
-                    Чат пространства «{activeSpace.name}» пуст. Напиши что-нибудь друзьям.
-                  </div>
-                ) : (
-                  activeSpace.chatMessages.map((m) => (
-                    <div key={m.id} className="space-y-0.5 text-[13px]">
-                      <div className="flex items-baseline gap-2">
-                        <span className="font-semibold" style={{ color: m.authorColor }}>
-                          {formatDisplayHandle(m.authorHandle, Boolean(party?.user?.anonymousMode))}
-                        </span>
-                        <span className="tabular text-[11px] text-[var(--text-muted)]">
-                          {new Date(m.createdAt).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
-                      </div>
-                      <div className="leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
-                        {m.text}
-                      </div>
-                    </div>
-                  ))
-                )}
-                <div ref={chatBottomRef} />
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!chatInput.trim() || !party?.connected) return;
-                  void partySendChat(chatInput)
-                    .then(() => setChatDrafts((prev) => prev[room] === chatInput ? { ...prev, [room]: '' } : prev))
-                    .catch((err) => useAdeStore.getState().setToast(
-                      formatUiError(err, { action: 'отправить сообщение в Пати' }),
-                    ));
-                }}
-                className="flex gap-2 border-t border-[var(--border-hairline)] p-3"
-              >
-                <input
-                  type="text"
-                  value={chatInput}
-                  maxLength={2000}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  placeholder={party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'}
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={!chatInput.trim() || !party?.connected}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-35"
-                >
-                  <Send className="h-4 w-4" />
-                </button>
-              </form>
-            </>
-          )}
-        </div>
-      )}
       <AudioContextMenu
         open={streamMenu !== null}
         position={streamMenu?.pos ?? null}

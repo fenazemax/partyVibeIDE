@@ -97,6 +97,8 @@ function activityText(event: AgentEvent) {
     case 'assistant_text': return event.delta;
     case 'tool_call': return `${event.name} · ${event.inputSummary}`;
     case 'tool_result': return event.outputSnippet;
+    case 'agent_media': return `[${event.kind === 'video' ? 'Видео' : 'Изображение'}] ${event.caption || event.name}`;
+    case 'context_compaction': return 'Контекст скомпактизирован';
     default: return '';
   }
 }

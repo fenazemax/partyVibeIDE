@@ -14,6 +14,80 @@ export interface TerminalSnapshotPayload {
 
 const SNAPSHOT_SCROLLBACK_STEPS = [200, 50, 0] as const;
 
+// Strip Private Use Area (Nerd Font / icon glyphs), Braille spinners,
+// box-drawing & block elements, replacement chars, zero-width chars, and control chars.
+// eslint-disable-next-line no-control-regex
+const TUI_NOISE_CHARS_RE =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202F\u2060\uFEFF\uFFFD\u2500-\u259F\u2800-\u28FF\uE000-\uF8FF]/gu;
+const ASTRAL_PUA_RE = /[\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/gu;
+// Lines that contain only border/rule/spinner punctuation after glyph stripping.
+const BORDER_ONLY_LINE_RE = /^[\s\-_=~*·•▪▫|/\\+<>.,:;'"`^]+$/;
+
+export function sanitizeTerminalContextText(
+  rawText: string,
+  maxLines = 80,
+  maxChars = 4000,
+): string {
+  if (!rawText) return '';
+  const normalized = rawText
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(TUI_NOISE_CHARS_RE, ' ')
+    .replace(ASTRAL_PUA_RE, ' ');
+
+  const rawLines = normalized.split('\n');
+  const cleanedLines: string[] = [];
+  let prevNonEmpty = '';
+  let blankStreak = 0;
+
+  for (const rawLine of rawLines) {
+    // Collapse runs of 3+ spaces inside TUI layout rows to 2 spaces while preserving leading indent.
+    const leadingMatch = /^(\s*)/.exec(rawLine);
+    const leading = leadingMatch ? leadingMatch[1]!.replace(/\t/g, '  ') : '';
+    const rest = rawLine
+      .slice(leading.length)
+      .replace(/ {3,}/g, '  ')
+      .trimEnd();
+    const line = rest ? `${leading.slice(0, 16)}${rest}` : '';
+
+    if (!line.trim() || BORDER_ONLY_LINE_RE.test(line)) {
+      if (cleanedLines.length > 0 && blankStreak === 0) {
+        cleanedLines.push('');
+        blankStreak = 1;
+      }
+      continue;
+    }
+
+    // Deduplicate adjacent identical status/spinner lines.
+    const trimmed = line.trim();
+    if (trimmed === prevNonEmpty) continue;
+    prevNonEmpty = trimmed;
+    blankStreak = 0;
+    cleanedLines.push(line);
+  }
+
+  while (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] === '') {
+    cleanedLines.pop();
+  }
+
+  const sliced = cleanedLines.slice(-maxLines);
+  const redacted = redactSecrets(sliced.join('\n')).trim();
+  if (redacted.length <= maxChars) return redacted;
+
+  // Trim from the front on a line boundary so we never cut mid-line or mid-surrogate.
+  const lines = redacted.split('\n');
+  let acc = '';
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = acc ? `${lines[i]}\n${acc}` : lines[i]!;
+    if (candidate.length > maxChars) {
+      if (!acc) return lines[i]!.slice(-maxChars);
+      break;
+    }
+    acc = candidate;
+  }
+  return acc;
+}
+
 export function clampTerminalSize(cols: number, rows: number): { cols: number; rows: number } {
   return {
     cols: Math.max(2, Math.min(4096, Math.trunc(cols) || 90)),
@@ -129,6 +203,36 @@ export class SharedTerminalMirror {
       lines.push(line ? line.translateToString(true) : '');
     }
     return lines.join('\r\n');
+  }
+
+  /**
+   * Waits for all pending VT writes to flush into xterm's 2D buffer, joins
+   * soft-wrapped lines across scrollback + active viewport, and returns
+   * sanitized, secret-redacted text suitable for handoff context.
+   */
+  readCleanText(maxLines = 80, maxChars = 4000): Promise<string> {
+    if (this.disposed) return Promise.resolve('');
+    return new Promise((resolve) => {
+      this.term.write('', () => {
+        if (this.disposed) {
+          resolve('');
+          return;
+        }
+        const active = this.term.buffer.active;
+        const logicalLines: string[] = [];
+        for (let y = 0; y < active.length; y++) {
+          const line = active.getLine(y);
+          if (!line) continue;
+          const text = line.translateToString(true);
+          if (line.isWrapped && logicalLines.length > 0) {
+            logicalLines[logicalLines.length - 1] += text;
+          } else {
+            logicalLines.push(text);
+          }
+        }
+        resolve(sanitizeTerminalContextText(logicalLines.join('\n'), maxLines, maxChars));
+      });
+    });
   }
 
   dispose(): void {
