@@ -48,6 +48,12 @@ import {
   type SavedAttachment,
 } from '../daemon/attachments';
 import { AgentMediaStore, type ResolvedAgentMedia } from '../daemon/agent-media';
+import {
+  computeCenteredBoundsOnDisplay,
+  isBoundsVisibleOnDisplays,
+  type StreamDisplayInfo,
+  type StreamWindowState,
+} from '../daemon/stream-window-geometry';
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
 import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
@@ -122,6 +128,7 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | null = null;
 let partyChatWindow: BrowserWindow | null = null;
+let streamPopoutWindow: BrowserWindow | null = null;
 let lastWindowTheme: { themeId?: string; bg?: string; sym?: string } = {};
 let tray: Tray | null = null;
 let isQuitting = false;
@@ -586,6 +593,49 @@ function createWindow(): void {
     }
     return { action: 'deny' };
   });
+  mainWindow.webContents.on('did-create-window', (childWindow, details) => {
+    if (details.frameName !== 'partyvibe-stream-popout') return;
+    streamPopoutWindow = childWindow;
+    const saved = stateStore?.getStreamPopoutWindowBounds();
+    if (saved) {
+      const workAreas = screen.getAllDisplays().map((d) => d.workArea);
+      if (isBoundsVisibleOnDisplays(saved, workAreas)) {
+        childWindow.setBounds(saved);
+      }
+    }
+    let boundsTimer: ReturnType<typeof setTimeout> | null = null;
+    const persistStreamBounds = () => {
+      if (boundsTimer) clearTimeout(boundsTimer);
+      boundsTimer = setTimeout(() => {
+        boundsTimer = null;
+        if (
+          !streamPopoutWindow ||
+          streamPopoutWindow.isDestroyed() ||
+          streamPopoutWindow.isMinimized() ||
+          streamPopoutWindow.isFullScreen()
+        ) {
+          return;
+        }
+        stateStore?.setStreamPopoutWindowBounds(streamPopoutWindow.getBounds());
+      }, 250);
+    };
+    childWindow.on('move', () => {
+      persistStreamBounds();
+      broadcastStreamWindowState();
+    });
+    childWindow.on('resize', persistStreamBounds);
+    childWindow.on('enter-full-screen', () => broadcastStreamWindowState());
+    childWindow.on('leave-full-screen', () => broadcastStreamWindowState());
+    childWindow.on('always-on-top-changed', () => broadcastStreamWindowState());
+    childWindow.on('closed', () => {
+      if (boundsTimer) clearTimeout(boundsTimer);
+      if (streamPopoutWindow === childWindow) {
+        streamPopoutWindow = null;
+      }
+      broadcastStreamWindowState();
+    });
+    broadcastStreamWindowState();
+  });
   mainWindow.webContents.on('render-process-gone', () => tui.detachAll());
   mainWindow.webContents.on('did-start-navigation', ({ isSameDocument, isMainFrame }) => {
     if (isMainFrame && !isSameDocument) tui.detachAll();
@@ -664,6 +714,105 @@ function broadcastPartyChatWindowState(): void {
   if (partyChatWindow && !partyChatWindow.isDestroyed()) {
     partyChatWindow.webContents.send('party-chat:windowState', state);
   }
+}
+
+function getStreamWindowState(): StreamWindowState {
+  const open = Boolean(streamPopoutWindow && !streamPopoutWindow.isDestroyed());
+  if (!open || !streamPopoutWindow) {
+    return { open: false, fullscreen: false, alwaysOnTop: false, displayId: null };
+  }
+  const display = screen.getDisplayMatching(streamPopoutWindow.getBounds());
+  return {
+    open: true,
+    fullscreen: Boolean(streamPopoutWindow.isFullScreen()),
+    alwaysOnTop: Boolean(streamPopoutWindow.isAlwaysOnTop()),
+    displayId: display.id,
+  };
+}
+
+function broadcastStreamWindowState(): void {
+  const state = getStreamWindowState();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('stream-window:state', state);
+  }
+}
+
+function listStreamDisplays(): StreamDisplayInfo[] {
+  const displays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay();
+  const currentWindow =
+    streamPopoutWindow && !streamPopoutWindow.isDestroyed()
+      ? streamPopoutWindow
+      : mainWindow && !mainWindow.isDestroyed()
+        ? mainWindow
+        : null;
+  const currentDisplayId = currentWindow
+    ? screen.getDisplayMatching(currentWindow.getBounds()).id
+    : primary.id;
+  return displays.map((d, idx) => ({
+    id: d.id,
+    label: d.label?.trim() || `Монитор ${idx + 1}`,
+    bounds: { ...d.bounds },
+    workArea: { ...d.workArea },
+    isPrimary: d.id === primary.id,
+    isCurrent: d.id === currentDisplayId,
+  }));
+}
+
+async function moveStreamPopoutToDisplay(
+  displayId?: number,
+  fullscreen?: boolean,
+): Promise<StreamWindowState> {
+  const win = streamPopoutWindow;
+  if (!win || win.isDestroyed()) return getStreamWindowState();
+
+  const displays = screen.getAllDisplays();
+  const fallbackDisplay =
+    mainWindow && !mainWindow.isDestroyed()
+      ? screen.getDisplayMatching(mainWindow.getBounds())
+      : screen.getPrimaryDisplay();
+  const target =
+    (displayId !== undefined ? displays.find((d) => d.id === displayId) : undefined) ??
+    fallbackDisplay;
+  const currentDisplay = screen.getDisplayMatching(win.getBounds());
+  const wasFullscreen = win.isFullScreen();
+
+  if (wasFullscreen && currentDisplay.id !== target.id) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        win.removeListener('leave-full-screen', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 250);
+      win.once('leave-full-screen', done);
+      win.setFullScreen(false);
+    });
+  }
+
+  if (!win.isDestroyed()) {
+    const saved = stateStore?.getStreamPopoutWindowBounds();
+    const nextBounds = computeCenteredBoundsOnDisplay(
+      target.workArea,
+      saved?.width ?? 960,
+      saved?.height ?? 540,
+    );
+    if (!win.isFullScreen()) {
+      if (win.isMinimized()) win.restore();
+      win.setBounds(nextBounds);
+    }
+    if (fullscreen !== undefined && win.isFullScreen() !== fullscreen) {
+      win.setFullScreen(fullscreen);
+    }
+    win.show();
+    win.focus();
+  }
+
+  broadcastStreamWindowState();
+  return getStreamWindowState();
 }
 
 function openPartyChatWindow(): { open: boolean; alwaysOnTop: boolean } {
@@ -1500,6 +1649,28 @@ function registerIpcHandlers(): void {
     }
     broadcastPartyChatWindowState();
     return getPartyChatWindowState();
+  });
+  handleIpc('stream-window:listDisplays', () => listStreamDisplays());
+  handleIpc('stream-window:getState', () => getStreamWindowState());
+  handleIpc(
+    'stream-window:moveToDisplay',
+    (_e, opts: { displayId?: number; fullscreen?: boolean }) =>
+      moveStreamPopoutToDisplay(opts?.displayId, opts?.fullscreen),
+  );
+  handleIpc('stream-window:setFullscreen', (_e, enabled: boolean) => {
+    if (streamPopoutWindow && !streamPopoutWindow.isDestroyed()) {
+      streamPopoutWindow.setFullScreen(Boolean(enabled));
+      streamPopoutWindow.focus();
+    }
+    broadcastStreamWindowState();
+    return getStreamWindowState();
+  });
+  handleIpc('stream-window:setAlwaysOnTop', (_e, enabled: boolean) => {
+    if (streamPopoutWindow && !streamPopoutWindow.isDestroyed()) {
+      streamPopoutWindow.setAlwaysOnTop(Boolean(enabled));
+    }
+    broadcastStreamWindowState();
+    return getStreamWindowState();
   });
   handleIpc('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);

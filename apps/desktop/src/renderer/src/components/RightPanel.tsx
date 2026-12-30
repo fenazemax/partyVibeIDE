@@ -5,11 +5,12 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  ExternalLink,
   FileCode2,
   Folder,
   FolderOpen,
   Lock,
-  Maximize2,
+  Maximize,
   PictureInPicture2,
   Radio,
   RefreshCw,
@@ -21,8 +22,10 @@ import {
 } from 'lucide-react';
 import { formatDisplayHandle, type BrowserState, type FileTreeEntry } from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
+import { streamPopout } from '../services/streamPopout';
 import { useAdeStore, type RightTab } from '../store/adeStore';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
+import { StreamDisplayMenu } from './StreamDisplayMenu';
 import { BranchHealth } from './BranchHealth';
 import { DiffChangesTree } from './DiffChangesTree';
 import { DiffSourceControlPanel } from './DiffSourceControlPanel';
@@ -248,11 +251,25 @@ export function RightPanel({ visible }: { visible: boolean }) {
     }
   }, [rightTab, streamPiPMode, remoteVideoStream]);
 
+  const [streamPoppedOut, setStreamPoppedOut] = useState(() => streamPopout.isOpen());
+
   useEffect(() => {
-    if (rightTab === 'stream' && !streamPiPMode) {
+    return streamPopout.subscribe((open) => setStreamPoppedOut(open));
+  }, []);
+
+  useEffect(() => {
+    if (!remoteVideoStream) {
+      streamPopout.close();
+    } else if (streamPoppedOut) {
+      streamPopout.updateStream(remoteVideoStream, watchingStreamTitle ?? 'Трансляция');
+    }
+  }, [remoteVideoStream, watchingStreamTitle, streamPoppedOut]);
+
+  useEffect(() => {
+    if (rightTab === 'stream' && !streamPiPMode && !streamPoppedOut) {
       streamManager.applyAudioSettings(streamVideoRef.current);
     }
-  }, [rightTab, streamPiPMode, streamVolume, streamMuted]);
+  }, [rightTab, streamPiPMode, streamPoppedOut, streamVolume, streamMuted]);
 
   useEffect(() => {
     void window.partyvibe.getBrowserState().then((st) => {
@@ -786,6 +803,41 @@ export function RightPanel({ visible }: { visible: boolean }) {
                       </span>
                     )}
                   </button>
+                  <StreamDisplayMenu
+                    buttonClassName="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    onSelectDisplay={(displayId, fs) => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        displayId,
+                        fullscreen: fs,
+                      });
+                    }}
+                    onOpenWindowed={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: false,
+                      });
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: false,
+                      });
+                    }}
+                    className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    title="Вынести в отдельное окно"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => setStreamPiPMode(true)}
@@ -796,15 +848,25 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void streamVideoRef.current?.requestFullscreen?.()}
+                    onClick={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: true,
+                      });
+                    }}
                     className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                    title="На весь экран"
+                    title="На весь экран (или двойной клик по видео)"
                   >
-                    <Maximize2 className="h-3.5 w-3.5" />
+                    <Maximize className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={stopWatchingStream}
+                    onClick={() => {
+                      streamPopout.close();
+                      stopWatchingStream();
+                    }}
                     className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
                     title="Отключиться от стрима"
                   >
@@ -812,28 +874,65 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   </button>
                 </div>
               </div>
-              <div
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setStreamMenu({
-                    title: watchingStreamTitle ?? 'Трансляция',
-                    pos: { x: e.clientX, y: e.clientY },
-                  });
-                }}
-                className="flex min-h-0 flex-1 items-center justify-center bg-black"
-              >
-                <video
-                  ref={streamVideoRef}
-                  autoPlay
-                  playsInline
-                  muted={streamMuted}
-                  onLoadedMetadata={(e) => {
-                    streamManager.applyAudioSettings(e.currentTarget);
-                    void e.currentTarget.play().catch(() => {});
+              {streamPoppedOut ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
+                  <p>Стрим открыт в отдельном окне.</p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => streamPopout.focus()}
+                      className="rounded-md bg-[var(--bg-elevated)] px-3 py-1.5 text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                    >
+                      Показать окно
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => streamPopout.close()}
+                      className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      Вернуть во вкладку
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setStreamMenu({
+                      title: watchingStreamTitle ?? 'Трансляция',
+                      pos: { x: e.clientX, y: e.clientY },
+                    });
                   }}
-                  className="h-full w-full object-contain"
-                />
-              </div>
+                  className="flex min-h-0 flex-1 items-center justify-center bg-black"
+                >
+                  <video
+                    ref={streamVideoRef}
+                    autoPlay
+                    playsInline
+                    controls={false}
+                    disablePictureInPicture
+                    muted={streamMuted}
+                    onDoubleClick={() => {
+                      if (!remoteVideoStream) return;
+                      streamPopout.open({
+                        stream: remoteVideoStream,
+                        title: watchingStreamTitle ?? 'Трансляция',
+                        fullscreen: true,
+                      });
+                    }}
+                    onPause={(e) => {
+                      if (remoteVideoStream?.active && !streamPoppedOut && !streamPiPMode) {
+                        void e.currentTarget.play().catch(() => {});
+                      }
+                    }}
+                    onLoadedMetadata={(e) => {
+                      streamManager.applyAudioSettings(e.currentTarget);
+                      void e.currentTarget.play().catch(() => {});
+                    }}
+                    className="h-full w-full object-contain"
+                  />
+                </div>
+              )}
             </>
           ) : remoteVideoStream && streamPiPMode ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
