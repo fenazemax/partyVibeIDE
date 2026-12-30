@@ -355,3 +355,18 @@ test('stop releases a pending dialog, ignores its late approval and waits for in
   assert.deepEqual(f.paths(), ['session', 'event', 'session/s/prompt', 'session/s/interrupt']);
   assert.deepEqual(f.states(), ['thinking', 'user_message', 'waiting_approval', 'idle']);
 });
+
+test('empty session.execution.succeeded emits an explicit fallback notice instead of a blank turn (#136)', async (t) => {
+  const f = fixture(t);
+  const run = f.run();
+  await flush();
+  f.send('server.connected');
+  f.send('session.execution.succeeded');
+  await run;
+  const assistantTexts = f.events.filter((ev) => ev.type === 'assistant_text');
+  assert.equal(assistantTexts.length, 1);
+  assert.ok(
+    assistantTexts[0]?.type === 'assistant_text' &&
+      assistantTexts[0].delta.includes('без ответа'),
+  );
+});
