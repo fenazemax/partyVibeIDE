@@ -273,6 +273,7 @@ export class AgyAcpSessionManager {
   private pendingRpcs = new Map<number, PendingRpc>();
   private stdoutBuf = '';
   private activeByChat = new Map<string, ActiveRun>();
+  private latestRunByChat = new Map<string, symbol>();
   private activeBySession = new Map<string, ActiveRun>();
   private pendingPermissions = new Map<string, PendingPermission>();
 
@@ -361,6 +362,7 @@ export class AgyAcpSessionManager {
         this.activeBySession.delete(active.sessionId);
       }
       this.activeByChat.delete(chatId);
+      this.latestRunByChat.delete(chatId);
       for (const [reqId, perm] of [...this.pendingPermissions.entries()]) {
         if (perm.chatId === active.chatId) {
           this.pendingPermissions.delete(reqId);
@@ -391,6 +393,7 @@ export class AgyAcpSessionManager {
       }
     }
     this.activeByChat.clear();
+    this.latestRunByChat.clear();
     this.activeBySession.clear();
     this.pendingPermissions.clear();
     for (const rpc of this.pendingRpcs.values()) {
@@ -572,6 +575,9 @@ export class AgyAcpSessionManager {
       this.stop(opts.worktreeId, opts.chatId);
     }
 
+    const runToken = Symbol('agy-run');
+    this.latestRunByChat.set(opts.chatId, runToken);
+
     const messageId = `msg-${makeId()}`;
     const { imagePreviews: previewAttachments, fileAttachments } = splitSavedAttachmentsForEvent(opts.attachments);
     opts.emit({
@@ -585,7 +591,7 @@ export class AgyAcpSessionManager {
     });
     opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'thinking' });
 
-    void this.executePrompt(opts, messageId);
+    void this.executePrompt(opts, messageId, runToken);
     return true;
   }
 
@@ -602,9 +608,12 @@ export class AgyAcpSessionManager {
       contextTurns?: ConversationTurn[];
     },
     messageId: string,
+    runToken: symbol,
   ): Promise<void> {
+    const isSuperseded = () => this.latestRunByChat.get(opts.chatId) !== runToken;
     try {
       await this.ensureProcess();
+      if (isSuperseded()) return;
 
       const savedSessionId = this.sessionStore?.getAgentSession('agy', opts.chatId)?.sessionId;
       let sessionId: string | undefined;
@@ -716,6 +725,8 @@ export class AgyAcpSessionManager {
         }
       }
 
+      if (isSuperseded()) return;
+
       if (!active.state.askedQuestionInTurn) {
         opts.emit({ id: makeId(), ts: Date.now(), type: 'assistant_text', messageId, delta: '', done: true });
         opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'idle' });
@@ -723,6 +734,7 @@ export class AgyAcpSessionManager {
         opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'waiting_input' });
       }
     } catch (err) {
+      if (isSuperseded()) return;
       const msg = err instanceof Error ? err.message : String(err);
       opts.emit({
         id: makeId(),

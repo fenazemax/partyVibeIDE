@@ -180,6 +180,7 @@ function fromUnifiedSessionRecord(rec: UnifiedSessionRecord): AgentChatSession {
 }
 
 const pendingSessionUpserts = new Set<string>();
+const activeRunIdBySession = new Map<string, string>();
 
 function persistSessionToBackend(session: AgentChatSession): void {
   pendingSessionUpserts.add(session.id);
@@ -3982,6 +3983,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const key = chatId ? chatKey(chatId, source) : worktreeId;
 
       if (event.type === 'status') {
+        if (chatId && event.runId) {
+          if (isActiveAgentStatus(event.state)) {
+            activeRunIdBySession.set(chatId, event.runId);
+          } else {
+            const currentRunId = activeRunIdBySession.get(chatId);
+            if (currentRunId && currentRunId !== event.runId) {
+              // Ignore late terminal status from a superseded/interrupted run (e.g. after steer).
+              return state;
+            }
+            activeRunIdBySession.delete(chatId);
+          }
+        } else if (chatId && !isActiveAgentStatus(event.state)) {
+          activeRunIdBySession.delete(chatId);
+        }
         const wasRunning = Boolean(
           chatId && isActiveAgentStatus(state.agentStatusBySession[chatId]),
         );
