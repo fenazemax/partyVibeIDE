@@ -8,6 +8,7 @@ import {
   type SessionMessageInfo,
 } from '@opencode/client';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { terminateChildAndWait } from './process-utils';
 import {
   buildPromptWithAttachments,
   buildPromptWithConversationContext,
@@ -186,6 +187,16 @@ export class PrivateOpenCodeServer {
     this.client = null;
     this.starting = null;
     killServerProcess(child);
+  }
+
+  async stopAndWait(): Promise<void> {
+    const child = this.child;
+    this.child = null;
+    this.client = null;
+    this.starting = null;
+    if (child) {
+      await terminateChildAndWait(child);
+    }
   }
 }
 
@@ -1210,6 +1221,11 @@ export class OpenCodeSessions {
       run.interrupting ??= run.client.session.interrupt({ sessionID: run.sessionID },
         { signal: AbortSignal.timeout(5_000) }).catch(() => {});
     }
+  }
+
+  async releaseIdleServer(): Promise<void> {
+    if (this.runs.size > 0 || this.attaching.size > 0 || !this.privateServer) return;
+    await this.privateServer.stopAndWait();
   }
 
   stopAll(): void {
