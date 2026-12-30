@@ -113,7 +113,8 @@ import {
   type WorktreePrefs,
 } from './worktreePrefs';
 
-export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'party' | 'stream';
+export type RightTab = 'diff' | 'files' | 'browser' | 'terminal' | 'stream';
+export type SidebarSection = 'local' | 'party' | 'chat';
 export type { CenterMode, EffortLevel, RemoteCenterMode, WorktreePrefs };
 export type RestartPrompt = RelayRestart & { localVote?: boolean; sending?: boolean };
 
@@ -391,6 +392,10 @@ interface AdeState {
   centerMode: CenterMode;
   remoteCenterMode: RemoteCenterMode;
   rightTab: RightTab;
+  sidebarSection: SidebarSection;
+  partyChatPoppedOut: boolean;
+  partyChatUnread: number;
+  partyChatOpenRequestId: number;
 
   chatEventsByWorktree: Record<string, AgentEvent[]>;
   draftsByWorktree: Record<string, LiveDraft>;
@@ -465,6 +470,9 @@ interface AdeState {
   setCenterMode: (mode: CenterMode, worktreeId?: string) => void;
   setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
+  setSidebarSection: (section: SidebarSection) => void;
+  setPartyChatPoppedOut: (open: boolean) => void;
+  openPartyChat: () => void;
   setSelectedAgent: (agent: AgentType) => void;
   setWorktreeTuiAgent: (worktreeId: string, agent: AgentType) => void;
   setSelectedModel: (model: string) => void;
@@ -871,13 +879,22 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   centerMode: 'chat',
   remoteCenterMode: 'chat',
   rightTab: 'diff',
+  sidebarSection: 'local',
+  partyChatPoppedOut: false,
+  partyChatUnread: 0,
+  partyChatOpenRequestId: 0,
 
   chatEventsByWorktree: {},
   draftsByWorktree: {},
   audienceVersion: 0,
   remoteThreadId: null,
   pinnedThread: null,
-  pinThread: (target) => set({ pinnedThread: target, ...(target ? { rightTab: 'party' as const } : {}) }),
+  pinThread: (target) => {
+    set({ pinnedThread: target });
+    if (target) {
+      get().openPartyChat();
+    }
+  },
   sessionsByWorktree: initialPersistedSessions.sessionsByWorktree,
   activeSessionIdByWorktree: initialPersistedSessions.activeSessionIdByWorktree,
   chatEventsBySession: initialPersistedSessions.chatEventsBySession,
@@ -1210,6 +1227,34 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
   },
   setRightTab: (rightTab) => set({ rightTab }),
+  setSidebarSection: (sidebarSection) =>
+    set((s) => ({
+      sidebarSection:
+        sidebarSection === 'chat' && s.partyChatPoppedOut ? s.sidebarSection : sidebarSection,
+      ...(sidebarSection === 'chat' ? { partyChatUnread: 0 } : {}),
+    })),
+  setPartyChatPoppedOut: (partyChatPoppedOut) =>
+    set((s) => ({
+      partyChatPoppedOut,
+      ...(partyChatPoppedOut
+        ? {
+            partyChatUnread: 0,
+            ...(s.sidebarSection === 'chat' ? { sidebarSection: 'local' as const } : {}),
+          }
+        : {}),
+    })),
+  openPartyChat: () => {
+    const state = get();
+    if (state.partyChatPoppedOut) {
+      void window.partyvibe.openPartyChatWindow?.().catch?.(() => {});
+      return;
+    }
+    set((s) => ({
+      sidebarSection: 'chat',
+      partyChatUnread: 0,
+      partyChatOpenRequestId: s.partyChatOpenRequestId + 1,
+    }));
+  },
   setSelectedAgent: (selectedAgent) => {
     const state = get();
     const nextDefaultAgent = selectedAgent;
@@ -1862,7 +1907,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (msg.type === 'party.chat') {
       set((s) => {
         if (!s.party) return s;
+        const isNewForActiveSpace =
+          msg.message.spaceId === s.party.activeSpaceId &&
+          msg.message.authorId !== s.party.user?.id &&
+          !s.party.spaces
+            .find((sp) => sp.id === msg.message.spaceId)
+            ?.chatMessages.some((m) => m.id === msg.message.id);
+        const shouldBumpUnread =
+          isNewForActiveSpace && s.sidebarSection !== 'chat' && !s.partyChatPoppedOut;
         return {
+          ...(shouldBumpUnread ? { partyChatUnread: s.partyChatUnread + 1 } : {}),
           party: {
             ...s.party,
             spaces: s.party.spaces.map((sp) =>

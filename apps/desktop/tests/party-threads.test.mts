@@ -178,7 +178,8 @@ test('drafts are ephemeral, scoped, and separate from chat history even when swi
     ['user_message', 'hello!', 'next']);
   assert.equal(threadEvents(messages, b.id).length, 1);
   state().pinThread({ worktreeId: remote.id, threadId: b.id });
-  assert.equal(state().rightTab, 'party');
+  assert.equal(state().sidebarSection, 'chat');
+  assert.equal(state().rightTab, 'diff');
   receive(draft);
   state().setPartySnapshot({ ...party, connected: false });
   assert.deepEqual(state().draftsByWorktree, {});

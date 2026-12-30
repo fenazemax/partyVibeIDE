@@ -19,3 +19,4 @@ Use these durable principles to resolve trade-offs in `partyVibeIDE`:
    - WebSocket: `packages/shared/src/index.ts` (`PartyWsClientMsg` / `PartyWsServerMsg`) ↔ `apps/server/src/index.ts` ↔ `daemon/party-client.ts`.
    - Always use relay-provided `RemoteWorktree.id` for RPCs (never assume `localWorktreeId` is unique across spaces).
 6. **Cross-platform & Clean UX:** Preserve Windows + macOS compatibility (Node 22, `pnpm` 11.24.0, Rust TUI) and avoid visual clutter in the IDE shell. Keep incidental `apps/desktop/tsconfig.*.tsbuildinfo` changes out of patches.
+7. **Visual Mockups During UI Grilling:** When discussing or grilling any UI, layout, or visual redesign changes, ALWAYS accompany proposed layout/design options with visual mockups or screenshots before writing code so trade-offs are evaluated visually.

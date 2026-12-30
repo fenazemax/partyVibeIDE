@@ -21,6 +21,13 @@ export interface PartyPersistedConfig {
   activeSpaceId: string | null;
 }
 
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface PersistedState {
   openCodeSessions: Record<string, string>;
   agentSessions: Record<string, PersistedAgentSession>;
@@ -28,6 +35,7 @@ export interface PersistedState {
   worktreeVisibility: Record<string, WorktreeVisibility>;
   preferredEditor: 'code' | 'cursor';
   minimizeToTray: boolean;
+  partyChatWindowBounds?: WindowBounds;
   party: PartyPersistedConfig;
 }
 
@@ -264,6 +272,32 @@ export class LocalStateStore {
     this.state.minimizeToTray = Boolean(enabled);
     this.save();
     return this.state.minimizeToTray;
+  }
+
+  getPartyChatWindowBounds(): WindowBounds | undefined {
+    const b = this.state.partyChatWindowBounds;
+    if (
+      b &&
+      Number.isFinite(b.x) &&
+      Number.isFinite(b.y) &&
+      Number.isFinite(b.width) &&
+      Number.isFinite(b.height) &&
+      b.width >= 300 &&
+      b.height >= 400
+    ) {
+      return b;
+    }
+    return undefined;
+  }
+
+  setPartyChatWindowBounds(bounds: WindowBounds): void {
+    this.state.partyChatWindowBounds = {
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.round(bounds.width),
+      height: Math.round(bounds.height),
+    };
+    this.save();
   }
 
   setPartyConfig(patch: Partial<PartyPersistedConfig>): PartyPersistedConfig {

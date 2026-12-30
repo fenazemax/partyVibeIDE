@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { PanelLeft, PanelRight, X } from 'lucide-react';
+import { MessageSquare, PanelLeft, PanelRight, X } from 'lucide-react';
 import { formatDisplayHandle } from '@partyvibe/shared';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
@@ -44,7 +44,12 @@ export function App() {
     projects,
     party,
     relayRestart,
-    pinnedThread,
+    sidebarSection,
+    partyChatPoppedOut,
+    partyChatUnread,
+    partyChatOpenRequestId,
+    setPartyChatPoppedOut,
+    openPartyChat,
     soundboardOpen,
     setSoundboardOpen,
     remoteVideoStream,
@@ -62,7 +67,9 @@ export function App() {
   const [updateOpen, setUpdateOpen] = useState(false);
   const [sidebar, setSidebar] = useState(true);
   const [panel, setPanel] = useState(true);
-  useEffect(() => { if (pinnedThread) setPanel(true); }, [pinnedThread]);
+  useEffect(() => {
+    if (partyChatOpenRequestId > 0) setSidebar(true);
+  }, [partyChatOpenRequestId]);
   const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
   const [sidebarWidth, setSidebarWidth] = useState(() => savedPaneWidth('partyvibe:sidebarWidth', 200, 480));
   const [rightPanelWidth, setRightPanelWidth] = useState(() => savedPaneWidth('partyvibe:rightPanelWidth', 320, 820));
@@ -188,6 +195,12 @@ export function App() {
     const offPartyEv = window.partyvibe.onPartyEvent((msg) => {
       handlePartyEvent(msg);
     });
+    const offPartyChatWin = window.partyvibe.onPartyChatWindowState?.((st) => {
+      setPartyChatPoppedOut(Boolean(st.open));
+    });
+    void window.partyvibe.getPartyChatWindowState?.().then((st) => {
+      if (st) setPartyChatPoppedOut(Boolean(st.open));
+    }).catch(() => {});
     const offSpeaking = voiceManager.onSpeakingChange((ids) => {
       setVoiceSpeakingUserIds(ids);
     });
@@ -223,6 +236,7 @@ export function App() {
       offCodeGraph();
       offPartySnap();
       offPartyEv();
+      offPartyChatWin?.();
       offSpeaking();
       offNotification?.();
       window.removeEventListener('pointerdown', unlockSounds, { capture: true });
@@ -237,6 +251,7 @@ export function App() {
     setCodeGraphStatus,
     setPartySnapshot,
     handlePartyEvent,
+    setPartyChatPoppedOut,
     setVoiceSpeakingUserIds,
     openNotificationTarget,
   ]);
@@ -328,6 +343,45 @@ export function App() {
                   party.connected ? 'bg-[var(--sem-add)]' : 'bg-[var(--sem-warn)]'
                 }`}
               />
+            </button>
+          )}
+          {party?.user && (
+            <button
+              type="button"
+              onClick={openPartyChat}
+              className={`relative inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] font-medium transition-colors duration-150 ${
+                partyChatPoppedOut || (sidebar && sidebarSection === 'chat')
+                  ? 'border-[var(--accent)]/50 bg-[var(--accent)]/12 text-[var(--text-primary)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+              title={
+                partyChatPoppedOut
+                  ? 'Перейти к отдельному окну Пати-чата'
+                  : 'Открыть Пати-чат в левом сайдбаре'
+              }
+              aria-label="Пати-чат"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span>Чат</span>
+              {(() => {
+                const space = party.spaces.find((s) => s.id === party.activeSpaceId);
+                const pred = space?.predictionState?.prediction;
+                const live =
+                  Boolean(pred && (pred.status === 'open' || pred.status === 'locked')) ||
+                  Boolean(
+                    space?.worktrees.some(
+                      (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party.user?.id,
+                    ),
+                  );
+                return live ? (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
+                ) : null;
+              })()}
+              {partyChatUnread > 0 && !partyChatPoppedOut && !(sidebar && sidebarSection === 'chat') && (
+                <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.2 tabular text-[10.5px] font-semibold text-white">
+                  {partyChatUnread > 99 ? '99+' : partyChatUnread}
+                </span>
+              )}
             </button>
           )}
           <button type="button" aria-label="Панель инструментов" aria-expanded={panel}
