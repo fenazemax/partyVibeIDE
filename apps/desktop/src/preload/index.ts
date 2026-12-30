@@ -181,7 +181,7 @@ export interface PartyVibeAPI {
     agentType: AgentType,
     forceRefresh?: boolean,
     cwd?: string,
-  ) => Promise<Array<{ id: string; label: string }>>;
+  ) => Promise<Array<{ id: string; label: string; contextWindow?: number }>>;
   openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
   openCodeCommands: (cwd: string) => Promise<Array<{ name: string; description?: string }>>;
   composerCommands: (

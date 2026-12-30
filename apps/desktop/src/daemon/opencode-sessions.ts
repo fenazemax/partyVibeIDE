@@ -261,8 +261,25 @@ export function modelRef(value: string): ModelRef {
   return { providerID: name.slice(0, slash), id: name.slice(slash + 1), ...(variant && { variant }) };
 }
 
+function tokenUsageTotal(tokens?: {
+  input?: number;
+  output?: number;
+  reasoning?: number;
+  cache?: { read?: number; write?: number };
+}): number | undefined {
+  if (!tokens) return undefined;
+  const total =
+    (tokens.input ?? 0) +
+    (tokens.cache?.read ?? 0) +
+    (tokens.cache?.write ?? 0) +
+    (tokens.output ?? 0) +
+    (tokens.reasoning ?? 0);
+  return Number.isFinite(total) && total > 0 ? Math.round(total) : undefined;
+}
+
 export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
   const events: AgentEvent[] = [];
+  let lastUsageEvent: Extract<AgentEvent, { type: 'context_usage' }> | null = null;
   for (const msg of messages) {
     const ts = msg.time.created;
     if (msg.type === 'user') {
@@ -281,6 +298,34 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
         text: msg.text,
         ...(attachments.length > 0 ? { attachments } : {}),
       });
+      continue;
+    }
+    if (msg.type === 'compaction' && msg.status === 'completed') {
+      const postTokens = tokenUsageTotal(msg.tokens);
+      const preTokens = lastUsageEvent?.usedTokens;
+      events.push({
+        type: 'context_compaction',
+        id: msg.id,
+        ts,
+        trigger: msg.reason === 'manual' ? 'manual' : 'auto',
+        ...(preTokens !== undefined ? { preTokens } : {}),
+        ...(postTokens !== undefined ? { postTokens } : {}),
+        ...(msg.summary?.trim() ? { summary: msg.summary.trim() } : {}),
+      });
+      if (postTokens !== undefined) {
+        lastUsageEvent = {
+          type: 'context_usage',
+          id: `${msg.id}:usage`,
+          ts,
+          usedTokens: postTokens,
+          ...(msg.tokens?.input !== undefined ? { inputTokens: Math.round(msg.tokens.input) } : {}),
+          ...(msg.tokens?.output !== undefined ? { outputTokens: Math.round(msg.tokens.output) } : {}),
+          ...(msg.tokens?.cache?.read !== undefined ? { cacheReadTokens: Math.round(msg.tokens.cache.read) } : {}),
+          ...(msg.tokens?.cache?.write !== undefined ? { cacheWriteTokens: Math.round(msg.tokens.cache.write) } : {}),
+          ...(msg.tokens?.reasoning !== undefined ? { reasoningTokens: Math.round(msg.tokens.reasoning) } : {}),
+        };
+      }
+      continue;
     }
     if (msg.type !== 'assistant') continue;
     msg.content.forEach((part, index) => {
@@ -292,7 +337,22 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
           status: part.state.status === 'completed' ? 'done' : part.state.status === 'error' ? 'error' : 'running' });
       }
     });
+    const total = tokenUsageTotal(msg.tokens);
+    if (total !== undefined) {
+      lastUsageEvent = {
+        type: 'context_usage',
+        id: `${msg.id}:usage`,
+        ts,
+        usedTokens: total,
+        ...(msg.tokens?.input !== undefined ? { inputTokens: Math.round(msg.tokens.input) } : {}),
+        ...(msg.tokens?.output !== undefined ? { outputTokens: Math.round(msg.tokens.output) } : {}),
+        ...(msg.tokens?.cache?.read !== undefined ? { cacheReadTokens: Math.round(msg.tokens.cache.read) } : {}),
+        ...(msg.tokens?.cache?.write !== undefined ? { cacheWriteTokens: Math.round(msg.tokens.cache.write) } : {}),
+        ...(msg.tokens?.reasoning !== undefined ? { reasoningTokens: Math.round(msg.tokens.reasoning) } : {}),
+      };
+    }
   }
+  if (lastUsageEvent) events.push(lastUsageEvent);
   return events;
 }
 
@@ -677,13 +737,19 @@ export class OpenCodeSessions {
     const signal = AbortSignal.timeout(15_000);
     const models = await fetchEnabledChatModels(client, directory, signal);
     if (!models.length) throw new Error('Подключи провайдера в OpenCode и обнови список моделей.');
-    const options = [{ id: '', label: 'OpenCode · по умолчанию' }];
+    const options: Array<{ id: string; label: string; contextWindow?: number }> = [
+      { id: '', label: 'OpenCode · по умолчанию' },
+    ];
     for (const m of models) {
       const id = `${m.providerID}/${m.id}`;
-      options.push({ id, label: id });
+      const contextWindow =
+        typeof m.limit?.context === 'number' && m.limit.context > 0
+          ? Math.round(m.limit.context)
+          : undefined;
+      options.push({ id, label: id, ...(contextWindow ? { contextWindow } : {}) });
       for (const variant of m.variants) {
         const key = `${id}#${variant.id}`;
-        options.push({ id: key, label: key });
+        options.push({ id: key, label: key, ...(contextWindow ? { contextWindow } : {}) });
       }
     }
     return options;
@@ -880,6 +946,8 @@ export class OpenCodeSessions {
       let hasTextOutput = false;
       let hasToolActivity = false;
       let hasReasoningOutput = false;
+      let lastKnownContextTokens: number | undefined;
+      const modelIdStr = `${model.providerID}/${model.id}`;
       // The feed opens on iteration. Bound the handshake, then watch transport
       // activity (including keepalives), not the duration of a model response.
       const watch = (ms: number) => {
@@ -892,6 +960,7 @@ export class OpenCodeSessions {
         onActivity: () => { if (run.sessionID) watch(STREAM_IDLE_TIMEOUT); },
         types: [
           'session.text.delta', 'session.text.ended', 'session.reasoning.delta',
+          'session.usage.updated', 'session.compaction.ended',
           'session.tool.input.started',
           'session.tool.called', 'session.tool.success', 'session.tool.failed',
           'permission.asked', 'permission.replied',
@@ -929,6 +998,14 @@ export class OpenCodeSessions {
             !previous && contextTurns?.length && basePromptText
               ? buildPromptWithConversationContext(basePromptText, contextTurns)
               : basePromptText;
+          const isManualCompact =
+            text.trim().toLowerCase() === '/compact' && !files && nonImagePaths.length === 0;
+          if (isManualCompact) {
+            await client.session.compact({ sessionID }, request());
+            signal.throwIfAborted();
+            executing = true;
+            continue;
+          }
           const message = command && !files && nonImagePaths.length === 0
             ? await client.session.command({ sessionID, ...command }, request())
             : await client.session.prompt(
@@ -946,6 +1023,58 @@ export class OpenCodeSessions {
             ...(imagePreviews.length > 0 ? { attachments: imagePreviews } : {}),
             ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
           });
+          continue;
+        }
+        if (event.type === 'session.usage.updated') {
+          if (event.data.sessionID !== sessionID || !run.sessionID) continue;
+          const total = tokenUsageTotal(event.data.tokens);
+          if (total !== undefined) {
+            lastKnownContextTokens = total;
+            emit({
+              id: event.id,
+              ts: event.created,
+              type: 'context_usage',
+              usedTokens: total,
+              inputTokens: Math.round(event.data.tokens.input),
+              outputTokens: Math.round(event.data.tokens.output),
+              cacheReadTokens: Math.round(event.data.tokens.cache.read),
+              cacheWriteTokens: Math.round(event.data.tokens.cache.write),
+              reasoningTokens: Math.round(event.data.tokens.reasoning),
+              model: modelIdStr,
+            });
+          }
+          continue;
+        }
+        if (event.type === 'session.compaction.ended') {
+          if (event.data.sessionID !== sessionID || !run.sessionID) continue;
+          const postTokens = tokenUsageTotal(event.data.tokens);
+          const preTokens = lastKnownContextTokens;
+          if (postTokens !== undefined) lastKnownContextTokens = postTokens;
+          emit({
+            id: event.id,
+            ts: event.created,
+            type: 'context_compaction',
+            trigger: event.data.reason === 'manual' ? 'manual' : 'auto',
+            ...(preTokens !== undefined ? { preTokens } : {}),
+            ...(postTokens !== undefined ? { postTokens } : {}),
+            ...(event.data.text?.trim() ? { summary: event.data.text.trim() } : {}),
+          });
+          if (postTokens !== undefined) {
+            emit({
+              id: `${event.id}:usage`,
+              ts: event.created,
+              type: 'context_usage',
+              usedTokens: postTokens,
+              ...(event.data.tokens ? {
+                inputTokens: Math.round(event.data.tokens.input),
+                outputTokens: Math.round(event.data.tokens.output),
+                cacheReadTokens: Math.round(event.data.tokens.cache.read),
+                cacheWriteTokens: Math.round(event.data.tokens.cache.write),
+                reasoningTokens: Math.round(event.data.tokens.reasoning),
+              } : {}),
+              model: modelIdStr,
+            });
+          }
           continue;
         }
         if (event.type === 'experimental.job.updated') {

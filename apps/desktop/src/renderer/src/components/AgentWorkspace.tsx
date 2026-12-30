@@ -62,6 +62,7 @@ import { OpenCodeControls } from './OpenCodeControls';
 import { AgentHud } from './AgentHud';
 import { AgentQuestionDialog } from './AgentQuestionDialog';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
+import { ContextUsageRing } from './ContextUsageRing';
 import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { OwnerChallengeBanner } from './ChallengeWheelWidget';
@@ -267,7 +268,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   };
   const [selectedScript, setSelectedScript] = useState('');
   const [modelsByAgent, setModelsByAgent] = useState<
-    Partial<Record<AgentType, Array<{ id: string; label: string }>>>
+    Partial<Record<AgentType, Array<{ id: string; label: string; contextWindow?: number }>>>
   >({});
   const [loadingModels, setLoadingModels] = useState(false);
   const modelsRequest = useRef(0);
@@ -1725,6 +1726,21 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 )}
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {!isSpectator && (
+                    <ContextUsageRing
+                      events={events}
+                      agentType={selectedAgent}
+                      model={selectedModel}
+                      catalogContextWindow={
+                        modelsByAgent[selectedAgent]?.find((m) => m.id === selectedModel)
+                          ?.contextWindow
+                      }
+                      disabled={isRunning || !activeWorktree}
+                      onCompact={() => {
+                        void sendPrompt('/compact');
+                      }}
+                    />
+                  )}
                   <button
                     type="button"
                     onClick={toggleComposerExpanded}
