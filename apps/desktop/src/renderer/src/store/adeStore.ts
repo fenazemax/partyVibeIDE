@@ -2709,6 +2709,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       variant: 'danger',
     });
     if (!confirmed) return;
+    // Unmount active worktree UI (watchers, PTYs, TUI panes) before deleting on Windows.
+    if (get().activeWorktree?.path === worktreePath) {
+      const remaining = (get().worktreesByProject[projectId] ?? []).filter(
+        (w) => w.path !== worktreePath,
+      );
+      await get().selectWorktree(remaining[0] ?? null);
+    }
     let force = false;
     let wts: WorktreeInfo[] | null = null;
     while (!wts) {

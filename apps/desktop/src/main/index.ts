@@ -128,6 +128,15 @@ const ptySessions = new Map<string, pty.IPty>();
 const ptyCwds = new Map<string, string>();
 const ptyMirrors = new Map<string, SharedTerminalMirror>();
 const ptyAttentionDetectors = new Map<string, PtyAttentionDetector>();
+const removingWorktreePaths = new Set<string>();
+
+function isPathBeingRemoved(candidatePath?: string | null): boolean {
+  if (!candidatePath || removingWorktreePaths.size === 0) return false;
+  for (const root of removingWorktreePaths) {
+    if (isPathInside(candidatePath, root)) return true;
+  }
+  return false;
+}
 
 function disposePtyMirror(id: string): void {
   const mirror = ptyMirrors.get(id);
@@ -976,6 +985,15 @@ function registerIpcHandlers(): void {
       cleanupTasks.push(native.done.catch(() => {}));
     }
 
+    if (helperBridge && sessionStore) {
+      const helpers = sessionStore
+        .listSessions(wtId)
+        .filter((s) => s.sessionKind === 'helper');
+      for (const h of helpers) {
+        cleanupTasks.push(helperBridge.closeHelper({ helperId: h.id }).catch(() => {}));
+      }
+    }
+
     let stoppedPtys = 0;
     for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
       if (isPathInside(cwd, worktreePath)) {
@@ -1000,6 +1018,8 @@ function registerIpcHandlers(): void {
     }
 
     await Promise.allSettled(cleanupTasks);
+    // Release Windows directory handles held by the idle OpenCode background server.
+    await openCode.releaseIdleServer().catch(() => {});
     return { stoppedPtys, stoppedWatcher };
   }
 
@@ -1020,12 +1040,17 @@ function registerIpcHandlers(): void {
       if (!project) throw new Error('Project not found');
 
       // Release all file/dir locks (watchers, agents, Antigravity ACP, TUI, OpenCode, PTYs)
-      // and wait for child process trees to exit before removing the worktree on Windows.
-      await stopWorktreeProcessesAndSessions(opts.projectId, opts.worktreePath);
-      await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
-      return listWorktrees(project.rootPath, project.id, (wtPath) =>
-        stateStore.getWorktreeVisibility(wtPath),
-      );
+      // and prevent renderer from re-spawning watchers/PTYs while removing on Windows.
+      removingWorktreePaths.add(opts.worktreePath);
+      try {
+        await stopWorktreeProcessesAndSessions(opts.projectId, opts.worktreePath);
+        await removeWorktree(project.rootPath, opts.worktreePath, opts.force ?? false);
+        return listWorktrees(project.rootPath, project.id, (wtPath) =>
+          stateStore.getWorktreeVisibility(wtPath),
+        );
+      } finally {
+        removingWorktreePaths.delete(opts.worktreePath);
+      }
     },
   );
 
@@ -1047,7 +1072,7 @@ function registerIpcHandlers(): void {
       activeWatchedWorktreeId =
         typeof payload === 'object' && payload !== null ? payload.worktreeId ?? null : null;
 
-      if (!worktreePath) {
+      if (!worktreePath || isPathBeingRemoved(worktreePath)) {
         worktreeWatcher.stop();
         activeWatchedWorktreePath = null;
         return { ok: true };
@@ -1780,6 +1805,7 @@ function registerIpcHandlers(): void {
     ) => {
       desktopUpdates.assertCanStartWork();
       if (opts.id.startsWith('tui:')) throw new Error('Reserved terminal ID');
+      if (isPathBeingRemoved(opts.cwd)) throw new Error('Worktree сейчас удаляется');
       const existing = ptySessions.get(opts.id);
       if (existing) {
         existing.kill();

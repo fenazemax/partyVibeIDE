@@ -284,9 +284,14 @@ export async function removeWorktree(
     break;
   }
 
-  // On Windows, `git worktree remove --force` can fail with permission denied if a
-  // file handle was just released; remove the managed dir first, then prune git metadata.
-  if (force && isManagedWorktreePath(resolvedTarget, managedRoot)) {
+  // On Windows, `git worktree remove` can fail with permission denied / EBUSY even on a clean
+  // worktree if a handle was just released; remove the managed dir with retries, then prune git.
+  const canFallbackRm =
+    isManagedWorktreePath(resolvedTarget, managedRoot) &&
+    (force ||
+      (isBusyFsError(errText) &&
+        !/modified or untracked|contains modified|not empty/i.test(errText)));
+  if (canFallbackRm) {
     if (existsSync(resolvedTarget)) {
       await rmDirWithRetries(resolvedTarget, retryDelaysMs);
     }
