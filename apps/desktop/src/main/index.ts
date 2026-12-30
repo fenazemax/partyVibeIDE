@@ -121,35 +121,14 @@ const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
 const ptyCwds = new Map<string, string>();
-const ptyTextBuffers = new Map<string, string>();
+const ptyMirrors = new Map<string, SharedTerminalMirror>();
 const ptyAttentionDetectors = new Map<string, PtyAttentionDetector>();
-const MAX_PTY_TEXT_BUFFER = 16_384;
 
-// eslint-disable-next-line no-control-regex
-const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
-
-function appendPtyTextBuffer(id: string, chunk: string): void {
-  const prev = ptyTextBuffers.get(id) ?? '';
-  const combined = prev + chunk;
-  ptyTextBuffers.set(
-    id,
-    combined.length > MAX_PTY_TEXT_BUFFER ? combined.slice(-MAX_PTY_TEXT_BUFFER) : combined,
-  );
-}
-
-function readPtyTextBuffer(id: string): string {
-  const raw = ptyTextBuffers.get(id) ?? '';
-  if (!raw) return '';
-  const cleaned = raw
-    .replace(ANSI_ESCAPE_RE, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .split('\n')
-    .map((line) => line.trimEnd())
-    .filter((line) => line.length > 0)
-    .slice(-80)
-    .join('\n');
-  return redactSecrets(cleaned).slice(-4000);
+function disposePtyMirror(id: string): void {
+  const mirror = ptyMirrors.get(id);
+  if (!mirror) return;
+  ptyMirrors.delete(id);
+  mirror.dispose();
 }
 const tuiEnabled = process.env.PARTYVIBE_TUI !== '0';
 const tui = new TuiHost(
@@ -791,6 +770,7 @@ function submitOpenCode(
   model?: string,
   attachments?: SavedAttachment[],
   share?: ThreadTarget,
+  contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>,
 ) {
   // Keep the draft until OpenCode accepts this prompt. The live event feed
   // continues independently, but stop must wait for its final status.
@@ -802,7 +782,7 @@ function submitOpenCode(
         resolve({ ok: true });
       }
       emit(event);
-    }, attachments, share).catch((err: unknown) => {
+    }, attachments, share, contextTurns).catch((err: unknown) => {
       if (err instanceof Error && err.name === 'AbortError') return;
       const detail = err instanceof Error ? err.message : String(err);
       if (!submitted) {
@@ -996,7 +976,7 @@ function registerIpcHandlers(): void {
         const term = ptySessions.get(ptyId);
         ptySessions.delete(ptyId);
         ptyCwds.delete(ptyId);
-        ptyTextBuffers.delete(ptyId);
+        disposePtyMirror(ptyId);
         ptyAttentionDetectors.get(ptyId)?.dispose();
         ptyAttentionDetectors.delete(ptyId);
         unsharePty(ptyId, null);
@@ -1531,6 +1511,10 @@ function registerIpcHandlers(): void {
           partyClient.refreshPublishedDiff(opts.worktreeId, opts.cwd);
         }
       };
+      const effectiveContextTurns =
+        opts.contextTurns && opts.contextTurns.length > 0
+          ? opts.contextTurns
+          : sessionStore?.getConversationTurns(opts.chatId, 12);
       if (opts.agentType === 'opencode') {
         agentManager.stop(opts.worktreeId, opts.chatId);
         agyAcp.stop(opts.worktreeId, opts.chatId);
@@ -1547,6 +1531,7 @@ function registerIpcHandlers(): void {
           opts.model,
           savedAttachments,
           share,
+          effectiveContextTurns,
         );
         const ocSessionId = stateStore.getState().openCodeSessions[opts.chatId];
         if (ocSessionId) {
@@ -1565,15 +1550,12 @@ function registerIpcHandlers(): void {
           model: opts.model,
           effort: opts.effort,
           attachments: savedAttachments,
+          contextTurns: effectiveContextTurns,
           delivery: opts.delivery,
         });
         return { ok };
       }
       agyAcp.stop(opts.worktreeId, opts.chatId);
-      const effectiveContextTurns =
-        opts.contextTurns && opts.contextTurns.length > 0
-          ? opts.contextTurns
-          : sessionStore?.getConversationTurns(opts.chatId, 12);
       const ok = await agentManager.runPrompt(
         opts.worktreeId,
         opts.cwd,
@@ -1726,9 +1708,11 @@ function registerIpcHandlers(): void {
     if (typeof text === 'string') tui.input(id, text, true);
   });
 
-  handleIpc('pty:captureBuffer', (event, id: string) => {
+  handleIpc('pty:captureBuffer', async (event, id: string) => {
     if (!fromDesktop(event) || typeof id !== 'string') return '';
-    return readPtyTextBuffer(id);
+    const mirror = ptyMirrors.get(id);
+    if (!mirror) return '';
+    return mirror.readCleanText();
   });
 
   handleIpc(
@@ -1755,7 +1739,7 @@ function registerIpcHandlers(): void {
         existing.kill();
         ptySessions.delete(opts.id);
         ptyCwds.delete(opts.id);
-        ptyTextBuffers.delete(opts.id);
+        disposePtyMirror(opts.id);
         unsharePty(opts.id, null);
       }
 
@@ -1816,6 +1800,8 @@ function registerIpcHandlers(): void {
 
       ptySessions.set(opts.id, term);
       ptyCwds.set(opts.id, opts.cwd || process.cwd());
+      const mirror = new SharedTerminalMirror(spawnCols, spawnRows);
+      ptyMirrors.set(opts.id, mirror);
 
       if (opts.localWorktreeId && opts.agentType) {
         const wtIdForNotify = opts.localWorktreeId;
@@ -1838,7 +1824,6 @@ function registerIpcHandlers(): void {
       }
 
       if (opts.shareWithParty && opts.localWorktreeId) {
-        const mirror = new SharedTerminalMirror(spawnCols, spawnRows);
         const info: SharedPtyInfo = {
           localWorktreeId: opts.localWorktreeId,
           sessionId: opts.id,
@@ -1864,14 +1849,13 @@ function registerIpcHandlers(): void {
 
       term.onData((data) => {
         if (ptySessions.get(opts.id) !== term) return;
-        appendPtyTextBuffer(opts.id, data);
+        ptyMirrors.get(opts.id)?.write(data);
         ptyAttentionDetectors.get(opts.id)?.feed(data);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pty:data', { id: opts.id, data });
         }
         const shared = sharedPtySessions.get(opts.id);
         if (shared) {
-          shared.mirror.write(data);
           const slot = sharedPtySlotKey(shared.localWorktreeId, shared.channel);
           if (sharedPtyBySlot.get(slot) === shared.sessionId) {
             queueSharedPtyOutput(shared, data);
@@ -1883,7 +1867,7 @@ function registerIpcHandlers(): void {
         if (ptySessions.get(opts.id) !== term) return;
         ptySessions.delete(opts.id);
         ptyCwds.delete(opts.id);
-        ptyTextBuffers.delete(opts.id);
+        disposePtyMirror(opts.id);
         const detector = ptyAttentionDetectors.get(opts.id);
         ptyAttentionDetectors.delete(opts.id);
         detector?.notifyExit(exitCode);
@@ -1921,8 +1905,10 @@ function registerIpcHandlers(): void {
       if (term && (term.cols !== payload.cols || term.rows !== payload.rows)) {
         term.resize(payload.cols, payload.rows);
       }
+      const mirror = ptyMirrors.get(payload.id);
+      const resized = mirror ? mirror.resize(payload.cols, payload.rows) : false;
       const shared = sharedPtySessions.get(payload.id);
-      if (shared && shared.mirror.resize(payload.cols, payload.rows)) {
+      if (shared && (resized || shared.mirror.resize(payload.cols, payload.rows))) {
         const slot = sharedPtySlotKey(shared.localWorktreeId, shared.channel);
         if (sharedPtyBySlot.get(slot) === shared.sessionId) {
           publishSharedPtySnapshot(shared, true);
@@ -1945,7 +1931,7 @@ function registerIpcHandlers(): void {
       term.kill();
       ptySessions.delete(id);
       ptyCwds.delete(id);
-      ptyTextBuffers.delete(id);
+      disposePtyMirror(id);
       unsharePty(id, null);
     }
   });

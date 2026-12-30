@@ -10,12 +10,14 @@ import {
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import {
   buildPromptWithAttachments,
+  buildPromptWithConversationContext,
   DEFAULT_ATTACHMENT_ONLY_PROMPT,
   DEFAULT_IMAGE_ONLY_PROMPT,
   extractBackgroundTaskFromToolCall,
   extractTodoItemsFromToolInput,
   resolveAgentLaunch,
   summarizeToolInput,
+  type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import {
   isSafeImageDataUrl,
@@ -794,6 +796,7 @@ export class OpenCodeSessions {
     emit: (event: AgentEvent) => void,
     attachments?: SavedAttachment[],
     share?: ThreadTarget,
+    contextTurns?: ConversationTurn[],
   ): Promise<void> {
     const saved = this.store.getState().openCodeSessions[chatId];
     if (this.runs.has(chatId) || this.attaching.has(chatId) || (saved && this.inUse(saved))) {
@@ -904,10 +907,14 @@ export class OpenCodeSessions {
           const nonImagePaths = attachments
             ?.filter((att) => att.kind === 'file')
             .map((att) => att.filePath) ?? [];
-          const promptText =
+          const basePromptText =
             nonImagePaths.length > 0
               ? buildPromptWithAttachments(text, nonImagePaths)
               : text.trim() || (files ? DEFAULT_IMAGE_ONLY_PROMPT : attachments?.length ? DEFAULT_ATTACHMENT_ONLY_PROMPT : text);
+          const promptText =
+            !previous && contextTurns?.length && basePromptText
+              ? buildPromptWithConversationContext(basePromptText, contextTurns)
+              : basePromptText;
           const message = command && !files && nonImagePaths.length === 0
             ? await client.session.command({ sessionID, ...command }, request())
             : await client.session.prompt(

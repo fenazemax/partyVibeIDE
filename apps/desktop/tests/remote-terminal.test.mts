@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import xtermHeadless from '@xterm/headless';
 import { REMOTE_TERMINAL_BUFFER_LIMIT } from '@partyvibe/shared';
-import { SharedTerminalMirror } from '../src/daemon/shared-terminal.ts';
+import {
+  SharedTerminalMirror,
+  sanitizeTerminalContextText,
+} from '../src/daemon/shared-terminal.ts';
 import {
   REMOTE_TERMINAL_MIN_SCALE,
   RemoteTerminalPlayer,
@@ -356,4 +359,51 @@ test('computeRemoteTerminalLayout keeps 1:1 when fitting, scales proportionally,
   const clamped = computeRemoteTerminalLayout(2000, 1000, 600, 400);
   assert.equal(clamped.scale, REMOTE_TERMINAL_MIN_SCALE);
   assert.equal(clamped.needsScroll, true);
+});
+
+test('SharedTerminalMirror.readCleanText preserves cursor-right spaces, joins wrapped lines, and strips TUI chrome (#133)', async () => {
+  const mirror = new SharedTerminalMirror(40, 12);
+  try {
+    // Simulate a TUI agent that uses CSI 1 C (cursor right) instead of literal spaces,
+    // Nerd Font PUA glyphs (\uE0B0, \uF001), Braille spinners (\u280B), and box borders.
+    mirror.write('┌──────────────────────────────────────┐\r\n');
+    mirror.write('│ \uE0B0\uF001 \u280B Thinking...                     │\r\n');
+    mirror.write('├──────────────────────────────────────┤\r\n');
+    mirror.write('Давай\x1b[1Cзаведем\x1b[1Cissue\x1b[1Cпо\x1b[1Cтерминалу\r\n');
+    // Carriage-return overwrite (spinner/progress) should keep only the final rendered text.
+    mirror.write('Loading 10%\rLoading 50%\rГотово: 42 теста прошли\r\n');
+    // Long line that wraps across 40 columns should be rejoined cleanly.
+    mirror.write('Длинная строка контекста которая переносится на следующую строку терминала\r\n');
+    // Secret must still be redacted.
+    mirror.write('OPENAI_API_KEY=sk-proj-supersecret1234567890abcdef\r\n');
+
+    const cleaned = await mirror.readCleanText();
+    assert.ok(cleaned.includes('Давай заведем issue по терминалу'), `expected spaced words, got:\n${cleaned}`);
+    assert.ok(cleaned.includes('Готово: 42 теста прошли'));
+    assert.ok(!cleaned.includes('Loading 10%'));
+    assert.ok(
+      cleaned.includes('Длинная строка контекста которая переносится на следующую строку терминала'),
+      `expected wrapped line rejoined, got:\n${cleaned}`,
+    );
+    assert.ok(!/[\uE000-\uF8FF\u2500-\u259F\u2800-\u28FF]/.test(cleaned), 'no PUA/box/Braille glyphs should remain');
+    assert.ok(!cleaned.includes('sk-proj-supersecret1234567890abcdef'), 'secrets must be redacted');
+  } finally {
+    mirror.dispose();
+  }
+});
+
+test('sanitizeTerminalContextText deduplicates spinner/status lines and trims on line boundaries (#133)', () => {
+  const input = [
+    '──────────────',
+    '⠋ Working...',
+    '⠙ Working...',
+    '⠹ Working...',
+    'Result line 1',
+    'Result line 2',
+  ].join('\n');
+  const out = sanitizeTerminalContextText(input, 20, 4000);
+  assert.equal(out, 'Working...\nResult line 1\nResult line 2');
+
+  const bounded = sanitizeTerminalContextText('first line\nsecond line\nthird line', 20, 22);
+  assert.equal(bounded, 'second line\nthird line');
 });

@@ -514,16 +514,42 @@ export function AgentTurnBlock({
           </span>
           <div className="h-px flex-1 bg-[var(--border-hairline)]" />
         </div>
-        {marker.note && (
-          <details className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
-            <summary className="cursor-pointer select-none font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-              Контекст из терминала
-            </summary>
-            <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap font-mono-code text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-              {marker.note}
-            </pre>
-          </details>
-        )}
+        {marker.note && (() => {
+          const lineCount = marker.note.split('\n').filter((l) => l.trim().length > 0).length;
+          return (
+            <details className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
+              <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                <span>
+                  Контекст из терминала
+                  {lineCount > 0 && (
+                    <span className="ml-1.5 font-normal text-[var(--text-muted)]">
+                      · {lineCount} {lineCount === 1 ? 'строка' : lineCount < 5 ? 'строки' : 'строк'}
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void navigator.clipboard?.writeText(marker.note ?? '').then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1400);
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-normal text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="Скопировать контекст из терминала"
+                >
+                  {copied ? <Check className="h-3 w-3 text-[var(--sem-add)]" /> : <Copy className="h-3 w-3" />}
+                  <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+                </button>
+              </summary>
+              <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap font-mono-code text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                {marker.note}
+              </pre>
+            </details>
+          );
+        })()}
       </div>
     );
   }
