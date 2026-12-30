@@ -251,4 +251,38 @@ test('sessions in the same worktree isolate agentType, model, per-session status
   // Switching provider inside Session 1 keeps its unified history intact
   useAdeStore.getState().setSelectedAgent('opencode');
   assert.equal(useAdeStore.getState().chatEventsBySession[chatKey(s1, 'opencode')]?.length, 1);
+
+  // Late terminal status from a superseded run (e.g. after steer) must NOT flip active turn to idle (#139)
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r1-start', ts: 10, type: 'status', state: 'thinking', runId: 'run-1' },
+    s1,
+    'agy',
+  );
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r2-start', ts: 11, type: 'status', state: 'thinking', runId: 'run-2' },
+    s1,
+    'agy',
+  );
+  // Stale idle from run-1 arrives after run-2 has started
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r1-idle', ts: 12, type: 'status', state: 'idle', runId: 'run-1' },
+    s1,
+    'agy',
+  );
+  assert.equal(
+    useAdeStore.getState().agentStatusBySession[s1],
+    'thinking',
+    'late idle from superseded run-1 must not mark active run-2 as idle',
+  );
+  // Terminal idle from active run-2 DOES transition back to idle
+  useAdeStore.getState().pushAgentEvent(
+    isoWt.id,
+    { id: 'r2-idle', ts: 13, type: 'status', state: 'idle', runId: 'run-2' },
+    s1,
+    'agy',
+  );
+  assert.equal(useAdeStore.getState().agentStatusBySession[s1], 'idle');
 });
