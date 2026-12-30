@@ -46,6 +46,19 @@ export interface HelperBridgeCallbacks {
     status: HelperStatus;
     summary: string;
   }) => Promise<void>;
+  sendAgentMedia?: (opts: {
+    sessionId: string;
+    worktreeId: string;
+    rawPath: string;
+    caption?: string;
+  }) => Promise<{
+    mediaId: string;
+    kind: 'image' | 'video';
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    caption?: string;
+  }>;
 }
 
 interface ActiveHelperMeta {
@@ -68,6 +81,7 @@ export function buildParentHelpersInstruction(): string {
     '- Проверить статус (status_update / проверка зависаний): `pv helper status [helperId]`',
     '- Отправить доп. сообщение напарнику: `pv helper send <helperId> --message "Уточнение"`',
     '- Закрыть и удалить напарника: `pv helper close <helperId>`',
+    '- Показать скриншот, картинку или видео прямо в чате (и друзьям в пати): `pv media send <path> [--caption "Подпись"]` (PNG, JPEG, WebP, GIF до 10 МБ; MP4, WebM, MOV до 25 МБ). Для локальных файлов внутри worktree также работает Markdown `![описание](relative/path.png)`.',
     'Когда напарник завершит работу, ты автоматически получишь его итог в следующем сообщении, чтобы выписать результат пользователю.',
     '</partyvibe_helpers>',
   ].join('\n');
@@ -87,6 +101,7 @@ const PV_CLI_SCRIPT = `#!/usr/bin/env node
 const url = process.env.PARTYVIBE_API_URL;
 const token = process.env.PARTYVIBE_API_TOKEN;
 const sessionId = process.env.PARTYVIBE_SESSION_ID;
+const worktreeId = process.env.PARTYVIBE_WORKTREE_ID || '';
 
 if (!url || !token || !sessionId) {
   console.error('pv: PARTYVIBE_API_URL / PARTYVIBE_API_TOKEN / PARTYVIBE_SESSION_ID are not set');
@@ -96,12 +111,13 @@ if (!url || !token || !sessionId) {
 const args = process.argv.slice(2);
 function usage() {
   console.log([
-    'PartyVibeIDE Helpers CLI (pv)',
+    'PartyVibeIDE CLI (pv)',
     '  pv helper spawn --title <title> --prompt <prompt> [--agent <type>] [--model <id>] [--isolated]',
     '  pv helper status [helperId]',
     '  pv helper send <helperId> --message <text>',
     '  pv helper report --status <done|failed|blocked> --summary <text>',
     '  pv helper close <helperId>',
+    '  pv media send <path> [--caption <text>]',
   ].join('\\n'));
 }
 
@@ -143,58 +159,79 @@ async function api(method, path, body) {
   console.log(JSON.stringify(json, null, 2));
 }
 
-if (args[0] !== 'helper' || !args[1] || args[1] === '--help' || args[1] === '-h') {
+if (args[0] === 'media') {
+  const sub = args[1];
+  const { flags, positional } = parseFlags(args.slice(2));
+  if (flags.help || !sub) { usage(); process.exit(0); }
+  if (sub === 'send') {
+    const mediaPath = flags.path || positional[0];
+    const caption = flags.caption || (positional.length > 1 ? positional.slice(1).join(' ') : undefined);
+    if (!mediaPath) {
+      console.error('Usage: pv media send <path> [--caption "..."]');
+      process.exit(1);
+    }
+    api('POST', '/v1/media/send', {
+      sessionId,
+      worktreeId,
+      path: mediaPath,
+      ...(caption ? { caption } : {}),
+    });
+  } else {
+    usage();
+    process.exit(1);
+  }
+} else if (args[0] !== 'helper' || !args[1] || args[1] === '--help' || args[1] === '-h') {
   usage();
   process.exit(0);
-}
-
-const sub = args[1];
-const { flags, positional } = parseFlags(args.slice(2));
-if (flags.help) { usage(); process.exit(0); }
-
-if (sub === 'spawn') {
-  if (!flags.title || !flags.prompt) {
-    console.error('Usage: pv helper spawn --title "..." --prompt "..." [--agent ...] [--model ...] [--isolated]');
-    process.exit(1);
-  }
-  api('POST', '/v1/helpers/spawn', {
-    parentSessionId: sessionId,
-    title: flags.title,
-    prompt: flags.prompt,
-    ...(flags.agent ? { agentType: flags.agent } : {}),
-    ...(flags.model ? { model: flags.model } : {}),
-    ...(flags.isolated ? { isolated: true } : {}),
-  });
-} else if (sub === 'status') {
-  const helperId = positional[0] || flags.id || '';
-  const qs = new URLSearchParams({ parentSessionId: sessionId, ...(helperId ? { helperId } : {}) });
-  api('GET', '/v1/helpers/status?' + qs.toString());
-} else if (sub === 'send') {
-  const helperId = positional[0] || flags.id;
-  const message = flags.message || positional.slice(1).join(' ');
-  if (!helperId || !message) {
-    console.error('Usage: pv helper send <helperId> --message "..."');
-    process.exit(1);
-  }
-  api('POST', '/v1/helpers/send', { parentSessionId: sessionId, helperId, message });
-} else if (sub === 'report') {
-  const status = flags.status || 'done';
-  const summary = flags.summary || positional.join(' ');
-  if (!summary) {
-    console.error('Usage: pv helper report --status done|failed|blocked --summary "..."');
-    process.exit(1);
-  }
-  api('POST', '/v1/helpers/report', { helperSessionId: sessionId, status, summary });
-} else if (sub === 'close') {
-  const helperId = positional[0] || flags.id;
-  if (!helperId) {
-    console.error('Usage: pv helper close <helperId>');
-    process.exit(1);
-  }
-  api('POST', '/v1/helpers/close', { parentSessionId: sessionId, helperId });
 } else {
-  usage();
-  process.exit(1);
+  const sub = args[1];
+  const { flags, positional } = parseFlags(args.slice(2));
+  if (flags.help) { usage(); process.exit(0); }
+
+  if (sub === 'spawn') {
+    if (!flags.title || !flags.prompt) {
+      console.error('Usage: pv helper spawn --title "..." --prompt "..." [--agent ...] [--model ...] [--isolated]');
+      process.exit(1);
+    }
+    api('POST', '/v1/helpers/spawn', {
+      parentSessionId: sessionId,
+      title: flags.title,
+      prompt: flags.prompt,
+      ...(flags.agent ? { agentType: flags.agent } : {}),
+      ...(flags.model ? { model: flags.model } : {}),
+      ...(flags.isolated ? { isolated: true } : {}),
+    });
+  } else if (sub === 'status') {
+    const helperId = positional[0] || flags.id || '';
+    const qs = new URLSearchParams({ parentSessionId: sessionId, ...(helperId ? { helperId } : {}) });
+    api('GET', '/v1/helpers/status?' + qs.toString());
+  } else if (sub === 'send') {
+    const helperId = positional[0] || flags.id;
+    const message = flags.message || positional.slice(1).join(' ');
+    if (!helperId || !message) {
+      console.error('Usage: pv helper send <helperId> --message "..."');
+      process.exit(1);
+    }
+    api('POST', '/v1/helpers/send', { parentSessionId: sessionId, helperId, message });
+  } else if (sub === 'report') {
+    const status = flags.status || 'done';
+    const summary = flags.summary || positional.join(' ');
+    if (!summary) {
+      console.error('Usage: pv helper report --status done|failed|blocked --summary "..."');
+      process.exit(1);
+    }
+    api('POST', '/v1/helpers/report', { helperSessionId: sessionId, status, summary });
+  } else if (sub === 'close') {
+    const helperId = positional[0] || flags.id;
+    if (!helperId) {
+      console.error('Usage: pv helper close <helperId>');
+      process.exit(1);
+    }
+    api('POST', '/v1/helpers/close', { parentSessionId: sessionId, helperId });
+  } else {
+    usage();
+    process.exit(1);
+  }
 }
 `;
 
@@ -696,6 +733,35 @@ export class HelperBridge {
           }
           const result = await this.closeHelper({ parentSessionId, helperId });
           sendJson(200, result);
+          return;
+        }
+
+        if (pathname === '/v1/media/send') {
+          if (!this.callbacks.sendAgentMedia) {
+            sendJson(501, { error: 'Отправка медиа не настроена' });
+            return;
+          }
+          const sessionId = String(body.sessionId ?? '').trim();
+          const worktreeId = String(body.worktreeId ?? '').trim();
+          const rawPath = String(body.path ?? '').trim();
+          const caption = typeof body.caption === 'string' ? body.caption : undefined;
+          if (!sessionId || !rawPath) {
+            sendJson(400, { error: 'sessionId and path are required' });
+            return;
+          }
+          const session = this.sessionStore.getSession(sessionId);
+          const resolvedWorktreeId = worktreeId || session?.worktreeId || '';
+          if (!resolvedWorktreeId) {
+            sendJson(400, { error: 'worktreeId could not be resolved for session' });
+            return;
+          }
+          const media = await this.callbacks.sendAgentMedia({
+            sessionId,
+            worktreeId: resolvedWorktreeId,
+            rawPath,
+            caption,
+          });
+          sendJson(200, { ok: true, media });
           return;
         }
       }

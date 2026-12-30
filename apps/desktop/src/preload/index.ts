@@ -22,6 +22,7 @@ import type {
   GitCommitResult,
   GitCommitSummary,
   IceServerConfig,
+  MediaReadRpcResult,
   PartySessionSnapshot,
   PartyWsServerMsg,
   PredictionOutcomeKey,
@@ -146,6 +147,11 @@ export interface PartyVibeAPI {
   openInEditor: (path: string, editor?: 'code' | 'cursor') => Promise<{ ok: boolean }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;
   openAttachment: (targetPath: string) => Promise<{ ok: boolean }>;
+  openAgentMedia: (opts: {
+    mediaId?: string;
+    worktreeId?: string;
+    relPath?: string;
+  }) => Promise<{ ok: boolean }>;
   getPathForFile: (file: File) => string;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
   confirmDialog: (opts: {
@@ -464,6 +470,13 @@ export interface PartyVibeAPI {
     targetWorktreeId: string,
     relPath: string,
   ) => Promise<{ content: string; isBinary: boolean }>;
+  partyRemoteReadMedia: (opts: {
+    targetWorktreeId: string;
+    mediaId?: string;
+    relPath?: string;
+    offset?: number;
+    length?: number;
+  }) => Promise<MediaReadRpcResult>;
   partyRemoteFileDiff: (
     targetWorktreeId: string,
     relPath: string,
@@ -614,6 +627,7 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('shell:openInEditor', { path, editor }),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
   openAttachment: (targetPath) => ipcRenderer.invoke('shell:openAttachment', targetPath),
+  openAgentMedia: (opts) => ipcRenderer.invoke('media:openLocal', opts),
   getPathForFile: (file) => {
     try {
       return webUtils.getPathForFile(file);
@@ -836,6 +850,7 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:remoteFileTree', targetWorktreeId),
   partyRemoteReadFile: (targetWorktreeId, relPath) =>
     ipcRenderer.invoke('party:remoteReadFile', { targetWorktreeId, relPath }),
+  partyRemoteReadMedia: (opts) => ipcRenderer.invoke('party:remoteReadMedia', opts),
   partyRemoteFileDiff: (targetWorktreeId, relPath, status) =>
     ipcRenderer.invoke('party:remoteFileDiff', { targetWorktreeId, relPath, status }),
   partyGetSharedPorts: (localWorktreeId) =>

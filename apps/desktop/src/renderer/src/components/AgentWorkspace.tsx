@@ -1070,6 +1070,19 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                       partySendSideComment('message', anchorId, text, emoji)
                     }
                     onOpenLink={handleOpenMarkdownLink}
+                    mediaContext={
+                      isSpectator && activeRemoteWorktree
+                        ? {
+                            remoteWorktreeId: activeRemoteWorktree.id,
+                            remoteIsOnline: activeRemoteWorktree.isOnline,
+                          }
+                        : activeWorktree
+                          ? {
+                              localWorktreeId: activeWorktree.id,
+                              localWorktreePath: activeWorktree.path,
+                            }
+                          : undefined
+                    }
                     onOpenHelperSession={
                       !isSpectator && activeWorktree
                         ? (helperSessionId) => {
