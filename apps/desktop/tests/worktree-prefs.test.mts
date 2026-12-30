@@ -632,3 +632,66 @@ test('adeStore syncs active session agentType on setSelectedAgent and preserves 
     }
   }
 });
+
+test('adeStore manages Party Chat sidebar tab, popout hiding, unread counter, and openPartyChat (#131)', async () => {
+  const { storage } = createMemoryStorage();
+  const prevWindow = (globalThis as unknown as Record<string, unknown>).window;
+  const prevLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+
+  let popoutOpenCalls = 0;
+  (globalThis as unknown as Record<string, unknown>).localStorage = storage;
+  (globalThis as unknown as Record<string, unknown>).window = {
+    confirm: () => true,
+    partyvibe: {
+      openPartyChatWindow: async () => {
+        popoutOpenCalls++;
+        return { open: true, alwaysOnTop: false };
+      },
+    },
+  };
+
+  try {
+    const { useAdeStore } = await import('../src/renderer/src/store/adeStore.ts');
+    useAdeStore.setState({
+      sidebarSection: 'local',
+      partyChatPoppedOut: false,
+      partyChatUnread: 2,
+      partyChatOpenRequestId: 0,
+    });
+
+    // Opening party chat in docked mode switches left sidebar to 'chat' and clears unread.
+    useAdeStore.getState().openPartyChat();
+    assert.equal(useAdeStore.getState().sidebarSection, 'chat');
+    assert.equal(useAdeStore.getState().partyChatUnread, 0);
+    assert.equal(useAdeStore.getState().partyChatOpenRequestId, 1);
+
+    // Popping out hides the sidebar 'chat' tab and falls back from 'chat' to 'local'.
+    useAdeStore.getState().setPartyChatPoppedOut(true);
+    assert.equal(useAdeStore.getState().partyChatPoppedOut, true);
+    assert.equal(useAdeStore.getState().sidebarSection, 'local');
+
+    // Cannot select 'chat' in sidebar while popped out.
+    useAdeStore.getState().setSidebarSection('chat');
+    assert.equal(useAdeStore.getState().sidebarSection, 'local');
+
+    // Calling openPartyChat while popped out focuses the popout window instead.
+    useAdeStore.getState().openPartyChat();
+    assert.equal(popoutOpenCalls, 1);
+
+    // Closing popout restores ability to select 'chat' in sidebar.
+    useAdeStore.getState().setPartyChatPoppedOut(false);
+    useAdeStore.getState().setSidebarSection('chat');
+    assert.equal(useAdeStore.getState().sidebarSection, 'chat');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).window;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).localStorage;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
+  }
+});

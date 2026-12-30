@@ -62,6 +62,12 @@ export interface PartyVibeAPI {
   getMinimizeToTray: () => Promise<boolean>;
   setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
+  onWindowThemeChanged: (cb: (themeId: string) => void) => () => void;
+  openPartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  closePartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  getPartyChatWindowState: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  setPartyChatAlwaysOnTop: (enabled: boolean) => Promise<{ open: boolean; alwaysOnTop: boolean }>;
+  onPartyChatWindowState: (cb: (state: { open: boolean; alwaysOnTop: boolean }) => void) => () => void;
   getDesktopUpdate: () => Promise<DesktopUpdateState>;
   checkDesktopUpdate: () => Promise<DesktopUpdateState>;
   openDesktopRelease: () => Promise<void>;
@@ -498,6 +504,23 @@ const api: PartyVibeAPI = {
   setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
     ipcRenderer.invoke('window:setTheme', opts),
+  onWindowThemeChanged: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, themeId: string) => cb(themeId);
+    ipcRenderer.on('window:themeChanged', listener);
+    return () => ipcRenderer.removeListener('window:themeChanged', listener);
+  },
+  openPartyChatWindow: () => ipcRenderer.invoke('party-chat:openWindow'),
+  closePartyChatWindow: () => ipcRenderer.invoke('party-chat:closeWindow'),
+  getPartyChatWindowState: () => ipcRenderer.invoke('party-chat:getWindowState'),
+  setPartyChatAlwaysOnTop: (enabled) => ipcRenderer.invoke('party-chat:setAlwaysOnTop', enabled),
+  onPartyChatWindowState: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      state: { open: boolean; alwaysOnTop: boolean },
+    ) => cb(state);
+    ipcRenderer.on('party-chat:windowState', listener);
+    return () => ipcRenderer.removeListener('party-chat:windowState', listener);
+  },
   getDesktopUpdate: () => ipcRenderer.invoke('desktop-update:get'),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop-update:check'),
   openDesktopRelease: () => ipcRenderer.invoke('desktop-update:openRelease'),

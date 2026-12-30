@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, screen, shell, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -99,6 +99,8 @@ if (CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', String(CDP_P
 if (process.platform === 'win32') app.setAppUserModelId('dev.partyvibe.ide');
 
 let mainWindow: BrowserWindow | null = null;
+let partyChatWindow: BrowserWindow | null = null;
+let lastWindowTheme: { themeId?: string; bg?: string; sym?: string } = {};
 let tray: Tray | null = null;
 let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
@@ -624,7 +626,136 @@ function createWindow(): void {
   desktopUpdates.refresh();
 }
 
+function broadcastParty(channel: 'party:event' | 'party:snapshot', payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.webContents.send(channel, payload);
+  }
+}
+
+function getPartyChatWindowState(): { open: boolean; alwaysOnTop: boolean } {
+  const open = Boolean(partyChatWindow && !partyChatWindow.isDestroyed());
+  return {
+    open,
+    alwaysOnTop: open ? Boolean(partyChatWindow?.isAlwaysOnTop()) : false,
+  };
+}
+
+function broadcastPartyChatWindowState(): void {
+  const state = getPartyChatWindowState();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('party-chat:windowState', state);
+  }
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.webContents.send('party-chat:windowState', state);
+  }
+}
+
+function openPartyChatWindow(): { open: boolean; alwaysOnTop: boolean } {
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    if (partyChatWindow.isMinimized()) partyChatWindow.restore();
+    partyChatWindow.show();
+    partyChatWindow.focus();
+    return getPartyChatWindowState();
+  }
+
+  const saved = stateStore?.getPartyChatWindowBounds();
+  let initialBounds: { x?: number; y?: number; width: number; height: number } = {
+    width: 400,
+    height: 740,
+  };
+  if (saved) {
+    const displays = screen.getAllDisplays();
+    const visibleOnAnyDisplay = displays.some(({ workArea }) => {
+      const overlapX = Math.min(saved.x + saved.width, workArea.x + workArea.width) - Math.max(saved.x, workArea.x);
+      const overlapY = Math.min(saved.y + saved.height, workArea.y + workArea.height) - Math.max(saved.y, workArea.y);
+      return overlapX >= 80 && overlapY >= 80;
+    });
+    if (visibleOnAnyDisplay) {
+      initialBounds = saved;
+    } else {
+      initialBounds = { width: saved.width, height: saved.height };
+    }
+  }
+
+  const bg = lastWindowTheme.bg ?? '#111210';
+  const sym = lastWindowTheme.sym ?? '#f3f1ea';
+
+  partyChatWindow = new BrowserWindow({
+    ...initialBounds,
+    minWidth: 320,
+    minHeight: 460,
+    backgroundColor: bg,
+    title: 'PartyVibe · Пати-чат',
+    icon: resolveWindowIcon(),
+    autoHideMenuBar: true,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    ...(process.platform !== 'darwin'
+      ? {
+          titleBarOverlay: {
+            color: bg,
+            symbolColor: sym,
+            height: TITLEBAR_OVERLAY_HEIGHT,
+          },
+        }
+      : {}),
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  partyChatWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  partyChatWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+
+  let boundsTimer: ReturnType<typeof setTimeout> | null = null;
+  const persistBounds = () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      if (!partyChatWindow || partyChatWindow.isDestroyed() || partyChatWindow.isMinimized()) return;
+      stateStore?.setPartyChatWindowBounds(partyChatWindow.getBounds());
+    }, 250);
+  };
+  partyChatWindow.on('move', persistBounds);
+  partyChatWindow.on('resize', persistBounds);
+  partyChatWindow.on('closed', () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
+    partyChatWindow = null;
+    broadcastPartyChatWindowState();
+  });
+
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
+    const devBase = process.env.ELECTRON_RENDERER_URL.replace('://localhost:', '://127.0.0.1:');
+    const url = new URL(devBase);
+    url.searchParams.set('window', 'party-chat');
+    void partyChatWindow.loadURL(url.toString()).catch(() => {});
+  } else {
+    void partyChatWindow.loadFile(join(__dirname, '../renderer/index.html'), {
+      query: { window: 'party-chat' },
+    });
+  }
+
+  broadcastPartyChatWindowState();
+  return getPartyChatWindowState();
+}
+
+function closePartyChatWindow(): { open: boolean; alwaysOnTop: boolean } {
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.close();
+  }
+  return getPartyChatWindowState();
+}
+
 function cleanupRuntimeResources() {
+  if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+    partyChatWindow.destroy();
+    partyChatWindow = null;
+  }
   worktreeWatcher.stop();
   tui.close();
   agentManager.stopAll();
@@ -1187,8 +1318,8 @@ function registerIpcHandlers(): void {
     (_e, opts: { themeId?: string; backgroundColor?: string; symbolColor?: string }) => {
       if (typeof opts?.themeId === 'string') {
         tui.setTheme(opts.themeId);
+        lastWindowTheme.themeId = opts.themeId;
       }
-      if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
       const hex = /^#[0-9a-fA-F]{6}$/;
       const bg = typeof opts?.backgroundColor === 'string' && hex.test(opts.backgroundColor)
         ? opts.backgroundColor
@@ -1196,19 +1327,39 @@ function registerIpcHandlers(): void {
       const sym = typeof opts?.symbolColor === 'string' && hex.test(opts.symbolColor)
         ? opts.symbolColor
         : null;
-      if (bg) {
-        mainWindow.setBackgroundColor(bg);
-      }
-      if (process.platform !== 'darwin' && bg && sym && typeof mainWindow.setTitleBarOverlay === 'function') {
-        try {
-          mainWindow.setTitleBarOverlay({ color: bg, symbolColor: sym, height: TITLEBAR_OVERLAY_HEIGHT });
-        } catch {
-          // ignore on platforms without titleBarOverlay support
+      if (bg) lastWindowTheme.bg = bg;
+      if (sym) lastWindowTheme.sym = sym;
+
+      const applyChrome = (win: BrowserWindow | null) => {
+        if (!win || win.isDestroyed()) return;
+        if (bg) win.setBackgroundColor(bg);
+        if (process.platform !== 'darwin' && bg && sym && typeof win.setTitleBarOverlay === 'function') {
+          try {
+            win.setTitleBarOverlay({ color: bg, symbolColor: sym, height: TITLEBAR_OVERLAY_HEIGHT });
+          } catch {
+            // ignore on platforms without titleBarOverlay support
+          }
         }
+      };
+
+      applyChrome(mainWindow);
+      applyChrome(partyChatWindow);
+      if (partyChatWindow && !partyChatWindow.isDestroyed() && typeof opts?.themeId === 'string') {
+        partyChatWindow.webContents.send('window:themeChanged', opts.themeId);
       }
-      return { ok: true };
+      return { ok: Boolean(mainWindow && !mainWindow.isDestroyed()) };
     },
   );
+  handleIpc('party-chat:openWindow', () => openPartyChatWindow());
+  handleIpc('party-chat:closeWindow', () => closePartyChatWindow());
+  handleIpc('party-chat:getWindowState', () => getPartyChatWindowState());
+  handleIpc('party-chat:setAlwaysOnTop', (_e, enabled: boolean) => {
+    if (partyChatWindow && !partyChatWindow.isDestroyed()) {
+      partyChatWindow.setAlwaysOnTop(Boolean(enabled));
+    }
+    broadcastPartyChatWindowState();
+    return getPartyChatWindowState();
+  });
   handleIpc('agents:clearSession', (_e, chatId: string) => {
     stateStore.clearAgentSession(chatId);
     sessionStore?.clearAgentSession(chatId);
@@ -2515,16 +2666,12 @@ app.whenReady().then(() => {
       if (msg.type === 'desktop.release') {
         desktopUpdates?.forceRefresh();
       }
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('party:event', msg);
-      }
+      broadcastParty('party:event', msg);
     },
     (snapshot) => {
       if (snapshot.connected && !connected) desktopUpdates.refresh();
       connected = snapshot.connected;
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('party:snapshot', snapshot);
-      }
+      broadcastParty('party:snapshot', snapshot);
     },
     announceSharedPtys,
   );

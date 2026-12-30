@@ -53,6 +53,7 @@ import { FriendsSection } from './FriendsSection';
 import { UsageSection, getMaxUsagePercent } from './UsageSection';
 import { UserAvatar } from './UserAvatar';
 import { FriendThreads } from './PartyThreads';
+import { PartyChatPanel } from './PartyChatPanel';
 import {
   expandActiveProjects,
   friendProjectGroupKey,
@@ -151,9 +152,14 @@ export function Sidebar() {
     soundboardSettings,
     soundboardLastEvent,
     setToast,
+    sidebarSection,
+    setSidebarSection,
+    partyChatPoppedOut,
+    partyChatUnread,
   } = useAdeStore();
 
-  const [section, setSection] = useState<'local' | 'party'>('local');
+  const section = sidebarSection;
+  const setSection = setSidebarSection;
   const [creatingForProject, setCreatingForProject] = useState<string | null>(null);
   const [newWtName, setNewWtName] = useState('');
   const [showNewProjInput, setShowNewProjInput] = useState(false);
@@ -385,6 +391,38 @@ export function Sidebar() {
               <span className="tabular text-[12px] text-[var(--accent)]">{incomingCount}</span>
             )}
           </button>
+          {!partyChatPoppedOut && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={section === 'chat'}
+              onClick={() => setSection('chat')}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded py-1 font-medium transition-colors duration-150 ${
+                section === 'chat'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {(() => {
+                const pred = activeSpace?.predictionState?.prediction;
+                const livePred = Boolean(
+                  pred && (pred.status === 'open' || pred.status === 'locked'),
+                );
+                const liveStream = (activeSpace?.worktrees ?? []).some(
+                  (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party?.user?.id,
+                );
+                return (livePred || liveStream) ? (
+                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" />
+                ) : null;
+              })()}
+              <span>Чат</span>
+              {partyChatUnread > 0 && section !== 'chat' && (
+                <span className="tabular text-[11.5px] font-semibold text-[var(--accent)]">
+                  {partyChatUnread > 99 ? '99+' : partyChatUnread}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {section === 'local' && (
@@ -764,6 +802,16 @@ export function Sidebar() {
             )}
           </div>
         </>
+      )}
+
+      {/* ================= PARTY CHAT TAB ================= */}
+      {section === 'chat' && !partyChatPoppedOut && (
+        <PartyChatPanel
+          mode="sidebar"
+          onPopout={() => {
+            void window.partyvibe.openPartyChatWindow?.().catch(() => {});
+          }}
+        />
       )}
 
       {/* ================= PARTY TAB ================= */}
