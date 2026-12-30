@@ -1796,12 +1796,20 @@ export function parseAgentOutputLine(
         return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: '', done: true }];
       }
 
-      // 2. OpenCode CLI (opencode run --format json)
+      // 2. OpenCode CLI (opencode run --format json — V1 part format & V2 event format)
       if (obj.part && typeof obj.part === 'object') {
         const part = obj.part as Record<string, unknown>;
         const partType = String(part.type ?? '');
-        if (partType === 'text' && typeof part.text === 'string' && part.text) {
-          return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: part.text }];
+        if (partType === 'text') {
+          const textVal =
+            typeof part.text === 'string' && part.text
+              ? part.text
+              : typeof part.delta === 'string' && part.delta
+                ? part.delta
+                : '';
+          if (textVal) {
+            return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: textVal }];
+          }
         }
         if (partType === 'reasoning') {
           const reasoningText =
@@ -1872,6 +1880,65 @@ export function parseAgentOutputLine(
           return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: '', done: true }];
         }
         return [];
+      }
+
+      // 2b. OpenCode V2 JSON event lines (session.text.*, session.reasoning.*, session.execution.failed)
+      if (obj.data && typeof obj.data === 'object') {
+        const data = obj.data as Record<string, unknown>;
+        if (obj.type === 'session.text.delta' && typeof data.delta === 'string' && data.delta) {
+          return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: data.delta }];
+        }
+        if (obj.type === 'session.text.ended' && typeof data.text === 'string' && data.text) {
+          return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: data.text, done: true }];
+        }
+        if (obj.type === 'session.reasoning.delta' && typeof data.delta === 'string' && data.delta) {
+          return [
+            {
+              id: makeId(),
+              ts,
+              type: 'thinking',
+              messageId: `${messageId}:reason`,
+              delta: data.delta,
+              collapsed: true,
+            },
+          ];
+        }
+        if (obj.type === 'session.execution.failed' && data.error && typeof data.error === 'object') {
+          const errMsg = (data.error as Record<string, unknown>).message;
+          if (typeof errMsg === 'string' && errMsg.trim()) {
+            return [{ id: makeId(), ts, type: 'assistant_text', messageId, delta: `Ошибка: ${errMsg.trim()}\n`, done: true }];
+          }
+        }
+      }
+
+      // 2c. OpenCode / CLI structured JSON error events (e.g. {"type":"error","error":{"message":"..."}})
+      if (obj.type === 'error' || obj.error) {
+        const errObj =
+          obj.error && typeof obj.error === 'object'
+            ? (obj.error as Record<string, unknown>)
+            : null;
+        const nestedData =
+          errObj?.data && typeof errObj.data === 'object'
+            ? (errObj.data as Record<string, unknown>)
+            : null;
+        const errMsg =
+          (typeof obj.error === 'string' && obj.error.trim()) ||
+          (typeof errObj?.message === 'string' && errObj.message.trim()) ||
+          (typeof nestedData?.message === 'string' && nestedData.message.trim()) ||
+          (typeof obj.message === 'string' && obj.message.trim()) ||
+          '';
+        if (errMsg) {
+          return [
+            {
+              id: makeId(),
+              ts,
+              type: 'assistant_text',
+              messageId,
+              delta: `Ошибка: ${errMsg}\n`,
+              done: true,
+            },
+          ];
+        }
       }
 
       // 3. Claude Code stream-json assistant & user (tool_result) blocks

@@ -866,6 +866,9 @@ export class OpenCodeSessions {
       }
       const tools = new Map<string, string>();
       const lengths = new Map<string, number>();
+      let hasTextOutput = false;
+      let hasToolActivity = false;
+      let hasReasoningOutput = false;
       // The feed opens on iteration. Bound the handshake, then watch transport
       // activity (including keepalives), not the duration of a model response.
       const watch = (ms: number) => {
@@ -948,6 +951,7 @@ export class OpenCodeSessions {
         }
         if (event.type === 'form.created') {
           if (event.data.form.sessionID !== sessionID || !run.sessionID) continue;
+          hasToolActivity = true;
           const qEvent = mapFormToQuestionEvent(event.data.form, { id: event.id, ts: event.created });
           run.pendingForms.set(event.data.form.id, { title: event.data.form.title || qEvent.question });
           status('waiting_input');
@@ -964,6 +968,7 @@ export class OpenCodeSessions {
             const length = lengths.get(messageId) ?? 0;
             const delta = 'delta' in part ? part.delta : part.text.slice(length);
             lengths.set(messageId, length + delta.length);
+            if (delta.trim().length > 0) hasTextOutput = true;
             emit({ ...base, type: 'assistant_text', messageId, delta, done: 'text' in part });
             break;
           }
@@ -971,6 +976,7 @@ export class OpenCodeSessions {
             const part = event.data;
             const messageId = `${part.assistantMessageID}:r:${part.ordinal}`;
             if (part.delta) {
+              if (part.delta.trim().length > 0) hasReasoningOutput = true;
               emit({ ...base, type: 'thinking', messageId, delta: part.delta, collapsed: true });
             }
             break;
@@ -979,6 +985,7 @@ export class OpenCodeSessions {
             tools.set(event.data.id, event.data.name);
             break;
           case 'session.tool.called': {
+            hasToolActivity = true;
             status('tool_running');
             const toolName = tools.get(event.data.id) ?? 'tool';
             const inputSummary = summarizeToolInput(event.data.input);
@@ -1029,6 +1036,7 @@ export class OpenCodeSessions {
             break;
           }
           case 'permission.asked': {
+            hasToolActivity = true;
             status('waiting_approval');
             if (this.options.interactiveQuestions) {
               run.pendingPermissions.set(event.data.id, {
@@ -1157,8 +1165,22 @@ export class OpenCodeSessions {
             executing = false;
             throw new Error(event.data.error.message);
           case 'session.execution.interrupted':
-          case 'session.execution.succeeded':
             return;
+          case 'session.execution.succeeded': {
+            if (!hasTextOutput && !hasToolActivity) {
+              const fallbackMsg = hasReasoningOutput
+                ? 'OpenCode завершил ход только с рассуждениями без итогового текста. Попробуй уточнить запрос или выбрать другую модель.'
+                : 'OpenCode завершил запрос без ответа (модель не вернула содержимое). Попробуй повторить запрос или выбрать другую модель.';
+              emit({
+                ...base,
+                type: 'assistant_text',
+                messageId: `empty-${event.id}`,
+                delta: fallbackMsg,
+                done: true,
+              });
+            }
+            return;
+          }
         }
       }
       throw new Error('Связь с OpenCode прервана');
