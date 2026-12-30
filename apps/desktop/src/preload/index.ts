@@ -261,6 +261,28 @@ export interface PartyVibeAPI {
     switchedInPlace: boolean;
   }>;
   listProviderSessions: (sessionId: string) => Promise<ProviderSessionBinding[]>;
+  listHelpers: (parentSessionId: string) => Promise<Array<{
+    id: string;
+    parentSessionId: string;
+    worktreeId: string;
+    title: string;
+    agentType: AgentType;
+    model?: string;
+    status: 'running' | 'completed' | 'failed' | 'blocked' | 'closed';
+    running: boolean;
+    idleSeconds: number;
+    possiblyStuck: boolean;
+    summary?: string;
+  }>>;
+  closeHelper: (opts: { parentSessionId?: string; helperId: string }) => Promise<{ ok: boolean; closedId?: string }>;
+  spawnHelper: (opts: {
+    parentSessionId: string;
+    title: string;
+    prompt: string;
+    agentType?: AgentType;
+    model?: string;
+    isolated?: boolean;
+  }) => Promise<{ id: string; title: string; status: string }>;
   migrateLegacySessions: (payload: {
     sessionsByWorktree: Record<string, Array<{
       id: string;
@@ -672,6 +694,9 @@ const api: PartyVibeAPI = {
   replaceSessionEvents: (sessionId, events) => ipcRenderer.invoke('sessions:replaceEvents', { sessionId, events }),
   handoffSession: (opts) => ipcRenderer.invoke('sessions:handoff', opts),
   listProviderSessions: (sessionId) => ipcRenderer.invoke('sessions:providerSessions', sessionId),
+  listHelpers: (parentSessionId) => ipcRenderer.invoke('helpers:list', parentSessionId),
+  closeHelper: (opts) => ipcRenderer.invoke('helpers:close', opts),
+  spawnHelper: (opts) => ipcRenderer.invoke('helpers:spawn', opts),
   migrateLegacySessions: (payload) => ipcRenderer.invoke('sessions:migrateLegacy', payload),
   onSessionsChanged: (cb) => {
     const listener = (

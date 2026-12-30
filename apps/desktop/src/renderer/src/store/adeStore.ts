@@ -25,6 +25,7 @@ import {
   type DiffFileSummary,
   type FileDiffDetail,
   type FileTreeEntry,
+  type HelperStatus,
   type PartySessionSnapshot,
   type PartyWsServerMsg,
   type PredictionOutcomeKey,
@@ -39,6 +40,7 @@ import {
   type RemoteExecRequest,
   type RemoteTerminalSnapshot,
   type RemoteWorktree,
+  type SessionKind,
   type SessionMode,
   type SharedPort,
   type SideComment,
@@ -122,6 +124,9 @@ export interface AgentChatSession {
   id: string;
   threadId: string;
   privateChat?: boolean;
+  sessionKind?: SessionKind;
+  helperStatus?: HelperStatus | null;
+  helperSummary?: string | null;
   worktreeId: string;
   title: string;
   agentType: AgentType;
@@ -148,6 +153,9 @@ function toUnifiedSessionRecord(session: AgentChatSession): UnifiedSessionRecord
     ...(session.effort !== undefined ? { effort: session.effort } : {}),
     threadId: session.threadId,
     ...(session.privateChat ? { privateChat: true } : {}),
+    ...(session.sessionKind ? { sessionKind: session.sessionKind } : {}),
+    ...(session.helperStatus !== undefined ? { helperStatus: session.helperStatus } : {}),
+    ...(session.helperSummary !== undefined ? { helperSummary: session.helperSummary } : {}),
     handoffGroupId: session.handoffGroupId ?? session.id,
     parentSessionId: session.parentSessionId ?? null,
     handoffSourceMode: session.handoffSourceMode ?? null,
@@ -163,6 +171,9 @@ function fromUnifiedSessionRecord(rec: UnifiedSessionRecord): AgentChatSession {
     id: rec.id,
     threadId: rec.threadId,
     ...(rec.privateChat ? { privateChat: true } : {}),
+    ...(rec.sessionKind ? { sessionKind: rec.sessionKind } : {}),
+    ...(rec.helperStatus !== undefined ? { helperStatus: rec.helperStatus } : {}),
+    ...(rec.helperSummary !== undefined ? { helperSummary: rec.helperSummary } : {}),
     worktreeId: rec.worktreeId,
     title: rec.title,
     agentType: rec.agentType,

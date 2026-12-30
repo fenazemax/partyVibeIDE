@@ -17,6 +17,9 @@ export type AgentType = z.infer<typeof AgentTypeSchema>;
 export const SessionModeSchema = z.enum(['chat', 'tui', 'pty']);
 export type SessionMode = z.infer<typeof SessionModeSchema>;
 
+export type SessionKind = 'normal' | 'helper';
+export type HelperStatus = 'running' | 'completed' | 'failed' | 'blocked' | 'closed';
+
 export interface UnifiedSessionRecord {
   id: string;
   worktreeId: string;
@@ -27,6 +30,9 @@ export interface UnifiedSessionRecord {
   effort?: 'low' | 'medium' | 'high' | 'xhigh';
   threadId: string;
   privateChat?: boolean;
+  sessionKind?: SessionKind;
+  helperStatus?: HelperStatus | null;
+  helperSummary?: string | null;
   handoffGroupId: string;
   parentSessionId?: string | null;
   handoffSourceMode?: SessionMode | null;
@@ -293,6 +299,17 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     sourceTitle: z.string(),
     hasProviderSession: z.boolean().optional(),
     note: z.string().optional(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('helper_update'),
+    helperSessionId: z.string(),
+    title: z.string(),
+    agentType: AgentTypeSchema,
+    model: z.string().optional(),
+    status: z.enum(['running', 'completed', 'failed', 'blocked', 'closed']),
+    summary: z.string().optional(),
+    durationMs: z.number().optional(),
   }),
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;

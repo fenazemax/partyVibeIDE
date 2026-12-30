@@ -103,6 +103,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     todosByChat,
     backgroundTasksByChat,
     createChatSession,
+    selectChatSession,
     agentStatusByWorktree,
     agentStatusBySession,
     sideCommentsByWorktree,
@@ -1069,6 +1070,27 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                       partySendSideComment('message', anchorId, text, emoji)
                     }
                     onOpenLink={handleOpenMarkdownLink}
+                    onOpenHelperSession={
+                      !isSpectator && activeWorktree
+                        ? (helperSessionId) => {
+                            const hasSession = (sessionsByWorktree[activeWorktree.id] ?? []).some(
+                              (s) => s.id === helperSessionId,
+                            );
+                            if (hasSession) {
+                              void selectChatSession(activeWorktree, helperSessionId);
+                            }
+                          }
+                        : undefined
+                    }
+                    onCloseHelperSession={
+                      !isSpectator && chatId
+                        ? (helperSessionId) => {
+                            void window.partyvibe
+                              .closeHelper?.({ parentSessionId: chatId, helperId: helperSessionId })
+                              ?.catch(() => {});
+                          }
+                        : undefined
+                    }
                   />
                 ))
               )}

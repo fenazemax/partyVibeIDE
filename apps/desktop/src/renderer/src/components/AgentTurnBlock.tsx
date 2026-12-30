@@ -18,10 +18,12 @@ import {
   Search,
   ShieldCheck,
   Terminal,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
 import { isSafeImageDataUrl, type AgentEvent, type SideComment } from '@partyvibe/shared';
+import { ProviderIcon } from './ProviderIcon';
 import { formatFileSize, getFileCategory, type FileCategory } from '../utils/imageAttachments';
 import {
   parseInlineMarkdown,
@@ -46,6 +48,7 @@ export interface AgentTurn {
       }
     | { kind: 'question_resolved'; event: Extract<AgentEvent, { type: 'question_resolved' }> }
   >;
+  helperUpdates?: Array<Extract<AgentEvent, { type: 'helper_update' }>>;
   assistantTexts: Extract<AgentEvent, { type: 'assistant_text' }>[];
   startedAt: number;
   endedAt: number;
@@ -172,6 +175,15 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       });
     } else if (ev.type === 'question_resolved') {
       turn.steps.push({ kind: 'question_resolved', event: ev });
+    } else if (ev.type === 'helper_update') {
+      const list = turn.helperUpdates ?? [];
+      const existingIdx = list.findIndex((h) => h.helperSessionId === ev.helperSessionId);
+      if (existingIdx >= 0) {
+        list[existingIdx] = ev;
+      } else {
+        list.push(ev);
+      }
+      turn.helperUpdates = list;
     } else if (ev.type === 'assistant_text') {
       turn.assistantTexts.push(ev);
     }
@@ -434,6 +446,8 @@ interface AgentTurnBlockProps {
   setCommentText: (text: string) => void;
   onSendSideComment: (anchorId: string, text: string, emoji?: string) => Promise<boolean>;
   onOpenLink?: (href: string) => void;
+  onOpenHelperSession?: (helperSessionId: string) => void;
+  onCloseHelperSession?: (helperSessionId: string) => void;
 }
 
 export function AgentTurnBlock({
@@ -448,6 +462,8 @@ export function AgentTurnBlock({
   setCommentText,
   onSendSideComment,
   onOpenLink,
+  onOpenHelperSession,
+  onCloseHelperSession,
 }: AgentTurnBlockProps) {
   const scopeKey = `${threadId}:${turn.id}`;
   const turnKey = `turn:${scopeKey}`;
@@ -826,6 +842,94 @@ export function AgentTurnBlock({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* 2b. Helper (Напарник) pill-cards */}
+      {turn.helperUpdates && turn.helperUpdates.length > 0 && (
+        <div className="space-y-1.5">
+          {turn.helperUpdates.map((hlp) => {
+            const isHelperRunning = hlp.status === 'running';
+            const isHelperDone = hlp.status === 'completed';
+            const isHelperFailed = hlp.status === 'failed';
+            const isHelperClosed = hlp.status === 'closed';
+            const statusText = isHelperRunning
+              ? 'работает'
+              : isHelperDone
+                ? 'завершён'
+                : isHelperFailed
+                  ? 'ошибка'
+                  : hlp.status === 'blocked'
+                    ? 'заблокирован'
+                    : 'закрыт';
+            const canOpen = !isHelperClosed && Boolean(onOpenHelperSession);
+            return (
+              <div
+                key={hlp.helperSessionId}
+                className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/55 px-2.5 py-2 text-[12.5px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {isHelperRunning ? (
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                    ) : isHelperDone ? (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--sem-add)]" />
+                    ) : isHelperFailed ? (
+                      <X className="h-3.5 w-3.5 shrink-0 text-[var(--sem-del)]" />
+                    ) : (
+                      <Users className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <button
+                      type="button"
+                      disabled={!canOpen}
+                      onClick={() => canOpen && onOpenHelperSession?.(hlp.helperSessionId)}
+                      className={`truncate font-medium underline-offset-2 ${
+                        canOpen
+                          ? 'cursor-pointer text-[var(--text-primary)] underline decoration-[var(--border-strong)] hover:decoration-[var(--accent)]'
+                          : 'cursor-default text-[var(--text-secondary)]'
+                      }`}
+                      title={canOpen ? `Открыть тред напарника: ${hlp.title}` : hlp.title}
+                    >
+                      {hlp.title}
+                    </button>
+                    <span className="shrink-0 text-[11.5px] text-[var(--text-muted)]">
+                      {statusText}
+                      {hlp.durationMs ? ` · ${formatDuration(hlp.durationMs)}` : ''}
+                    </span>
+                  </div>
+                  {!isSpectator && !isHelperClosed && onCloseHelperSession && (
+                    <button
+                      type="button"
+                      onClick={() => onCloseHelperSession(hlp.helperSessionId)}
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]"
+                      title="Остановить и закрыть напарника"
+                    >
+                      Закрыть
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 border-l border-[var(--border-strong)] pl-2.5">
+                  <button
+                    type="button"
+                    disabled={!canOpen}
+                    onClick={() => canOpen && onOpenHelperSession?.(hlp.helperSessionId)}
+                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[12px] text-[var(--text-primary)] transition-colors ${
+                      canOpen ? 'cursor-pointer hover:border-[var(--accent)]' : 'cursor-default opacity-75'
+                    }`}
+                  >
+                    <Users className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate">{hlp.title}</span>
+                    <ProviderIcon provider={hlp.agentType} className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  </button>
+                  {hlp.summary && (
+                    <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-secondary)]" title={hlp.summary}>
+                      {hlp.summary}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
