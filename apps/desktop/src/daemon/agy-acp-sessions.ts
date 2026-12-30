@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { terminateChildAndWait } from './process-utils';
 import type { AgentBackgroundTask, AgentEvent, AgentTodoItem, PromptDelivery } from '@partyvibe/shared';
 import {
+  buildPromptWithConversationContext,
   DEFAULT_IMAGE_ONLY_PROMPT,
   extractBackgroundTaskFromToolCall,
   extractQuestionFromToolInput,
@@ -10,6 +11,7 @@ import {
   resolveAgentLaunch,
   summarizeToolInput,
   type AgentEffort,
+  type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import { splitSavedAttachmentsForEvent, type SavedAttachment } from './attachments';
 import type { AgentSessionStore } from './agent-manager';
@@ -563,6 +565,7 @@ export class AgyAcpSessionManager {
     model?: string;
     effort?: AgentEffort;
     attachments?: SavedAttachment[];
+    contextTurns?: ConversationTurn[];
     delivery?: PromptDelivery;
   }): boolean {
     if (this.activeByChat.has(opts.chatId)) {
@@ -596,6 +599,7 @@ export class AgyAcpSessionManager {
       model?: string;
       effort?: AgentEffort;
       attachments?: SavedAttachment[];
+      contextTurns?: ConversationTurn[];
     },
     messageId: string,
   ): Promise<void> {
@@ -666,8 +670,12 @@ export class AgyAcpSessionManager {
             ? DEFAULT_IMAGE_ONLY_PROMPT
             : 'Посмотри прикреплённые файлы.'
           : '');
-      if (cleanText) {
-        promptBlocks.push({ type: 'text', text: cleanText });
+      const effectiveText =
+        !savedSessionId && opts.contextTurns?.length && cleanText
+          ? buildPromptWithConversationContext(cleanText, opts.contextTurns)
+          : cleanText;
+      if (effectiveText) {
+        promptBlocks.push({ type: 'text', text: effectiveText });
       }
       const nonImageFiles: SavedAttachment[] = [];
       for (const att of opts.attachments ?? []) {
