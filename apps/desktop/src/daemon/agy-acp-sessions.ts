@@ -270,14 +270,14 @@ export class AgyAcpSessionManager {
   private nextRpcId = 1;
   private pendingRpcs = new Map<number, PendingRpc>();
   private stdoutBuf = '';
-  private activeByWorktree = new Map<string, ActiveRun>();
+  private activeByChat = new Map<string, ActiveRun>();
   private activeBySession = new Map<string, ActiveRun>();
   private pendingPermissions = new Map<string, PendingPermission>();
 
   constructor(private readonly sessionStore?: AgentSessionStore) {}
 
   hasActiveRun(): boolean {
-    return this.activeByWorktree.size > 0;
+    return this.activeByChat.size > 0;
   }
 
   hasPendingPermission(chatId: string, requestId: string): boolean {
@@ -313,28 +313,43 @@ export class AgyAcpSessionManager {
     return true;
   }
 
-  stop(worktreeId: string): boolean {
-    const active = this.activeByWorktree.get(worktreeId);
-    if (!active) return false;
-    if (active.sessionId) {
-      this.sendJson({
-        jsonrpc: '2.0',
-        method: 'session/cancel',
-        params: { sessionId: active.sessionId },
-      });
+  stop(worktreeId: string, chatId?: string): boolean {
+    if (chatId) {
+      const active = this.activeByChat.get(chatId);
+      if (!active) return false;
+      if (active.sessionId) {
+        this.sendJson({
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId: active.sessionId },
+        });
+      }
+      return true;
     }
-    return true;
+    let stopped = false;
+    for (const active of this.activeByChat.values()) {
+      if (active.worktreeId !== worktreeId) continue;
+      stopped = true;
+      if (active.sessionId) {
+        this.sendJson({
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId: active.sessionId },
+        });
+      }
+    }
+    return stopped;
   }
 
   /**
    * Release any ACP session/process locks before deleting a worktree.
-   * Cancels and removes the target worktree's session; if no other worktree
+   * Cancels and removes all active sessions for the target worktree; if no other worktree
    * has an active ACP turn, terminates the shared ACP process so Windows
    * directory handles are released (it will respawn lazily on the next prompt).
    */
   async releaseWorktree(worktreeId: string): Promise<void> {
-    const active = this.activeByWorktree.get(worktreeId);
-    if (active) {
+    for (const [chatId, active] of [...this.activeByChat.entries()]) {
+      if (active.worktreeId !== worktreeId) continue;
       if (active.sessionId) {
         this.sendJson({
           jsonrpc: '2.0',
@@ -343,7 +358,7 @@ export class AgyAcpSessionManager {
         });
         this.activeBySession.delete(active.sessionId);
       }
-      this.activeByWorktree.delete(worktreeId);
+      this.activeByChat.delete(chatId);
       for (const [reqId, perm] of [...this.pendingPermissions.entries()]) {
         if (perm.chatId === active.chatId) {
           this.pendingPermissions.delete(reqId);
@@ -351,7 +366,7 @@ export class AgyAcpSessionManager {
       }
     }
 
-    if (this.activeByWorktree.size === 0 && this.proc) {
+    if (this.activeByChat.size === 0 && this.proc) {
       const proc = this.proc;
       this.proc = null;
       this.initialized = null;
@@ -364,7 +379,7 @@ export class AgyAcpSessionManager {
   }
 
   stopAll(): void {
-    for (const active of this.activeByWorktree.values()) {
+    for (const active of this.activeByChat.values()) {
       if (active.sessionId) {
         this.sendJson({
           jsonrpc: '2.0',
@@ -373,7 +388,7 @@ export class AgyAcpSessionManager {
         });
       }
     }
-    this.activeByWorktree.clear();
+    this.activeByChat.clear();
     this.activeBySession.clear();
     this.pendingPermissions.clear();
     for (const rpc of this.pendingRpcs.values()) {
@@ -550,8 +565,8 @@ export class AgyAcpSessionManager {
     attachments?: SavedAttachment[];
     delivery?: PromptDelivery;
   }): boolean {
-    if (this.activeByWorktree.has(opts.worktreeId)) {
-      this.stop(opts.worktreeId);
+    if (this.activeByChat.has(opts.chatId)) {
+      this.stop(opts.worktreeId, opts.chatId);
     }
 
     const messageId = `msg-${makeId()}`;
@@ -639,7 +654,7 @@ export class AgyAcpSessionManager {
         state: createAcpTurnState(),
         emit: opts.emit,
       };
-      this.activeByWorktree.set(opts.worktreeId, active);
+      this.activeByChat.set(opts.chatId, active);
       this.activeBySession.set(sessionId, active);
 
       const promptBlocks: Array<Record<string, unknown>> = [];
@@ -685,8 +700,8 @@ export class AgyAcpSessionManager {
           prompt: promptBlocks,
         });
       } finally {
-        if (this.activeByWorktree.get(opts.worktreeId) === active) {
-          this.activeByWorktree.delete(opts.worktreeId);
+        if (this.activeByChat.get(opts.chatId) === active) {
+          this.activeByChat.delete(opts.chatId);
         }
         if (this.activeBySession.get(sessionId) === active) {
           this.activeBySession.delete(sessionId);
