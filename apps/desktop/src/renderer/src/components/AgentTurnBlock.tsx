@@ -22,7 +22,12 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { isSafeImageDataUrl, type AgentEvent, type SideComment } from '@partyvibe/shared';
+import {
+  formatTokenCount,
+  isSafeImageDataUrl,
+  type AgentEvent,
+  type SideComment,
+} from '@partyvibe/shared';
 import { ProviderIcon } from './ProviderIcon';
 import {
   AgentMediaCard,
@@ -51,6 +56,7 @@ const QUICK_EMOJIS = ['🔥', '👀', '👍', '🐛'];
 export interface AgentTurn {
   id: string;
   handoffMarker?: Extract<AgentEvent, { type: 'handoff_marker' }>;
+  compactionMarker?: Extract<AgentEvent, { type: 'context_compaction' }>;
   userMessage?: Extract<AgentEvent, { type: 'user_message' }>;
   steps: Array<
     | { kind: 'thinking'; event: Extract<AgentEvent, { type: 'thinking' }> }
@@ -147,6 +153,18 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       current = null;
       continue;
     }
+    if (ev.type === 'context_compaction') {
+      turns.push({
+        id: ev.id,
+        compactionMarker: ev,
+        steps: [],
+        assistantTexts: [],
+        startedAt: ev.ts,
+        endedAt: ev.ts,
+      });
+      current = null;
+      continue;
+    }
     // Late tool calls and partial history may arrive after the next prompt.
     if (ev.runId) current = byRun.get(ev.runId) ?? null;
     if (ev.type === 'user_message') {
@@ -169,7 +187,8 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
       ev.type === 'tool_result' ||
       ev.type === 'todo_list' ||
       ev.type === 'background_tasks' ||
-      ev.type === 'question'
+      ev.type === 'question' ||
+      ev.type === 'context_usage'
     ) {
       if (current && ev.ts > current.endedAt) current.endedAt = ev.ts;
       continue;
@@ -719,6 +738,42 @@ export function AgentTurnBlock({
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
+
+  if (turn.compactionMarker) {
+    const marker = turn.compactionMarker;
+    const tokenTransition =
+      marker.preTokens !== undefined && marker.postTokens !== undefined
+        ? `${formatTokenCount(marker.preTokens)} → ${formatTokenCount(marker.postTokens)} токенов`
+        : marker.preTokens !== undefined
+          ? `было ${formatTokenCount(marker.preTokens)} токенов`
+          : marker.postTokens !== undefined
+            ? `стало ${formatTokenCount(marker.postTokens)} токенов`
+            : null;
+    const triggerLabel = marker.trigger === 'manual' ? 'вручную' : 'авто';
+    return (
+      <div className="my-3 space-y-2">
+        <div className="flex items-center gap-3 text-[12px] text-[var(--text-muted)]">
+          <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+          <span className="shrink-0 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-rail)] px-2.5 py-0.5 font-medium text-[var(--text-secondary)]">
+            Контекст скомпактизирован
+            {tokenTransition ? ` · ${tokenTransition}` : ''}
+            {` (${triggerLabel})`}
+          </span>
+          <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+        </div>
+        {marker.summary && (
+          <details className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-1.5 text-[12px] text-[var(--text-secondary)]">
+            <summary className="cursor-pointer select-none font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+              Сводка компактизации
+            </summary>
+            <div className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--text-muted)]">
+              {marker.summary}
+            </div>
+          </details>
+        )}
+      </div>
+    );
+  }
 
   if (turn.handoffMarker) {
     const marker = turn.handoffMarker;

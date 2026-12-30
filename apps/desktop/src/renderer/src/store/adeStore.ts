@@ -4148,7 +4148,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       const prev = (chatId ? state.chatEventsBySession : state.chatEventsByWorktree)[key] ?? [];
       let next: AgentEvent[] | null = null;
 
-      if (event.type === 'assistant_text') {
+      if (event.type === 'context_usage') {
+        // Keep only the latest context_usage snapshot per session so it never crowds out chat turns.
+        next = [...prev.filter((e) => e.type !== 'context_usage'), event];
+      } else if (event.type === 'assistant_text') {
         const idx = prev.findIndex(
           (e) => e.type === 'assistant_text' && e.messageId === event.messageId && sameRun(e, event),
         );

@@ -209,6 +209,69 @@ export function inferAgentMediaFromPath(
   return AGENT_MEDIA_EXT_MAP[ext] ?? null;
 }
 
+export function resolveKnownModelContextWindow(
+  model?: string,
+  agentType?: AgentType,
+): number | undefined {
+  const id = (model ?? '').trim().toLowerCase();
+  if (id) {
+    // Explicit 1M context variants
+    if (id.includes('1m') || id.includes('[1m]')) return 1_000_000;
+    // Gemini / Antigravity models (1M context window)
+    if (
+      id.includes('gemini') ||
+      id.includes('neon') ||
+      id.includes('helium') ||
+      id.includes('carbon') ||
+      id.includes('hydrogen') ||
+      id.includes('argon')
+    ) {
+      return 1_000_000;
+    }
+    // Claude 4 / 4.5 / 4.6 / 3.7 / 3.5 family
+    if (id.includes('claude') || id.includes('opus') || id.includes('sonnet') || id.includes('haiku')) {
+      return 200_000;
+    }
+    // OpenAI / Codex models
+    if (id.includes('gpt-5') || id.includes('codex')) return 400_000;
+    if (id.includes('gpt-4.1')) return 1_000_000;
+    if (id.includes('gpt-4o') || id.includes('o1') || id.includes('o3') || id.includes('o4')) {
+      return 200_000;
+    }
+    // DeepSeek / Qwen / Kimi / GLM
+    if (id.includes('kimi') || id.includes('k2')) return 256_000;
+    if (id.includes('deepseek') || id.includes('qwen') || id.includes('glm')) return 128_000;
+  }
+
+  switch (agentType) {
+    case 'claude':
+      return 200_000;
+    case 'codex':
+      return 200_000;
+    case 'agy':
+      return 1_000_000;
+    case 'opencode':
+      return 200_000;
+    case 'cursor':
+      return 200_000;
+    default:
+      return undefined;
+  }
+}
+
+export function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return '0';
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${m >= 10 ? Math.round(m) : Number(m.toFixed(1))}M`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return `${k >= 100 ? Math.round(k) : Number(k.toFixed(1))}K`;
+  }
+  return String(Math.round(tokens));
+}
+
 export interface MediaReadRpcParams {
   mediaId?: string;
   relPath?: string;
@@ -378,6 +441,26 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     caption: z.string().optional(),
     previewDataUrl: z.string().optional(),
     relPath: z.string().optional(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('context_usage'),
+    usedTokens: z.number().int().nonnegative(),
+    contextWindow: z.number().int().positive().optional(),
+    inputTokens: z.number().int().nonnegative().optional(),
+    outputTokens: z.number().int().nonnegative().optional(),
+    cacheReadTokens: z.number().int().nonnegative().optional(),
+    cacheWriteTokens: z.number().int().nonnegative().optional(),
+    reasoningTokens: z.number().int().nonnegative().optional(),
+    model: z.string().optional(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('context_compaction'),
+    trigger: z.enum(['auto', 'manual']),
+    preTokens: z.number().int().nonnegative().optional(),
+    postTokens: z.number().int().nonnegative().optional(),
+    summary: z.string().optional(),
   }),
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
@@ -1507,6 +1590,13 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
         ...(preview ? { previewDataUrl: preview } : {}),
       };
     }
+    case 'context_compaction':
+      return {
+        ...event,
+        ...(event.summary !== undefined
+          ? { summary: redactAssignments(redactSecrets(event.summary)) }
+          : {}),
+      };
     default:
       return event;
   }

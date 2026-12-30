@@ -19,6 +19,7 @@ const execFileAsync = promisify(execFile);
 export interface AgentModelOption {
   id: string;
   label: string;
+  contextWindow?: number;
 }
 
 interface LocalAgentOverride {
@@ -1655,6 +1656,55 @@ export function extractTodoItemsFromToolInput(
  * Parses a single stdout line from any supported CLI agent into zero or more normalized AgentEvents.
  * Supports Antigravity (agy) stream-json, OpenCode JSON, Claude stream-json, Codex JSONL, and plain text.
  */
+function asNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.round(value);
+}
+
+function extractContextUsageEvent(
+  usage: Record<string, unknown> | undefined,
+  opts: { id: string; ts: number; model?: string; contextWindow?: number },
+): Extract<AgentEvent, { type: 'context_usage' }> | null {
+  if (!usage) return null;
+  const inputTokens = asNonNegInt(usage.input_tokens ?? usage.inputTokens ?? usage.input);
+  const outputTokens = asNonNegInt(usage.output_tokens ?? usage.outputTokens ?? usage.output);
+  const cacheReadTokens = asNonNegInt(
+    usage.cache_read_input_tokens ?? usage.cacheReadInputTokens ?? usage.cached_input_tokens ?? usage.cacheRead,
+  );
+  const cacheWriteTokens = asNonNegInt(
+    usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens ?? usage.cacheWrite,
+  );
+  const reasoningTokens = asNonNegInt(usage.reasoning_tokens ?? usage.reasoningTokens ?? usage.reasoning);
+  const explicitTotal = asNonNegInt(usage.total_tokens ?? usage.totalTokens ?? usage.used);
+  const sum =
+    (inputTokens ?? 0) +
+    (cacheReadTokens ?? 0) +
+    (cacheWriteTokens ?? 0) +
+    (outputTokens ?? 0) +
+    (reasoningTokens ?? 0);
+  const usedTokens = sum > 0 ? sum : explicitTotal;
+  if (usedTokens === undefined) return null;
+
+  const rawWindow =
+    opts.contextWindow ??
+    asNonNegInt(usage.context_window ?? usage.contextWindow ?? usage.size ?? usage.limit);
+  const contextWindow = rawWindow && rawWindow > 0 ? rawWindow : undefined;
+
+  return {
+    id: opts.id,
+    ts: opts.ts,
+    type: 'context_usage',
+    usedTokens,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(opts.model ? { model: opts.model } : {}),
+  };
+}
+
 export function parseAgentOutputLine(
   line: string,
   messageId: string,
@@ -1958,8 +2008,52 @@ export function parseAgentOutputLine(
           ];
         }
       }
+      // 3a. Claude Code system events (e.g. compact_boundary)
+      if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
+        const meta =
+          obj.compact_metadata && typeof obj.compact_metadata === 'object'
+            ? (obj.compact_metadata as Record<string, unknown>)
+            : {};
+        const preTokens =
+          typeof meta.pre_tokens === 'number' && Number.isFinite(meta.pre_tokens)
+            ? Math.max(0, Math.round(meta.pre_tokens))
+            : undefined;
+        const postTokens =
+          typeof meta.post_tokens === 'number' && Number.isFinite(meta.post_tokens)
+            ? Math.max(0, Math.round(meta.post_tokens))
+            : undefined;
+        const trigger = meta.trigger === 'manual' ? 'manual' : 'auto';
+        const summary =
+          typeof obj.summary === 'string' && obj.summary.trim() ? obj.summary.trim() : undefined;
+        const events: AgentEvent[] = [
+          {
+            id: makeId(),
+            ts,
+            type: 'context_compaction',
+            trigger,
+            ...(preTokens !== undefined ? { preTokens } : {}),
+            ...(postTokens !== undefined ? { postTokens } : {}),
+            ...(summary ? { summary } : {}),
+          },
+        ];
+        if (postTokens !== undefined) {
+          events.push({
+            id: makeId(),
+            ts,
+            type: 'context_usage',
+            usedTokens: postTokens,
+          });
+        }
+        return events;
+      }
+
       if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
-        const msg = obj.message as { id?: string; content?: Array<Record<string, unknown>> };
+        const msg = obj.message as {
+          id?: string;
+          model?: string;
+          content?: Array<Record<string, unknown>>;
+          usage?: Record<string, unknown>;
+        };
         const events: AgentEvent[] = [];
         (msg.content ?? []).forEach((block, blockIdx) => {
           if (block.type === 'text' && typeof block.text === 'string') {
@@ -2004,6 +2098,12 @@ export function parseAgentOutputLine(
             }
           }
         });
+        const usageEv = extractContextUsageEvent(msg.usage, {
+          id: makeId(),
+          ts,
+          model: typeof msg.model === 'string' ? msg.model : undefined,
+        });
+        if (usageEv) events.push(usageEv);
         return events;
       }
 
@@ -2121,18 +2221,57 @@ export function parseAgentOutputLine(
         return events;
       }
 
-      // Claude final result
-      if (obj.type === 'result' && typeof obj.result === 'string') {
-        return [
-          {
+      // Claude / Cursor final result
+      if (obj.type === 'result' && (typeof obj.result === 'string' || obj.usage || obj.modelUsage)) {
+        const events: AgentEvent[] = [];
+        let modelWindow: number | undefined;
+        let modelName: string | undefined;
+        let modelUsageObj: Record<string, unknown> | undefined;
+        if (obj.modelUsage && typeof obj.modelUsage === 'object') {
+          const entries = Object.entries(obj.modelUsage as Record<string, unknown>);
+          if (entries.length > 0) {
+            const [mKey, mVal] = entries[0]!;
+            modelName = mKey;
+            if (mVal && typeof mVal === 'object') {
+              modelUsageObj = mVal as Record<string, unknown>;
+              if (
+                typeof modelUsageObj.contextWindow === 'number' &&
+                Number.isFinite(modelUsageObj.contextWindow) &&
+                modelUsageObj.contextWindow > 0
+              ) {
+                modelWindow = Math.round(modelUsageObj.contextWindow);
+              }
+            }
+          }
+        }
+        const usageEv = extractContextUsageEvent(
+          (obj.usage && typeof obj.usage === 'object'
+            ? (obj.usage as Record<string, unknown>)
+            : modelUsageObj) ?? undefined,
+          { id: makeId(), ts, model: modelName, contextWindow: modelWindow },
+        );
+        if (usageEv) events.push(usageEv);
+        if (typeof obj.result === 'string') {
+          events.push({
             id: makeId(),
             ts,
             type: 'assistant_text',
             messageId,
             delta: '',
             done: true,
-          },
-        ];
+          });
+        }
+        return events;
+      }
+
+      // 4. Codex turn.completed usage
+      if (obj.type === 'turn.completed' && obj.usage && typeof obj.usage === 'object') {
+        const usageEv = extractContextUsageEvent(obj.usage as Record<string, unknown>, {
+          id: makeId(),
+          ts,
+          model: typeof obj.model === 'string' ? obj.model : undefined,
+        });
+        return usageEv ? [usageEv] : [];
       }
 
       // 4. Codex / generic JSONL item events

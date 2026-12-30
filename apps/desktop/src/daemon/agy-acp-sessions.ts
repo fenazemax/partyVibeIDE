@@ -225,6 +225,72 @@ export function parseAcpSessionUpdate(
     return events;
   }
 
+  if (kind === 'usage_update') {
+    const usedRaw =
+      typeof update.used === 'number'
+        ? update.used
+        : typeof update.usedTokens === 'number'
+          ? update.usedTokens
+          : typeof update.totalTokens === 'number'
+            ? update.totalTokens
+            : undefined;
+    const sizeRaw =
+      typeof update.size === 'number'
+        ? update.size
+        : typeof update.contextWindow === 'number'
+          ? update.contextWindow
+          : undefined;
+    if (usedRaw !== undefined && Number.isFinite(usedRaw) && usedRaw >= 0) {
+      events.push({
+        id: makeId(),
+        ts,
+        type: 'context_usage',
+        usedTokens: Math.round(usedRaw),
+        ...(sizeRaw !== undefined && Number.isFinite(sizeRaw) && sizeRaw > 0
+          ? { contextWindow: Math.round(sizeRaw) }
+          : {}),
+      });
+    }
+    return events;
+  }
+
+  if (kind === 'compaction' || kind === 'context_compacted' || kind === 'session_compacted') {
+    const preTokens =
+      typeof update.preTokens === 'number' && Number.isFinite(update.preTokens)
+        ? Math.max(0, Math.round(update.preTokens))
+        : typeof update.pre_tokens === 'number' && Number.isFinite(update.pre_tokens)
+          ? Math.max(0, Math.round(update.pre_tokens))
+          : undefined;
+    const postTokens =
+      typeof update.postTokens === 'number' && Number.isFinite(update.postTokens)
+        ? Math.max(0, Math.round(update.postTokens))
+        : typeof update.post_tokens === 'number' && Number.isFinite(update.post_tokens)
+          ? Math.max(0, Math.round(update.post_tokens))
+          : undefined;
+    const summary =
+      typeof update.summary === 'string' && update.summary.trim()
+        ? update.summary.trim()
+        : undefined;
+    events.push({
+      id: makeId(),
+      ts,
+      type: 'context_compaction',
+      trigger: update.trigger === 'manual' ? 'manual' : 'auto',
+      ...(preTokens !== undefined ? { preTokens } : {}),
+      ...(postTokens !== undefined ? { postTokens } : {}),
+      ...(summary ? { summary } : {}),
+    });
+    if (postTokens !== undefined) {
+      events.push({
+        id: makeId(),
+        ts,
+        type: 'context_usage',
+        usedTokens: postTokens,
+      });
+    }
+    return events;
+  }
+
   return events;
 }
 
@@ -711,8 +777,9 @@ export class AgyAcpSessionManager {
         });
       }
 
+      let promptResult: unknown;
       try {
-        await this.request('session/prompt', {
+        promptResult = await this.request('session/prompt', {
           sessionId,
           prompt: promptBlocks,
         });
@@ -726,6 +793,29 @@ export class AgyAcpSessionManager {
       }
 
       if (isSuperseded()) return;
+
+      if (promptResult && typeof promptResult === 'object') {
+        const usageObj = (promptResult as Record<string, unknown>).usage;
+        if (usageObj && typeof usageObj === 'object') {
+          const u = usageObj as Record<string, unknown>;
+          const inp = typeof u.inputTokens === 'number' ? u.inputTokens : typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+          const out = typeof u.outputTokens === 'number' ? u.outputTokens : typeof u.output_tokens === 'number' ? u.output_tokens : 0;
+          const cacheRead = typeof u.cachedReadTokens === 'number' ? u.cachedReadTokens : typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0;
+          const total = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out + cacheRead;
+          if (Number.isFinite(total) && total > 0) {
+            opts.emit({
+              id: makeId(),
+              ts: Date.now(),
+              type: 'context_usage',
+              usedTokens: Math.round(total),
+              ...(inp > 0 ? { inputTokens: Math.round(inp) } : {}),
+              ...(out > 0 ? { outputTokens: Math.round(out) } : {}),
+              ...(cacheRead > 0 ? { cacheReadTokens: Math.round(cacheRead) } : {}),
+              ...(opts.model ? { model: opts.model } : {}),
+            });
+          }
+        }
+      }
 
       if (!active.state.askedQuestionInTurn) {
         opts.emit({ id: makeId(), ts: Date.now(), type: 'assistant_text', messageId, delta: '', done: true });
