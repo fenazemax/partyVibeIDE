@@ -48,6 +48,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Enter", "Send prompt"),
     ("Ctrl+J", "New line"),
     ("Ctrl+U", "Clear draft"),
+    ("Ctrl+↑/↓ · Alt+↑/↓", "Prompt history"),
     ("Ctrl+←/→", "Jump by word"),
     ("Shift+Arrows", "Select text"),
     ("Ctrl+Shift+C", "Copy selection"),
@@ -236,6 +237,12 @@ pub struct LinkHit {
 }
 
 #[derive(Default)]
+struct PromptHistoryNav {
+    index: Option<usize>,
+    saved_draft: String,
+}
+
+#[derive(Default)]
 pub struct App {
     pub worktree: String,
     pub active: String,
@@ -247,6 +254,7 @@ pub struct App {
     pub sessions: Vec<Session>,
     pub history: History,
     pub drafts: HashMap<String, Draft>,
+    prompt_nav: HashMap<String, PromptHistoryNav>,
     pub attachments: HashMap<String, Vec<Attachment>>,
     pub editor_width: usize,
     pub panel_height: usize,
@@ -1037,6 +1045,7 @@ impl App {
     }
 
     fn submit(&mut self) {
+        self.reset_prompt_nav();
         let draft = &self.drafts[&self.active];
         let text = draft.text.trim();
         let draft_attachments = self.active_attachments().to_vec();
@@ -1254,7 +1263,59 @@ impl App {
         }
     }
 
+    fn reset_prompt_nav(&mut self) {
+        if let Some(nav) = self.prompt_nav.get_mut(&self.active) {
+            nav.index = None;
+            nav.saved_draft.clear();
+        }
+    }
+
+    fn navigate_prompt_history(&mut self, older: bool) -> bool {
+        let prompts = self.history.user_prompts();
+        if prompts.is_empty() {
+            return false;
+        }
+        let active = self.active.clone();
+        let current_text = self
+            .drafts
+            .get(&active)
+            .map(|d| d.text.clone())
+            .unwrap_or_default();
+        let nav = self.prompt_nav.entry(active.clone()).or_default();
+        let replacement = if older {
+            let next_idx = match nav.index {
+                None => {
+                    nav.saved_draft = current_text;
+                    prompts.len() - 1
+                }
+                Some(0) => return false,
+                Some(idx) => (idx - 1).min(prompts.len() - 1),
+            };
+            nav.index = Some(next_idx);
+            prompts[next_idx].clone()
+        } else {
+            let Some(idx) = nav.index else {
+                return false;
+            };
+            if idx + 1 < prompts.len() {
+                let next_idx = idx + 1;
+                nav.index = Some(next_idx);
+                prompts[next_idx].clone()
+            } else {
+                nav.index = None;
+                std::mem::take(&mut nav.saved_draft)
+            }
+        };
+        if let Some(draft) = self.drafts.get_mut(&active) {
+            draft.replace(&replacement);
+            true
+        } else {
+            false
+        }
+    }
+
     fn insert(&mut self, text: &str) {
+        self.reset_prompt_nav();
         if !self.drafts.get_mut(&self.active).unwrap().insert(text) {
             self.notify("Not inserted. 16 KiB prompt limit.");
         }
@@ -1496,6 +1557,7 @@ impl App {
             }
             Char('u' | 'U') if ctrl => {
                 draft.clear();
+                self.reset_prompt_nav();
                 true
             }
             Char('a' | 'A') if ctrl => {
@@ -1532,11 +1594,13 @@ impl App {
                     self.detach_args("");
                 } else {
                     draft.horizontal(false, true);
+                    self.reset_prompt_nav();
                 }
                 true
             }
             Delete => {
                 draft.horizontal(true, true);
+                self.reset_prompt_nav();
                 true
             }
             Left => {
@@ -1547,6 +1611,8 @@ impl App {
                 draft.move_horizontal(true, ctrl, shift);
                 true
             }
+            Up if (ctrl || alt) && !shift => self.navigate_prompt_history(true) || changed,
+            Down if (ctrl || alt) && !shift => self.navigate_prompt_history(false) || changed,
             Up if !shift && draft.text.is_empty() && !self.history.following() => {
                 self.scroll(false, 1) || changed
             }

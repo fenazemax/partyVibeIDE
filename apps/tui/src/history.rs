@@ -153,6 +153,7 @@ fn build_tool_lines(tools: &[ToolCall], width: usize, expanded: bool) -> Vec<Too
 
 struct Entry {
     message: Message,
+    prompt_text: String,
     rows: Rows,
     md_width: usize,
     md_len: usize,
@@ -165,6 +166,7 @@ struct Entry {
 impl Entry {
     fn new(mut message: Message) -> Self {
         let cleaned_text = clean(&message.text, true);
+        let prompt_text = cleaned_text.clone();
         if !message.attachments.is_empty() {
             let summary = message
                 .attachments
@@ -184,6 +186,7 @@ impl Entry {
         message.tools = message.tools.into_iter().map(clean_tool).collect();
         Self {
             message,
+            prompt_text,
             rows: Rows::default(),
             md_width: 0,
             md_len: 0,
@@ -416,6 +419,23 @@ impl History {
 
     pub fn has_tools(&self) -> bool {
         self.entries.iter().any(|e| !e.message.tools.is_empty())
+    }
+
+    pub fn user_prompts(&self) -> Vec<String> {
+        let mut prompts: Vec<String> = Vec::new();
+        for entry in &self.entries {
+            if entry.message.role != Role::User {
+                continue;
+            }
+            if entry.prompt_text.trim().is_empty() {
+                continue;
+            }
+            if prompts.last().map(String::as_str) == Some(entry.prompt_text.as_str()) {
+                continue;
+            }
+            prompts.push(entry.prompt_text.clone());
+        }
+        prompts
     }
 
     pub fn tools_expanded(&self) -> bool {
