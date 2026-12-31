@@ -36,7 +36,7 @@
     "review": {
       "mode": "subagent",
       "description": "Review a change for regressions across Electron, worktrees, and the relay.",
-      "system": "Read the assigned changes using git status --short and git diff HEAD. Inspect new files separately. Check relevant IPC pairings, worktree identity, visibility, redaction, and test coverage. Report concrete regressions in severity order with file:line and reproduction conditions. If none, say so and note verification gaps. Do not modify files.",
+      "system": "Read the assigned changes using git status --short and git diff HEAD. Inspect new files separately. Check relevant IPC pairings, worktree identity, visibility, redaction, and test coverage. Check scope: flag unrelated edits, deleted or skipped tests, weakened assertions, and test expectations changed without justification. Report concrete regressions in severity order with file:line and reproduction conditions. If none, say so and note verification gaps. Do not modify files.",
       "permissions": [
         { "action": "subagent", "resource": "*", "effect": "deny" },
         { "action": "edit", "resource": "*", "effect": "deny" },
@@ -54,6 +54,14 @@
     "design-review": {
       "description": "Review UI changes against DESIGN.md with real screenshots and a PASS/REVISE verdict.",
       "template": "Run the design-review skill for this request: $ARGUMENTS\nFirst run pnpm ui:check and fix any new findings. Then capture screenshots of the affected screens (1440x900 and 980x700, default theme plus an alternate theme if tokens changed) and return a prioritized review with file:line and screenshot evidence."
+    },
+    "fix": {
+      "description": "Fix a bug with the bug-fix skill: reproduce, root cause, minimal fix, verify.",
+      "template": "Use the bug-fix skill for this bug: $ARGUMENTS\nReproduce it with a failing test first, make one minimal root-cause fix, prove the red/green cycle, then run pnpm test:affected, pnpm lint:ts and pnpm typecheck before reporting."
+    },
+    "verify": {
+      "description": "Run the affected tests, type-aware lint and typecheck for the current diff.",
+      "template": "Run the verification gates for the current changes: pnpm test:affected, pnpm lint:ts, pnpm typecheck; run the full pnpm test if shared or contract code changed. If a test file was added or removed, run pnpm test:map. Summarize the observed results and any gaps."
     }
   },
   "mcp": {
