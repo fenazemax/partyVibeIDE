@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, protocol, screen, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, protocol, safeStorage, screen, session, shell, systemPreferences, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { createReadStream, existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -34,13 +34,16 @@ import {
   type SoundboardSoundId,
   type StreamInfo,
   type TerminalChannel,
+  type TinyAsrAssetId,
   type UnifiedSessionRecord,
+  type VoiceDictationSettingsUpdate,
   type WatcherActivity,
   type WorktreeSnapshot,
   type WorktreeVisibility,
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { transcribeWithOpenAiCompatible, VoiceSttManager } from '../daemon/voice-stt';
 import { SharedTerminalMirror } from '../daemon/shared-terminal';
 import {
   isPathInsideAttachmentsDir,
@@ -134,6 +137,7 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
+let voiceStt: VoiceSttManager;
 let sessionStore: UnifiedSessionStore;
 let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
@@ -1603,6 +1607,73 @@ function registerIpcHandlers(): void {
   );
   handleIpc('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
   handleIpc('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
+
+  const encodeSttSecret = (plain: string): string => {
+    try {
+      if (safeStorage.isEncryptionAvailable()) {
+        return `safe:${safeStorage.encryptString(plain).toString('base64')}`;
+      }
+    } catch {
+      // fallback below
+    }
+    return `plain:${plain}`;
+  };
+
+  const decodeSttSecret = (encoded?: string): string => {
+    if (!encoded) return '';
+    if (encoded.startsWith('safe:')) {
+      try {
+        return safeStorage.decryptString(Buffer.from(encoded.slice(5), 'base64'));
+      } catch {
+        return '';
+      }
+    }
+    if (encoded.startsWith('plain:')) return encoded.slice(6);
+    return encoded;
+  };
+
+  handleIpc('voice:ensureMicPermission', async () => {
+    if (process.platform === 'darwin') {
+      const status = systemPreferences.getMediaAccessStatus('microphone');
+      if (status === 'granted') return { granted: true, status };
+      const granted = await systemPreferences.askForMediaAccess('microphone');
+      return { granted, status: granted ? 'granted' : 'denied' };
+    }
+    return { granted: true, status: 'granted' };
+  });
+
+  handleIpc('stt:getSettings', () => stateStore.getVoiceDictationSettings());
+  handleIpc('stt:updateSettings', (_e, patch: VoiceDictationSettingsUpdate) =>
+    stateStore.updateVoiceDictationSettings(patch, encodeSttSecret),
+  );
+  handleIpc('stt:listAssets', () => voiceStt.listAssets());
+  handleIpc('stt:downloadAssets', async (_e, ids: TinyAsrAssetId[]) => {
+    return voiceStt.downloadAssets(ids, (progress) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('stt:downloadProgress', progress);
+        }
+      }
+    });
+  });
+  handleIpc('stt:deleteAsset', (_e, id: TinyAsrAssetId) => voiceStt.deleteAsset(id));
+  handleIpc('stt:readAsset', (_e, id: TinyAsrAssetId) => voiceStt.readAsset(id));
+  handleIpc(
+    'stt:transcribeCloud',
+    async (_e, opts: { audioBytes: Uint8Array; mimeType: string; language?: string }) => {
+      const raw = stateStore.getVoiceDictationRaw();
+      const apiKey = decodeSttSecret(raw.cloudApiKeyEncoded);
+      const text = await transcribeWithOpenAiCompatible({
+        baseUrl: raw.cloudBaseUrl,
+        apiKey,
+        model: raw.cloudModel,
+        language: opts.language ?? raw.cloudLanguage,
+        audioBytes: opts.audioBytes instanceof Uint8Array ? opts.audioBytes : new Uint8Array(opts.audioBytes),
+        mimeType: opts.mimeType || 'audio/webm',
+      });
+      return { text };
+    },
+  );
   handleIpc(
     'window:setTheme',
     (_e, opts: { themeId?: string; backgroundColor?: string; symbolColor?: string }) => {
@@ -2421,6 +2492,25 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
   handleIpc(
+    'party:sendVoiceNote',
+    async (
+      _e,
+      opts: {
+        spaceId: string;
+        audioBase64: string;
+        mimeType: string;
+        durationMs: number;
+        waveform: number[];
+      },
+    ) => {
+      await partyClient.sendPartyVoiceNote(opts);
+      return { ok: true };
+    },
+  );
+  handleIpc('party:fetchVoiceNote', (_e, opts: { spaceId: string; noteId: string }) =>
+    partyClient.fetchPartyVoiceNote(opts.spaceId, opts.noteId),
+  );
+  handleIpc(
     'party:predictionCreate',
     (
       _e,
@@ -2826,7 +2916,20 @@ if (!gotSingleInstanceLock) {
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    if (permission === 'media' || permission === 'mediaKeySystem') {
+      const url = webContents.getURL();
+      const trusted =
+        url.startsWith('file://') ||
+        url.startsWith('http://localhost:') ||
+        url.startsWith('http://127.0.0.1:');
+      callback(trusted);
+      return;
+    }
+    callback(true);
+  });
   stateStore = new LocalStateStore(app.getPath('userData'));
+  voiceStt = new VoiceSttManager(app.getPath('userData'));
   sessionStore = new UnifiedSessionStore(join(app.getPath('userData'), 'partyvibe-sessions.sqlite'));
   agentMediaStore = new AgentMediaStore(app.getPath('userData'), {
     createImagePreview: (filePath, mimeType) => {

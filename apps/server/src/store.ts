@@ -17,6 +17,7 @@ import {
   type DiffFileSummary,
   type FriendRequestItem,
   type PartyChatMessage,
+  type PartyVoiceNote,
   type PartySpace,
   type PartyThread,
   type PartyUser,
@@ -1062,10 +1063,17 @@ export class PartyServerStore {
     return this.db.worktrees.find((w) => w.id === worktreeId) ?? null;
   }
 
-  addPartyChatMessage(spaceId: string, authorId: string, text: string): PartyChatMessage | null {
+  addPartyChatMessage(
+    spaceId: string,
+    authorId: string,
+    text: string,
+    voiceNote?: PartyVoiceNote,
+    onEvict?: (evicted: PartyChatMessage) => void,
+  ): PartyChatMessage | null {
     const space = this.db.spaces.find((s) => s.id === spaceId && s.memberIds.includes(authorId));
     const user = this.getUserById(authorId);
-    if (!space || !user || !text.trim()) return null;
+    const trimmed = text.trim();
+    if (!space || !user || (!trimmed && !voiceNote)) return null;
 
     const msg: PartyChatMessage = {
       id: makeId('msg'),
@@ -1073,17 +1081,35 @@ export class PartyServerStore {
       authorId,
       authorHandle: this.getPublicHandle(user),
       authorColor: user.avatarColor,
-      text: text.trim().slice(0, 2000),
+      text: trimmed.slice(0, 2000),
+      ...(voiceNote ? { voiceNote } : {}),
       createdAt: Date.now(),
     };
     this.db.chatMessages.push(msg);
     const spaceMsgs = this.db.chatMessages.filter((m) => m.spaceId === spaceId);
     if (spaceMsgs.length > 200) {
-      const dropId = spaceMsgs[0]!.id;
-      this.db.chatMessages = this.db.chatMessages.filter((m) => m.id !== dropId);
+      const evicted = spaceMsgs[0]!;
+      this.db.chatMessages = this.db.chatMessages.filter((m) => m.id !== evicted.id);
+      onEvict?.(evicted);
     }
     this.save();
     return msg;
+  }
+
+  findVoiceNoteMessage(spaceId: string, noteId: string): PartyChatMessage | null {
+    return (
+      this.db.chatMessages.find(
+        (m) => m.spaceId === spaceId && m.voiceNote?.id === noteId,
+      ) ?? null
+    );
+  }
+
+  getActiveVoiceNoteIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const m of this.db.chatMessages) {
+      if (m.voiceNote?.id) ids.add(m.voiceNote.id);
+    }
+    return ids;
   }
 
   addSideComment(
