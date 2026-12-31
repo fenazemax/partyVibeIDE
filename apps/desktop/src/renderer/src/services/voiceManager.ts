@@ -300,6 +300,42 @@ class VoiceMeshManager {
     }
   }
 
+  getInputDeviceId(): string | null {
+    return this.inputDeviceId;
+  }
+
+  getOutputDeviceId(): string | null {
+    return this.outputDeviceId;
+  }
+
+  isInVoiceChannel(): boolean {
+    return Boolean(this.spaceId && this.localStream);
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  /**
+   * Temporarily mutes the active Party Voice call while local dictation / voice-note
+   * recording is active, returning an idempotent restore callback.
+   */
+  acquireRecordingPause(): () => void {
+    const activeSpace = this.spaceId;
+    if (!activeSpace || !this.localStream || this.muted) {
+      return () => {};
+    }
+    this.setMuted(true);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.spaceId === activeSpace && this.localStream && this.muted) {
+        this.setMuted(false);
+      }
+    };
+  }
+
   getPeerAudio(peerUserId: string): PeerAudioSettings {
     const existing = this.peerAudio.get(peerUserId);
     return existing ? { ...existing } : { ...DEFAULT_PEER_AUDIO };

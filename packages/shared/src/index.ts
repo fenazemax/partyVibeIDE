@@ -756,6 +756,17 @@ export interface RemoteWorktree {
   lastSeenAt: number;
 }
 
+export const MAX_VOICE_NOTE_DURATION_MS = 60_000;
+export const MAX_VOICE_NOTE_BYTES = 1_200_000;
+
+export interface PartyVoiceNote {
+  id: string;
+  durationMs: number;
+  mimeType: string;
+  sizeBytes: number;
+  waveform: number[];
+}
+
 export interface PartyChatMessage {
   id: string;
   spaceId: string;
@@ -763,7 +774,42 @@ export interface PartyChatMessage {
   authorHandle: string;
   authorColor: string;
   text: string;
+  voiceNote?: PartyVoiceNote;
   createdAt: number;
+}
+
+export type SttProvider = 'tinyasr' | 'openai_compatible';
+export type TinyAsrLanguage = 'auto' | 'ru' | 'en' | 'uk';
+export type TinyAsrAssetId = 'wasm' | 'vad' | 'en-ru-uk' | 'tinylid';
+
+export interface VoiceDictationSettings {
+  provider: SttProvider;
+  tinyAsrLanguage: TinyAsrLanguage;
+  autoSendAfterDictation: boolean;
+  autoMuteVoiceCall: boolean;
+  cloudBaseUrl: string;
+  cloudModel: string;
+  cloudLanguage: string;
+  hasCloudApiKey: boolean;
+}
+
+export interface VoiceDictationSettingsUpdate {
+  provider?: SttProvider;
+  tinyAsrLanguage?: TinyAsrLanguage;
+  autoSendAfterDictation?: boolean;
+  autoMuteVoiceCall?: boolean;
+  cloudBaseUrl?: string;
+  cloudModel?: string;
+  cloudLanguage?: string;
+  cloudApiKey?: string | null;
+}
+
+export interface TinyAsrModelStatus {
+  id: TinyAsrAssetId;
+  fileName: string;
+  label: string;
+  sizeMb: number;
+  installed: boolean;
 }
 
 export interface SideComment {

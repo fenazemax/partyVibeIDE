@@ -1101,6 +1101,69 @@ export class PartyNetworkClient {
     }
   }
 
+  async sendPartyVoiceNote(opts: {
+    spaceId: string;
+    audioBase64: string;
+    mimeType: string;
+    durationMs: number;
+    waveform: number[];
+  }): Promise<void> {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    const token = this.getToken();
+    if (!this.snapshot.connected || !token) {
+      throw new Error('Голосовое не отправлено: нет связи с пати');
+    }
+    const base = this.getBaseUrl();
+    const res = await fetch(`${base}/spaces/${encodeURIComponent(opts.spaceId)}/voice-notes`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        audioBase64: opts.audioBase64,
+        mimeType: opts.mimeType,
+        durationMs: opts.durationMs,
+        waveform: opts.waveform,
+      }),
+    });
+    if (!res.ok) {
+      const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(payload?.error || `Ошибка отправки голосового (HTTP ${res.status})`);
+    }
+  }
+
+  async fetchPartyVoiceNote(
+    spaceId: string,
+    noteId: string,
+  ): Promise<{ audioBase64: string; mimeType: string }> {
+    const token = this.getToken();
+    if (!token) {
+      throw new Error('Нет авторизации в пати');
+    }
+    const base = this.getBaseUrl();
+    const res = await fetch(
+      `${base}/spaces/${encodeURIComponent(spaceId)}/voice-notes/${encodeURIComponent(noteId)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    );
+    if (!res.ok) {
+      const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(payload?.error || `Голосовое недоступно (HTTP ${res.status})`);
+    }
+    const mimeType = res.headers.get('content-type') || 'audio/webm';
+    const buf = Buffer.from(await res.arrayBuffer());
+    return {
+      audioBase64: buf.toString('base64'),
+      mimeType,
+    };
+  }
+
   createPrediction(opts: {
     spaceId: string;
     preset: PredictionPresetId;

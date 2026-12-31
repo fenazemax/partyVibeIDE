@@ -24,6 +24,7 @@ import { PredictionManager } from './predictions.js';
 import { BingoManager } from './bingo.js';
 import { BackseatManager } from './backseat.js';
 import { SoundboardRateLimiter } from './soundboard.js';
+import { VOICE_NOTE_TTL_MS, VoiceNoteStore } from './voice-notes.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -31,6 +32,12 @@ const DATA_DIR = process.env.PARTYVIBE_DATA_DIR ?? join(process.cwd(), 'data');
 const SHUTDOWN_GRACE_MS = 3_000;
 
 const store = new PartyServerStore(DATA_DIR);
+const voiceNoteStore = new VoiceNoteStore(DATA_DIR);
+voiceNoteStore.cleanupExpired(store.getActiveVoiceNoteIds());
+const voiceNoteCleanupTimer = setInterval(() => {
+  voiceNoteStore.cleanupExpired(store.getActiveVoiceNoteIds());
+}, 30 * 60 * 1000);
+voiceNoteCleanupTimer.unref();
 let shuttingDown = false;
 
 // Live presence & routing maps (bounded in-memory caches)
@@ -449,6 +456,77 @@ app.get('/me', async (req, reply) => {
   if (!snapshot) return reply.code(404).send({ error: 'User not found' });
   return { snapshot };
 });
+
+app.post<{
+  Params: { spaceId: string };
+  Body: { audioBase64?: string; mimeType?: string; durationMs?: number; waveform?: number[] };
+}>('/spaces/:spaceId/voice-notes', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+  const space = store.getSpaceById(req.params.spaceId);
+  if (!space || !space.memberIds.includes(userId)) {
+    return reply.code(403).send({ error: 'Forbidden' });
+  }
+  const saved = voiceNoteStore.saveNote(space.id, {
+    audioBase64: req.body?.audioBase64,
+    mimeType: req.body?.mimeType,
+    durationMs: req.body?.durationMs,
+    waveform: req.body?.waveform,
+  });
+  if (!saved.ok) {
+    return reply.code(saved.status).send({ error: saved.error });
+  }
+  const chatMsg = store.addPartyChatMessage(space.id, userId, '', saved.voiceNote, (evicted) => {
+    if (evicted.voiceNote) {
+      voiceNoteStore.deleteNote(evicted.spaceId, evicted.voiceNote.id);
+    }
+  });
+  if (!chatMsg) {
+    voiceNoteStore.deleteNote(space.id, saved.voiceNote.id);
+    return reply.code(400).send({ error: 'Could not save voice message' });
+  }
+  const author = store.getUserById(userId);
+  for (const memberId of space.memberIds) {
+    const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+    sendToUser(memberId, {
+      type: 'party.chat',
+      message: {
+        ...chatMsg,
+        authorHandle: author
+          ? store.getPublicHandle(author, viewerAnon)
+          : formatDisplayHandle(chatMsg.authorHandle, viewerAnon),
+      },
+    });
+  }
+  return { ok: true, message: chatMsg };
+});
+
+app.get<{ Params: { spaceId: string; noteId: string } }>(
+  '/spaces/:spaceId/voice-notes/:noteId',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const space = store.getSpaceById(req.params.spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    const msg = store.findVoiceNoteMessage(space.id, req.params.noteId);
+    if (!msg?.voiceNote) {
+      return reply.code(404).send({ error: 'Voice note not found' });
+    }
+    if (Date.now() - msg.createdAt > VOICE_NOTE_TTL_MS) {
+      voiceNoteStore.deleteNote(space.id, msg.voiceNote.id);
+      return reply.code(404).send({ error: 'Voice note expired' });
+    }
+    const data = voiceNoteStore.readNote(space.id, msg.voiceNote.id);
+    if (!data) {
+      return reply.code(404).send({ error: 'Voice note not found' });
+    }
+    reply.header('Content-Type', msg.voiceNote.mimeType);
+    reply.header('Cache-Control', 'private, max-age=3600');
+    return reply.send(data);
+  },
+);
 
 app.patch<{
   Body: {
@@ -878,7 +956,11 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'party.chat') {
-      const chatMsg = store.addPartyChatMessage(msg.spaceId, userId, msg.text);
+      const chatMsg = store.addPartyChatMessage(msg.spaceId, userId, msg.text, undefined, (evicted) => {
+        if (evicted.voiceNote) {
+          voiceNoteStore.deleteNote(evicted.spaceId, evicted.voiceNote.id);
+        }
+      });
       if (!chatMsg) return;
       const space = store.getSpaceById(msg.spaceId);
       if (!space) return;

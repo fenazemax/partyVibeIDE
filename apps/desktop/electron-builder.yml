@@ -41,3 +41,5 @@ mac:
     - dmg
   artifactName: "${productName}-${version}-mac-${arch}.${ext}"
   category: public.app-category.developer-tools
+  extendInfo:
+    NSMicrophoneUsageDescription: "PartyVibeIDE uses the microphone for voice dictation, Party Chat voice messages, and Party Voice calls."

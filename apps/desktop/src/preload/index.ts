@@ -40,7 +40,11 @@ import type {
   ShellOption,
   SoundboardSoundId,
   StreamInfo,
+  TinyAsrAssetId,
+  TinyAsrModelStatus,
   UnifiedSessionRecord,
+  VoiceDictationSettings,
+  VoiceDictationSettingsUpdate,
   WatcherActivity,
   WorktreeInfo,
   WorktreeMention,
@@ -63,6 +67,21 @@ export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
   getMinimizeToTray: () => Promise<boolean>;
   setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
+  ensureMicPermission: () => Promise<{ granted: boolean; status: string }>;
+  sttGetSettings: () => Promise<VoiceDictationSettings>;
+  sttUpdateSettings: (patch: VoiceDictationSettingsUpdate) => Promise<VoiceDictationSettings>;
+  sttListAssets: () => Promise<TinyAsrModelStatus[]>;
+  sttDownloadAssets: (ids: TinyAsrAssetId[]) => Promise<TinyAsrModelStatus[]>;
+  sttDeleteAsset: (id: TinyAsrAssetId) => Promise<TinyAsrModelStatus[]>;
+  sttReadAsset: (id: TinyAsrAssetId) => Promise<Uint8Array | null>;
+  sttTranscribeCloud: (opts: {
+    audioBytes: Uint8Array;
+    mimeType: string;
+    language?: string;
+  }) => Promise<{ text: string }>;
+  onSttDownloadProgress: (
+    cb: (event: { assetId: TinyAsrAssetId; progress: number }) => void,
+  ) => () => void;
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
   onWindowThemeChanged: (cb: (themeId: string) => void) => () => void;
   openPartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
@@ -409,6 +428,17 @@ export interface PartyVibeAPI {
     payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null,
   ) => Promise<{ ok: boolean }>;
   partySendChat: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partySendVoiceNote: (opts: {
+    spaceId: string;
+    audioBase64: string;
+    mimeType: string;
+    durationMs: number;
+    waveform: number[];
+  }) => Promise<{ ok: boolean }>;
+  partyFetchVoiceNote: (
+    spaceId: string,
+    noteId: string,
+  ) => Promise<{ audioBase64: string; mimeType: string }>;
   partyPredictionCreate: (opts: {
     spaceId: string;
     preset: PredictionPresetId;
@@ -548,6 +578,22 @@ const api: PartyVibeAPI = {
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
   getMinimizeToTray: () => ipcRenderer.invoke('settings:getMinimizeToTray'),
   setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
+  ensureMicPermission: () => ipcRenderer.invoke('voice:ensureMicPermission'),
+  sttGetSettings: () => ipcRenderer.invoke('stt:getSettings'),
+  sttUpdateSettings: (patch) => ipcRenderer.invoke('stt:updateSettings', patch),
+  sttListAssets: () => ipcRenderer.invoke('stt:listAssets'),
+  sttDownloadAssets: (ids) => ipcRenderer.invoke('stt:downloadAssets', ids),
+  sttDeleteAsset: (id) => ipcRenderer.invoke('stt:deleteAsset', id),
+  sttReadAsset: (id) => ipcRenderer.invoke('stt:readAsset', id),
+  sttTranscribeCloud: (opts) => ipcRenderer.invoke('stt:transcribeCloud', opts),
+  onSttDownloadProgress: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      event: { assetId: TinyAsrAssetId; progress: number },
+    ) => cb(event);
+    ipcRenderer.on('stt:downloadProgress', listener);
+    return () => ipcRenderer.removeListener('stt:downloadProgress', listener);
+  },
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
     ipcRenderer.invoke('window:setTheme', opts),
   onWindowThemeChanged: (cb) => {
@@ -835,6 +881,9 @@ const api: PartyVibeAPI = {
   partyPublishWorktrees: () => ipcRenderer.invoke('party:publishWorktrees'),
   partyWatchWorktree: (worktreeId) => ipcRenderer.invoke('party:watchWorktree', worktreeId),
   partySendChat: (spaceId, text) => ipcRenderer.invoke('party:sendChat', { spaceId, text }),
+  partySendVoiceNote: (opts) => ipcRenderer.invoke('party:sendVoiceNote', opts),
+  partyFetchVoiceNote: (spaceId, noteId) =>
+    ipcRenderer.invoke('party:fetchVoiceNote', { spaceId, noteId }),
   partyPredictionCreate: (opts) => ipcRenderer.invoke('party:predictionCreate', opts),
   partyPredictionBet: (opts) => ipcRenderer.invoke('party:predictionBet', opts),
   partyPredictionLock: (spaceId, predictionId) =>

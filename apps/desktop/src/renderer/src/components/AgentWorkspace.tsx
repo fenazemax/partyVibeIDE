@@ -19,6 +19,7 @@ import {
   Globe,
   ListOrdered,
   Maximize2,
+  Mic,
   Minimize2,
   Paperclip,
   Play,
@@ -63,6 +64,9 @@ import { AgentHud } from './AgentHud';
 import { AgentQuestionDialog } from './AgentQuestionDialog';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
 import { ContextUsageRing } from './ContextUsageRing';
+import { MicAudioRecorder, type RecordedAudio } from '../services/audioRecorder';
+import { transcribeAudio } from '../services/sttEngine';
+import { VoiceRecordingBar } from './VoiceRecordingBar';
 import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { OwnerChallengeBanner } from './ChallengeWheelWidget';
@@ -676,15 +680,19 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     ? Boolean(prompt.trim())
     : Boolean(prompt.trim() || attachments.length > 0);
 
-  const handleSubmit = async (deliveryOverride?: PromptDelivery) => {
-    if (!hasContent || !canSubmit) return;
+  const handleSubmit = async (deliveryOverride?: PromptDelivery, textOverride?: string) => {
+    const effectiveText = textOverride ?? prompt;
+    const effectiveHasContent = isSpectator
+      ? Boolean(effectiveText.trim())
+      : Boolean(effectiveText.trim() || attachments.length > 0);
+    if (!effectiveHasContent || !canSubmit) return;
     const current = useAdeStore.getState();
     if (current.activeWorktree?.id !== activeWorktree?.id ||
         current.activeRemoteWorktree?.id !== activeRemoteWorktree?.id ||
         current.audienceVersion !== state.audienceVersion ||
         (activeWorktree && (current.activeSessionIdByWorktree[activeWorktree.id] !== chatId ||
           current.selectedAgent !== selectedAgent))) return;
-    const text = prompt;
+    const text = effectiveText;
     const currentAttachments = attachments;
     const targetKey = draftKey;
     try {
@@ -757,6 +765,188 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
       useAdeStore.getState().setToast(formatUiError(error, { action: 'отправить сообщение' }));
     }
   };
+
+  const [dictationState, setDictationState] = useState<'idle' | 'recording' | 'processing'>('idle');
+  const [dictationElapsedMs, setDictationElapsedMs] = useState(0);
+  const [dictationBars, setDictationBars] = useState<number[]>(() =>
+    Array.from({ length: 24 }, () => 0.08),
+  );
+  const [dictationStatus, setDictationStatus] = useState('');
+  const recorderRef = useRef<MicAudioRecorder | null>(null);
+  const pttPressedAtRef = useRef<number | null>(null);
+  const dictationCancelledRef = useRef(false);
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
+  const handleSubmitRef = useRef(handleSubmit);
+  handleSubmitRef.current = handleSubmit;
+
+  const canDictate = isSpectator || (agents.length > 0 && selectedAgent !== 'pty');
+
+  const processRecordedAudio = useCallback(
+    async (recorded: RecordedAudio) => {
+      dictationCancelledRef.current = false;
+      setDictationState('processing');
+      setDictationStatus('Расшифровка речи…');
+      try {
+        const transcript = await transcribeAudio(
+          recorded.bytes,
+          recorded.mimeType,
+          (status) => {
+            if (!dictationCancelledRef.current) setDictationStatus(status);
+          },
+        );
+        if (dictationCancelledRef.current) return;
+        if (!transcript) {
+          useAdeStore.getState().setToast('Речь не распознана — попробуй ещё раз');
+          return;
+        }
+        const currentPrompt = promptRef.current;
+        const el = inputRef.current;
+        const start = el && typeof el.selectionStart === 'number' ? el.selectionStart : currentPrompt.length;
+        const end = el && typeof el.selectionEnd === 'number' ? el.selectionEnd : currentPrompt.length;
+        const before = currentPrompt.slice(0, start);
+        const after = currentPrompt.slice(end);
+        const leadSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+        const trailSpace = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+        const nextPrompt = `${before}${leadSpace}${transcript}${trailSpace}${after}`;
+        const caretPos = before.length + leadSpace.length + transcript.length;
+        setPrompt(nextPrompt);
+
+        const settings = await window.partyvibe.sttGetSettings().catch(() => null);
+        if (settings?.autoSendAfterDictation && nextPrompt.trim()) {
+          await handleSubmitRef.current(undefined, nextPrompt);
+        } else {
+          requestAnimationFrame(() => {
+            const ta = inputRef.current;
+            if (ta) {
+              ta.focus();
+              ta.setSelectionRange(caretPos, caretPos);
+            }
+          });
+        }
+      } catch (err) {
+        if (!dictationCancelledRef.current) {
+          useAdeStore.getState().setToast(formatUiError(err, { action: 'расшифровать голос' }));
+        }
+      } finally {
+        setDictationState('idle');
+        setDictationStatus('');
+        setDictationElapsedMs(0);
+      }
+    },
+    [setPrompt],
+  );
+
+  const startDictation = useCallback(async () => {
+    if (!canDictate || dictationState !== 'idle') return;
+    const recorder = new MicAudioRecorder();
+    recorderRef.current = recorder;
+    try {
+      const settings = await window.partyvibe.sttGetSettings().catch(() => null);
+      setDictationElapsedMs(0);
+      setDictationBars(Array.from({ length: 24 }, () => 0.08));
+      setDictationState('recording');
+      await recorder.start({
+        maxDurationMs: 180_000,
+        autoMuteVoiceCall: settings?.autoMuteVoiceCall ?? true,
+        onLevel: (_level, bars, elapsedMs) => {
+          setDictationBars(bars);
+          setDictationElapsedMs(elapsedMs);
+        },
+        onAutoStop: (recorded) => {
+          recorderRef.current = null;
+          void processRecordedAudio(recorded);
+        },
+        onError: (err) => {
+          recorderRef.current = null;
+          setDictationState('idle');
+          useAdeStore.getState().setToast(formatUiError(err, { action: 'записать голос' }));
+        },
+      });
+    } catch (err) {
+      recorder.cancel();
+      recorderRef.current = null;
+      setDictationState('idle');
+      useAdeStore.getState().setToast(formatUiError(err, { action: 'включить микрофон' }));
+    }
+  }, [canDictate, dictationState, processRecordedAudio]);
+
+  const stopDictation = useCallback(async () => {
+    const recorder = recorderRef.current;
+    if (!recorder) return;
+    recorderRef.current = null;
+    try {
+      const recorded = await recorder.stop();
+      await processRecordedAudio(recorded);
+    } catch (err) {
+      setDictationState('idle');
+      useAdeStore.getState().setToast(formatUiError(err, { action: 'остановить запись' }));
+    }
+  }, [processRecordedAudio]);
+
+  const cancelDictation = useCallback(() => {
+    dictationCancelledRef.current = true;
+    pttPressedAtRef.current = null;
+    if (recorderRef.current) {
+      recorderRef.current.cancel();
+      recorderRef.current = null;
+    }
+    setDictationState('idle');
+    setDictationStatus('');
+    setDictationElapsedMs(0);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (recorderRef.current) {
+        recorderRef.current.cancel();
+        recorderRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (dictationState === 'recording') {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelDictation();
+          return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          void stopDictation();
+          return;
+        }
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyM' && !e.repeat) {
+        if (!canDictate) return;
+        e.preventDefault();
+        if (dictationState === 'idle') {
+          pttPressedAtRef.current = Date.now();
+          void startDictation();
+        } else if (dictationState === 'recording') {
+          pttPressedAtRef.current = null;
+          void stopDictation();
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if ((e.code === 'KeyM' || e.key === 'Alt') && pttPressedAtRef.current !== null) {
+        const heldMs = Date.now() - pttPressedAtRef.current;
+        pttPressedAtRef.current = null;
+        if (heldMs >= 280 && dictationState === 'recording') {
+          void stopDictation();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [canDictate, cancelDictation, dictationState, startDictation, stopDictation]);
 
   const turns = groupEventsIntoTurns(events);
 
@@ -1601,6 +1791,20 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 }
                 className="min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
+              {dictationState !== 'idle' && (
+                <div className="mt-2">
+                  <VoiceRecordingBar
+                    mode={dictationState === 'processing' ? 'processing' : 'recording'}
+                    elapsedMs={dictationElapsedMs}
+                    bars={dictationBars}
+                    statusText={dictationStatus}
+                    confirmLabel="Готово"
+                    confirmVariant="check"
+                    onCancel={cancelDictation}
+                    onConfirm={() => void stopDictation()}
+                  />
+                </div>
+              )}
               <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 pt-1">
                 {!isSpectator && selectedAgent !== 'pty' ? (
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -1740,6 +1944,41 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                         void sendPrompt('/compact');
                       }}
                     />
+                  )}
+                  {canDictate && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        if (dictationState === 'idle') {
+                          pttPressedAtRef.current = Date.now();
+                          void startDictation();
+                        } else if (dictationState === 'recording') {
+                          pttPressedAtRef.current = null;
+                          void stopDictation();
+                        }
+                      }}
+                      onPointerUp={() => {
+                        if (pttPressedAtRef.current !== null) {
+                          const heldMs = Date.now() - pttPressedAtRef.current;
+                          pttPressedAtRef.current = null;
+                          if (heldMs >= 280 && dictationState === 'recording') {
+                            void stopDictation();
+                          }
+                        }
+                      }}
+                      disabled={dictationState === 'processing'}
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors duration-150 disabled:opacity-40 ${
+                        dictationState === 'recording'
+                          ? 'bg-[var(--sem-del)]/15 text-[var(--sem-del)] hover:bg-[var(--sem-del)]/25'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                      title="Голосовой ввод (Alt+M: клик — запись, удержание — push-to-talk)"
+                      aria-label="Голосовой ввод"
+                      aria-pressed={dictationState === 'recording'}
+                    >
+                      <Mic className="h-4 w-4" />
+                    </button>
                   )}
                   <button
                     type="button"
