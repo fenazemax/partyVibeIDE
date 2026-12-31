@@ -1,0 +1,37 @@
+name: UI guardrails
+
+on:
+  pull_request:
+    paths:
+      - 'apps/desktop/src/renderer/**'
+      - 'DESIGN.md'
+      - 'AGENTS.md'
+      - 'docs/ui-guardrails.md'
+      - 'scripts/ui-guardrails*'
+      - '.ui-guardrails-baseline.json'
+      - '.agents/skills/product-ui/**'
+      - '.agents/skills/design-review/**'
+      - '.github/workflows/ui-guardrails.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Guardrails and tests
+        run: |
+          node scripts/ui-guardrails.mjs
+          node --test scripts/ui-guardrails.test.mjs
+      - name: DESIGN.md lint
+        run: npx --yes @google/design.md@0.5.0 lint DESIGN.md
+      - name: Impeccable slop detector (source scan)
+        run: npx --yes impeccable@4.13.22 detect apps/desktop/src/renderer/src --no-advisory

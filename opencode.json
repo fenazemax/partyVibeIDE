@@ -50,6 +50,22 @@
     "team": {
       "description": "Implement a change, verify it, and review the result with project subagents.",
       "template": "Coordinate this request: $ARGUMENTS\nGive the code subagent the implementation scope. Once ready, pass the request and changed paths to tests for verification. Run docs alongside tests if README updates are requested. Then ask review to inspect the combined changes. Resolve confirmed issues with the responsible agent, rerun affected checks, and summarize the result and remaining gaps."
+    },
+    "design-review": {
+      "description": "Review UI changes against DESIGN.md with real screenshots and a PASS/REVISE verdict.",
+      "template": "Run the design-review skill for this request: $ARGUMENTS\nFirst run pnpm ui:check and fix any new findings. Then capture screenshots of the affected screens (1440x900 and 980x700, default theme plus an alternate theme if tokens changed) and return a prioritized review with file:line and screenshot evidence."
+    }
+  },
+  "mcp": {
+    "playwright": {
+      "type": "local",
+      "command": ["npx", "-y", "@playwright/mcp@latest"],
+      "enabled": true
+    },
+    "chrome-devtools": {
+      "type": "local",
+      "command": ["npx", "-y", "chrome-devtools-mcp@latest"],
+      "enabled": true
     }
   }
 }
