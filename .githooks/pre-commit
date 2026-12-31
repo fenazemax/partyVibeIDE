@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fast local UI guardrail check. Enable with: pnpm ui:hooks
+node scripts/ui-guardrails.mjs || exit 1

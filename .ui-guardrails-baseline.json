@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "note": "Legacy UI guardrail debt. This file may only shrink: fix a finding and rerun with --write-baseline. Never add entries to silence new code.",
+  "counts": {
+    "components/AgentHud.tsx": {
+      "no-decorative-blur": 1
+    },
+    "components/AgentQuestionDialog.tsx": {
+      "no-decorative-blur": 1
+    },
+    "components/AgentTurnBlock.tsx": {
+      "no-oversized-radius": 1
+    },
+    "components/AgentWorkspace.tsx": {
+      "no-raw-palette": 1,
+      "no-literal-color": 1,
+      "no-decorative-blur": 1,
+      "no-transition-all": 1
+    },
+    "components/CanvasToolPopover.tsx": {
+      "no-decorative-blur": 2
+    },
+    "components/ConfirmDialog.tsx": {
+      "no-raw-palette": 1
+    },
+    "components/ContextUsageRing.tsx": {
+      "no-raw-palette": 2,
+      "no-transition-all": 1
+    },
+    "components/DesktopUpdate.tsx": {
+      "no-emoji": 2
+    },
+    "components/FloatingStreamPiP.tsx": {
+      "no-literal-color": 1
+    },
+    "components/MediaLightboxModal.tsx": {
+      "no-raw-palette": 1
+    },
+    "components/PredictionWidget.tsx": {
+      "no-transition-all": 3
+    },
+    "components/Sidebar.tsx": {
+      "no-glow-neon": 1
+    }
+  }
+}

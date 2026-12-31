@@ -15,6 +15,13 @@
 - For WebSocket changes, update `PartyWsClientMsg` / `PartyWsServerMsg` in `packages/shared/src/index.ts` alongside `apps/server/src/index.ts` and desktop `daemon/party-client.ts`. The client handles `state.sync`, RPC and tunnel messages before forwarding other events to the renderer.
 - Use the relay-provided `RemoteWorktree.id` for RPCs. The same local worktree can have different IDs in different spaces. The relay forwards `localWorktreeId` to the owner. Keep visibility checks and secret filtering on the owner's machine before sending content. Snapshot export also filters files in `daemon/git-service.ts`.
 
+## UI work (desktop renderer)
+
+- Read `DESIGN.md` before changing anything in `apps/desktop/src/renderer/src`. It is the source of truth for color, type, spacing, radius, motion, components and icon rules; live CSS variables are in `apps/desktop/src/renderer/src/index.css`.
+- Product UI is strict: tokens only, `lucide-react` icons only, no emoji, gradients, glow/neon, glass panels, raw Tailwind palette classes or card-in-card. Party zones (Bingo, Challenge Wheel, predictions, soundboard, quick reactions) are the only emoji/palette exception and are allowlisted per file in `scripts/ui-guardrails.config.json`.
+- Run `pnpm ui:check` before calling UI work done. Fix new findings; never widen `.ui-guardrails-baseline.json` or the allowlist to silence new code. A deliberate new exception needs a `DESIGN.md` rule and a config entry in the same change.
+- Use the `product-ui` skill for direction and the `design-review` skill (real screenshots at 1440×900 and 980×700) for the final pass. Landing-page skills such as `gemini-frontend-design` are for marketing/web pages, not for product chrome. Details: `docs/ui-guardrails.md`.
+
 ## Multi-agent workflow
 
 Use `/team <task>` in OpenCode or explicitly request delegation. The primary agent coordinates the four subagents defined in `opencode.json`. Give each agent the task, expected behavior, and files it owns. Keep parallel edits in separate files.
