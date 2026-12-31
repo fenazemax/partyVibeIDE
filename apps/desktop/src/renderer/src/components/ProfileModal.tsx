@@ -13,14 +13,97 @@ import {
 } from 'lucide-react';
 import { formatDisplayHandle } from '@partyvibe/shared';
 import type { DesktopUpdateState } from '../../../preload/desktop-update';
+import type { CliInstallStatus } from '../../../preload/reader';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
 import { APP_THEMES } from '../themes';
-import { sanitizeUiErrorText } from '../utils/errors';
+import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { FriendsSection } from './FriendsSection';
 import { UserAvatar } from './UserAvatar';
 import { VoiceSettingsSection } from './VoiceSettingsSection';
+
+function CliPathSection() {
+  const [status, setStatus] = useState<CliInstallStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void window.partyvibe
+      .getCliInstallStatus()
+      .then((res) => {
+        if (active) setStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleToggle = async () => {
+    if (!status || busy) return;
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const next =
+        status.installed && status.inPath
+          ? await window.partyvibe.uninstallCliFromPath()
+          : await window.partyvibe.installCliInPath();
+      setStatus(next);
+      if (next.message) setFeedback(next.message);
+    } catch (err) {
+      setError(formatUiError(err, { fallback: 'Не удалось обновить CLI в PATH' }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!status?.supported) return null;
+
+  const isReady = status.installed && status.inPath;
+
+  return (
+    <div className="space-y-2 border-t border-[var(--border-hairline)] pt-5">
+      <div className="flex items-start justify-between gap-4">
+        <div className="space-y-0.5">
+          <div className="text-[13px] font-medium text-[var(--text-primary)]">
+            CLI-команда в PATH
+          </div>
+          <div className="text-[12px] leading-snug text-[var(--text-muted)]">
+            Позволяет открывать файлы из терминала командой{' '}
+            <code className="font-mono-code text-[var(--text-secondary)]">
+              {status.commandName} path/to/file.md
+            </code>
+          </div>
+          <div className="font-mono-code text-[11px] text-[var(--text-muted)]">
+            {isReady ? `Установлено: ${status.installPath}` : 'Не установлено в PATH'}
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void handleToggle()}
+          className={`h-7 shrink-0 rounded-md px-2.5 text-[12px] font-medium transition-colors duration-150 disabled:opacity-50 ${
+            isReady
+              ? 'border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              : 'bg-[var(--accent)] text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]'
+          }`}
+        >
+          {busy ? 'Обновление…' : isReady ? 'Удалить из PATH' : 'Установить в PATH'}
+        </button>
+      </div>
+      {feedback && (
+        <div className="text-[12px] text-[var(--sem-add)]">{feedback}</div>
+      )}
+      {error && (
+        <div className="text-[12px] text-[var(--sem-del)]">{error}</div>
+      )}
+    </div>
+  );
+}
 
 type SettingsPage = 'profile' | 'general' | 'voice' | 'soundboard' | 'friends';
 
@@ -647,6 +730,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
                     </label>
                   </div>
 
+                  <CliPathSection />
                   <UpdateStatus />
                 </div>
               )}

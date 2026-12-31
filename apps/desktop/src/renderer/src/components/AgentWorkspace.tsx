@@ -95,6 +95,8 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     openFile,
     chatEventsByWorktree,
     draftsByWorktree,
+    pendingComposerInsert,
+    clearComposerInsert,
     remoteThreadId,
     sessionsByWorktree,
     setChatPrivate,
@@ -257,6 +259,29 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const liveDraft = target && !held && !sensitive && party?.supportsDrafts && centerMode === 'chat'
     && prompt.length <= AGENT_DRAFT_TEXT_LIMIT;
   useLiveDraft(liveDraft ? target : undefined, prompt);
+
+  useEffect(() => {
+    if (!pendingComposerInsert || isSpectator) return;
+    const snippet = pendingComposerInsert.text;
+    clearComposerInsert();
+    setDrafts((prev) => {
+      const current = prev[draftKey]?.text ?? '';
+      const nextText = current.trim() ? `${current.replace(/\s+$/, '')}\n\n${snippet}\n` : `${snippet}\n`;
+      return {
+        ...prev,
+        [draftKey]: {
+          text: nextText,
+          audience:
+            sensitivePrompt(nextText) || (prev[draftKey]?.text && prev[draftKey]?.audience !== audience)
+              ? ''
+              : audience,
+        },
+      };
+    });
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  }, [pendingComposerInsert, isSpectator, clearComposerInsert, draftKey, audience]);
   const [newName, setNewName] = useState('');
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [commentingAnchor, setCommentingAnchor] = useState<string | null>(null);

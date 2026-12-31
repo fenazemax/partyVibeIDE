@@ -63,6 +63,18 @@ import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
+  extractCliFilePaths,
+  LocalFileWatcher,
+  readLocalFile,
+  readLocalImageDataUrl,
+  writeLocalFile,
+} from '../daemon/reader-files';
+import {
+  getCliInstallStatus,
+  installCliInPath,
+  uninstallCliFromPath,
+} from './cli-installer';
+import {
   discoverComposerCommands,
   listWorktreeMentions,
 } from '../daemon/composer-context-service';
@@ -153,6 +165,8 @@ let pendingNotificationClick: AgentNotificationTarget | null = null;
 let pendingNotificationClickTimer: NodeJS.Timeout | null = null;
 const activeNotifications = new Map<string, Notification>();
 const worktreeWatcher = new WorktreeWatcher();
+const readerWatcher = new LocalFileWatcher();
+let pendingOpenFiles: string[] = [];
 const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
@@ -923,6 +937,7 @@ function cleanupRuntimeResources() {
     partyChatWindow = null;
   }
   worktreeWatcher.stop();
+  readerWatcher.stopAll();
   tui.close();
   agentManager.stopAll();
   agyAcp?.stopAll();
@@ -1399,6 +1414,64 @@ function registerIpcHandlers(): void {
       return { ok: true };
     },
   );
+
+  // --- Floating Reader & CLI ---
+  readerWatcher.onChange((ev) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('reader:fileChanged', ev);
+    }
+  });
+
+  handleIpc('reader:readFile', (_e, filePath: string) => {
+    return readLocalFile(filePath);
+  });
+
+  handleIpc('reader:writeFile', (_e, opts: { filePath: string; content: string }) => {
+    readerWatcher.markInternalWrite(opts.filePath);
+    return writeLocalFile(opts.filePath, opts.content);
+  });
+
+  handleIpc('reader:pickFiles', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return [];
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: 'Открыть файл в ридере',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Markdown', extensions: ['md', 'markdown', 'mdx'] },
+        { name: 'Текстовые файлы', extensions: ['txt', 'json', 'yaml', 'yml', 'toml', 'ts', 'tsx', 'js', 'jsx', 'css', 'html', 'xml', 'sh', 'py', 'rs', 'go'] },
+        { name: 'Все файлы', extensions: ['*'] },
+      ],
+    });
+    if (picked.canceled || !picked.filePaths.length) return [];
+    return picked.filePaths;
+  });
+
+  handleIpc('reader:watchFiles', (_e, paths: string[]) => {
+    readerWatcher.setWatchedPaths(Array.isArray(paths) ? paths : []);
+    return { ok: true };
+  });
+
+  handleIpc('reader:readImage', (_e, opts: { baseFilePath: string; src: string }) => {
+    return readLocalImageDataUrl(opts.baseFilePath, opts.src);
+  });
+
+  handleIpc('reader:takePendingOpenFiles', () => {
+    const files = pendingOpenFiles;
+    pendingOpenFiles = [];
+    return files;
+  });
+
+  handleIpc('cli:getStatus', async () => {
+    return getCliInstallStatus();
+  });
+
+  handleIpc('cli:install', async () => {
+    return installCliInPath(process.execPath);
+  });
+
+  handleIpc('cli:uninstall', async () => {
+    return uninstallCliFromPath();
+  });
 
   // --- External Editor / Explorer ---
   handleIpc(
@@ -2904,13 +2977,47 @@ function registerIpcHandlers(): void {
   );
 }
 
+function enqueueReaderOpenFiles(paths: string[]): void {
+  const cleaned = paths.map((p) => p.trim()).filter(Boolean);
+  if (cleaned.length === 0) return;
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send('reader:openFiles', cleaned);
+    return;
+  }
+  const existing = new Set(pendingOpenFiles);
+  for (const p of cleaned) {
+    if (!existing.has(p)) {
+      existing.add(p);
+      pendingOpenFiles.push(p);
+    }
+  }
+}
+
+const initialCliFiles = extractCliFilePaths(process.argv, { isPackaged: app.isPackaged });
+if (initialCliFiles.length > 0) {
+  pendingOpenFiles.push(...initialCliFiles);
+}
+
+app.on('open-file', (event, filePath) => {
+  event.preventDefault();
+  enqueueReaderOpenFiles([filePath]);
+  showMainWindow();
+});
+
 const gotSingleInstanceLock = CDP_PORT ? true : app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   isQuitting = true;
   app.quit();
 } else if (!CDP_PORT) {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, commandLine, workingDirectory) => {
+    const files = extractCliFilePaths(commandLine, {
+      cwd: workingDirectory,
+      isPackaged: app.isPackaged,
+    });
     showMainWindow();
+    if (files.length > 0) {
+      enqueueReaderOpenFiles(files);
+    }
   });
 }
 
