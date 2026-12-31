@@ -147,10 +147,10 @@ export function CanvasToolPopover({
     <>
       <div className="pointer-events-none absolute top-3 left-4 z-20 flex items-center">
         <div
-          className={`pointer-events-auto inline-flex items-center overflow-hidden rounded-lg border-[1.5px] border-[var(--accent)] backdrop-blur-sm transition-colors duration-150 ${
+          className={`pointer-events-auto inline-flex items-center overflow-hidden rounded-lg border-[1.5px] border-[var(--accent)] transition-colors duration-150 ${
             drawTool !== 'off'
-              ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] shadow-md'
-              : 'bg-[var(--bg-rail)]/90 text-[var(--text-primary)] shadow-sm hover:bg-[var(--accent-soft)]'
+              ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-md'
+              : 'bg-[var(--bg-rail)] text-[var(--text-primary)] shadow-sm hover:bg-[var(--bg-hover)]'
           }`}
         >
           <button
@@ -188,7 +188,7 @@ export function CanvasToolPopover({
           <PredictionMiniPill />
 
           {liveWatchers.length > 0 && (
-            <div className="flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-rail)]/90 px-2 py-1 shadow-sm backdrop-blur-sm">
+            <div className="flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-rail)] px-2 py-1 shadow-sm">
               <div className="flex -space-x-1.5">
                 {liveWatchers.slice(0, 5).map((w) => (
                   <UserAvatar

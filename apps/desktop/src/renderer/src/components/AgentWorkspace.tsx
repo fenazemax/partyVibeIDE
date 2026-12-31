@@ -973,7 +973,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 <button
                   type="button"
                   onClick={() => void respondRemoteExec(req, true)}
-                  className="inline-flex items-center gap-1 rounded-md bg-[var(--sem-add)] px-2.5 py-1 text-[12px] font-medium text-[#111210]"
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--sem-add)] px-2.5 py-1 text-[12px] font-medium text-[var(--bg-canvas)]"
                 >
                   <Check className="h-3.5 w-3.5" />
                   Разрешить
@@ -1320,7 +1320,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 onClick={() => scrollToBottom('smooth')}
                 aria-label="Прокрутить вниз к последнему сообщению"
                 title={hasUnreadBelow ? 'Есть новые сообщения ниже' : 'Вниз'}
-                className="absolute bottom-3 left-1/2 z-20 inline-flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 text-[var(--text-primary)] shadow-md backdrop-blur-sm transition-all duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                className="absolute bottom-3 left-1/2 z-20 inline-flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-md transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
               >
                 <ArrowDown className="h-4 w-4" />
                 {hasUnreadBelow && (
@@ -1917,7 +1917,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                     </button>
                   </div>
                   {remotePaused && (
-                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-300">
+                    <span className="rounded bg-[var(--sem-warn)]/15 px-1.5 py-0.5 text-[11px] text-[var(--sem-warn)]">
                       Приём промптов на паузе
                     </span>
                   )}

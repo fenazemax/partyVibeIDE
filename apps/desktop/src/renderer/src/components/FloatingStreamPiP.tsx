@@ -192,7 +192,7 @@ export function FloatingStreamPiP({
           e.preventDefault();
           setMenuPos({ x: e.clientX, y: e.clientY });
         }}
-        className="fixed z-40 flex flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[#0b0c0a] shadow-2xl select-none"
+        className="fixed z-40 flex flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] shadow-2xl select-none"
       >
         {/* 8-way resize hit zones preserving video aspect ratio */}
         {RESIZE_HANDLES.map(({ handle, className }) => (
