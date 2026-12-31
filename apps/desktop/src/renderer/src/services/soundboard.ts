@@ -271,7 +271,7 @@ export function playSoundboardSound(
     audio.addEventListener?.('ended', cleanup, { once: true });
     audio.addEventListener?.('error', cleanup, { once: true });
     const playPromise = audio.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
+    if (typeof playPromise?.catch === 'function') {
       void playPromise.catch(() => cleanup());
     }
   } catch {

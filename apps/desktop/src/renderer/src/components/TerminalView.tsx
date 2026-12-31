@@ -335,6 +335,11 @@ function TerminalView({
     }
   }, [themeId, tui]);
 
+  const ptyAgentType = tui ? undefined : agentType;
+  const ptyChatSessionId = tui ? undefined : chatSessionId;
+  const initialTuiSessionIdRef = useRef(chatSessionId);
+  initialTuiSessionIdRef.current = chatSessionId;
+
   useEffect(() => {
     if (!shellsLoaded) return;
     const container = containerRef.current;
@@ -452,21 +457,21 @@ function TerminalView({
         worktreeId: localWorktreeId,
         agentType: initialTuiAgentRef.current,
         shareWithParty,
-        ...(chatSessionId ? { initialSessionId: chatSessionId } : {}),
+        ...(initialTuiSessionIdRef.current ? { initialSessionId: initialTuiSessionIdRef.current } : {}),
       })
       : window.partyvibe.spawnPty({
         id: sessionId,
         cwd,
         cols: term.cols,
         rows: term.rows,
-        agentType,
+        agentType: ptyAgentType,
         shellId: selectedShell || undefined,
         localWorktreeId,
         shareWithParty,
-        ...(chatSessionId ? { chatSessionId } : {}),
+        ...(ptyChatSessionId ? { chatSessionId: ptyChatSessionId } : {}),
       });
-    if (!tui && chatSessionId) {
-      useAdeStore.getState().setPtyRuntimeId(chatSessionId, sessionId);
+    if (!tui && ptyChatSessionId) {
+      useAdeStore.getState().setPtyRuntimeId(ptyChatSessionId, sessionId);
     }
     void launch.then((res) => {
       if (!active) return;
@@ -492,8 +497,8 @@ function TerminalView({
     return () => {
       active = false;
       if (sessionIdRef.current === sessionId) sessionIdRef.current = null;
-      if (!tui && chatSessionId) {
-        useAdeStore.getState().setPtyRuntimeId(chatSessionId, null);
+      if (!tui && ptyChatSessionId) {
+        useAdeStore.getState().setPtyRuntimeId(ptyChatSessionId, null);
       }
       ro.disconnect();
       onResize.dispose();
@@ -506,7 +511,7 @@ function TerminalView({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [ptyId, cwd, tui ? undefined : agentType, localWorktreeId, tui, shareWithParty, selectedShell, shellsLoaded, restartTick]);
+  }, [ptyId, cwd, ptyAgentType, ptyChatSessionId, localWorktreeId, tui, shareWithParty, selectedShell, shellsLoaded, restartTick]);
 
   useEffect(() => {
     if (!visible || !shellsLoaded) return;

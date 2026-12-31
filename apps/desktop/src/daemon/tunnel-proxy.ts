@@ -165,7 +165,7 @@ export class LocalTunnelProxyManager {
       return `http://${LOOPBACK}:${existing.localPort}`;
     }
 
-    const server = http.createServer(async (req, res) => {
+    const server = http.createServer((req, res) => {
       const fail = (status: number) => {
         if (res.destroyed || res.writableEnded) return;
         if (res.headersSent) return res.destroy();
@@ -173,7 +173,8 @@ export class LocalTunnelProxyManager {
         res.end(http.STATUS_CODES[status]);
       };
       res.on('error', () => res.destroy());
-      try {
+      void (async () => {
+        try {
         const method = req.method ?? '';
         const path = req.url ?? '';
         const invalid = requestError(method, path);
@@ -200,9 +201,10 @@ export class LocalTunnelProxyManager {
         }
         res.writeHead(status, headers);
         res.end(bytes);
-      } catch {
-        fail(502);
-      }
+        } catch {
+          fail(502);
+        }
+      })().catch(() => fail(502));
     });
 
     this.opening++;

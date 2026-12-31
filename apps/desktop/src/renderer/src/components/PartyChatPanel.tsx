@@ -155,9 +155,11 @@ export function PartyChatPanel({
     (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party?.user?.id,
   );
 
+  const lastChatMessageId = activeSpace?.chatMessages.at(-1)?.id;
+
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSpace?.chatMessages.at(-1)?.id]);
+  }, [lastChatMessageId]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">

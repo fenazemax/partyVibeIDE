@@ -157,16 +157,18 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
     [prediction, myUserId],
   );
 
+  const myBetOutcome = myBet?.outcome;
   useEffect(() => {
-    if (myBet) setSelectedOutcome(myBet.outcome);
-  }, [myBet?.outcome]);
+    if (myBetOutcome) setSelectedOutcome(myBetOutcome);
+  }, [myBetOutcome]);
 
+  const predictionId = prediction?.id;
   useEffect(() => {
-    if (prediction) {
+    if (predictionId) {
       setShowCreate(false);
       setCollapsed(false);
     }
-  }, [prediction?.id]);
+  }, [predictionId]);
 
   const remainingSec = useCountdownSeconds(prediction?.lockAt, prediction?.status === 'open');
 
