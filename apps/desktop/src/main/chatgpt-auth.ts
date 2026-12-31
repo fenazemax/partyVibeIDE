@@ -435,7 +435,7 @@ export class ChatGptAccounts {
   async recoverSignOuts(): Promise<boolean> {
     const results = await Promise.all(this.vault.accounts().map(account =>
       account.pending && status(account) === 'signedout'
-        ? this.finishSignOut(account.id, account.client, account.pending) : true));
+        ? this.finishSignOut(account.id, account.client, account.pending) : Promise.resolve(true)));
     return results.every(Boolean);
   }
 

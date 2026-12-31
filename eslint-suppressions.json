@@ -1,0 +1,65 @@
+{
+  "apps/desktop/src/daemon/tunnel-proxy.ts": {
+    "@typescript-eslint/no-misused-promises": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/components/AgentMediaCard.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/components/AgentQuestionDialog.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/components/AgentWorkspace.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 5
+    },
+    "react-hooks/rules-of-hooks": {
+      "count": 15
+    }
+  },
+  "apps/desktop/src/renderer/src/components/MediaLightboxModal.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/components/PartyChatPanel.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/components/PartyThreads.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/components/PredictionWidget.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 2
+    }
+  },
+  "apps/desktop/src/renderer/src/components/Sidebar.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/components/TerminalView.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 2
+    }
+  },
+  "apps/desktop/src/renderer/src/services/soundboard.ts": {
+    "@typescript-eslint/no-misused-promises": {
+      "count": 1
+    }
+  },
+  "apps/desktop/src/renderer/src/store/adeStore.ts": {
+    "@typescript-eslint/no-misused-promises": {
+      "count": 1
+    }
+  }
+}

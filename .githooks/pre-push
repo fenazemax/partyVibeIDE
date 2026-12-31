@@ -1,0 +1,5 @@
+#!/bin/sh
+# Opt-in pre-push gate: enable with `pnpm ui:hooks`.
+node scripts/ui-guardrails.mjs || exit 1
+node scripts/test-impact.mjs check || exit 1
+node scripts/test-impact.mjs affected || exit 1
