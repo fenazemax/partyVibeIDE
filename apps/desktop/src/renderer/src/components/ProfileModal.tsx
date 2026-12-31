@@ -16,6 +16,7 @@ import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import type { CliInstallStatus } from '../../../preload/reader';
 import { useAdeStore } from '../store/adeStore';
 import type { BusySendMode } from '../store/chatQueue';
+import type { UiSetupPreference } from '@partyvibe/shared';
 import { APP_THEMES } from '../themes';
 import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
 import { GitHubReleaseButton } from './DesktopUpdate';
@@ -228,6 +229,8 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     setVscodeDiffTree,
     themeId,
     setThemeId,
+    uiSetupMode,
+    setUiSetupMode,
     soundboardSettings,
     updateSoundboardSettings,
     setToast,
@@ -253,6 +256,12 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
       .getMinimizeToTray()
       .then((enabled) => {
         if (active) setMinimizeToTray(enabled);
+      })
+      .catch(() => {});
+    void window.partyvibe
+      .getUiSetupMode()
+      .then((mode) => {
+        if (active) useAdeStore.setState({ uiSetupMode: mode });
       })
       .catch(() => {});
     return () => {
@@ -728,6 +737,49 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
                         className="mt-1 h-4 w-4 shrink-0 accent-[var(--accent)]"
                       />
                     </label>
+
+                    <div className="space-y-2 border-t border-[var(--border-hairline)] pt-4">
+                      <div>
+                        <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                          AI UI setup для новых проектов
+                        </span>
+                        <span className="block text-[12px] leading-snug text-[var(--text-muted)]">
+                          Предлагать добавление DESIGN.md, ui-guardrails и скиллов при создании нового проекта.
+                        </span>
+                      </div>
+                      <div
+                        role="radiogroup"
+                        aria-label="AI UI setup для новых проектов"
+                        className="grid grid-cols-2 gap-1.5"
+                      >
+                        {(
+                          [
+                            { id: 'ask', label: 'Спрашивать' },
+                            { id: 'full', label: 'Полный набор' },
+                            { id: 'minimal', label: 'Только дизайн-система' },
+                            { id: 'off', label: 'Отключено' },
+                          ] as Array<{ id: UiSetupPreference; label: string }>
+                        ).map((opt) => {
+                          const active = uiSetupMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => void setUiSetupMode(opt.id)}
+                              className={`h-8 rounded-md border px-2.5 text-left text-[12px] font-medium transition-colors duration-150 ${
+                                active
+                                  ? 'border-[var(--accent)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                                  : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
 
                   <CliPathSection />

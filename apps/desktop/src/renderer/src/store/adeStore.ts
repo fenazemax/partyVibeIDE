@@ -48,6 +48,7 @@ import {
   type SoundboardSoundId,
   type StreamInfo,
   type TerminalChannel,
+  type UiSetupPreference,
   type UnifiedSessionRecord,
   type StreamQuality,
   type VoiceParticipant,
@@ -488,6 +489,8 @@ interface AdeState {
   centerMode: CenterMode;
   remoteCenterMode: RemoteCenterMode;
   rightTab: RightTab;
+  uiSetupMode: UiSetupPreference;
+  uiSetupModalProject: ProjectRecord | null;
   sidebarSection: SidebarSection;
   partyChatPoppedOut: boolean;
   partyChatUnread: number;
@@ -567,6 +570,9 @@ interface AdeState {
   setCenterMode: (mode: CenterMode, worktreeId?: string) => void;
   setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
+  setUiSetupMode: (mode: UiSetupPreference) => Promise<void>;
+  openUiSetupModal: (project: ProjectRecord) => void;
+  closeUiSetupModal: () => void;
   setSidebarSection: (section: SidebarSection) => void;
   setPartyChatPoppedOut: (open: boolean) => void;
   openPartyChat: () => void;
@@ -988,6 +994,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   centerMode: 'chat',
   remoteCenterMode: 'chat',
   rightTab: 'diff',
+  uiSetupMode: 'ask',
+  uiSetupModalProject: null,
   sidebarSection: 'local',
   partyChatPoppedOut: false,
   partyChatUnread: 0,
@@ -1361,6 +1369,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
   },
   setRightTab: (rightTab) => set({ rightTab }),
+  setUiSetupMode: async (mode) => {
+    const saved = await window.partyvibe.setUiSetupMode(mode);
+    set({ uiSetupMode: saved });
+  },
+  openUiSetupModal: (project) => set({ uiSetupModalProject: project }),
+  closeUiSetupModal: () => set({ uiSetupModalProject: null }),
   setSidebarSection: (sidebarSection) =>
     set((s) => ({
       sidebarSection:
@@ -2541,6 +2555,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (wts[0]) {
       await get().selectWorktree(wts[0]);
     }
+
+    const uiMode = await window.partyvibe.getUiSetupMode().catch(() => get().uiSetupMode);
+    set({ uiSetupMode: uiMode });
+    if (uiMode === 'ask') {
+      set({ uiSetupModalProject: res.project });
+    } else if (uiMode === 'full' || uiMode === 'minimal') {
+      try {
+        const applied = await window.partyvibe.applyProjectUiSetup({
+          projectRoot: res.project.rootPath,
+          preset: uiMode,
+        });
+        void get().refreshDiffAndFiles();
+        if (!applied.alreadyConfigured) {
+          get().setToast(
+            `AI UI setup (${uiMode === 'full' ? 'полный набор' : 'дизайн-система'}): создано ${applied.created.length}`,
+          );
+        }
+      } catch {
+        // non-fatal during project creation
+      }
+    }
   },
 
   createNewProject: async (name) => {
@@ -2561,6 +2596,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     );
     if (wts[0]) {
       await get().selectWorktree(wts[0]);
+    }
+
+    const uiMode = await window.partyvibe.getUiSetupMode().catch(() => get().uiSetupMode);
+    set({ uiSetupMode: uiMode });
+    if (uiMode === 'ask') {
+      set({ uiSetupModalProject: res.project });
+    } else if (uiMode === 'full' || uiMode === 'minimal') {
+      try {
+        const applied = await window.partyvibe.applyProjectUiSetup({
+          projectRoot: res.project.rootPath,
+          preset: uiMode,
+        });
+        void get().refreshDiffAndFiles();
+        if (!applied.alreadyConfigured) {
+          get().setToast(
+            `AI UI setup (${uiMode === 'full' ? 'полный набор' : 'дизайн-система'}): создано ${applied.created.length}`,
+          );
+        }
+      } catch {
+        // non-fatal during project creation
+      }
     }
   },
 

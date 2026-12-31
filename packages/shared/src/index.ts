@@ -1654,3 +1654,46 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
       return event;
   }
 }
+
+// ---------------------------------------------------------------------------
+// AI UI Setup (project scaffolding for DESIGN.md, guardrails, skills, CI)
+// ---------------------------------------------------------------------------
+
+export type UiSetupPreference = 'ask' | 'full' | 'minimal' | 'off';
+
+export type UiSetupPreset = 'full' | 'minimal' | 'skip';
+
+export type UiSetupProjectKind = 'ui' | 'non_ui';
+
+export interface UiSetupFilePlanEntry {
+  relPath: string;
+  action: 'create' | 'append' | 'skip';
+  reason?: string;
+}
+
+export interface UiSetupInspection {
+  projectRoot: string;
+  projectName: string;
+  detectedKind: UiSetupProjectKind;
+  detectedStack?: string;
+  defaultScanRoot: string;
+  isGitHubRepo: boolean;
+  hasPackageJson: boolean;
+  extractedCssTokensCount: number;
+  alreadyConfigured: boolean;
+}
+
+export interface UiSetupApplyOptions {
+  projectRoot: string;
+  preset: UiSetupPreset;
+  scanRoot?: string;
+  includeWorkflow?: boolean;
+}
+
+export interface UiSetupApplyResult {
+  preset: UiSetupPreset;
+  alreadyConfigured: boolean;
+  created: string[];
+  updated: string[];
+  skipped: string[];
+}

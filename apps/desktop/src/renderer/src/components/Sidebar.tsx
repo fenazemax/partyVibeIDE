@@ -20,6 +20,7 @@ import {
   MoreHorizontal,
   Music,
   Network,
+  Palette,
   PhoneOff,
   Plus,
   Radio,
@@ -161,6 +162,7 @@ export function Sidebar() {
     addProject,
     createNewProject,
     removeProject,
+    openUiSetupModal,
     syncProjectCodeGraph,
     createWorktree,
     removeWorktree,
@@ -575,6 +577,15 @@ export function Sidebar() {
                                 }`}
                               />
                             )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openUiSetupModal(proj)}
+                            className="rounded p-1 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            title="Настроить AI UI (DESIGN.md + guardrails)…"
+                            aria-label={`Настроить AI UI для ${proj.name}`}
+                          >
+                            <Palette className="h-3.5 w-3.5" />
                           </button>
                           <button
                             type="button"

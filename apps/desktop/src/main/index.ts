@@ -35,6 +35,8 @@ import {
   type StreamInfo,
   type TerminalChannel,
   type TinyAsrAssetId,
+  type UiSetupApplyOptions,
+  type UiSetupPreference,
   type UnifiedSessionRecord,
   type VoiceDictationSettingsUpdate,
   type WatcherActivity,
@@ -105,6 +107,11 @@ import {
   getCodeGraphStatus,
   initOrSyncProjectCodeGraph,
 } from '../daemon/codegraph-service';
+import {
+  applyUiSetup,
+  inspectProjectForUiSetup,
+  planUiSetup,
+} from '../daemon/ui-setup';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { PtyAttentionDetector } from '../daemon/pty-attention';
 import { UnifiedSessionStore } from '../daemon/session-store';
@@ -1205,6 +1212,18 @@ function registerIpcHandlers(): void {
     return status;
   });
 
+  handleIpc('projects:inspectUiSetup', (_e, projectRoot: string) => {
+    return inspectProjectForUiSetup(projectRoot);
+  });
+
+  handleIpc('projects:planUiSetup', (_e, opts: UiSetupApplyOptions) => {
+    return planUiSetup(opts);
+  });
+
+  handleIpc('projects:applyUiSetup', (_e, opts: UiSetupApplyOptions) => {
+    return applyUiSetup(opts);
+  });
+
   handleIpc('projects:remove', (_e, projectId: string) => {
     return stateStore.removeProject(projectId);
   });
@@ -1680,6 +1699,10 @@ function registerIpcHandlers(): void {
   );
   handleIpc('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
   handleIpc('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
+  handleIpc('settings:getUiSetupMode', () => stateStore.getUiSetupMode());
+  handleIpc('settings:setUiSetupMode', (_e, mode: UiSetupPreference) =>
+    stateStore.setUiSetupMode(mode),
+  );
 
   const encodeSttSecret = (plain: string): string => {
     try {
