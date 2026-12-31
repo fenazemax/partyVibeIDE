@@ -63,6 +63,8 @@ import { OpenCodeControls } from './OpenCodeControls';
 import { AgentHud } from './AgentHud';
 import { AgentQuestionDialog } from './AgentQuestionDialog';
 import { AgentTurnBlock, groupEventsIntoTurns } from './AgentTurnBlock';
+import { SelectionQuotePopover } from './SelectionQuotePopover';
+import { appendQuoteToDraft } from '../utils/selectionQuote';
 import { ContextUsageRing } from './ContextUsageRing';
 import { MicAudioRecorder, type RecordedAudio } from '../services/audioRecorder';
 import { transcribeAudio } from '../services/sttEngine';
@@ -165,6 +167,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     ? `space:${party?.serverUrl}:${party?.user?.id}:${party?.activeSpaceId}` : `${selectedAgent}:${chatId}`;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatMessagesRef = useRef<HTMLDivElement | null>(null);
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
   const [spectatorBannerCollapsed, setSpectatorBannerCollapsed] = useState<boolean>(() => {
@@ -656,9 +659,14 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     ? Boolean(prompt.trim())
     : Boolean(prompt.trim() || attachments.length > 0);
 
-  const handleSubmit = async (deliveryOverride?: PromptDelivery, textOverride?: string) => {
+  const handleSubmit = async (
+    deliveryOverride?: PromptDelivery,
+    textOverride?: string,
+    opts?: { preserveDraft?: boolean },
+  ) => {
     const effectiveText = textOverride ?? prompt;
-    const effectiveHasContent = isSpectator
+    const preserveDraft = Boolean(opts?.preserveDraft);
+    const effectiveHasContent = isSpectator || preserveDraft
       ? Boolean(effectiveText.trim())
       : Boolean(effectiveText.trim() || attachments.length > 0);
     if (!effectiveHasContent || !canSubmit) return;
@@ -669,7 +677,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
         (activeWorktree && (current.activeSessionIdByWorktree[activeWorktree.id] !== chatId ||
           current.selectedAgent !== selectedAgent))) return;
     const text = effectiveText;
-    const currentAttachments = attachments;
+    const currentAttachments = preserveDraft ? [] : attachments;
     const targetKey = draftKey;
     try {
       if (isSpectator) {
@@ -728,7 +736,9 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
           }
         }
       }
-      setDrafts((prev) => (prev[targetKey] === draft ? { ...prev, [targetKey]: { text: '', audience: '' } } : prev));
+      if (!preserveDraft) {
+        setDrafts((prev) => (prev[targetKey] === draft ? { ...prev, [targetKey]: { text: '', audience: '' } } : prev));
+      }
       if (!isSpectator && currentAttachments.length > 0) {
         const sentIds = new Set(currentAttachments.map((a) => a.id));
         setDraftAttachments((prev) => ({
@@ -1234,6 +1244,57 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 }}
               />
             )}
+            {activeRemoteWorktree?.visibility !== 'diff_only' && (
+              <SelectionQuotePopover
+                containerRef={chatMessagesRef}
+                scrollContainerRef={chatScrollRef}
+                enabled={drawTool === 'off'}
+                canSend={Boolean(canSubmit)}
+                sendLabel={(() => {
+                  if (!isSpectator) return 'Отправить';
+                  const remotePaused = Boolean(
+                    activeRemoteWorktree &&
+                      (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+                        activeRemoteWorktree.suggestionsPaused),
+                  );
+                  const canSuggest = Boolean(
+                    activeRemoteWorktree &&
+                      activeRemoteWorktree.isOnline &&
+                      activeRemoteWorktree.visibility === 'party' &&
+                      !remotePaused,
+                  );
+                  return spectatorComposeMode === 'suggest' && canSuggest
+                    ? 'Предложить'
+                    : 'В пати-чат';
+                })()}
+                onInsertToComposer={(formatted) => {
+                  setDrafts((prev) => {
+                    const nextText = appendQuoteToDraft(prev[draftKey]?.text ?? '', formatted);
+                    return {
+                      ...prev,
+                      [draftKey]: {
+                        text: nextText,
+                        audience:
+                          sensitivePrompt(nextText) ||
+                          (prev[draftKey]?.text && prev[draftKey]?.audience !== audience)
+                            ? ''
+                            : audience,
+                      },
+                    };
+                  });
+                  requestAnimationFrame(() => {
+                    inputRef.current?.focus();
+                  });
+                }}
+                onSendNow={(formatted) =>
+                  handleSubmit(
+                    isRunning && busySendMode !== 'ask' ? busySendMode : undefined,
+                    formatted,
+                    { preserveDraft: true },
+                  )
+                }
+              />
+            )}
             <div
               ref={chatScrollRef}
               onScroll={handleChatScroll}
@@ -1265,7 +1326,10 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                   }
                 }}
               />
-              <div className="relative z-10 mx-auto max-w-[70ch] space-y-5 [overflow-wrap:anywhere]">
+              <div
+                ref={chatMessagesRef}
+                className="relative z-10 mx-auto max-w-[70ch] space-y-5 [overflow-wrap:anywhere]"
+              >
               {activeRemoteWorktree && activeRemoteWorktree.visibility === 'diff_only' ? (
                 <div className="py-12 text-[14px] leading-relaxed text-[var(--text-secondary)]">
                   Владелец открыл этот worktree в режиме <b>Только Diff</b>. Изменённые строки
