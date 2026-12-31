@@ -1192,6 +1192,11 @@ export function AgentTurnBlock({
                     <Users className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                     <span className="truncate">{hlp.title}</span>
                     <ProviderIcon provider={hlp.agentType} className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                    {hlp.model && (
+                      <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]" title={hlp.model}>
+                        · {hlp.model}
+                      </span>
+                    )}
                   </button>
                   {hlp.summary && (
                     <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-secondary)]" title={hlp.summary}>

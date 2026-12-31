@@ -1445,12 +1445,29 @@ export function extractQuestionFromToolInput(
   };
 }
 
+export interface SubagentTaskFallback {
+  model?: string;
+  agentType?: AgentType;
+}
+
+function resolveSubagentModel(raw: unknown, fallbackModel?: string): string | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed && trimmed.toLowerCase() !== 'inherit') {
+      return trimmed.slice(0, 80);
+    }
+  }
+  const fb = fallbackModel?.trim();
+  return fb ? fb.slice(0, 80) : undefined;
+}
+
 export function extractBackgroundTaskFromToolCall(
   toolName: string,
   input: unknown,
   callId: string,
   status: 'running' | 'done' | 'error',
   ts: number,
+  fallback?: SubagentTaskFallback,
 ): AgentBackgroundTask | null {
   const cleanName = toolName.trim();
   const rec = parseJsonObjectInput(input);
@@ -1458,15 +1475,21 @@ export function extractBackgroundTaskFromToolCall(
     status === 'error' ? 'error' : status === 'done' ? 'completed' : 'running';
 
   if (SUBAGENT_TOOL_RE.test(cleanName)) {
-    const titleRaw =
+    const roleRaw =
       rec?.Role ??
       rec?.role ??
+      rec?.subagent_type ??
+      rec?.TypeName ??
+      rec?.agent;
+    const role =
+      typeof roleRaw === 'string' && roleRaw.trim()
+        ? roleRaw.trim().slice(0, 60)
+        : undefined;
+    const titleRaw =
+      role ??
       rec?.description ??
       rec?.Description ??
-      rec?.title ??
-      rec?.TypeName ??
-      rec?.subagent_type ??
-      rec?.agent;
+      rec?.title;
     const title =
       typeof titleRaw === 'string' && titleRaw.trim()
         ? titleRaw.trim().slice(0, 100)
@@ -1477,11 +1500,18 @@ export function extractBackgroundTaskFromToolCall(
             : 'Сабагент';
     const descRaw = rec?.Prompt ?? rec?.prompt ?? rec?.Description ?? rec?.description;
     const description =
-      typeof descRaw === 'string' && descRaw.trim() ? descRaw.trim().slice(0, 220) : undefined;
+      typeof descRaw === 'string' && descRaw.trim() ? descRaw.trim().slice(0, 400) : undefined;
+    const model = resolveSubagentModel(
+      rec?.Model ?? rec?.model ?? rec?.modelId ?? rec?.model_id,
+      fallback?.model,
+    );
     return {
       id: callId,
       kind: 'subagent',
       title,
+      ...(role ? { role } : {}),
+      ...(model ? { model } : {}),
+      ...(fallback?.agentType ? { agentType: fallback.agentType } : {}),
       ...(description && description !== title ? { description } : {}),
       status: mappedStatus,
       startedAt: ts,
@@ -1521,6 +1551,7 @@ export function extractBackgroundTaskFromToolCall(
 export function extractBackgroundTaskUpdateFromLine(
   line: string,
   ts = Date.now(),
+  fallback?: SubagentTaskFallback,
 ): AgentBackgroundTask | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
@@ -1557,7 +1588,7 @@ export function extractBackgroundTaskUpdateFromLine(
     const state = String(su.state ?? '');
     const status = state === 'ERROR' || state === 'FAILED' ? 'error' : state === 'DONE' ? 'done' : 'running';
     const callId = `agy-step-${su.step_index ?? 0}`;
-    return extractBackgroundTaskFromToolCall(toolName, rawInput, callId, status, ts);
+    return extractBackgroundTaskFromToolCall(toolName, rawInput, callId, status, ts, fallback);
   }
 
   // OpenCode CLI part.tool
@@ -1572,7 +1603,7 @@ export function extractBackgroundTaskUpdateFromLine(
         : {}) as Record<string, unknown>;
       const rawStatus = String(st.status ?? 'running');
       const status = rawStatus === 'error' ? 'error' : rawStatus === 'completed' ? 'done' : 'running';
-      return extractBackgroundTaskFromToolCall(name, st.input, callId, status, ts);
+      return extractBackgroundTaskFromToolCall(name, st.input, callId, status, ts, fallback);
     }
   }
 
@@ -1589,6 +1620,7 @@ export function extractBackgroundTaskUpdateFromLine(
           callId,
           'running',
           ts,
+          fallback,
         );
         if (task) return task;
       }

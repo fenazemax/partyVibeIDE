@@ -118,12 +118,16 @@ export const AgentBackgroundTaskSchema = z.object({
   id: z.string(),
   kind: z.enum(['shell', 'subagent', 'image', 'video', 'codemode', 'other']),
   title: z.string(),
+  role: z.string().optional(),
+  model: z.string().optional(),
+  agentType: AgentTypeSchema.optional(),
   description: z.string().optional(),
   command: z.string().optional(),
   status: z.enum(['running', 'completed', 'error', 'cancelled']),
   startedAt: z.number(),
   completedAt: z.number().optional(),
   progress: z.string().optional(),
+  resultSnippet: z.string().optional(),
 });
 export type AgentBackgroundTask = z.infer<typeof AgentBackgroundTaskSchema>;
 
@@ -1616,9 +1620,12 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
         tasks: event.tasks.map((task) => ({
           ...task,
           title: redactText(task.title),
+          ...(task.role !== undefined ? { role: redactText(task.role) } : {}),
+          ...(task.model !== undefined ? { model: redactText(task.model) } : {}),
           ...(task.description !== undefined ? { description: redactText(task.description) } : {}),
           ...(task.command !== undefined ? { command: redactText(task.command) } : {}),
           ...(task.progress !== undefined ? { progress: redactText(task.progress) } : {}),
+          ...(task.resultSnippet !== undefined ? { resultSnippet: redactText(task.resultSnippet) } : {}),
         })),
       };
     }

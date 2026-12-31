@@ -4065,8 +4065,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const nextRunningChat = chatId
           ? firstRunningSessionIdForWorktree(sessions, nextStatusBySession)
           : state.runningChatByWorktree[worktreeId];
+        const prevTasks = state.backgroundTasksByChat[key];
+        const nextBackgroundTasksByChat =
+          (event.state === 'idle' || event.state === 'error') &&
+          prevTasks?.some((t) => t.kind === 'subagent')
+            ? {
+                ...state.backgroundTasksByChat,
+                [key]: prevTasks.filter((t) => t.kind !== 'subagent'),
+              }
+            : undefined;
         return {
           agentStatusBySession: nextStatusBySession,
+          ...(nextBackgroundTasksByChat ? { backgroundTasksByChat: nextBackgroundTasksByChat } : {}),
           ...(chatId
             ? {
                 runningChatByWorktree: {
