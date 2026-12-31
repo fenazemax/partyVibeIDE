@@ -1350,11 +1350,12 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             )}
           </div>
 
-          {/* Agent HUD (todo list + background tasks) docked directly above composer */}
+          {/* Agent HUD (todo list + subagents + background tasks) docked directly above composer */}
           <AgentHud
             todos={activeTodos}
             backgroundTasks={activeBgTasks}
             isSpectator={isSpectator}
+            isTurnActive={isRunning}
           />
 
           {/* Pending question / permission dialog replaces composer for local user (#23, Orca-style) */}

@@ -12,10 +12,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    app::{App, LinkHit},
+    app::{App, LinkHit, SubagentRow},
     history,
     markdown::{MdSpan, MdStyle},
-    protocol::{MAX_BYTES, Role, Status, ToolStatus, format_size},
+    protocol::{MAX_BYTES, Role, Status, SubagentStatus, SubagentTask, ToolStatus, format_size},
     text::Rows,
     theme::Palette,
 };
@@ -58,6 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let p = app.display_theme().palette();
     let screen = frame.area();
     let (w, h) = (screen.width, screen.height);
+    app.last_screen_width = w;
     frame
         .buffer_mut()
         .set_style(screen, Style::new().fg(p.text).bg(p.base));
@@ -78,7 +79,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     };
 
-    let area = inset(screen, (w.saturating_sub(88) / 2).max(u16::from(w >= 22)));
+    let show_subagents_side =
+        !app.subagents.is_empty() && app.subagents_open && app.panel.is_none() && w >= 90;
+    let show_subagents_overlay =
+        !app.subagents.is_empty() && app.subagents_open && app.panel.is_none() && w < 90;
+    let side_width: u16 = if show_subagents_side { 34 } else { 0 };
+    let main_screen = Rect::new(screen.x, screen.y, w.saturating_sub(side_width), h);
+    let mw = main_screen.width;
+    let area = inset(
+        main_screen,
+        (mw.saturating_sub(88) / 2).max(u16::from(mw >= 22)),
+    );
     let header = inset(row(area, u16::from(h >= 24)), 1);
     let width = header.width as usize;
     let label = fit(
@@ -205,7 +216,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         binding(frame, app, area, p);
     }
     footer(frame, app, inset(row(composer, height), 1), p);
-    if app.panel.is_none() {
+    if show_subagents_side {
+        let side_area = Rect::new(screen.x + main_screen.width, screen.y, side_width, h);
+        subagents_panel(frame, app, side_area, p, false);
+    } else if show_subagents_overlay && body.height >= 6 && area.width >= 28 {
+        let ov_w = area.width.min(46);
+        let ov_h = body.height.min(18);
+        let ov_x = area.x + (area.width.saturating_sub(ov_w)) / 2;
+        let ov_y = body.y + (body.height.saturating_sub(ov_h)) / 2;
+        let ov_area = Rect::new(ov_x, ov_y, ov_w, ov_h);
+        subagents_panel(frame, app, ov_area, p, true);
+    }
+    if app.panel.is_none() && !app.subagents_focused {
         frame.set_cursor_position((
             editor.x + column.min(app.editor_width) as u16,
             editor.y + (cursor - start) as u16,
@@ -333,7 +355,15 @@ fn activity_bar(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
     }
     left_spans.push(Span::raw(" "));
 
-    let status_text: Cow<'_, str> = if let Some(tool) = app.history.running_tool() {
+    let status_text: Cow<'_, str> = if !app.subagents.is_empty() && app.last_screen_width < 90 {
+        let active_n = app.running_subagent_count();
+        let total_n = app.subagents.len();
+        if active_n > 0 {
+            format!("Working · {active_n}/{total_n} agents [Ctrl+A]").into()
+        } else {
+            format!("Working · {total_n} agents [Ctrl+A]").into()
+        }
+    } else if let Some(tool) = app.history.running_tool() {
         format!("Working · ⚙ {}", tool.name).into()
     } else if app.is_pending_send() {
         "Thinking…".into()
@@ -522,4 +552,236 @@ fn footer(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
         let commands = Line::from(vec!["Ctrl+P".fg(p.text), " commands".fg(p.muted)]);
         pair(frame, area, Line::from(hints), commands);
     }
+}
+
+fn format_subagent_mmss(started_at: u64, now_ms: u64, completed_at: Option<u64>) -> String {
+    let end = completed_at.unwrap_or(now_ms);
+    let total_sec = end.saturating_sub(started_at) / 1000;
+    format!("{:02}:{:02}", total_sec / 60, total_sec % 60)
+}
+
+fn short_model(model: &str) -> String {
+    let trimmed = model.trim();
+    let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    short.to_string()
+}
+
+fn subagent_activity(task: &SubagentTask) -> Cow<'_, str> {
+    if let Some(act) = task.activity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return act.into();
+    }
+    match task.status {
+        SubagentStatus::Running => task
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("thinking")
+            .into(),
+        SubagentStatus::Completed => "done".into(),
+        SubagentStatus::Error => task
+            .result_snippet
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("error")
+            .into(),
+        SubagentStatus::Cancelled => "cancelled".into(),
+    }
+}
+
+fn subagents_panel(frame: &mut Frame, app: &App, area: Rect, p: Palette, overlay: bool) {
+    if area.width < 16 || area.height < 4 {
+        return;
+    }
+    let bg = if overlay { p.raised } else { p.base };
+    frame.buffer_mut().set_style(area, Style::new().fg(p.text).bg(bg));
+    // Left separator border for side column or frame border for overlay
+    if !overlay {
+        for y in area.y..area.y + area.height {
+            frame.render_widget("│".fg(p.muted).bg(bg), Rect::new(area.x, y, 1, 1));
+        }
+    }
+    let inner = Rect::new(
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(3),
+        area.height.saturating_sub(2),
+    );
+    if inner.width < 12 || inner.height < 2 {
+        return;
+    }
+
+    // Header: ── agents ──────── N active
+    let active_count = app.running_subagent_count();
+    let right_hdr = format!("{active_count} active");
+    let left_hdr = "── agents ";
+    let dashes = (inner.width as usize)
+        .saturating_sub(left_hdr.width() + right_hdr.width() + 1);
+    let hdr_style = if app.subagents_focused {
+        Style::new().fg(p.primary).bold()
+    } else {
+        Style::new().fg(p.secondary).bold()
+    };
+    let header_line = Line::from(vec![
+        Span::styled(left_hdr, hdr_style),
+        Span::styled("─".repeat(dashes), Style::new().fg(p.muted)),
+        Span::raw(" "),
+        Span::styled(right_hdr, Style::new().fg(p.muted)),
+    ]);
+    frame.render_widget(header_line, row(inner, 0));
+
+    let rows = app.subagent_rows();
+    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][app.anim_frame % 8];
+    let mut y: u16 = 1;
+    let max_y = inner.height.saturating_sub(1);
+    let card_w = (inner.width as usize).saturating_sub(3);
+
+    for (idx, item) in rows.iter().enumerate() {
+        if y >= max_y {
+            break;
+        }
+        let is_selected = app.subagents_focused && idx == app.subagents_selected;
+        match item {
+            SubagentRow::DoneToggle => {
+                let done_all: Vec<&SubagentTask> = app
+                    .subagents
+                    .iter()
+                    .filter(|t| t.status != SubagentStatus::Running)
+                    .collect();
+                let ok_n = done_all
+                    .iter()
+                    .filter(|t| t.status == SubagentStatus::Completed)
+                    .count();
+                let err_n = done_all
+                    .iter()
+                    .filter(|t| t.status == SubagentStatus::Error)
+                    .count();
+                let arrow = if app.subagents_done_expanded { "▾" } else { "▸" };
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{arrow} Done {} ", done_all.len()),
+                        if is_selected {
+                            Style::new().fg(p.primary).bold()
+                        } else {
+                            Style::new().fg(p.muted)
+                        },
+                    ),
+                    Span::styled(format!("✓{ok_n}"), Style::new().fg(p.secondary)),
+                ];
+                if err_n > 0 {
+                    spans.push(Span::styled(format!(" ✗{err_n}"), Style::new().fg(p.warning)));
+                }
+                frame.render_widget(Line::from(spans), row(inner, y));
+                y += 1;
+            }
+            SubagentRow::Task(id) => {
+                let Some(task) = app.subagents.iter().find(|t| t.id == *id) else {
+                    continue;
+                };
+                if y + 2 > max_y {
+                    break;
+                }
+                let is_last = idx + 1 == rows.len()
+                    || matches!(rows.get(idx + 1), Some(SubagentRow::DoneToggle));
+                let (dot_color, icon) = match task.status {
+                    SubagentStatus::Running => (p.primary, spinner),
+                    SubagentStatus::Completed => (p.secondary, "✓"),
+                    SubagentStatus::Error => (p.warning, "✗"),
+                    SubagentStatus::Cancelled => (p.muted, "×"),
+                };
+                let bar_style = if is_selected {
+                    Style::new().fg(p.primary).bold()
+                } else {
+                    Style::new().fg(dot_color)
+                };
+                let card_bg = if is_selected { p.selected } else { p.raised };
+                let role_name = task.role.as_deref().unwrap_or(&task.title);
+                let timer = format_subagent_mmss(
+                    task.started_at,
+                    app.subagents_now_ms,
+                    task.completed_at,
+                );
+                let head_label = match task.model.as_deref().map(short_model).filter(|m| !m.is_empty()) {
+                    Some(m) => format!("{icon} {role_name} · {m}"),
+                    None => format!("{icon} {role_name}"),
+                };
+                let max_head = card_w.saturating_sub(timer.len() + 3);
+                let head_fit = fit(&head_label, max_head);
+                let pad_spaces = card_w.saturating_sub(head_fit.width() + timer.len() + 2);
+                let line1 = Line::from(vec![
+                    Span::styled("●", Style::new().fg(dot_color)),
+                    Span::styled("─", Style::new().fg(p.muted)),
+                    Span::styled("▌", bar_style),
+                    Span::styled(
+                        format!(" {head_fit}{}", " ".repeat(pad_spaces)),
+                        Style::new().fg(p.text).bg(card_bg).bold(),
+                    ),
+                    Span::styled(
+                        format!("{timer} "),
+                        Style::new().fg(p.muted).bg(card_bg),
+                    ),
+                ]);
+                frame.render_widget(line1, row(inner, y));
+                y += 1;
+
+                let act = subagent_activity(task);
+                let act_fit = fit(&act, card_w.saturating_sub(2));
+                let act_pad = card_w.saturating_sub(act_fit.width() + 2);
+                let rail_ch = if is_last { " " } else { "│" };
+                let line2 = Line::from(vec![
+                    Span::styled(rail_ch, Style::new().fg(p.muted)),
+                    Span::raw(" "),
+                    Span::styled("▌", bar_style),
+                    Span::styled(
+                        format!(" {act_fit}{} ", " ".repeat(act_pad)),
+                        Style::new().fg(p.secondary).bg(card_bg),
+                    ),
+                ]);
+                frame.render_widget(line2, row(inner, y));
+                y += 1;
+
+                if app.subagents_expanded_id.as_deref() == Some(task.id.as_str()) {
+                    let detail = task
+                        .result_snippet
+                        .as_deref()
+                        .or(task.description.as_deref())
+                        .unwrap_or("");
+                    for dline in detail.lines().take(3) {
+                        if y >= max_y {
+                            break;
+                        }
+                        let dfit = fit(dline.trim(), card_w.saturating_sub(2));
+                        let dpad = card_w.saturating_sub(dfit.width() + 2);
+                        let dl = Line::from(vec![
+                            Span::styled(rail_ch, Style::new().fg(p.muted)),
+                            Span::raw(" "),
+                            Span::styled("▌", Style::new().fg(p.muted)),
+                            Span::styled(
+                                format!(" {dfit}{} ", " ".repeat(dpad)),
+                                Style::new().fg(p.muted).bg(card_bg),
+                            ),
+                        ]);
+                        frame.render_widget(dl, row(inner, y));
+                        y += 1;
+                    }
+                }
+                if !is_last && y < max_y {
+                    frame.render_widget("│".fg(p.muted), row(inner, y));
+                    y += 1;
+                }
+            }
+        }
+    }
+
+    let hint = if app.subagents_focused {
+        "↑↓ select · Enter details · Esc back · Ctrl+A hide"
+    } else {
+        "Ctrl+A focus/hide"
+    };
+    frame.render_widget(
+        Span::styled(fit(hint, inner.width as usize), Style::new().fg(p.muted)),
+        row(inner, inner.height.saturating_sub(1)),
+    );
 }

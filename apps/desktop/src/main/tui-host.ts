@@ -70,6 +70,7 @@ export interface TuiUnifiedBridge {
     signal: AbortSignal;
     onDelta: (text: string) => void;
     onTool: (tool: ToolCallRecord) => void;
+    onSubagents?: (tasks: import('../daemon/tui/runtime').TuiSubagentRecord[]) => void;
   }) => Promise<void>;
   onSessionsChanged: (worktreeId: string, activeSessionId?: string) => void;
   onHandoffRequested: (worktreeId: string, sourceSessionId: string, targetMode: 'chat' | 'pty') => void;
@@ -243,6 +244,11 @@ export class TuiHost {
                   this.post({ type: 'cli-tool', id, tool });
                 }
               },
+              onSubagents: (tasks) => {
+                if (worker === this.worker && !controller.signal.aborted) {
+                  this.post({ type: 'cli-subagents', id, tasks });
+                }
+              },
             });
           } else {
             const sessionKey = `${session}:${agentType}`;
@@ -264,6 +270,11 @@ export class TuiHost {
               onTool: (tool) => {
                 if (worker === this.worker && !controller.signal.aborted) {
                   this.post({ type: 'cli-tool', id, tool });
+                }
+              },
+              onSubagents: (tasks) => {
+                if (worker === this.worker && !controller.signal.aborted) {
+                  this.post({ type: 'cli-subagents', id, tasks });
                 }
               },
             });

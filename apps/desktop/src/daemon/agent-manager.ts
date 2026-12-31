@@ -229,10 +229,14 @@ export class AgentSessionManager {
             this.sessionStore.setAgentSession(descriptor.type, chatId, extracted, cwd);
           }
         }
-        const bgTask = extractBackgroundTaskUpdateFromLine(line);
+        const bgTask = extractBackgroundTaskUpdateFromLine(line, Date.now(), {
+          model,
+          agentType: descriptor.type,
+        });
         if (bgTask) {
           const prev = bgTasks.get(bgTask.id);
           bgTasks.set(bgTask.id, {
+            ...prev,
             ...bgTask,
             startedAt: prev?.startedAt ?? bgTask.startedAt,
           });
@@ -247,10 +251,12 @@ export class AgentSessionManager {
           if (ev.type === 'tool_result') {
             const prevTask = bgTasks.get(ev.callId);
             if (prevTask && prevTask.status === 'running') {
+              const snippet = ev.outputSnippet?.trim();
               bgTasks.set(ev.callId, {
                 ...prevTask,
                 status: ev.exitCode && ev.exitCode !== 0 ? 'error' : 'completed',
                 completedAt: Date.now(),
+                ...(snippet ? { resultSnippet: snippet.slice(0, 400) } : {}),
               });
               emitBackgroundTasks();
             }

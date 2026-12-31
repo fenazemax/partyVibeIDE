@@ -3229,6 +3229,7 @@ app.whenReady().then(() => {
       signal,
       onDelta,
       onTool,
+      onSubagents,
     }) => {
       const existing = sessionStore.getSession(sessionId);
       const runId = crypto.randomUUID();
@@ -3316,6 +3317,22 @@ app.whenReady().then(() => {
               startedAt,
               durationMs: Math.max(0, Date.now() - startedAt),
             });
+          } else if (event.type === 'background_tasks' && onSubagents) {
+            const subagents = event.tasks
+              .filter((t) => t.kind === 'subagent')
+              .map((t) => ({
+                id: t.id,
+                title: redactSecrets(t.title),
+                ...(t.role ? { role: redactSecrets(t.role) } : {}),
+                ...(t.model ? { model: redactSecrets(t.model) } : {}),
+                status: t.status,
+                startedAt: t.startedAt,
+                ...(t.completedAt !== undefined ? { completedAt: t.completedAt } : {}),
+                ...(t.progress ? { activity: redactSecrets(t.progress) } : {}),
+                ...(t.description ? { description: redactSecrets(t.description) } : {}),
+                ...(t.resultSnippet ? { resultSnippet: redactSecrets(t.resultSnippet) } : {}),
+              }));
+            onSubagents(subagents);
           } else if (event.type === 'pty_chunk' && event.data.trim()) {
             onDelta(redactSecrets(event.data));
           } else if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {

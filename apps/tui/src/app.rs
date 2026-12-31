@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -9,11 +10,24 @@ use crate::{
     protocol::{
         Account, AccountStatus, Attachment, EFFORTS, Effort, MAX_ATTACHMENTS, MAX_BYTES,
         MAX_TOTAL_ATTACHMENT_BYTES, Model, ProviderCommand, Request, Response, Session, Status,
-        format_size,
+        SubagentStatus, SubagentTask, format_size,
     },
     text::{Draft, clean},
     theme::{THEMES, Theme},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubagentRow {
+    Task(String),
+    DoneToggle,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteCommand {
@@ -272,6 +286,15 @@ pub struct App {
     pub notice_max: usize,
     pub notice_height: usize,
     pub anim_frame: usize,
+    pub subagents: Vec<SubagentTask>,
+    pub subagents_open: bool,
+    pub subagents_focused: bool,
+    pub subagents_selected: usize,
+    pub subagents_done_expanded: bool,
+    pub subagents_expanded_id: Option<String>,
+    pub subagents_now_ms: u64,
+    pub last_screen_width: u16,
+    subagents_dismissed: bool,
     pub link_hits: Vec<LinkHit>,
     pub hovered_link: Option<String>,
     force_clear: bool,
@@ -434,6 +457,51 @@ impl App {
 
     pub fn tick_animation(&mut self) {
         self.anim_frame = self.anim_frame.wrapping_add(1);
+        if !self.subagents.is_empty() {
+            self.subagents_now_ms = now_epoch_ms();
+        }
+    }
+
+    pub fn running_subagent_count(&self) -> usize {
+        self.subagents
+            .iter()
+            .filter(|t| t.status == SubagentStatus::Running)
+            .count()
+    }
+
+    pub fn clear_subagents(&mut self) {
+        self.subagents.clear();
+        self.subagents_open = false;
+        self.subagents_focused = false;
+        self.subagents_dismissed = false;
+        self.subagents_selected = 0;
+        self.subagents_done_expanded = false;
+        self.subagents_expanded_id = None;
+    }
+
+    pub fn subagent_rows(&self) -> Vec<SubagentRow> {
+        let mut rows = Vec::new();
+        for task in &self.subagents {
+            if task.status == SubagentStatus::Running {
+                rows.push(SubagentRow::Task(task.id.clone()));
+            }
+        }
+        let done_count = self
+            .subagents
+            .iter()
+            .filter(|t| t.status != SubagentStatus::Running)
+            .count();
+        if done_count > 0 {
+            rows.push(SubagentRow::DoneToggle);
+            if self.subagents_done_expanded {
+                for task in &self.subagents {
+                    if task.status != SubagentStatus::Running {
+                        rows.push(SubagentRow::Task(task.id.clone()));
+                    }
+                }
+            }
+        }
+        rows
     }
 
     pub fn take_force_clear(&mut self) -> bool {
@@ -516,6 +584,7 @@ impl App {
                 if !same_session {
                     self.force_clear = true;
                     self.hovered_link = None;
+                    self.clear_subagents();
                 }
                 self.worktree = clean(&worktree, false);
                 self.theme = theme;
@@ -736,6 +805,9 @@ impl App {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
                     s.busy = status == Status::Streaming;
                 }
+                if session == self.active && status != Status::Streaming {
+                    self.clear_subagents();
+                }
             }
             Response::Tool {
                 session,
@@ -745,6 +817,22 @@ impl App {
             } => {
                 if session == self.active {
                     self.history.upsert_tool(id, &run, tool);
+                }
+            }
+            Response::Subagents { session, tasks } => {
+                if session == self.active {
+                    self.subagents_now_ms = now_epoch_ms();
+                    let has_running = tasks.iter().any(|t| t.status == SubagentStatus::Running);
+                    self.subagents = tasks;
+                    if self.subagents.is_empty() {
+                        self.clear_subagents();
+                    } else {
+                        if has_running && !self.subagents_dismissed && self.last_screen_width >= 90 {
+                            self.subagents_open = true;
+                        }
+                        let max_idx = self.subagent_rows().len().saturating_sub(1);
+                        self.subagents_selected = self.subagents_selected.min(max_idx);
+                    }
                 }
             }
             Response::Older {
@@ -1516,6 +1604,57 @@ impl App {
                 _ => return changed,
             }
         }
+        if self.subagents_focused && !self.subagents.is_empty() {
+            let rows = self.subagent_rows();
+            match key.code {
+                Char('a' | 'A') if ctrl => {
+                    self.subagents_open = false;
+                    self.subagents_focused = false;
+                    self.subagents_dismissed = true;
+                    return true;
+                }
+                Esc | Char('\x1b') => {
+                    self.subagents_focused = false;
+                    if self.last_screen_width < 90 {
+                        self.subagents_open = false;
+                        self.subagents_dismissed = true;
+                    }
+                    return true;
+                }
+                Up | Char('k') => {
+                    self.subagents_selected = self.subagents_selected.saturating_sub(1);
+                    return true;
+                }
+                Down | Char('j') => {
+                    if !rows.is_empty() {
+                        self.subagents_selected =
+                            (self.subagents_selected + 1).min(rows.len() - 1);
+                    }
+                    return true;
+                }
+                Enter | Char(' ') => {
+                    if let Some(row) = rows.get(self.subagents_selected) {
+                        match row {
+                            SubagentRow::DoneToggle => {
+                                self.subagents_done_expanded = !self.subagents_done_expanded;
+                                let next_len = self.subagent_rows().len();
+                                self.subagents_selected =
+                                    self.subagents_selected.min(next_len.saturating_sub(1));
+                            }
+                            SubagentRow::Task(id) => {
+                                if self.subagents_expanded_id.as_deref() == Some(id.as_str()) {
+                                    self.subagents_expanded_id = None;
+                                } else {
+                                    self.subagents_expanded_id = Some(id.clone());
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                _ => return changed,
+            }
+        }
         let page = self.history.height.saturating_sub(1).max(1);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let draft = self.drafts.get_mut(&self.active).unwrap();
@@ -1561,6 +1700,20 @@ impl App {
                 true
             }
             Char('a' | 'A') if ctrl => {
+                if !shift && !self.subagents.is_empty() {
+                    if !self.subagents_open {
+                        self.subagents_open = true;
+                        self.subagents_focused = true;
+                        self.subagents_dismissed = false;
+                    } else if !self.subagents_focused {
+                        self.subagents_focused = true;
+                    } else {
+                        self.subagents_open = false;
+                        self.subagents_focused = false;
+                        self.subagents_dismissed = true;
+                    }
+                    return true;
+                }
                 draft.move_line_edge(false, shift);
                 true
             }
@@ -1675,5 +1828,139 @@ impl App {
             }
             _ => changed,
         }
+    }
+}
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+
+    fn app_with_active_session(width: u16) -> App {
+        let mut app = App::default();
+        app.last_screen_width = width;
+        app.receive(Response::State {
+            worktree: "demo".into(),
+            active: "s1".into(),
+            sessions: vec![Session {
+                id: "s1".into(),
+                title: "Main".into(),
+                busy: true,
+            }],
+            messages: vec![crate::protocol::Message {
+                id: 1,
+                run: "r1".into(),
+                seq: 0,
+                role: crate::protocol::Role::Assistant,
+                text: String::new(),
+                status: Status::Streaming,
+                model: None,
+                tools: vec![],
+                attachments: vec![],
+            }],
+            more: false,
+            accepted: None,
+            theme: Theme::default(),
+            account: None,
+            model: None,
+            model_name: None,
+            effort: None,
+        });
+        app
+    }
+
+    fn sample_tasks() -> Vec<SubagentTask> {
+        vec![
+            SubagentTask {
+                id: "sub-1".into(),
+                title: "Auditor".into(),
+                role: Some("general".into()),
+                model: Some("gpt-5.2".into()),
+                status: SubagentStatus::Running,
+                started_at: 1000,
+                completed_at: None,
+                activity: Some("grep tests".into()),
+                description: Some("Check test suite".into()),
+                result_snippet: None,
+            },
+            SubagentTask {
+                id: "sub-2".into(),
+                title: "Planner".into(),
+                role: Some("explore".into()),
+                model: Some("claude-sonnet-4".into()),
+                status: SubagentStatus::Completed,
+                started_at: 1000,
+                completed_at: Some(5000),
+                activity: None,
+                description: Some("Inspect routes".into()),
+                result_snippet: Some("Found 4 routes".into()),
+            },
+        ]
+    }
+
+    #[test]
+    fn subagents_auto_open_on_wide_navigate_and_clear_on_turn_end() {
+        let mut app = app_with_active_session(120);
+        app.receive(Response::Subagents {
+            session: "s1".into(),
+            tasks: sample_tasks(),
+        });
+        assert!(app.subagents_open);
+        assert_eq!(app.running_subagent_count(), 1);
+        assert_eq!(app.subagent_rows().len(), 2); // 1 running + DoneToggle
+
+        // Ctrl+A focuses the panel
+        let ctrl_a = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.input(ctrl_a));
+        assert!(app.subagents_focused);
+
+        // Enter expands first card details
+        assert!(app.input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))));
+        assert_eq!(app.subagents_expanded_id.as_deref(), Some("sub-1"));
+
+        // Down selects DoneToggle, Enter expands completed subagents
+        assert!(app.input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))));
+        assert!(app.input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))));
+        assert!(app.subagents_done_expanded);
+        assert_eq!(app.subagent_rows().len(), 3);
+
+        // Esc unfocuses but keeps wide column open
+        assert!(app.input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+        assert!(!app.subagents_focused);
+        assert!(app.subagents_open);
+
+        // Turn completion clears subagents automatically
+        app.receive(Response::Delta {
+            session: "s1".into(),
+            id: 1,
+            run: "r1".into(),
+            seq: 1,
+            text: "Done".into(),
+            status: Status::Complete,
+        });
+        assert!(app.subagents.is_empty());
+        assert!(!app.subagents_open);
+    }
+
+    #[test]
+    fn subagents_narrow_overlay_opens_and_closes_on_esc() {
+        let mut app = app_with_active_session(72);
+        app.receive(Response::Subagents {
+            session: "s1".into(),
+            tasks: sample_tasks(),
+        });
+        assert!(!app.subagents_open);
+
+        // Ctrl+A opens & focuses narrow overlay
+        assert!(app.input(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL
+        ))));
+        assert!(app.subagents_open);
+        assert!(app.subagents_focused);
+
+        // Esc closes narrow overlay
+        assert!(app.input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+        assert!(!app.subagents_focused);
+        assert!(!app.subagents_open);
     }
 }

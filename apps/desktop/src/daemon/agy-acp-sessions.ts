@@ -25,14 +25,16 @@ export interface AcpTurnState {
   emittedQuestionIds: Set<string>;
   toolNamesByCallId: Map<string, string>;
   bgTasks: Map<string, AgentBackgroundTask>;
+  model?: string;
 }
 
-export function createAcpTurnState(): AcpTurnState {
+export function createAcpTurnState(model?: string): AcpTurnState {
   return {
     askedQuestionInTurn: false,
     emittedQuestionIds: new Set(),
     toolNamesByCallId: new Map(),
     bgTasks: new Map(),
+    ...(model ? { model } : {}),
   };
 }
 
@@ -174,10 +176,14 @@ export function parseAcpSessionUpdate(
       }
     }
 
-    const bgTask = extractBackgroundTaskFromToolCall(rawName, rawInput, callId, status, ts);
+    const bgTask = extractBackgroundTaskFromToolCall(rawName, rawInput, callId, status, ts, {
+      model: state.model,
+      agentType: 'agy',
+    });
     if (bgTask) {
       const prev = state.bgTasks.get(callId);
       state.bgTasks.set(callId, {
+        ...prev,
         ...bgTask,
         startedAt: prev?.startedAt ?? bgTask.startedAt,
       });
@@ -190,12 +196,20 @@ export function parseAcpSessionUpdate(
     }
 
     if (status === 'done' || status === 'error') {
+      const rawOut = update.rawOutput ?? update.output ?? update.content;
+      const outText =
+        typeof rawOut === 'string'
+          ? rawOut
+          : rawOut && typeof rawOut === 'object'
+            ? extractTextFromAcpContent(rawOut) || JSON.stringify(rawOut, null, 2)
+            : '';
       const prevTask = state.bgTasks.get(callId);
-      if (prevTask && prevTask.status === 'running') {
+      if (prevTask && (prevTask.status === 'running' || (outText.trim() && !prevTask.resultSnippet))) {
         state.bgTasks.set(callId, {
           ...prevTask,
           status: status === 'error' ? 'error' : 'completed',
-          completedAt: ts,
+          completedAt: prevTask.completedAt ?? ts,
+          ...(outText.trim() ? { resultSnippet: outText.trim().slice(0, 400) } : {}),
         });
         events.push({
           id: makeId(),
@@ -204,13 +218,6 @@ export function parseAcpSessionUpdate(
           tasks: Array.from(state.bgTasks.values()),
         });
       }
-      const rawOut = update.rawOutput ?? update.output ?? update.content;
-      const outText =
-        typeof rawOut === 'string'
-          ? rawOut
-          : rawOut && typeof rawOut === 'object'
-            ? extractTextFromAcpContent(rawOut) || JSON.stringify(rawOut, null, 2)
-            : '';
       if (outText.trim()) {
         events.push({
           id: makeId(),
@@ -730,7 +737,7 @@ export class AgyAcpSessionManager {
         chatId: opts.chatId,
         sessionId,
         messageId,
-        state: createAcpTurnState(),
+        state: createAcpTurnState(modelId),
         emit: opts.emit,
       };
       this.activeByChat.set(opts.chatId, active);
