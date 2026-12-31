@@ -4,6 +4,12 @@ import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type { StreamDisplayInfo, StreamWindowState } from './stream-window';
 import type {
+  CliInstallStatus,
+  LocalReaderFile,
+  LocalReaderWriteResult,
+  ReaderFileChangeEvent,
+} from './reader';
+import type {
   AgentEvent,
   AgentNotificationPayload,
   AgentNotificationTarget,
@@ -173,6 +179,20 @@ export interface PartyVibeAPI {
     relPath: string,
     content: string,
   ) => Promise<{ ok: boolean }>;
+  readerReadFile: (filePath: string) => Promise<LocalReaderFile>;
+  readerWriteFile: (filePath: string, content: string) => Promise<LocalReaderWriteResult>;
+  readerPickFiles: () => Promise<string[]>;
+  readerWatchFiles: (paths: string[]) => Promise<{ ok: boolean }>;
+  readerReadImage: (
+    baseFilePath: string,
+    src: string,
+  ) => Promise<{ dataUrl: string; mimeType: string } | null>;
+  takePendingReaderOpenFiles: () => Promise<string[]>;
+  onReaderOpenFiles: (cb: (paths: string[]) => void) => () => void;
+  onReaderFileChanged: (cb: (event: ReaderFileChangeEvent) => void) => () => void;
+  getCliInstallStatus: () => Promise<CliInstallStatus>;
+  installCliInPath: () => Promise<CliInstallStatus>;
+  uninstallCliFromPath: () => Promise<CliInstallStatus>;
   openInEditor: (path: string, editor?: 'code' | 'cursor') => Promise<{ ok: boolean }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;
   openAttachment: (targetPath: string) => Promise<{ ok: boolean }>;
@@ -691,6 +711,27 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('fs:read', { worktreePath, relPath }),
   writeFile: (worktreePath, relPath, content) =>
     ipcRenderer.invoke('fs:write', { worktreePath, relPath, content }),
+  readerReadFile: (filePath) => ipcRenderer.invoke('reader:readFile', filePath),
+  readerWriteFile: (filePath, content) =>
+    ipcRenderer.invoke('reader:writeFile', { filePath, content }),
+  readerPickFiles: () => ipcRenderer.invoke('reader:pickFiles'),
+  readerWatchFiles: (paths) => ipcRenderer.invoke('reader:watchFiles', paths),
+  readerReadImage: (baseFilePath, src) =>
+    ipcRenderer.invoke('reader:readImage', { baseFilePath, src }),
+  takePendingReaderOpenFiles: () => ipcRenderer.invoke('reader:takePendingOpenFiles'),
+  onReaderOpenFiles: (cb) => {
+    const listener = (_event: Electron.IpcRendererEvent, paths: string[]) => cb(paths);
+    ipcRenderer.on('reader:openFiles', listener);
+    return () => ipcRenderer.removeListener('reader:openFiles', listener);
+  },
+  onReaderFileChanged: (cb) => {
+    const listener = (_event: Electron.IpcRendererEvent, ev: ReaderFileChangeEvent) => cb(ev);
+    ipcRenderer.on('reader:fileChanged', listener);
+    return () => ipcRenderer.removeListener('reader:fileChanged', listener);
+  },
+  getCliInstallStatus: () => ipcRenderer.invoke('cli:getStatus'),
+  installCliInPath: () => ipcRenderer.invoke('cli:install'),
+  uninstallCliFromPath: () => ipcRenderer.invoke('cli:uninstall'),
   openInEditor: (path, editor) =>
     ipcRenderer.invoke('shell:openInEditor', { path, editor }),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),

@@ -675,6 +675,9 @@ interface AdeState {
   setChallengeWheelOpen: (open: boolean) => void;
   soundboardOpen: boolean;
   setSoundboardOpen: (open: boolean) => void;
+  pendingComposerInsert: { id: number; text: string } | null;
+  insertIntoComposer: (text: string) => void;
+  clearComposerInsert: () => void;
   soundboardSettings: SoundboardSettings;
   soundboardLastEvent: SoundboardPlayEvent | null;
   soundboardCooldownUntil: number;
@@ -3289,6 +3292,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set((s) => ({ challengeWheelOpen, bingoOpen: challengeWheelOpen ? false : s.bingoOpen })),
   soundboardOpen: false,
   setSoundboardOpen: (soundboardOpen) => set({ soundboardOpen }),
+  pendingComposerInsert: null,
+  insertIntoComposer: (text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    set({ pendingComposerInsert: { id: Date.now() + Math.random(), text: trimmed } });
+  },
+  clearComposerInsert: () => set({ pendingComposerInsert: null }),
   soundboardSettings: loadSoundboardSettings(),
   soundboardLastEvent: null,
   soundboardCooldownUntil: 0,

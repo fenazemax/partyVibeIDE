@@ -20,6 +20,90 @@ export type MarkdownBlock =
 
 const SAFE_LINK_PROTOCOL_RE = /^(https?:|mailto:|file:)/i;
 
+export interface MarkdownTocItem {
+  id: string;
+  level: 1 | 2 | 3 | 4 | 5 | 6;
+  text: string;
+}
+
+export interface ParsedFrontmatter {
+  frontmatter: Array<{ key: string; value: string }>;
+  body: string;
+}
+
+export function slugifyHeading(text: string): string {
+  const cleaned = text
+    .toLowerCase()
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-');
+  return cleaned || 'section';
+}
+
+export function extractMarkdownToc(blocks: MarkdownBlock[]): MarkdownTocItem[] {
+  const counts = new Map<string, number>();
+  const toc: MarkdownTocItem[] = [];
+  for (const block of blocks) {
+    if (block.type !== 'heading') continue;
+    const base = slugifyHeading(block.text);
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    const id = seen === 0 ? base : `${base}-${seen + 1}`;
+    toc.push({ id, level: block.level, text: block.text });
+  }
+  return toc;
+}
+
+export function extractYamlFrontmatter(raw: string): ParsedFrontmatter {
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  if (!normalized.startsWith('---\n')) {
+    return { frontmatter: [], body: raw };
+  }
+  const endIdx = normalized.indexOf('\n---', 4);
+  if (endIdx === -1) {
+    return { frontmatter: [], body: raw };
+  }
+  const afterClose = normalized.slice(endIdx + 4);
+  if (afterClose.length > 0 && afterClose[0] !== '\n') {
+    return { frontmatter: [], body: raw };
+  }
+  const yamlBlock = normalized.slice(4, endIdx);
+  const frontmatter: Array<{ key: string; value: string }> = [];
+  for (const line of yamlBlock.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = trimmed.slice(0, colonIdx).trim();
+    const value = trimmed.slice(colonIdx + 1).trim().replace(/^["']|["']$/g, '');
+    if (key) {
+      frontmatter.push({ key, value });
+    }
+  }
+  const body = afterClose.startsWith('\n') ? afterClose.slice(1) : afterClose;
+  return { frontmatter, body };
+}
+
+export function parseTaskListItem(item: string): { checked: boolean; text: string } | null {
+  const match = item.match(/^\[([ xX])\]\s+([\s\S]*)$/);
+  if (!match) return null;
+  return {
+    checked: match[1]!.toLowerCase() === 'x',
+    text: match[2]!,
+  };
+}
+
+export function isAnchorHref(href: string): boolean {
+  return /^#[a-zA-Z0-9\p{L}\p{N}_-]+$/u.test(href.trim());
+}
+
+export function isMarkdownFileName(nameOrPath: string): boolean {
+  return /\.(?:md|markdown|mdx)$/i.test(nameOrPath.trim());
+}
+
 export function isSafeMarkdownHref(href: string): boolean {
   return SAFE_LINK_PROTOCOL_RE.test(href.trim());
 }
