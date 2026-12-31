@@ -717,7 +717,7 @@ export function AgentQuestionDialog({
   );
 
   return (
-    <div className="shrink-0 z-20 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/95 px-4 py-3 backdrop-blur-sm">
+    <div className="shrink-0 z-20 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] px-4 py-3">
       {card}
     </div>
   );

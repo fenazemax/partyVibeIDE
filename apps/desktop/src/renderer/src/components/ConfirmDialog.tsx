@@ -109,7 +109,7 @@ export function ConfirmDialog() {
                 <p className="whitespace-pre-line">{confirmDialog.description}</p>
               )}
               {confirmDialog.warning && (
-                <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[12px] text-amber-200">
+                <div className="rounded-md border border-[var(--sem-warn)]/35 bg-[var(--sem-warn)]/10 px-2.5 py-2 text-[12px] text-[var(--sem-warn)]">
                   {confirmDialog.warning}
                 </div>
               )}

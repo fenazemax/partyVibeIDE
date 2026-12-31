@@ -319,7 +319,7 @@ export function MediaLightboxModal({
             </div>
           ) : currentError && !displaySrc ? (
             <div className="flex flex-col items-center gap-3 rounded-xl border border-white/15 bg-black/60 px-6 py-5 text-center text-white/85">
-              <div className="text-[13.5px] text-red-300">{currentError}</div>
+              <div className="text-[13.5px] text-[var(--sem-del)]">{currentError}</div>
               {item.loadSrc && !item.offline && (
                 <button
                   type="button"
