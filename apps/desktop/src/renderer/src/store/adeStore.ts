@@ -196,7 +196,7 @@ const activeRunIdBySession = new Map<string, string>();
 function persistSessionToBackend(session: AgentChatSession): void {
   pendingSessionUpserts.add(session.id);
   const promise = window.partyvibe.upsertSession?.(toUnifiedSessionRecord(session));
-  if (!promise) {
+  if (promise === undefined) {
     pendingSessionUpserts.delete(session.id);
     return;
   }

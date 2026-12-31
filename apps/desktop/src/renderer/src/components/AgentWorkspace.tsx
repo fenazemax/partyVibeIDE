@@ -235,14 +235,21 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const [previewLightboxSrc, setPreviewLightboxSrc] = useState<string | null>(null);
   const draft = drafts[draftKey];
   const prompt = draft?.text ?? '';
-  const setPrompt = (text: string) => setDrafts((prev) => ({
-    ...prev, [draftKey]: {
-      text,
-      // Editing a held draft (including removing a secret prefix) cannot silently make it public.
-      audience: sensitivePrompt(text) || (prev[draftKey]?.text && prev[draftKey]?.audience !== audience)
-        ? '' : audience,
-    },
-  }));
+  const setPrompt = useCallback(
+    (text: string) =>
+      setDrafts((prev) => ({
+        ...prev,
+        [draftKey]: {
+          text,
+          // Editing a held draft (including removing a secret prefix) cannot silently make it public.
+          audience:
+            sensitivePrompt(text) || (prev[draftKey]?.text && prev[draftKey]?.audience !== audience)
+              ? ''
+              : audience,
+        },
+      })),
+    [draftKey, audience],
+  );
   const attachments = isSpectator ? [] : draftAttachments[draftKey] ?? [];
   // A draft typed offline, privately or in another room needs a fresh sharing decision.
   const held = Boolean(prompt && draft?.audience !== audience);
@@ -350,44 +357,52 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     window.addEventListener('blur', onUp);
   };
 
-  const loadModels = (agent: AgentType, forceRefresh = false) => {
-    if (agent === 'pty') return;
-    const request = ++modelsRequest.current;
-    setModelError('');
-    setLoadingModels(true);
-    void window.partyvibe
-      .fetchAgentModels(agent, forceRefresh, activeWorktree?.path)
-      .then((list) => {
-        if (request === modelsRequest.current && list.length > 0) {
-          setModelsByAgent((prev) => ({ ...prev, [agent]: list }));
-        }
-      })
-      .catch((err) => {
-        if (request === modelsRequest.current) {
-          setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
-        }
-      })
-      .finally(() => {
-        if (request === modelsRequest.current) setLoadingModels(false);
-      });
-  };
+  const activeWorktreeId = activeWorktree?.id;
+  const activeWorktreePath = activeWorktree?.path;
+  const modelsByAgentRef = useRef(modelsByAgent);
+  modelsByAgentRef.current = modelsByAgent;
+
+  const loadModels = useCallback(
+    (agent: AgentType, forceRefresh = false) => {
+      if (agent === 'pty') return;
+      const request = ++modelsRequest.current;
+      setModelError('');
+      setLoadingModels(true);
+      void window.partyvibe
+        .fetchAgentModels(agent, forceRefresh, activeWorktreePath)
+        .then((list) => {
+          if (request === modelsRequest.current && list.length > 0) {
+            setModelsByAgent((prev) => ({ ...prev, [agent]: list }));
+          }
+        })
+        .catch((err) => {
+          if (request === modelsRequest.current) {
+            setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
+          }
+        })
+        .finally(() => {
+          if (request === modelsRequest.current) setLoadingModels(false);
+        });
+    },
+    [activeWorktreePath],
+  );
 
   useEffect(() => {
     ++modelsRequest.current;
     setModelError('');
     setLoadingModels(false);
-    if (isTui || !agents.length || selectedAgent === 'pty' || !activeWorktree) return;
+    if (isTui || !agents.length || selectedAgent === 'pty' || !activeWorktreeId) return;
     if (selectedAgent === 'opencode') setModelsByAgent((prev) => ({ ...prev, opencode: undefined }));
-    if (selectedAgent === 'opencode' || !modelsByAgent[selectedAgent]) {
+    if (selectedAgent === 'opencode' || !modelsByAgentRef.current[selectedAgent]) {
       loadModels(selectedAgent, false);
     }
-  }, [selectedAgent, activeWorktree?.id, agents.length, isTui]);
+  }, [selectedAgent, activeWorktreeId, agents.length, isTui, loadModels]);
 
   useEffect(() => {
-    if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree ||
+    if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktreePath ||
         useAdeStore.getState().chatEventsBySession[localKey]) return;
     let active = true;
-    void window.partyvibe.openCodeHistory(chatId, activeWorktree.path).then((events) => {
+    void window.partyvibe.openCodeHistory(chatId, activeWorktreePath).then((events) => {
       if (!active) return;
       useAdeStore.setState((s) => {
         const recent = s.chatEventsBySession[localKey];
@@ -399,12 +414,12 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
       if (active) useAdeStore.getState().setToast('Не удалось открыть сессию OpenCode. Доступен новый чат.');
     });
     return () => { active = false; };
-  }, [localKey, activeWorktree?.path, isTui]);
+  }, [localKey, activeWorktreePath, isTui, selectedAgent, chatId]);
 
   useEffect(() => {
-    if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktree) return;
-    void loadPendingOpenCodeQuestions(chatId, activeWorktree.path);
-  }, [selectedAgent, chatId, localKey, activeWorktree?.path, loadPendingOpenCodeQuestions, isTui]);
+    if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktreePath) return;
+    void loadPendingOpenCodeQuestions(chatId, activeWorktreePath);
+  }, [selectedAgent, chatId, localKey, activeWorktreePath, loadPendingOpenCodeQuestions, isTui]);
 
   const currentWorktreeId = activeRemoteWorktree?.id ?? activeWorktree?.id ?? null;
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
@@ -560,13 +575,16 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     }));
   };
 
+  const eventsLenRef = useRef(events.length);
+  eventsLenRef.current = events.length;
+
   useEffect(() => {
     setCommentingAnchor(null);
     setCommentText('');
     setSelectedScript('');
     setIsAwayFromBottom(false);
     setHasUnreadBelow(false);
-    prevEventsLenRef.current = events.length;
+    prevEventsLenRef.current = eventsLenRef.current;
     requestAnimationFrame(() => {
       bottomRef.current?.scrollIntoView({ behavior: 'auto' });
     });
@@ -595,73 +613,6 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [previewLightboxSrc]);
-
-  // Empty state (no local or remote worktree selected)
-  if (!activeWorktree && !activeRemoteWorktree) {
-    return (
-      <section className="flex h-full items-center justify-center bg-[var(--bg-canvas)] px-8">
-        <WorktreeTerminals key="terminals" panel="agent" />
-        <div className="w-full max-w-md space-y-5">
-          <div className="space-y-2">
-            <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
-              Открой проект для работы с агентом
-            </h1>
-            <p className="text-[14px] leading-relaxed text-[var(--text-secondary)]">
-              Каждый проект получает собственный Git и локальный CodeGraph автоматически.
-              Создавай отдельные worktree под задачи или переключись во вкладку «Пати» слева.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => void addProject()}
-              className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
-            >
-              <FolderPlus className="h-4 w-4" />
-              Открыть папку
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowCreateForm((v) => !v)}
-              className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-strong)] px-4 py-2.5 text-[14px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)]"
-            >
-              <Plus className="h-4 w-4" />
-              Новый проект
-            </button>
-          </div>
-
-          {showCreateForm && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!newName.trim()) return;
-                void createNewProject(newName);
-                setNewName('');
-                setShowCreateForm(false);
-              }}
-              className="flex gap-2 border-t border-[var(--border-hairline)] pt-4"
-            >
-              <input
-                type="text"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="Имя папки проекта, например my-party-app"
-                autoFocus
-                className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-              />
-              <button
-                type="submit"
-                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-[14px] font-medium text-white hover:bg-[var(--accent-hover)]"
-              >
-                Выбрать место
-              </button>
-            </form>
-          )}
-        </div>
-      </section>
-    );
-  }
 
   const remoteTerminalAvailable = Boolean(
     activeRemoteWorktree?.isOnline && activeRemoteWorktree.visibility === 'party',
@@ -780,7 +731,9 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const handleSubmitRef = useRef(handleSubmit);
   handleSubmitRef.current = handleSubmit;
 
-  const canDictate = isSpectator || (agents.length > 0 && selectedAgent !== 'pty');
+  const canDictate =
+    Boolean(activeWorktree || activeRemoteWorktree) &&
+    (isSpectator || (agents.length > 0 && selectedAgent !== 'pty'));
 
   const processRecordedAudio = useCallback(
     async (recorded: RecordedAudio) => {
@@ -947,6 +900,73 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [canDictate, cancelDictation, dictationState, startDictation, stopDictation]);
+
+  // Empty state (no local or remote worktree selected)
+  if (!activeWorktree && !activeRemoteWorktree) {
+    return (
+      <section className="flex h-full items-center justify-center bg-[var(--bg-canvas)] px-8">
+        <WorktreeTerminals key="terminals" panel="agent" />
+        <div className="w-full max-w-md space-y-5">
+          <div className="space-y-2">
+            <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+              Открой проект для работы с агентом
+            </h1>
+            <p className="text-[14px] leading-relaxed text-[var(--text-secondary)]">
+              Каждый проект получает собственный Git и локальный CodeGraph автоматически.
+              Создавай отдельные worktree под задачи или переключись во вкладку «Пати» слева.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void addProject()}
+              className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)]"
+            >
+              <FolderPlus className="h-4 w-4" />
+              Открыть папку
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-strong)] px-4 py-2.5 text-[14px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)]"
+            >
+              <Plus className="h-4 w-4" />
+              Новый проект
+            </button>
+          </div>
+
+          {showCreateForm && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newName.trim()) return;
+                void createNewProject(newName);
+                setNewName('');
+                setShowCreateForm(false);
+              }}
+              className="flex gap-2 border-t border-[var(--border-hairline)] pt-4"
+            >
+              <input
+                type="text"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="Имя папки проекта, например my-party-app"
+                autoFocus
+                className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-[14px] font-medium text-white hover:bg-[var(--accent-hover)]"
+              >
+                Выбрать место
+              </button>
+            </form>
+          )}
+        </div>
+      </section>
+    );
+  }
 
   const turns = groupEventsIntoTurns(events);
 

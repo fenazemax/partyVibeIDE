@@ -75,16 +75,18 @@ export function AgentQuestionDialog({
   const [submitting, setSubmitting] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
 
+  const currentRequestId = current?.requestId;
+
   useEffect(() => {
     setActiveStep(0);
     setSelectedByKey({});
     setCustomByKey({});
     setBoolByKey({});
     setSubmitting(false);
-    if (current && !isSpectator) {
+    if (currentRequestId && !isSpectator) {
       queueMicrotask(() => cardRef.current?.focus());
     }
-  }, [current?.requestId, isSpectator]);
+  }, [currentRequestId, isSpectator]);
 
   if (!current) return null;
 

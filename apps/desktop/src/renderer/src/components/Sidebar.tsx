@@ -253,9 +253,10 @@ export function Sidebar() {
   useEffect(() => {
     if (party?.serverUrl) setServerUrl(party.serverUrl);
   }, [party?.serverUrl]);
+  const partyUserId = party?.user?.id;
   useEffect(() => {
-    if (party?.user) setLoginPassword('');
-  }, [party?.user?.id]);
+    if (partyUserId) setLoginPassword('');
+  }, [partyUserId]);
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});

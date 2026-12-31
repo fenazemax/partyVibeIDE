@@ -33,6 +33,7 @@ apps/server/data/
 /data/
 artifacts/
 grill-me/
+desgin-review/
 
 # OS & Editor
 .DS_Store

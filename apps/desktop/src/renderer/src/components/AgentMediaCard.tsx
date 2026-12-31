@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Film, Image as ImageIcon, Play, RefreshCw, WifiOff } from 'lucide-react';
 import type { AgentMediaKind } from '@partyvibe/shared';
 import {
@@ -36,7 +36,10 @@ interface AgentMediaCardProps {
 export function AgentMediaCard({ media, context, onOpen }: AgentMediaCardProps) {
   const isRemote = Boolean(context?.remoteWorktreeId);
   const remoteOffline = isRemote && context?.remoteIsOnline === false;
-  const remoteRef = media.mediaId ? { mediaId: media.mediaId } : { relPath: media.relPath };
+  const remoteRef = useMemo(
+    () => (media.mediaId ? { mediaId: media.mediaId } : { relPath: media.relPath }),
+    [media.mediaId, media.relPath],
+  );
 
   const localSrc = !isRemote
     ? media.mediaId
@@ -93,8 +96,7 @@ export function AgentMediaCard({ media, context, onOpen }: AgentMediaCardProps) 
     context?.remoteWorktreeId,
     media.kind,
     media.previewDataUrl,
-    media.mediaId,
-    media.relPath,
+    remoteRef,
     remoteOffline,
     remoteSrc,
   ]);

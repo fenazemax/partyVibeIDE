@@ -8,10 +8,13 @@ import { threadEvents, threadList, type LiveDraft } from '../store/threads';
 // Clear the old audience on navigation, privacy changes or submission. Never queue drafts offline.
 export function useLiveDraft(target: ThreadTarget | undefined, text: string) {
   const key = target && text ? JSON.stringify(target) : '';
+  const targetRef = useRef(target);
+  targetRef.current = target;
   const latest = useRef(text);
   useEffect(() => { latest.current = text; }, [text]);
   useEffect(() => {
-    if (!key || !target) return;
+    const activeTarget = targetRef.current;
+    if (!key || !activeTarget) return;
     let sent = '';
     let lastSent = 0;
     // Throttle continuously typed input and refresh the receiver's expiry while idle.
@@ -19,11 +22,11 @@ export function useLiveDraft(target: ThreadTarget | undefined, text: string) {
       if (latest.current === sent && Date.now() - lastSent < 5000) return;
       lastSent = Date.now();
       sent = latest.current;
-      void window.partyvibe.partyDraft(target, sent).catch(() => {});
+      void window.partyvibe.partyDraft(activeTarget, sent).catch(() => {});
     }, 180);
     return () => {
       window.clearInterval(timer);
-      if (sent) void window.partyvibe.partyDraft(target, '').catch(() => {});
+      if (sent) void window.partyvibe.partyDraft(activeTarget, '').catch(() => {});
     };
   }, [key]);
 }
