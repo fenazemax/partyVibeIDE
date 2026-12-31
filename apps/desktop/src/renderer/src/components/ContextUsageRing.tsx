@@ -133,21 +133,21 @@ export function ContextUsageRing({
     metrics.level === 'critical'
       ? 'var(--sem-del)'
       : metrics.level === 'warning'
-        ? '#f59e0b'
+        ? 'var(--sem-warn)'
         : 'var(--accent)';
 
   const textColorClass =
     metrics.level === 'critical'
       ? 'text-[var(--sem-del)]'
       : metrics.level === 'warning'
-        ? 'text-amber-400'
+        ? 'text-[var(--sem-warn)]'
         : 'text-[var(--text-primary)]';
 
   const barBgClass =
     metrics.level === 'critical'
       ? 'bg-[var(--sem-del)]'
       : metrics.level === 'warning'
-        ? 'bg-amber-400'
+        ? 'bg-[var(--sem-warn)]'
         : 'bg-[var(--accent)]';
 
   const summaryText = metrics.contextWindow
@@ -223,7 +223,7 @@ export function ContextUsageRing({
           {metrics.contextWindow && (
             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
               <div
-                className={`h-full rounded-full transition-all duration-200 ${barBgClass}`}
+                className={`h-full rounded-full transition-[width,background-color] duration-200 ${barBgClass}`}
                 style={{ width: `${Math.max(metrics.percent > 0 ? 2 : 0, metrics.percent)}%` }}
               />
             </div>

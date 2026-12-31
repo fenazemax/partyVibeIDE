@@ -1741,7 +1741,7 @@ export function Sidebar() {
                               <span
                                 className={`rounded-full p-[1.5px] transition-shadow duration-150 ${
                                   isSpeaking
-                                    ? 'ring-2 ring-[var(--sem-add)] shadow-[0_0_8px_rgba(56,193,114,0.6)]'
+                                    ? 'ring-2 ring-[var(--sem-add)]'
                                     : ''
                                 } ${isLocallyMuted ? 'opacity-50' : ''}`}
                               >
