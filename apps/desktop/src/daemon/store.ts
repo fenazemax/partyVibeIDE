@@ -9,6 +9,7 @@ import type {
   ProjectRecord,
   SttProvider,
   TinyAsrLanguage,
+  UiSetupPreference,
   VoiceDictationSettings,
   VoiceDictationSettingsUpdate,
   WorktreeVisibility,
@@ -64,6 +65,7 @@ export interface PersistedState {
   worktreeVisibility: Record<string, WorktreeVisibility>;
   preferredEditor: 'code' | 'cursor';
   minimizeToTray: boolean;
+  uiSetupMode?: UiSetupPreference;
   partyChatWindowBounds?: WindowBounds;
   streamPopoutWindowBounds?: WindowBounds;
   voiceDictation?: PersistedVoiceDictationConfig;
@@ -77,6 +79,7 @@ const DEFAULT_STATE: PersistedState = {
   worktreeVisibility: {},
   preferredEditor: 'code',
   minimizeToTray: true,
+  uiSetupMode: 'ask',
   party: {
     serverUrl: 'http://127.0.0.1:4780',
     token: null,
@@ -361,6 +364,22 @@ export class LocalStateStore {
     this.state.party = { ...this.state.party, ...patch };
     this.save();
     return this.state.party;
+  }
+
+  getUiSetupMode(): UiSetupPreference {
+    const raw = this.state.uiSetupMode;
+    if (raw === 'ask' || raw === 'full' || raw === 'minimal' || raw === 'off') {
+      return raw;
+    }
+    return 'ask';
+  }
+
+  setUiSetupMode(mode: UiSetupPreference): UiSetupPreference {
+    const next: UiSetupPreference =
+      mode === 'ask' || mode === 'full' || mode === 'minimal' || mode === 'off' ? mode : 'ask';
+    this.state.uiSetupMode = next;
+    this.save();
+    return next;
   }
 
   getVoiceDictationRaw(): PersistedVoiceDictationConfig {

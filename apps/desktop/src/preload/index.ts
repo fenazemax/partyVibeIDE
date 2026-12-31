@@ -48,6 +48,11 @@ import type {
   StreamInfo,
   TinyAsrAssetId,
   TinyAsrModelStatus,
+  UiSetupApplyOptions,
+  UiSetupApplyResult,
+  UiSetupFilePlanEntry,
+  UiSetupInspection,
+  UiSetupPreference,
   UnifiedSessionRecord,
   VoiceDictationSettings,
   VoiceDictationSettingsUpdate,
@@ -73,6 +78,8 @@ export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
   getMinimizeToTray: () => Promise<boolean>;
   setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
+  getUiSetupMode: () => Promise<UiSetupPreference>;
+  setUiSetupMode: (mode: UiSetupPreference) => Promise<UiSetupPreference>;
   ensureMicPermission: () => Promise<{ granted: boolean; status: string }>;
   sttGetSettings: () => Promise<VoiceDictationSettings>;
   sttUpdateSettings: (patch: VoiceDictationSettingsUpdate) => Promise<VoiceDictationSettings>;
@@ -132,6 +139,9 @@ export interface PartyVibeAPI {
   removeProject: (projectId: string) => Promise<ProjectRecord[]>;
   getCodeGraphStatus: (projectRoot: string) => Promise<CodeGraphStatus>;
   syncCodeGraph: (projectRoot: string) => Promise<CodeGraphStatus>;
+  inspectProjectUiSetup: (projectRoot: string) => Promise<UiSetupInspection>;
+  planProjectUiSetup: (opts: UiSetupApplyOptions) => Promise<UiSetupFilePlanEntry[]>;
+  applyProjectUiSetup: (opts: UiSetupApplyOptions) => Promise<UiSetupApplyResult>;
   onCodeGraphStatus: (
     cb: (payload: { projectRoot: string; status: CodeGraphStatus }) => void,
   ) => () => void;
@@ -598,6 +608,8 @@ const api: PartyVibeAPI = {
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
   getMinimizeToTray: () => ipcRenderer.invoke('settings:getMinimizeToTray'),
   setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
+  getUiSetupMode: () => ipcRenderer.invoke('settings:getUiSetupMode'),
+  setUiSetupMode: (mode: UiSetupPreference) => ipcRenderer.invoke('settings:setUiSetupMode', mode),
   ensureMicPermission: () => ipcRenderer.invoke('voice:ensureMicPermission'),
   sttGetSettings: () => ipcRenderer.invoke('stt:getSettings'),
   sttUpdateSettings: (patch) => ipcRenderer.invoke('stt:updateSettings', patch),
@@ -674,6 +686,9 @@ const api: PartyVibeAPI = {
   removeProject: (projectId) => ipcRenderer.invoke('projects:remove', projectId),
   getCodeGraphStatus: (projectRoot) => ipcRenderer.invoke('codegraph:status', projectRoot),
   syncCodeGraph: (projectRoot) => ipcRenderer.invoke('codegraph:sync', projectRoot),
+  inspectProjectUiSetup: (projectRoot) => ipcRenderer.invoke('projects:inspectUiSetup', projectRoot),
+  planProjectUiSetup: (opts) => ipcRenderer.invoke('projects:planUiSetup', opts),
+  applyProjectUiSetup: (opts) => ipcRenderer.invoke('projects:applyUiSetup', opts),
   onCodeGraphStatus: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
