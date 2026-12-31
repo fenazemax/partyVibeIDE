@@ -23,7 +23,7 @@ pnpm test:affected -- --list     # just print the impacted tests and uncovered c
 pnpm test:map                    # regenerate test_map.txt after adding/removing a test file
 pnpm test:map:check              # fail if test_map.txt is stale (CI)
 pnpm lint:ts                     # type-aware ESLint over apps/*/src and packages/*/src
-pnpm test:mutation               # Stryker mutation run for diffTree + commitGraph (~2.5 min, not in PR CI)
+pnpm test:mutation               # Stryker mutation run for diffTree + commitGraph (~2 min, not in PR CI)
 pnpm typecheck
 pnpm test                        # full suite (~43 s)
 ```
@@ -64,7 +64,7 @@ Pre-existing violations are recorded in `eslint-suppressions.json` (33 findings)
 
 ## Mutation testing
 
-`stryker.config.json` mutates `apps/desktop/src/renderer/src/utils/diffTree.ts` and `commitGraph.ts` using the command runner (`scripts/run-mutation-tests.mjs` runs `diff-tree.test.mts`, `commit-graph.test.mts` and `properties.test.mts`). Latest local run: **88.31% mutation score** (135 killed, 1 timeout, 18 survived; `diffTree.ts` 96.6%, `commitGraph.ts` 83.2%) in ~2.5 minutes. It is a health metric, not a CI gate (`thresholds.break: null`): run it when changing these utilities or before a release, and kill surviving mutants with focused tests. The report is written to `reports/mutation/mutation.json` (gitignored). `thresholds` are set to high 90 / low 70 so the report highlights weak files.
+`stryker.config.json` mutates `apps/desktop/src/renderer/src/utils/diffTree.ts` and `commitGraph.ts` using the command runner (`scripts/run-mutation-tests.mjs` runs `diff-tree.test.mts`, `commit-graph.test.mts` and `properties.test.mts`). Latest local run: **79.87% mutation score** (122 killed, 1 timeout, 31 survived; `diffTree.ts` 93.2%, `commitGraph.ts` 71.6%) in ~2 minutes. The score varies between runs because fast-check samples random cases; treat it as a signal, not a fixed KPI (an earlier run scored 88.3%). It is not a CI gate (`thresholds.break: null`): run it when changing these utilities or before a release, and kill surviving mutants with focused tests. The report is written to `reports/mutation/mutation.json` (gitignored). `thresholds` are set to high 90 / low 70 so the report highlights weak files.
 
 ## Not in this change (follow-ups)
 
