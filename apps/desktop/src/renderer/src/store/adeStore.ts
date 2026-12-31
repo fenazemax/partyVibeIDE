@@ -3879,12 +3879,38 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     const wt = get().activeWorktree;
     if (!wt) return;
-    const [diffSummary, fileTree] = await Promise.all([
+    const [diffSummary, fileTree, freshWorktrees] = await Promise.all([
       window.partyvibe.getDiffSummary(wt.path),
       window.partyvibe.getFileTree(wt.path),
+      typeof window.partyvibe.listWorktrees === 'function'
+        ? window.partyvibe.listWorktrees(wt.projectId).catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (request !== refreshRequest || get().activeWorktree?.id !== wt.id) return;
-    set({ diffSummary, fileTree });
+
+    const updatedWt = freshWorktrees?.find((item) => item.id === wt.id) ?? null;
+    const branchChanged = Boolean(updatedWt && updatedWt.branch !== wt.branch);
+    set((state) => ({
+      diffSummary,
+      fileTree,
+      ...(freshWorktrees
+        ? {
+            worktreesByProject: {
+              ...state.worktreesByProject,
+              [wt.projectId]: freshWorktrees,
+            },
+          }
+        : {}),
+      ...(updatedWt && branchChanged ? { activeWorktree: updatedWt } : {}),
+    }));
+
+    if (
+      branchChanged &&
+      get().party?.connected &&
+      typeof window.partyvibe.partyPublishWorktrees === 'function'
+    ) {
+      void window.partyvibe.partyPublishWorktrees().catch(() => {});
+    }
 
     const currentSelected = get().selectedDiffFile;
     if (currentSelected) {
