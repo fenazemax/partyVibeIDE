@@ -1188,7 +1188,9 @@ impl App {
             }
             let builtin = match text {
                 "/" => Some("/"),
-                "/connect" | "/accounts" => Some("/agents"),
+                "/connect" | "/accounts" | "/agent" => Some("/agents"),
+                "/model" => Some("/models"),
+                "/session" => Some("/sessions"),
                 "/theme" => Some("/themes"),
                 "/inspect" if !self.is_cli_account() => {
                     self.notify("Add a question after /inspect. File access requires approval.");

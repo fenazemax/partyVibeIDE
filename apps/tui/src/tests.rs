@@ -2140,3 +2140,29 @@ fn conpty_decodes_ctrl_and_alt_up_down_csi_sequences() {
         Some(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)))
     );
 }
+
+#[test]
+fn singular_builtin_slash_aliases_work_for_cli_accounts() {
+    let mut app = app();
+    let mut s = bound("a");
+    if let Response::State { ref mut account, .. } = s {
+        *account = Some("cli:opencode".into());
+    }
+    app.receive(s);
+    let _ = wire(&mut app);
+
+    enter(&mut app, "/model");
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"models","account":"cli:opencode"}"#]
+    );
+    key(&mut app, KeyCode::Esc);
+
+    enter(&mut app, "/agent");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    key(&mut app, KeyCode::Esc);
+
+    enter(&mut app, "/session");
+    assert!(app.panel == Some(Panel::Sessions));
+    assert!(wire(&mut app).is_empty());
+}
