@@ -12,7 +12,7 @@ const home = childHome || mkdtempSync(join(tmpdir(), 'partyvibe-smoke-'));
 for (const path of ['home', 'userData', 'sessionData']) app.setPath(path, home);
 if (!childHome) {
   const { PATH, TMPDIR, LANG, DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, WAYLAND_DISPLAY } = process.env;
-  const child = spawnSync(process.execPath, [__filename, '--smoke-child'], {
+  const child = spawnSync(process.execPath, [__filename, '--smoke-child', ...process.argv.slice(2)], {
     stdio: 'inherit', timeout: 60000,
     env: { PATH, TMPDIR, LANG, DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, WAYLAND_DISPLAY,
       PARTYVIBE_SMOKE_HOME: home, HOME: home, USERPROFILE: home, ZDOTDIR: home,
@@ -34,7 +34,7 @@ writeFileSync(join(home, 'partyvibe-state.json'), JSON.stringify({
   projects: [{ id: 'fixture', name: 'fixture', rootPath: project, addedAt: Date.now() }],
 }));
 
-async function smoke(screenshots) {
+async function smoke(screenshots, contextOnly) {
   const csp = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content;
   if (!csp?.split(';').some(rule => rule.trim() === "script-src 'self'")) {
     throw new Error(`Expected production script policy, got: ${csp}`);
@@ -66,6 +66,29 @@ async function smoke(screenshots) {
     window.dispatchEvent(new MouseEvent('mouseup', end));
   }
 
+  if (contextOnly) {
+    const terminalAgent = () => document.querySelector('[aria-label="Выбор агента для терминала"]');
+    await wait('initial terminal', () => terminalAgent()?.value === 'pty');
+    terminalAgent().value = 'claude';
+    terminalAgent().dispatchEvent(new Event('change', { bubbles: true }));
+    tab('Чат').click();
+    const ring = () => document.querySelector('[aria-label^="Заполнение контекста модели:"]');
+    await wait('context indicator', ring);
+    ring().click();
+    const compact = () => [...document.querySelectorAll('button')].find(el => el.textContent.includes('(/compact)'));
+    await wait('context usage in short composer', () => compact()?.offsetHeight);
+    const heading = [...document.querySelectorAll('span')].find(el => el.textContent === 'Контекст модели');
+    for (const el of [heading, compact()]) {
+      const rect = el.getBoundingClientRect();
+      if (!el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + 1))) {
+        throw new Error(`Clipped context popover: ${el.textContent}`);
+      }
+    }
+    if (screenshots) await window.partyvibe.partyRefreshThreadHistory('capture:context');
+    ring().click();
+    await wait('context popover closed', () => !compact()?.offsetHeight);
+    return 'context popover';
+  }
   await wait('Universal PTY', () => document.querySelector('[aria-label="Выбор агента"]')?.value === 'pty'
     && selected('Терминал агента') && innerWidth === 1024 && innerHeight === 640);
   const grid = document.querySelector('header + div');
@@ -671,6 +694,16 @@ app.once('browser-window-created', (_, win) => {
   const screenshots = process.env.PARTYVIBE_SMOKE_SCREENSHOTS;
   stub('party:refreshThreadHistory', async (_, id) => {
     if (id === 'dismissed:logout') return checkProvider.dismiss();
+    if (screenshots && id === 'capture:context') {
+      win.setMinimumSize(980, 640);
+      for (const [w, h] of [[1440, 900], [980, 700]]) {
+        win.setContentSize(w, h);
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const shot = await win.webContents.capturePage();
+        writeFileSync(join(screenshots, `context-${w}.png`), shot.toPNG({ scaleFactor: 1 }));
+      }
+      return;
+    }
     if (screenshots && id === 'viewport:wide') {
       win.setContentSize(1536, 1040);
       return;
@@ -739,6 +772,7 @@ app.once('browser-window-created', (_, win) => {
     win.webContents.send('party:snapshot', snapshot);
     return snapshot;
   });
+  const contextOnly = process.argv.includes('--context-only');
   win.setContentSize(1024, 640);
   function finish(error, result) {
     if (!error && (checks !== 3 || downloads !== 2 || installs !== 1 || links !== 1)) {
@@ -754,8 +788,13 @@ app.once('browser-window-created', (_, win) => {
     const pid = win.webContents.getOSProcessId();
     const sandboxed = app.getAppMetrics().find(metric => metric.pid === pid)?.sandboxed;
     if (process.platform === 'darwin' && !sandboxed) return finish(new Error('Renderer sandbox not confirmed'));
-    win.webContents.executeJavaScript(`(${smoke})(${Boolean(screenshots)})`)
-      .then(result => { checkProvider(); finish(null, { sandboxed, ...result }); }).catch(finish);
+    win.webContents.executeJavaScript(`(${smoke})(${Boolean(screenshots)}, ${contextOnly})`)
+      .then(result => {
+        if (!contextOnly) { checkProvider(); return finish(null, { sandboxed, ...result }); }
+        console.log('PASS:', result);
+        win.destroy();
+        app.exit(0);
+      }).catch(finish);
   });
 });
 require('../out/main/index.js');
