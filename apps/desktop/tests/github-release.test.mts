@@ -8,8 +8,10 @@ import {
   desktopUpdateSource,
   githubReleaseChecksumsUrl,
   githubReleaseDownloadUrl,
+  latestGitHubRelease,
   parseGitHubRelease,
   parseSha256Sums,
+  resetGitHubReleaseCache,
 } from '../src/main/github-release.ts';
 import {
   buildMacUpdateScript,
@@ -278,3 +280,96 @@ test(
     assert.equal(written, 'ok:0.9.7');
   },
 );
+
+test('latestGitHubRelease falls back to releases/latest redirect + SHA256SUMS.txt on 403 rate limit (#177)', async () => {
+  resetGitHubReleaseCache();
+  const sha = 'b'.repeat(64);
+  const calls: string[] = [];
+  const fakeFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.startsWith('https://api.github.com/')) {
+      return new Response(JSON.stringify({ message: 'API rate limit exceeded' }), { status: 403 });
+    }
+    if (url === 'https://github.com/fenazemax/partyVibeIDE/releases/latest') {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://github.com/fenazemax/partyVibeIDE/releases/tag/v0.9.12' },
+      });
+    }
+    if (url === 'https://github.com/fenazemax/partyVibeIDE/releases/download/v0.9.12/SHA256SUMS.txt') {
+      const res = new Response(`${sha}  PartyVibeIDE-0.9.12-win-x64-setup.exe\n`, { status: 200 });
+      Object.defineProperty(res, 'url', { value: url });
+      return res;
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const release = await latestGitHubRelease('win-x64-setup.exe', '0.9.11', fakeFetch);
+  assert.deepEqual(release, {
+    version: '0.9.12',
+    assetName: 'PartyVibeIDE-0.9.12-win-x64-setup.exe',
+    page: 'https://github.com/fenazemax/partyVibeIDE/releases/tag/v0.9.12',
+  });
+  assert.equal(calls.length, 3);
+
+  // Up-to-date version via redirect returns undefined without fetching SHA256SUMS.txt
+  calls.length = 0;
+  const upToDate = await latestGitHubRelease('win-x64-setup.exe', '0.9.12', fakeFetch);
+  assert.equal(upToDate, undefined);
+  assert.equal(calls.length, 2);
+});
+
+test('latestGitHubRelease redirect fallback rejects invalid Location or missing asset checksum (#177)', async () => {
+  resetGitHubReleaseCache();
+  const badRedirectFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.startsWith('https://api.github.com/')) return new Response('', { status: 403 });
+    return new Response(null, {
+      status: 302,
+      headers: { location: 'https://evil.example/fenazemax/partyVibeIDE/releases/tag/v9.9.9' },
+    });
+  };
+  await assert.rejects(() => latestGitHubRelease('win-x64-setup.exe', '0.9.11', badRedirectFetch));
+
+  const missingAssetFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.startsWith('https://api.github.com/')) return new Response('', { status: 429 });
+    if (url.endsWith('/releases/latest')) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://github.com/fenazemax/partyVibeIDE/releases/tag/v0.9.12' },
+      });
+    }
+    const res = new Response(`${'c'.repeat(64)}  PartyVibeIDE-0.9.12-mac-arm64.dmg\n`, { status: 200 });
+    Object.defineProperty(res, 'url', { value: url });
+    return res;
+  };
+  await assert.rejects(() => latestGitHubRelease('win-x64-setup.exe', '0.9.11', missingAssetFetch));
+});
+
+test('latestGitHubRelease caches ETag and reuses payload on 304 Not Modified (#177)', async () => {
+  resetGitHubReleaseCache();
+  let seenIfNoneMatch: string | null = null;
+  let callCount = 0;
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    callCount += 1;
+    const headers = new Headers(init?.headers);
+    seenIfNoneMatch = headers.get('if-none-match');
+    if (callCount === 1) {
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { etag: '"etag-v092"' },
+      });
+    }
+    return new Response(null, { status: 304 });
+  };
+
+  const first = await latestGitHubRelease('mac-arm64.dmg', '0.9.1', fakeFetch);
+  assert.equal(first?.version, '0.9.2');
+  assert.equal(seenIfNoneMatch, null);
+
+  const second = await latestGitHubRelease('mac-arm64.dmg', '0.9.1', fakeFetch);
+  assert.equal(second?.version, '0.9.2');
+  assert.equal(seenIfNoneMatch, '"etag-v092"');
+});
