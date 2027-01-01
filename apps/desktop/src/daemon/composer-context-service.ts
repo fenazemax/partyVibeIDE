@@ -96,9 +96,9 @@ function commandDirs(provider: Exclude<AgentType, 'pty'>, worktreePath: string, 
       project('.kimi/commands', 'command'),
       project('.kimi/skills', 'skill'),
     ],
-    cursor: [
-      project('.cursor/commands', 'command'),
-      project('.cursor/skills', 'skill'),
+    grok: [
+      project('.grok/commands', 'command'),
+      project('.grok/skills', 'skill'),
     ],
     agy: [
       project('.agy/commands', 'command'),
@@ -136,9 +136,9 @@ function commandDirs(provider: Exclude<AgentType, 'pty'>, worktreePath: string, 
       global('.config/kimi/commands', 'command'),
       global('.config/kimi/skills', 'skill'),
     ],
-    cursor: [
-      global('.cursor/commands', 'command'),
-      global('.cursor/skills', 'skill'),
+    grok: [
+      global('.grok/commands', 'command'),
+      global('.grok/skills', 'skill'),
     ],
     agy: [
       global('.agy/commands', 'command'),

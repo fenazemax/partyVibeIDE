@@ -106,6 +106,31 @@ test('worktreePrefs persists per-worktree modes, agents, models, effort and sani
     const fallback = loadPersistedWorktreePrefs();
     assert.deepEqual(fallback.byWorktree, {});
     assert.equal(fallback.lastAgent, 'agy');
+
+    // Legacy 'cursor' agent preferences map cleanly to 'grok' (#181)
+    map.set(LEGACY_AGENT_STORAGE_KEY, 'cursor');
+    map.set(
+      WORKTREE_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        lastAgent: 'cursor',
+        byWorktree: {
+          'wt-cur': {
+            centerMode: 'chat',
+            chatAgent: 'cursor',
+            tuiAgent: 'cursor',
+            ptyAgent: 'cursor',
+            modelByAgent: { cursor: 'composer-1', grok: 'grok-4.7' },
+            effort: 'high',
+          },
+        },
+      }),
+    );
+    const migrated = loadPersistedWorktreePrefs();
+    assert.equal(migrated.lastAgent, 'grok');
+    assert.equal(migrated.byWorktree['wt-cur']?.chatAgent, 'grok');
+    assert.equal(migrated.byWorktree['wt-cur']?.tuiAgent, 'grok');
+    assert.equal(migrated.byWorktree['wt-cur']?.ptyAgent, 'grok');
+    assert.deepEqual(migrated.byWorktree['wt-cur']?.modelByAgent, { grok: 'grok-4.7' });
   } finally {
     delete (globalThis as unknown as Record<string, unknown>).localStorage;
   }
@@ -114,6 +139,8 @@ test('worktreePrefs persists per-worktree modes, agents, models, effort and sani
 test('parseTuiAccountAgent and reconcileWorktreePrefsWithAgents handle TUI accounts and unavailable CLIs', () => {
   assert.equal(parseTuiAccountAgent('cli:claude'), 'claude');
   assert.equal(parseTuiAccountAgent('cli:agy'), 'agy');
+  assert.equal(parseTuiAccountAgent('cli:grok'), 'grok');
+  assert.equal(parseTuiAccountAgent('cli:cursor'), 'grok');
   assert.equal(parseTuiAccountAgent('cli:pty'), null);
   assert.equal(parseTuiAccountAgent('chatgpt:acct-1'), null);
   assert.equal(parseTuiAccountAgent(undefined), null);

@@ -9,7 +9,7 @@ export const AgentTypeSchema = z.enum([
   'agy',
   'opencode',
   'kimi',
-  'cursor',
+  'grok',
   'pty',
 ]);
 export type AgentType = z.infer<typeof AgentTypeSchema>;
@@ -256,7 +256,7 @@ export function resolveKnownModelContextWindow(
       return 1_000_000;
     case 'opencode':
       return 200_000;
-    case 'cursor':
+    case 'grok':
       return 200_000;
     default:
       return undefined;

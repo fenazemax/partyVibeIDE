@@ -1621,7 +1621,7 @@ function registerIpcHandlers(): void {
   handleIpc(
     'composer:commands',
     async (_e, opts: { agentType: AgentType; cwd: string }) => {
-      if (!opts || !['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor'].includes(opts.agentType)) {
+      if (!opts || !['agy', 'claude', 'codex', 'opencode', 'kimi', 'grok'].includes(opts.agentType)) {
         return [];
       }
       const agentType = opts.agentType as Exclude<AgentType, 'pty'>;

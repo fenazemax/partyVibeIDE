@@ -80,7 +80,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   claude: 'Claude',
   agy: 'Antigravity',
   kimi: 'Kimi',
-  cursor: 'Cursor',
+  grok: 'Grok',
   gemini: 'Gemini',
 };
 

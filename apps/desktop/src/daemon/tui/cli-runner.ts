@@ -11,6 +11,7 @@ import {
   REGISTERED_AGENTS,
   resolveAgentLaunch,
   type AgentEffort,
+  type AgentOutputParserState,
 } from '@partyvibe/agent-adapters';
 import { formatUserError, redactSecrets, type AgentType } from '@partyvibe/shared';
 import { AgentError, type ToolCallRecord, type TuiSubagentRecord } from './runtime';
@@ -191,6 +192,7 @@ export async function runCliTurn(opts: {
     opts.signal.addEventListener('abort', onAbort, { once: true });
 
     const subagents = new Map<string, TuiSubagentRecord>();
+    const parserState: AgentOutputParserState = {};
     const emitSubagents = () => {
       if (opts.onSubagents && subagents.size > 0) {
         opts.onSubagents(Array.from(subagents.values()));
@@ -223,7 +225,7 @@ export async function runCliTurn(opts: {
         emitSubagents();
       }
 
-      const events = parseAgentOutputLine(line, messageId);
+      const events = parseAgentOutputLine(line, messageId, parserState);
       for (const ev of events) {
         if (ev.type === 'assistant_text' && ev.delta) {
           emitted = true;

@@ -83,16 +83,16 @@ test('extractAgentSessionId extracts session/conversation/thread IDs for agy, cl
   );
   assert.equal(
     extractAgentSessionId(
-      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cursor-sess-77' }),
-      'cursor',
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'grok-sess-77' }),
+      'grok',
     ),
-    'cursor-sess-77',
+    'grok-sess-77',
   );
   assert.equal(extractAgentSessionId('plain text output', 'agy'), null);
   assert.equal(extractAgentSessionId('{"event":"init","conversation_id":"   "}', 'agy'), null);
 });
 
-test('buildPromptArgs builds fresh and resumed CLI args for agy, claude, codex, opencode, kimi, cursor', () => {
+test('buildPromptArgs builds fresh and resumed CLI args for agy, claude, codex, opencode, kimi, grok', () => {
   const agy = getAgentDescriptor('agy')!;
   assert.ok(!agy.buildPromptArgs('hello').includes('--resume'));
   const agyResumed = agy.buildPromptArgs('hello', 'model-x', 'high', undefined, 'conv-1');
@@ -136,28 +136,44 @@ test('buildPromptArgs builds fresh and resumed CLI args for agy, claude, codex, 
     'hello',
   ]);
 
-  const cursor = getAgentDescriptor('cursor')!;
-  assert.equal(cursor.command, 'cursor-agent');
-  assert.ok(!cursor.buildPromptArgs('hello').includes('--resume'));
-  assert.deepEqual(cursor.buildPromptArgs('hello', 'composer-1', undefined, ['/tmp/a.png'], 'cur-1'), [
+  const grok = getAgentDescriptor('grok')!;
+  assert.equal(grok.command, 'grok');
+  assert.ok(!grok.buildPromptArgs('hello').includes('--resume'));
+  assert.deepEqual(grok.buildPromptArgs('hello', 'grok-4.7', 'high', ['/tmp/a.png'], 'grok-1'), [
     '--resume',
-    'cur-1',
+    'grok-1',
     '-p',
     'hello\n\nAttached image files (inspect them with your file/image reading tool):\n- /tmp/a.png',
+    '--add-dir',
+    '/tmp',
     '--model',
-    'composer-1',
+    'grok-4.7',
+    '--reasoning-effort',
+    'high',
     '--output-format',
     'stream-json',
-    '--stream-partial-output',
-    '--force',
+    '--include-partial-messages',
+    '--always-approve',
   ]);
 });
 
-test('parseAgentOutputLine handles Cursor CLI stream-json thinking, tool_call, and assistant events', () => {
+test('parseAgentOutputLine handles Grok CLI stream-json thinking, tool_call, partial dedup, diagnostics, and usage', () => {
+  const parserState = {};
   assert.deepEqual(
     parseAgentOutputLine(
-      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cur-1' }),
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'grok-1' }),
       'msg-1',
+      parserState,
+    ),
+    [],
+  );
+
+  // Non-JSON diagnostic lines after JSON init must not leak into chat text.
+  assert.deepEqual(
+    parseAgentOutputLine(
+      'Hooks loaded with 1 error. See /hooks or grok inspect.',
+      'msg-1',
+      parserState,
     ),
     [],
   );
@@ -165,13 +181,14 @@ test('parseAgentOutputLine handles Cursor CLI stream-json thinking, tool_call, a
   const thinkEvents = parseAgentOutputLine(
     JSON.stringify({ type: 'thinking', subtype: 'delta', text: 'Checking files...' }),
     'msg-1',
+    parserState,
   );
   assert.equal(thinkEvents.length, 1);
   assert.equal(thinkEvents[0]?.type, 'thinking');
   assert.equal(thinkEvents[0]?.type === 'thinking' ? thinkEvents[0].delta : '', 'Checking files...');
 
   assert.deepEqual(
-    parseAgentOutputLine(JSON.stringify({ type: 'thinking', subtype: 'completed' }), 'msg-1'),
+    parseAgentOutputLine(JSON.stringify({ type: 'thinking', subtype: 'completed' }), 'msg-1', parserState),
     [],
   );
 
@@ -183,6 +200,7 @@ test('parseAgentOutputLine handles Cursor CLI stream-json thinking, tool_call, a
       tool_call: { readToolCall: { args: { path: 'src/index.ts' } } },
     }),
     'msg-1',
+    parserState,
   );
   assert.equal(startTool.length, 1);
   assert.equal(startTool[0]?.type, 'tool_call');
@@ -201,21 +219,68 @@ test('parseAgentOutputLine handles Cursor CLI stream-json thinking, tool_call, a
       tool_call: { readToolCall: { args: { path: 'src/index.ts' }, result: 'export {};' } },
     }),
     'msg-1',
+    parserState,
   );
   assert.equal(doneTool.length, 2);
   assert.equal(doneTool[0]?.type === 'tool_call' ? doneTool[0].status : '', 'done');
   assert.equal(doneTool[1]?.type === 'tool_result' ? doneTool[1].outputSnippet : '', 'export {};');
   assert.equal(doneTool[1]?.type === 'tool_result' ? doneTool[1].exitCode : -1, 0);
 
-  const assistantEvents = parseAgentOutputLine(
+  // Partial assistant deltas with timestamp_ms stream incrementally, and the final summary
+  // assistant message without timestamp_ms is deduplicated instead of doubling output.
+  const partial1 = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+      timestamp_ms: 1798812277679,
+    }),
+    'msg-1',
+    parserState,
+  );
+  const partial2 = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: '!' }] },
+      timestamp_ms: 1798812277715,
+    }),
+    'msg-1',
+    parserState,
+  );
+  const finalDup = parseAgentOutputLine(
     JSON.stringify({
       type: 'assistant',
       message: { role: 'assistant', content: [{ type: 'text', text: 'Done!' }] },
     }),
     'msg-1',
+    parserState,
   );
-  assert.equal(assistantEvents.length, 1);
-  assert.equal(assistantEvents[0]?.type === 'assistant_text' ? assistantEvents[0].delta : '', 'Done!');
+  assert.equal(partial1[0]?.type === 'assistant_text' ? partial1[0].delta : '', 'Done');
+  assert.equal(partial2[0]?.type === 'assistant_text' ? partial2[0].delta : '', '!');
+  assert.deepEqual(finalDup, []);
+
+  // Result usage parses Grok's camelCase cacheReadTokens / cacheWriteTokens / reasoningTokens.
+  const resultEvents = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      result: 'Done!',
+      usage: {
+        inputTokens: 19720,
+        outputTokens: 71,
+        cacheReadTokens: 3036,
+        cacheWriteTokens: 0,
+        reasoningTokens: 50,
+      },
+    }),
+    'msg-1',
+    parserState,
+  );
+  const usageEv = resultEvents.find((e) => e.type === 'context_usage');
+  assert.ok(usageEv && usageEv.type === 'context_usage');
+  assert.equal(usageEv.inputTokens, 19720);
+  assert.equal(usageEv.outputTokens, 71);
+  assert.equal(usageEv.cacheReadTokens, 3036);
+  assert.equal(usageEv.reasoningTokens, 50);
 });
 
 test('buildPromptWithConversationContext formats prior turns and isStaleSessionError detects stale IDs', () => {
@@ -253,6 +318,38 @@ test('LocalStateStore persists, scopes by cwd, and clears agentSessions', (t) =>
   assert.equal(reopened.getAgentSession('agy', 'chat-1'), null);
   assert.equal(reopened.getAgentSession('claude', 'chat-1'), null);
   assert.equal(reopened.getAgentSession('agy', 'chat-2')?.sessionId, 'conv-2');
+});
+
+test('LocalStateStore migrates legacy cursor agentSessions to grok on load (#181)', (t) => {
+  const dir = createTempDir(t, 'partyvibe-cursor-mig-');
+  const statePath = join(dir, 'partyvibe-state.json');
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      projects: [],
+      openCodeSessions: {},
+      agentSessions: {
+        'cursor:chat-old': {
+          agentType: 'cursor',
+          sessionId: 'cur-legacy-1',
+          cwd: '/repo/wt',
+          updatedAt: 1700000000000,
+        },
+      },
+      worktreeVisibility: {},
+      preferredEditor: 'code',
+      minimizeToTray: true,
+      party: {
+        serverUrl: 'http://127.0.0.1:4780',
+        token: null,
+        activeSpaceId: null,
+      },
+    }),
+    'utf8',
+  );
+
+  const store = new LocalStateStore(dir);
+  assert.equal(store.getAgentSession('grok', 'chat-old', '/repo/wt')?.sessionId, 'cur-legacy-1');
 });
 
 test('AgentSessionManager persists sessionId, resumes on turn 2, and isolates chats in same worktree', async (t) => {

@@ -91,7 +91,27 @@ function isRecord(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor']);
+const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi', 'grok']);
+
+function migrateLegacyAgentSessions(
+  raw: Record<string, PersistedAgentSession> | undefined,
+): Record<string, PersistedAgentSession> | undefined {
+  if (!raw || !isRecord(raw)) return raw;
+  let changed = false;
+  const normalized: Record<string, PersistedAgentSession> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    if (isRecord(entry) && (entry as { agentType?: unknown }).agentType === 'cursor') {
+      const nextKey = key.startsWith('cursor:') ? `grok:${key.slice('cursor:'.length)}` : key;
+      if (!(nextKey in normalized)) {
+        normalized[nextKey] = { ...(entry as PersistedAgentSession), agentType: 'grok' };
+      }
+      changed = true;
+    } else {
+      normalized[key] = entry;
+    }
+  }
+  return changed ? normalized : raw;
+}
 
 function validAgentSession(value: unknown): value is PersistedAgentSession {
   if (!isRecord(value)) return false;
@@ -169,7 +189,12 @@ export class LocalStateStore {
     }
 
     // Default absent legacy fields, but never replace malformed data with defaults.
-    const state = { ...defaults, ...parsed, party: { ...defaults.party, ...parsed.party } };
+    const state = {
+      ...defaults,
+      ...parsed,
+      agentSessions: migrateLegacyAgentSessions(parsed.agentSessions) ?? defaults.agentSessions,
+      party: { ...defaults.party, ...parsed.party },
+    };
     if (!validState(state)) throw new Error(invalid);
     if (!state.party.serverUrl) state.party.serverUrl = defaults.party.serverUrl;
     return state;

@@ -70,7 +70,7 @@ interface ActiveHelperMeta {
   reported: boolean;
 }
 
-const VALID_AGENTS = new Set<AgentType>(['claude', 'codex', 'agy', 'opencode', 'kimi', 'cursor']);
+const VALID_AGENTS = new Set<AgentType>(['claude', 'codex', 'agy', 'opencode', 'kimi', 'grok']);
 
 export function buildParentHelpersInstruction(): string {
   return [
