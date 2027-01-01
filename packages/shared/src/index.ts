@@ -27,7 +27,7 @@ export interface UnifiedSessionRecord {
   title: string;
   agentType: AgentType;
   model?: string;
-  effort?: 'low' | 'medium' | 'high' | 'xhigh';
+  effort?: string;
   threadId: string;
   privateChat?: boolean;
   sessionKind?: SessionKind;

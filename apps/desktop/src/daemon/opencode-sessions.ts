@@ -777,7 +777,12 @@ export class OpenCodeSessions {
     const signal = AbortSignal.timeout(15_000);
     const models = await fetchEnabledChatModels(client, directory, signal);
     if (!models.length) throw new Error('Подключи провайдера в OpenCode и обнови список моделей.');
-    const options: Array<{ id: string; label: string; contextWindow?: number }> = [
+    const options: Array<{
+      id: string;
+      label: string;
+      contextWindow?: number;
+      efforts?: string[];
+    }> = [
       { id: '', label: 'OpenCode · по умолчанию' },
     ];
     for (const m of models) {
@@ -786,7 +791,13 @@ export class OpenCodeSessions {
         typeof m.limit?.context === 'number' && m.limit.context > 0
           ? Math.round(m.limit.context)
           : undefined;
-      options.push({ id, label: id, ...(contextWindow ? { contextWindow } : {}) });
+      const efforts = m.variants.length > 0 ? m.variants.map((v) => v.id) : undefined;
+      options.push({
+        id,
+        label: id,
+        ...(contextWindow ? { contextWindow } : {}),
+        ...(efforts ? { efforts } : {}),
+      });
       for (const variant of m.variants) {
         const key = `${id}#${variant.id}`;
         options.push({ id: key, label: key, ...(contextWindow ? { contextWindow } : {}) });

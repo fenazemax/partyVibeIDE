@@ -4452,7 +4452,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             prompt: prompt.trim(),
             ...(hasImages ? { attachments } : {}),
             model: selectedModel.trim() || undefined,
-            effort: selectedEffort,
+            ...(selectedEffort ? { effort: selectedEffort } : {}),
             delivery,
           });
           if (!res.ok) throw new Error('Отправка отменена');
@@ -4530,7 +4530,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       prompt: prompt.trim(),
       ...(hasImages ? { attachments } : {}),
       model: selectedModel.trim() || undefined,
-      effort: selectedEffort,
+      ...(selectedEffort ? { effort: selectedEffort } : {}),
       ...(contextTurns && contextTurns.length > 0 ? { contextTurns } : {}),
       ...(isThisChatRunning ? { delivery: 'steer' as const } : {}),
     });

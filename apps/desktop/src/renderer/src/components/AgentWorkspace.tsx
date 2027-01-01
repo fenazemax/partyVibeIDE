@@ -74,7 +74,12 @@ import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { OwnerChallengeBanner } from './ChallengeWheelWidget';
 import { CanvasToolPopover } from './CanvasToolPopover';
-import { ProviderModelPopover } from './ProviderModelPopover';
+import {
+  ProviderModelPopover,
+  groupModelsIntoFamilies,
+  resolveEffortForFamily,
+  type PopoverModelOption,
+} from './ProviderModelPopover';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
 
 const DEFAULT_CANVAS_COLOR = '#e85d2a';
@@ -308,7 +313,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   };
   const [selectedScript, setSelectedScript] = useState('');
   const [modelsByAgent, setModelsByAgent] = useState<
-    Partial<Record<AgentType, Array<{ id: string; label: string; contextWindow?: number }>>>
+    Partial<Record<AgentType, PopoverModelOption[]>>
   >({});
   const [loadingModels, setLoadingModels] = useState(false);
   const modelsRequest = useRef(0);
@@ -426,6 +431,32 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
       loadModels(selectedAgent, false);
     }
   }, [selectedAgent, activeWorktreeId, agents.length, isTui, loadModels]);
+
+  // Reconcile selectedEffort whenever the fetched model catalog or selectedModel changes
+  useEffect(() => {
+    if (isTui || selectedAgent === 'pty') return;
+    const list = modelsByAgent[selectedAgent];
+    if (!list || list.length === 0) return;
+    const families = groupModelsIntoFamilies(list);
+    const activeFam =
+      families.find(
+        (f) =>
+          f.directId === selectedModel ||
+          f.baseId === selectedModel ||
+          Object.values(f.variants).includes(selectedModel),
+      ) ?? null;
+    if (!activeFam) return;
+    let expectedEffort = resolveEffortForFamily(activeFam, selectedEffort);
+    for (const [eff, variantModelId] of Object.entries(activeFam.variants)) {
+      if (variantModelId === selectedModel) {
+        expectedEffort = eff;
+        break;
+      }
+    }
+    if (expectedEffort !== selectedEffort) {
+      setSelectedEffort(expectedEffort);
+    }
+  }, [isTui, selectedAgent, selectedModel, selectedEffort, modelsByAgent, setSelectedEffort]);
 
   useEffect(() => {
     if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktreePath ||
@@ -1999,7 +2030,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                         if (agent !== selectedAgent) {
                           setSelectedAgent(agent);
                         }
-                        if (effort && effort !== selectedEffort) {
+                        if (effort !== undefined && effort !== selectedEffort) {
                           setSelectedEffort(effort);
                         }
                         setSelectedModel(model);

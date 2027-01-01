@@ -103,8 +103,8 @@ function mapSessionRow(row: RawSessionRow): UnifiedSessionRecord {
     title: String(row.title),
     agentType: normalizeLegacyAgentType(row.agent_type) ?? 'claude',
     ...(row.model ? { model: String(row.model) } : {}),
-    ...(row.effort === 'low' || row.effort === 'medium' || row.effort === 'high' || row.effort === 'xhigh'
-      ? { effort: row.effort }
+    ...(typeof row.effort === 'string' && row.effort.trim()
+      ? { effort: row.effort.trim() }
       : {}),
     threadId: String(row.thread_id),
     ...(row.private_chat ? { privateChat: true } : {}),

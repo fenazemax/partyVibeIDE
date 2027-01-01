@@ -6,12 +6,36 @@ const MAX_PROMPT_BYTES = 16_384;
 const THEMES = ['lucent-orng', 'nord', 'dracula', 'cursor-dark', 'black', 'white'] as const;
 type Theme = typeof THEMES[number];
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
-export type Effort = typeof EFFORTS[number];
+export type Effort = string;
 const DEFAULT_EFFORT: Effort = 'medium';
-type Binding = { account: string; model: string; modelName: string; effort: Effort };
+type Binding = {
+  account: string;
+  model: string;
+  modelName: string;
+  effort: Effort;
+  supportedEfforts?: string[];
+};
 
-function parseEffort(value: unknown): Effort | undefined {
-  return EFFORTS.find((item) => item === value);
+const EFFORT_TOKEN_RE = /^[a-z0-9._-]{1,32}$/i;
+
+function parseLegacyEffort(value: unknown): string | undefined {
+  return typeof value === 'string' && (EFFORTS as readonly string[]).includes(value) ? value : undefined;
+}
+
+function parseEffortToken(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return EFFORT_TOKEN_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function parseSupportedEfforts(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    const tok = parseEffortToken(item);
+    if (tok && !out.includes(tok)) out.push(tok);
+  }
+  return out;
 }
 
 export interface ToolCallRecord {
@@ -138,7 +162,8 @@ export class TuiRuntime {
         CREATE TABLE IF NOT EXISTS bindings (
           session TEXT PRIMARY KEY REFERENCES sessions(id),
           account TEXT NOT NULL, model TEXT NOT NULL, modelName TEXT NOT NULL,
-          effort TEXT NOT NULL DEFAULT 'medium'
+          effort TEXT NOT NULL DEFAULT 'medium',
+          supportedEfforts TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS run_models (run TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS tool_calls (
@@ -161,6 +186,9 @@ export class TuiRuntime {
       const bindingCols = this.db.prepare('PRAGMA table_info(bindings)').all();
       if (!bindingCols.some((col) => col.name === 'effort')) {
         this.db.exec("ALTER TABLE bindings ADD COLUMN effort TEXT NOT NULL DEFAULT 'medium'");
+      }
+      if (!bindingCols.some((col) => col.name === 'supportedEfforts')) {
+        this.db.exec('ALTER TABLE bindings ADD COLUMN supportedEfforts TEXT');
       }
       const messageCols = this.db.prepare('PRAGMA table_info(messages)').all();
       if (!messageCols.some((col) => col.name === 'attachments')) {
@@ -212,20 +240,56 @@ export class TuiRuntime {
   }
 
   private binding(session: string): Binding | undefined {
-    const row = this.db.prepare('SELECT account, model, modelName, effort FROM bindings WHERE session = ?').get(session);
+    const row = this.db
+      .prepare('SELECT account, model, modelName, effort, supportedEfforts FROM bindings WHERE session = ?')
+      .get(session);
     if (row) {
+      let supportedEfforts: string[] | undefined;
+      if (typeof row.supportedEfforts === 'string') {
+        try {
+          supportedEfforts = parseSupportedEfforts(JSON.parse(row.supportedEfforts));
+        } catch {
+          supportedEfforts = undefined;
+        }
+      }
+      const rawEffort = typeof row.effort === 'string' ? row.effort.trim() : '';
+      let effort: Effort;
+      if (supportedEfforts !== undefined) {
+        if (supportedEfforts.length === 0) {
+          effort = '';
+        } else if (rawEffort && supportedEfforts.includes(rawEffort)) {
+          effort = rawEffort;
+        } else {
+          effort = supportedEfforts[0]!;
+        }
+      } else {
+        effort = parseEffortToken(rawEffort) ?? DEFAULT_EFFORT;
+      }
       return {
         account: String(row.account),
         model: String(row.model),
         modelName: String(row.modelName),
-        effort: parseEffort(row.effort) ?? DEFAULT_EFFORT,
+        effort,
+        ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
       };
     }
   }
 
   private bind(session: string, selection: Binding) {
-    this.db.prepare('INSERT OR REPLACE INTO bindings(session, account, model, modelName, effort) VALUES (?, ?, ?, ?, ?)')
-      .run(session, selection.account, selection.model, selection.modelName, selection.effort);
+    const encodedSupported =
+      selection.supportedEfforts !== undefined ? JSON.stringify(selection.supportedEfforts) : null;
+    this.db
+      .prepare(
+        'INSERT OR REPLACE INTO bindings(session, account, model, modelName, effort, supportedEfforts) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        session,
+        selection.account,
+        selection.model,
+        selection.modelName,
+        selection.effort,
+        encodedSupported,
+      );
   }
 
   private create(tree: string, selection?: Binding): string {
@@ -417,17 +481,63 @@ export class TuiRuntime {
       }
       if (session !== pane.session) return reject('Session changed');
       if (cmd.type === 'select') {
-        const { account, model, name, effort: rawEffort } = cmd;
+        const {
+          account,
+          model,
+          name,
+          effort: rawEffort,
+          supportedEfforts: rawSupported,
+          defaultEffort: rawDefaultEffort,
+        } = cmd;
         if (typeof account !== 'string' || !account || typeof model !== 'string' || !model ||
             typeof name !== 'string' || !name) return reject('Choose a model from /models');
-        if (rawEffort !== undefined && !parseEffort(rawEffort)) {
-          return reject('Choose effort: low, medium, high, or xhigh');
-        }
+        const supportedEfforts = parseSupportedEfforts(rawSupported);
+        const defaultEffort = parseEffortToken(rawDefaultEffort);
         const previous = this.binding(session);
-        const effort: Effort =
-          parseEffort(rawEffort) ??
-          (previous && previous.account === account ? previous.effort : DEFAULT_EFFORT);
-        const selection: Binding = { account, model, modelName: name, effort };
+        let effort: Effort;
+
+        if (supportedEfforts !== undefined) {
+          if (supportedEfforts.length === 0) {
+            if (rawEffort !== undefined && rawEffort !== '') {
+              return reject('This model does not support reasoning effort');
+            }
+            effort = '';
+          } else {
+            if (rawEffort !== undefined && rawEffort !== '') {
+              const parsed = parseEffortToken(rawEffort);
+              if (!parsed || !supportedEfforts.includes(parsed)) {
+                return reject(`Choose effort: ${supportedEfforts.join(', ')}`);
+              }
+              effort = parsed;
+            } else if (
+              previous &&
+              previous.account === account &&
+              previous.effort &&
+              supportedEfforts.includes(previous.effort)
+            ) {
+              effort = previous.effort;
+            } else if (defaultEffort && supportedEfforts.includes(defaultEffort)) {
+              effort = defaultEffort;
+            } else {
+              effort = supportedEfforts[0]!;
+            }
+          }
+        } else {
+          if (rawEffort !== undefined && !parseLegacyEffort(rawEffort)) {
+            return reject('Choose effort: low, medium, high, or xhigh');
+          }
+          effort =
+            parseLegacyEffort(rawEffort) ??
+            (previous && previous.account === account ? previous.effort : DEFAULT_EFFORT);
+        }
+
+        const selection: Binding = {
+          account,
+          model,
+          modelName: name,
+          effort,
+          ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
+        };
         // Keep the same session when switching between CLI providers so history stays unified;
         // still isolate distinct native OAuth accounts and unbound local demo transcripts.
         const switchingDistinctNativeAccount =
@@ -446,12 +556,21 @@ export class TuiRuntime {
         return this.snapshot(pane);
       }
       if (cmd.type === 'effort') {
-        const effort = parseEffort(cmd.effort);
-        if (!effort) return reject('Choose effort: low, medium, high, or xhigh');
         const previous = this.binding(session);
         if (!previous) return reject('Choose a provider first with /provider');
+        const token = parseEffortToken(cmd.effort);
+        if (previous.supportedEfforts !== undefined) {
+          if (previous.supportedEfforts.length === 0) {
+            return reject('This model does not support reasoning effort');
+          }
+          if (!token || !previous.supportedEfforts.includes(token)) {
+            return reject(`Choose effort: ${previous.supportedEfforts.join(', ')}`);
+          }
+        } else if (!token || !parseLegacyEffort(token)) {
+          return reject('Choose effort: low, medium, high, or xhigh');
+        }
         if (this.runs.has(session)) return reject('Stop the reply before changing effort');
-        this.bind(session, { ...previous, effort });
+        this.bind(session, { ...previous, effort: token });
         return this.snapshot(pane);
       }
       if (cmd.type === 'older' && typeof cmd.before === 'number' && Number.isSafeInteger(cmd.before) && cmd.before > 0) {

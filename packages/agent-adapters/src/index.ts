@@ -20,6 +20,40 @@ export interface AgentModelOption {
   id: string;
   label: string;
   contextWindow?: number;
+  efforts?: string[];
+  defaultEffort?: string;
+}
+
+export function normalizeEffortList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    let id = '';
+    if (typeof item === 'string') {
+      id = item.trim();
+    } else if (item && typeof item === 'object') {
+      const rec = item as { effort?: unknown; id?: unknown; name?: unknown };
+      if (typeof rec.effort === 'string') id = rec.effort.trim();
+      else if (typeof rec.id === 'string') id = rec.id.trim();
+      else if (typeof rec.name === 'string') id = rec.name.trim();
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function resolveValidEffort(
+  current: string | undefined,
+  efforts?: readonly string[],
+  defaultEffort?: string,
+): string {
+  if (!efforts || efforts.length === 0) return '';
+  if (current && efforts.includes(current)) return current;
+  if (defaultEffort && efforts.includes(defaultEffort)) return defaultEffort;
+  return efforts[0]!;
 }
 
 interface LocalAgentOverride {
@@ -465,7 +499,7 @@ export async function resolveAgentLaunch(command: string): Promise<AgentLaunch> 
   return { ...base, env };
 }
 
-export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export type AgentEffort = string;
 
 export const DEFAULT_IMAGE_ONLY_PROMPT = 'Посмотри прикреплённые изображения.';
 export const DEFAULT_ATTACHMENT_ONLY_PROMPT = 'Посмотри прикреплённые файлы.';
@@ -912,6 +946,10 @@ export function parseCodexModelsOutput(stdout: string): AgentModelOption[] {
       display_name?: unknown;
       displayName?: unknown;
       visibility?: unknown;
+      supported_reasoning_levels?: unknown;
+      supportedReasoningLevels?: unknown;
+      default_reasoning_level?: unknown;
+      defaultReasoningLevel?: unknown;
     }>;
   };
   if (!data || !Array.isArray(data.models)) return [];
@@ -932,7 +970,23 @@ export function parseCodexModelsOutput(stdout: string): AgentModelOption[] {
       (typeof item.display_name === 'string' && item.display_name.trim()) ||
       (typeof item.displayName === 'string' && item.displayName.trim()) ||
       id;
-    out.push({ id, label });
+    const efforts = normalizeEffortList(
+      item.supported_reasoning_levels ?? item.supportedReasoningLevels,
+    );
+    const rawDefault =
+      typeof item.default_reasoning_level === 'string'
+        ? item.default_reasoning_level.trim()
+        : typeof item.defaultReasoningLevel === 'string'
+          ? item.defaultReasoningLevel.trim()
+          : '';
+    const defaultEffort =
+      rawDefault && efforts?.includes(rawDefault) ? rawDefault : undefined;
+    out.push({
+      id,
+      label,
+      ...(efforts ? { efforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    });
   }
   return out;
 }
@@ -940,8 +994,33 @@ export function parseCodexModelsOutput(stdout: string): AgentModelOption[] {
 export function parseKimiModelsOutput(stdout: string): AgentModelOption[] {
   const data = extractJsonObject(stdout) as {
     models?:
-      | Record<string, { displayName?: unknown; display_name?: unknown; name?: unknown; hidden?: unknown }>
-      | Array<{ id?: unknown; slug?: unknown; displayName?: unknown; display_name?: unknown; name?: unknown; hidden?: unknown }>;
+      | Record<
+          string,
+          {
+            displayName?: unknown;
+            display_name?: unknown;
+            name?: unknown;
+            hidden?: unknown;
+            supportEfforts?: unknown;
+            support_efforts?: unknown;
+            efforts?: unknown;
+            defaultEffort?: unknown;
+            default_effort?: unknown;
+          }
+        >
+      | Array<{
+          id?: unknown;
+          slug?: unknown;
+          displayName?: unknown;
+          display_name?: unknown;
+          name?: unknown;
+          hidden?: unknown;
+          supportEfforts?: unknown;
+          support_efforts?: unknown;
+          efforts?: unknown;
+          defaultEffort?: unknown;
+          default_effort?: unknown;
+        }>;
   };
   if (!data || !data.models) return [];
   const seen = new Set<string>();
@@ -961,7 +1040,23 @@ export function parseKimiModelsOutput(stdout: string): AgentModelOption[] {
         (typeof item.display_name === 'string' && item.display_name.trim()) ||
         (typeof item.name === 'string' && item.name.trim()) ||
         id;
-      out.push({ id, label });
+      const efforts = normalizeEffortList(
+        item.supportEfforts ?? item.support_efforts ?? item.efforts,
+      );
+      const rawDefault =
+        typeof item.defaultEffort === 'string'
+          ? item.defaultEffort.trim()
+          : typeof item.default_effort === 'string'
+            ? item.default_effort.trim()
+            : '';
+      const defaultEffort =
+        rawDefault && efforts?.includes(rawDefault) ? rawDefault : undefined;
+      out.push({
+        id,
+        label,
+        ...(efforts ? { efforts } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+      });
     }
     return out;
   }
@@ -979,7 +1074,26 @@ export function parseKimiModelsOutput(stdout: string): AgentModelOption[] {
             (typeof meta.name === 'string' && meta.name.trim()) ||
             id
           : id;
-      out.push({ id, label });
+      const efforts =
+        meta && typeof meta === 'object'
+          ? normalizeEffortList(meta.supportEfforts ?? meta.support_efforts ?? meta.efforts)
+          : undefined;
+      const rawDefault =
+        meta && typeof meta === 'object'
+          ? typeof meta.defaultEffort === 'string'
+            ? meta.defaultEffort.trim()
+            : typeof meta.default_effort === 'string'
+              ? meta.default_effort.trim()
+              : ''
+          : '';
+      const defaultEffort =
+        rawDefault && efforts?.includes(rawDefault) ? rawDefault : undefined;
+      out.push({
+        id,
+        label,
+        ...(efforts ? { efforts } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+      });
     }
   }
   return out;
@@ -1014,7 +1128,14 @@ export function parseAnthropicModelsResponse(payload: unknown): AgentModelOption
   const out: AgentModelOption[] = [];
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
-    const rec = item as { id?: unknown; display_name?: unknown; displayName?: unknown };
+    const rec = item as {
+      id?: unknown;
+      display_name?: unknown;
+      displayName?: unknown;
+      supported_efforts?: unknown;
+      efforts?: unknown;
+      capabilities?: { effort?: { levels?: unknown; supported?: unknown } } | unknown;
+    };
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     if (!id || seen.has(id)) continue;
     seen.add(id);
@@ -1022,7 +1143,18 @@ export function parseAnthropicModelsResponse(payload: unknown): AgentModelOption
       (typeof rec.display_name === 'string' && rec.display_name.trim()) ||
       (typeof rec.displayName === 'string' && rec.displayName.trim()) ||
       id;
-    out.push({ id, label });
+    const capEffort =
+      rec.capabilities && typeof rec.capabilities === 'object'
+        ? (rec.capabilities as { effort?: { levels?: unknown; supported?: unknown } }).effort
+        : undefined;
+    const efforts = normalizeEffortList(
+      rec.supported_efforts ?? rec.efforts ?? capEffort?.levels ?? capEffort?.supported,
+    );
+    out.push({
+      id,
+      label,
+      ...(efforts ? { efforts } : {}),
+    });
   }
   return out;
 }
