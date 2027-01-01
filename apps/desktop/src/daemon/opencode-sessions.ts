@@ -8,6 +8,7 @@ import {
   type SessionMessageInfo,
 } from '@opencode/client';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { terminateChildAndWait } from './process-utils';
 import {
   buildPromptWithAttachments,
@@ -47,6 +48,20 @@ export function parseOpenCodeServerUrl(output: string): string | null {
   return match ? match[0] : null;
 }
 
+export function parseOpenCodeServerPassword(output: string): string | null {
+  const match = output.match(/server password\s+(\S+)/i);
+  return match ? match[1] : null;
+}
+
+export function openCodeBasicAuthHeaders(
+  username: string,
+  password: string,
+): Record<string, string> {
+  return {
+    authorization: `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`,
+  };
+}
+
 function killServerProcess(child: ChildProcess | null): void {
   if (!child || child.exitCode !== null || child.killed) return;
   const pid = child.pid;
@@ -75,7 +90,8 @@ export class PrivateOpenCodeServer {
   constructor(
     private readonly resolveLaunch = () => resolveAgentLaunch('opencode'),
     private readonly spawnProc = spawn,
-    private readonly makeClient = (baseUrl: string) => OpenCode.make({ baseUrl }),
+    private readonly makeClient = (baseUrl: string, headers?: Record<string, string>) =>
+      OpenCode.make({ baseUrl, ...(headers ? { headers } : {}) }),
   ) {}
 
   async connect(): Promise<OpenCodeClient> {
@@ -99,13 +115,20 @@ export class PrivateOpenCodeServer {
         ),
       ),
     };
+    const username = env.OPENCODE_SERVER_USERNAME?.trim() || 'opencode';
+    const password = env.OPENCODE_SERVER_PASSWORD?.trim() || randomBytes(24).toString('base64url');
+    env.OPENCODE_SERVER_USERNAME = username;
+    env.OPENCODE_SERVER_PASSWORD = password;
     const serveArgs = ['serve', '--port', '0', '--hostname', '127.0.0.1'];
     const [cmd, args] = executable.useShell
       ? [process.env.ComSpec || 'cmd.exe', ['/d', '/c', executable.file, ...serveArgs]]
       : [executable.file, serveArgs];
 
     try {
-      const baseUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const { baseUrl, effectivePassword } = await new Promise<{
+        baseUrl: string;
+        effectivePassword: string;
+      }>((resolveUrl, rejectUrl) => {
         const child = this.spawnProc(cmd, args, {
           detached: false,
           windowsHide: true,
@@ -139,7 +162,10 @@ export class PrivateOpenCodeServer {
             }
             rejectUrl(err);
           } else if (url) {
-            resolveUrl(url);
+            resolveUrl({
+              baseUrl: url,
+              effectivePassword: parseOpenCodeServerPassword(combined) ?? password,
+            });
           }
         };
 
@@ -169,7 +195,7 @@ export class PrivateOpenCodeServer {
         });
       });
 
-      const client = this.makeClient(baseUrl);
+      const client = this.makeClient(baseUrl, openCodeBasicAuthHeaders(username, effectivePassword));
       this.client = client;
       return client;
     } catch (err: unknown) {

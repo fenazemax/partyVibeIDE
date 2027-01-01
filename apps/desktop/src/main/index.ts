@@ -2039,6 +2039,13 @@ function registerIpcHandlers(): void {
       };
       const turnEmitter = (event: AgentEvent) => emit(event);
       activeChatTurnEmitters.set(opts.chatId, turnEmitter);
+      if (sessionStore?.getSession(opts.chatId)) {
+        sessionStore.updateSession(opts.chatId, {
+          agentType: opts.agentType,
+          model: opts.model || undefined,
+          ...(opts.effort ? { effort: opts.effort } : {}),
+        });
+      }
       const baseContextTurns =
         opts.contextTurns && opts.contextTurns.length > 0
           ? opts.contextTurns
@@ -3465,11 +3472,11 @@ app.whenReady().then(() => {
             onSubagents(subagents);
           } else if (event.type === 'pty_chunk' && event.data.trim()) {
             onDelta(redactSecrets(event.data));
-          } else if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {
-            if (agentType === 'opencode') {
-              const ocId = stateStore.getState().openCodeSessions[sessionId];
-              if (ocId) sessionStore.setAgentSession('opencode', sessionId, ocId, cwd);
-            }
+          } else if (
+            agentType !== 'opencode' &&
+            event.type === 'status' &&
+            (event.state === 'idle' || event.state === 'error')
+          ) {
             done();
           }
         };
@@ -3482,6 +3489,10 @@ app.whenReady().then(() => {
                 stateStore.setOpenCodeSession(sessionId, existingOc.sessionId);
               }
               await submitOpenCode(worktreeId, sessionId, cwd, prompt, emit, model, attachments, share);
+              const activeRun = nativeRuns.get(sessionId);
+              if (activeRun) {
+                await activeRun.done;
+              }
               const ocId = stateStore.getState().openCodeSessions[sessionId];
               if (ocId) sessionStore.setAgentSession('opencode', sessionId, ocId, cwd);
               done();
