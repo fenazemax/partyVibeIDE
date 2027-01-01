@@ -338,6 +338,7 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     ...agentEventFields,
     type: z.literal('status'),
     state: AgentStatusSchema,
+    error: z.string().optional(),
   }),
   z.object({
     ...agentEventFields,
@@ -1621,6 +1622,10 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
         ...(attachments ? { attachments } : {}),
       };
     }
+    case 'status':
+      return event.error !== undefined
+        ? { ...event, error: redactAssignments(redactSecrets(event.error)) }
+        : event;
     case 'assistant_text':
       return { ...event, delta: redactSecrets(event.delta) };
     case 'thinking':

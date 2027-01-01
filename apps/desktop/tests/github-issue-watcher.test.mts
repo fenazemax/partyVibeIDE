@@ -10,7 +10,9 @@ import {
   formatWatcherMarker,
   GITHUB_WATCHER_LABELS,
   hasWatcherMarker,
+  isGitHubWatcherLimitError,
   isIssueEligibleForWatcher,
+  normalizeGitHubWatcherSettings,
   parseGitHubRepoFromRemoteUrl,
   resolveIssueRouting,
   sanitizeGitHubTokenFromText,
@@ -178,16 +180,16 @@ test('resolveIssueRouting routes difficulty, explicit agent/model/effort, aliase
   assert.equal(easy.ok, true);
   if (easy.ok) {
     assert.equal(easy.provider, 'opencode');
-    assert.equal(easy.model, 'deepseek v4.1flash 1214');
+    assert.equal(easy.model, 'opencode-go/deepseek-v4.1-flash');
     assert.equal(easy.difficulty, 'easy');
   }
 
-  // difficulty:hard -> agy + gemini-neon4-medium
+  // difficulty:hard -> agy + gemini-4-neon-high
   const hard = resolveIssueRouting(['difficulty:hard'], settings);
   assert.equal(hard.ok, true);
   if (hard.ok) {
     assert.equal(hard.provider, 'agy');
-    assert.equal(hard.model, 'gemini-neon4-medium');
+    assert.equal(hard.model, 'gemini-4-neon-high');
   }
 
   // explicit agent:grok + model alias + effort
@@ -342,6 +344,7 @@ test('GitHubIssueWatcher runs issue end-to-end: comments -> worktree -> agent ->
       persistedTasks = tasks;
     },
     isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [{ id: '', label: 'Не указана' }, { id: 'astra-6.3', label: 'astra-6.3' }],
     createIssueWorktree: async (_repoPath, opts) => ({
       path: '/worktrees/agent-182',
       branch: opts.branchName,
@@ -432,6 +435,7 @@ test('GitHubIssueWatcher marks agent:failed on agent error or no changes and sur
     loadTasks: () => [],
     saveTasks: () => {},
     isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
     createIssueWorktree: async (_repoPath, opts) => ({
       path: '/worktrees/agent-205',
       branch: opts.branchName,
@@ -523,6 +527,7 @@ test('GitHubIssueWatcher converts running tasks to interrupted on restart and su
     loadTasks: () => persisted,
     saveTasks: () => {},
     isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
     createIssueWorktree: async () => ({ path: '/wt/301', branch: 'agent/301-existing', reused: true }),
     getWorktreeChangeState: async () => ({
       aheadCommits: 1,
@@ -564,4 +569,409 @@ test('GitHubIssueWatcher converts running tasks to interrupted on restart and su
   await watcher.waitForActiveRuns();
   assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
   assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+});
+
+test('watcher defaults use real model IDs and normalize migrates legacy defaults only', () => {
+  assert.equal(
+    DEFAULT_GITHUB_WATCHER_SETTINGS.difficultyRoutes.easy.model,
+    'opencode-go/deepseek-v4.1-flash',
+  );
+  assert.equal(
+    DEFAULT_GITHUB_WATCHER_SETTINGS.difficultyRoutes.medium.model,
+    'opencode-go/deepseek-v4.1-flash',
+  );
+  assert.equal(DEFAULT_GITHUB_WATCHER_SETTINGS.difficultyRoutes.hard.model, 'gemini-4-neon-high');
+  assert.equal(
+    DEFAULT_GITHUB_WATCHER_SETTINGS.providerDefaultModels.opencode,
+    'opencode-go/deepseek-v4.1-flash',
+  );
+  assert.equal(
+    DEFAULT_GITHUB_WATCHER_SETTINGS.providerDefaultModels.agy,
+    'gemini-4-neon-medium',
+  );
+  assert.equal(DEFAULT_GITHUB_WATCHER_SETTINGS.providerDefaultModels.grok, 'gemini-4-neon');
+  assert.deepEqual(DEFAULT_GITHUB_WATCHER_SETTINGS.fallbackRoute, {
+    enabled: true,
+    provider: 'agy',
+    model: 'gemini-4-neon-medium',
+  });
+
+  const migrated = normalizeGitHubWatcherSettings({
+    difficultyRoutes: {
+      easy: { provider: 'opencode', model: 'deepseek v4.1flash 1214' },
+      medium: { provider: 'opencode', model: 'my-custom-model' },
+      hard: { provider: 'agy', model: 'gemini-neon4-medium' },
+    },
+    providerDefaultModels: {
+      opencode: 'deepseek v4.1flash 1214',
+      agy: 'gemini-neon4-medium',
+      grok: 'gemini-neon4',
+    },
+    modelAliases: {
+      'legacy-alias': 'gemini-neon4',
+      custom: 'my/model',
+    },
+    fallbackRoute: {
+      enabled: false,
+      provider: 'grok',
+      model: 'gemini-neon4',
+      effort: 'high',
+    },
+  });
+
+  assert.equal(migrated.difficultyRoutes.easy.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(migrated.difficultyRoutes.medium.model, 'my-custom-model');
+  assert.equal(migrated.difficultyRoutes.hard.model, 'gemini-4-neon-high');
+  assert.equal(migrated.providerDefaultModels.opencode, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(migrated.providerDefaultModels.agy, 'gemini-4-neon-medium');
+  assert.equal(migrated.providerDefaultModels.grok, 'gemini-4-neon');
+  assert.equal(migrated.modelAliases['legacy-alias'], 'gemini-4-neon');
+  assert.equal(migrated.modelAliases.custom, 'my/model');
+  assert.deepEqual(migrated.fallbackRoute, {
+    enabled: false,
+    provider: 'grok',
+    model: 'gemini-4-neon',
+    effort: 'high',
+  });
+
+  const fresh = normalizeGitHubWatcherSettings({ enabled: true });
+  assert.deepEqual(fresh.fallbackRoute, DEFAULT_GITHUB_WATCHER_SETTINGS.fallbackRoute);
+});
+
+test('isGitHubWatcherLimitError detects quota/rate-limit output and ignores ordinary errors', () => {
+  assert.equal(isGitHubWatcherLimitError('HTTP 429 Too Many Requests'), true);
+  assert.equal(isGitHubWatcherLimitError('You have hit your usage limit. Try again later.'), true);
+  assert.equal(isGitHubWatcherLimitError('rate_limit_exceeded'), true);
+  assert.equal(isGitHubWatcherLimitError('Insufficient quota for this model'), true);
+  assert.equal(isGitHubWatcherLimitError('Превышен лимит запросов'), true);
+  assert.equal(isGitHubWatcherLimitError('TypeError: cannot read property of undefined'), false);
+  assert.equal(isGitHubWatcherLimitError(''), false);
+});
+
+function makeWatcherTestProject(): ProjectRecord {
+  return {
+    id: 'proj-1',
+    name: 'partyVibeIDE',
+    rootPath: '/repo/partyvibe',
+    remoteUrl: 'https://github.com/fenazemax/partyVibeIDE.git',
+    addedAt: 1,
+  };
+}
+
+function makeWatcherTestSettings(
+  overrides: Partial<GitHubWatcherSettings> = {},
+): GitHubWatcherSettings {
+  return {
+    ...structuredClone(DEFAULT_GITHUB_WATCHER_SETTINGS),
+    enabled: true,
+    repos: [
+      {
+        projectId: 'proj-1',
+        repoFullName: 'fenazemax/partyVibeIDE',
+        enabled: true,
+        baseBranch: 'dev',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test('GitHubIssueWatcher rejects unknown model before creating worktree and reports available models', async () => {
+  const issue = makeIssue({ number: 307, labels: ['difficulty:easy'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  let worktreeCreated = false;
+  let turnStarted = false;
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [{ id: '' }, { id: 'opencode-go/other-model' }],
+    createIssueWorktree: async () => {
+      worktreeCreated = true;
+      throw new Error('should not create worktree');
+    },
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: () => {
+      throw new Error('should not create session');
+    },
+    runSessionTurn: async () => {
+      turnStarted = true;
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  assert.equal(worktreeCreated, false);
+  assert.equal(turnStarted, false);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.ok(!issue.labels.includes(GITHUB_WATCHER_LABELS.IN_PROGRESS));
+  const comment = fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.match(comment, /не найдена у провайдера/);
+  assert.match(comment, /opencode-go\/other-model/);
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'failed');
+});
+
+test('GitHubIssueWatcher starts task when model list cannot be fetched', async () => {
+  const issue = makeIssue({ number: 308, labels: ['agent:grok'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => {
+      throw new Error('CLI models command timed out');
+    },
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: '/worktrees/agent-308',
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: 'sess-308',
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: 'sess-308',
+      handoffGroupId: 'sess-308',
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ onEvent }) => {
+      onEvent({ id: 'e1', ts: 2, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
+  assert.equal(fakeGh.createdPrs.length, 1);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+});
+
+test('GitHubIssueWatcher hands off to fallback route once on limit error and comments on issue', async () => {
+  const issue = makeIssue({ number: 309, labels: ['agent:opencode'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const turns: Array<{ sessionId: string; agentType: string; model?: string; worktreeId: string }> = [];
+  let worktreeCreates = 0;
+  let sessionSeq = 0;
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async (provider) =>
+      provider === 'opencode'
+        ? [{ id: 'opencode-go/deepseek-v4.1-flash' }]
+        : [{ id: 'gemini-4-neon-medium' }],
+    createIssueWorktree: async (_repoPath, opts) => {
+      worktreeCreates += 1;
+      return { path: '/worktrees/agent-309', branch: opts.branchName, reused: false };
+    },
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => {
+      sessionSeq += 1;
+      const id = `sess-309-${sessionSeq}`;
+      return {
+        id,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        model,
+        threadId: id,
+        handoffGroupId: id,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+    },
+    runSessionTurn: async ({ session, onEvent }) => {
+      turns.push({
+        sessionId: session.id,
+        agentType: session.agentType,
+        model: session.model,
+        worktreeId: session.worktreeId,
+      });
+      if (session.agentType === 'opencode') {
+        onEvent({
+          id: 'ev-limit',
+          ts: 2,
+          type: 'status',
+          state: 'error',
+          error: 'HTTP 429 Too Many Requests: usage limit reached',
+        });
+      } else {
+        onEvent({ id: 'ev-idle', ts: 3, type: 'status', state: 'idle' });
+      }
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  assert.equal(worktreeCreates, 1);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]?.agentType, 'opencode');
+  assert.equal(turns[0]?.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(turns[1]?.agentType, 'agy');
+  assert.equal(turns[1]?.model, 'gemini-4-neon-medium');
+  assert.equal(turns[1]?.worktreeId, turns[0]?.worktreeId);
+  assert.notEqual(turns[1]?.sessionId, turns[0]?.sessionId);
+
+  const handoffComment = fakeGh.postedComments.find((c) =>
+    c.body.includes('Передаю задачу резервному маршруту'),
+  );
+  assert.ok(handoffComment);
+  assert.match(handoffComment!.body, /лимит/);
+  assert.equal(hasWatcherMarker(handoffComment!.body), true);
+
+  assert.equal(fakeGh.createdPrs.length, 1);
+  assert.match(fakeGh.createdPrs[0]!.body, /agy/);
+  assert.match(fakeGh.createdPrs[0]!.body, /gemini-4-neon-medium/);
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
+  assert.equal(watcher.getSnapshot().tasks[0]?.provider, 'agy');
+  assert.equal(watcher.getSnapshot().tasks[0]?.model, 'gemini-4-neon-medium');
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+});
+
+test('GitHubIssueWatcher does not fallback when disabled or when fallback fails', async () => {
+  const runScenario = async (opts: {
+    issueNumber: number;
+    fallbackEnabled: boolean;
+    fallbackFails: boolean;
+  }) => {
+    const issue = makeIssue({ number: opts.issueNumber, labels: ['agent:opencode'] });
+    const fakeGh = makeFakeGitHubApi([issue]);
+    const turns: string[] = [];
+    const settings = makeWatcherTestSettings({
+      fallbackRoute: {
+        ...structuredClone(DEFAULT_GITHUB_WATCHER_SETTINGS.fallbackRoute),
+        enabled: opts.fallbackEnabled,
+      },
+    });
+    const watcher = new GitHubIssueWatcher({
+      github: fakeGh.api,
+      getToken: () => 'ghp_123456789012345678901234567890',
+      getSettings: () => settings,
+      getProjects: () => [makeWatcherTestProject()],
+      loadTasks: () => [],
+      saveTasks: () => {},
+      isAgentAvailable: async () => true,
+      fetchAgentModels: async () => [],
+      createIssueWorktree: async (_repoPath, branchOpts) => ({
+        path: `/worktrees/agent-${opts.issueNumber}`,
+        branch: branchOpts.branchName,
+        reused: false,
+      }),
+      getWorktreeChangeState: async () => ({
+        aheadCommits: 1,
+        uncommittedSafeFiles: [],
+        skippedSecretFiles: [],
+      }),
+      commitSafeWorktreeChanges: async () => null,
+      pushWorktreeBranch: async () => {},
+      hasAgentsMd: () => false,
+      createSession: ({ worktreeId, title, agentType }): UnifiedSessionRecord => ({
+        id: `sess-${opts.issueNumber}-${turns.length + 1}`,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        threadId: `sess-${opts.issueNumber}-${turns.length + 1}`,
+        handoffGroupId: `sess-${opts.issueNumber}-${turns.length + 1}`,
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+      runSessionTurn: async ({ session, onEvent }) => {
+        turns.push(session.agentType);
+        if (session.agentType === 'opencode') {
+          onEvent({
+            id: 'e1',
+            ts: 2,
+            type: 'status',
+            state: 'error',
+            error: 'rate limit exceeded',
+          });
+        } else if (opts.fallbackFails) {
+          onEvent({
+            id: 'e2',
+            ts: 3,
+            type: 'status',
+            state: 'error',
+            error: 'unexpected crash',
+          });
+        } else {
+          onEvent({ id: 'e2', ts: 3, type: 'status', state: 'idle' });
+        }
+      },
+      stopSessionTurn: async () => {},
+    });
+    await watcher.pollOnce();
+    await watcher.waitForActiveRuns();
+    return { watcher, issue, fakeGh, turns };
+  };
+
+  const disabled = await runScenario({
+    issueNumber: 310,
+    fallbackEnabled: false,
+    fallbackFails: false,
+  });
+  assert.deepEqual(disabled.turns, ['opencode']);
+  assert.ok(disabled.issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.equal(disabled.fakeGh.createdPrs.length, 0);
+  assert.equal(disabled.watcher.getSnapshot().tasks[0]?.status, 'failed');
+
+  const failedFallback = await runScenario({
+    issueNumber: 311,
+    fallbackEnabled: true,
+    fallbackFails: true,
+  });
+  assert.deepEqual(failedFallback.turns, ['opencode', 'agy']);
+  assert.ok(failedFallback.issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.equal(failedFallback.fakeGh.createdPrs.length, 0);
+  assert.equal(failedFallback.watcher.getSnapshot().tasks[0]?.status, 'failed');
+  const lastComment = failedFallback.fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.match(lastComment, /Резервный маршрут не смог выполнить задачу/);
 });

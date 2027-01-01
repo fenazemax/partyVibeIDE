@@ -3,6 +3,7 @@ import {
   filterTrustedIssueComments,
   formatWatcherMarker,
   GITHUB_WATCHER_LABELS,
+  isGitHubWatcherLimitError,
   isIssueEligibleForWatcher,
   resolveIssueRouting,
   sanitizeGitHubTokenFromText,
@@ -23,6 +24,13 @@ import type { GitHubClient, GitHubPullRequestResult } from './github-client';
 
 const MAX_STORED_TASKS = 50;
 const MAX_ERROR_LOG_CHARS = 1800;
+const MAX_LISTED_MODELS = 25;
+
+interface ActiveRoute {
+  provider: GitHubWatcherCliAgent;
+  model?: string;
+  effort?: GitHubWatcherEffort;
+}
 
 export interface GitHubIssueWatcherLifecycleEvent {
   type: 'task_started' | 'task_done' | 'task_failed' | 'task_interrupted';
@@ -56,6 +64,9 @@ export interface GitHubIssueWatcherDeps {
   loadTasks: () => GitHubWatcherTaskRecord[];
   saveTasks: (tasks: GitHubWatcherTaskRecord[]) => void;
   isAgentAvailable: (provider: GitHubWatcherCliAgent) => Promise<boolean>;
+  fetchAgentModels: (
+    provider: GitHubWatcherCliAgent,
+  ) => Promise<ReadonlyArray<{ id: string; label?: string }>>;
   createIssueWorktree: (
     repoPath: string,
     opts: {
@@ -471,6 +482,41 @@ export class GitHubIssueWatcher {
     this.deps.onLifecycleEvent?.({ type: 'task_failed', task });
   }
 
+  private async checkRouteReadiness(route: ActiveRoute): Promise<string | null> {
+    const available = await this.deps.isAgentAvailable(route.provider).catch(() => false);
+    if (!available) {
+      return `Провайдер \`${route.provider}\` не установлен или недоступен на этой машине.`;
+    }
+    const model = route.model?.trim();
+    if (!model) return null;
+
+    let ids: string[];
+    try {
+      const models = await this.deps.fetchAgentModels(route.provider);
+      ids = models.map((m) => m.id.trim()).filter(Boolean);
+    } catch (err) {
+      this.log(
+        'warn',
+        `Failed to fetch models for ${route.provider}; skipping model validation: ${this.safeError(err)}`,
+      );
+      return null;
+    }
+    if (ids.length === 0) return null;
+    if (ids.includes(model)) return null;
+
+    const listed = ids.slice(0, MAX_LISTED_MODELS);
+    const more = ids.length > listed.length ? ` и ещё ${ids.length - listed.length}` : '';
+    return `Модель \`${model}\` не найдена у провайдера \`${route.provider}\`, доступные: ${listed.join(', ')}${more}.`;
+  }
+
+  private canFallback(settings: GitHubWatcherSettings, route: ActiveRoute): boolean {
+    const fallback = settings.fallbackRoute;
+    if (!fallback.enabled) return false;
+    const sameProvider = fallback.provider === route.provider;
+    const sameModel = (fallback.model ?? '').trim() === (route.model ?? '').trim();
+    return !(sameProvider && sameModel);
+  }
+
   private async runIssueTask(opts: {
     project: ProjectRecord;
     repoConfig: GitHubWatchedRepoConfig;
@@ -492,15 +538,19 @@ export class GitHubIssueWatcher {
       return;
     }
 
-    const available = await this.deps.isAgentAvailable(routing.provider).catch(() => false);
-    if (!available) {
+    const readinessError = await this.checkRouteReadiness({
+      provider: routing.provider,
+      model: routing.model,
+      effort: routing.effort,
+    });
+    if (readinessError) {
       await this.failIssueBeforeRun({
         project,
         repoFullName: repoConfig.repoFullName,
         issue,
         provider: routing.provider,
         model: routing.model,
-        reason: `Провайдер \`${routing.provider}\` не установлен или недоступен на этой машине.`,
+        reason: readinessError,
       });
       return;
     }
@@ -509,6 +559,12 @@ export class GitHubIssueWatcher {
     const requestedBranch =
       opts.preferredBranchName || slugifyIssueBranch(issue.number, issue.title);
     const now = this.now();
+    let activeRoute: ActiveRoute = {
+      provider: routing.provider,
+      ...(routing.model ? { model: routing.model } : {}),
+      ...(routing.effort ? { effort: routing.effort } : {}),
+    };
+    let usedFallback = false;
 
     const task: GitHubWatcherTaskRecord = {
       id: makeTaskId(repoConfig.repoFullName, issue.number),
@@ -588,31 +644,104 @@ export class GitHubIssueWatcher {
       });
 
       // 4. Create visible PartyVibeIDE session and run the agent with timeout.
-      const session = this.deps.createSession({
+      let session = this.deps.createSession({
         worktreeId: task.worktreeId,
         title: `#${issue.number}: ${issue.title}`.slice(0, 72),
-        agentType: routing.provider,
-        model: routing.model,
-        effort: routing.effort,
+        agentType: activeRoute.provider,
+        model: activeRoute.model,
+        effort: activeRoute.effort,
       });
       task.sessionId = session.id;
       task.updatedAt = this.now();
       this.upsertTask(task);
 
-      const outcome = await this.executeAgentWithTimeout({
+      let outcome = await this.executeAgentWithTimeout({
         session,
         cwd: wt.path,
         prompt,
         timeoutMs: Math.max(1, settings.taskTimeoutMinutes) * 60_000,
       });
 
+      if (
+        outcome.status === 'error' &&
+        this.canFallback(settings, activeRoute) &&
+        isGitHubWatcherLimitError(`${outcome.reason ?? ''}\n${outcome.logSnippet}`)
+      ) {
+        const fromRoute = activeRoute;
+        const fallback = settings.fallbackRoute;
+        const fallbackRoute: ActiveRoute = {
+          provider: fallback.provider,
+          ...(fallback.model.trim() ? { model: fallback.model.trim() } : {}),
+          ...(fallback.effort ? { effort: fallback.effort } : {}),
+        };
+        const fallbackReadinessError = await this.checkRouteReadiness(fallbackRoute);
+        if (fallbackReadinessError) {
+          const fromModel = fromRoute.model ? ` (модель \`${fromRoute.model}\`)` : '';
+          await this.finishTaskFailed(
+            task,
+            `Агент \`${fromRoute.provider}\`${fromModel} упёрся в лимит. Резервный маршрут недоступен: ${fallbackReadinessError}`,
+          );
+          return;
+        }
+
+        activeRoute = fallbackRoute;
+        usedFallback = true;
+        const fromModel = fromRoute.model ? ` (модель \`${fromRoute.model}\`)` : '';
+        const toModel = activeRoute.model ? ` (модель \`${activeRoute.model}\`)` : '';
+        const handoffMarker = formatWatcherMarker({
+          kind: 'handoff',
+          issueNumber: issue.number,
+          provider: activeRoute.provider,
+          model: activeRoute.model,
+        });
+        try {
+          await this.deps.github.createIssueComment(
+            repoConfig.repoFullName,
+            issue.number,
+            `Агент \`${fromRoute.provider}\`${fromModel} упёрся в лимит. Передаю задачу резервному маршруту \`${activeRoute.provider}\`${toModel}.\n\n${handoffMarker}`,
+          );
+        } catch (err) {
+          this.log(
+            'warn',
+            `Failed to post handoff comment for ${task.id}: ${this.safeError(err)}`,
+          );
+        }
+
+        task.provider = activeRoute.provider;
+        if (activeRoute.model) task.model = activeRoute.model;
+        else delete task.model;
+        if (activeRoute.effort) task.effort = activeRoute.effort;
+        else delete task.effort;
+        task.updatedAt = this.now();
+        this.upsertTask(task);
+
+        session = this.deps.createSession({
+          worktreeId: task.worktreeId,
+          title: `#${issue.number}: ${issue.title}`.slice(0, 72),
+          agentType: activeRoute.provider,
+          model: activeRoute.model,
+          effort: activeRoute.effort,
+        });
+        task.sessionId = session.id;
+        task.updatedAt = this.now();
+        this.upsertTask(task);
+
+        outcome = await this.executeAgentWithTimeout({
+          session,
+          cwd: wt.path,
+          prompt,
+          timeoutMs: Math.max(1, settings.taskTimeoutMinutes) * 60_000,
+        });
+      }
+
       if (outcome.status !== 'idle') {
         const snippet = outcome.logSnippet
           ? `\n\nПоследний вывод:\n\`\`\`\n${outcome.logSnippet}\n\`\`\``
           : '';
+        const prefix = usedFallback ? 'Резервный маршрут не смог выполнить задачу. ' : '';
         await this.finishTaskFailed(
           task,
-          `${outcome.reason || 'Агент завершился с ошибкой.'}${snippet}`,
+          `${prefix}${outcome.reason || 'Агент завершился с ошибкой.'}${snippet}`,
         );
         return;
       }
@@ -647,8 +776,8 @@ export class GitHubIssueWatcher {
       const prMarker = formatWatcherMarker({
         kind: 'pr',
         issueNumber: issue.number,
-        provider: routing.provider,
-        model: routing.model,
+        provider: activeRoute.provider,
+        model: activeRoute.model,
       });
       const existingPr = await this.deps.github.findOpenPullRequestByHead(
         repoConfig.repoFullName,
@@ -661,7 +790,7 @@ export class GitHubIssueWatcher {
           body: [
             `Closes #${issue.number}`,
             '',
-            `Автоматически создано наблюдателем PartyVibeIDE (агент \`${routing.provider}\`${routing.model ? `, модель \`${routing.model}\`` : ''}).`,
+            `Автоматически создано наблюдателем PartyVibeIDE (агент \`${activeRoute.provider}\`${activeRoute.model ? `, модель \`${activeRoute.model}\`` : ''}).`,
             '',
             prMarker,
           ].join('\n'),
@@ -682,8 +811,8 @@ export class GitHubIssueWatcher {
       const doneMarker = formatWatcherMarker({
         kind: 'done',
         issueNumber: issue.number,
-        provider: routing.provider,
-        model: routing.model,
+        provider: activeRoute.provider,
+        model: activeRoute.model,
       });
       await this.deps.github.createIssueComment(
         repoConfig.repoFullName,
@@ -738,12 +867,20 @@ export class GitHubIssueWatcher {
       const onEvent = (event: AgentEvent) => {
         if (event.type === 'assistant_text' && event.delta) {
           textTail = (textTail + event.delta).slice(-MAX_ERROR_LOG_CHARS);
-        } else if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {
+        } else if (event.type === 'status' && event.state === 'idle') {
           finish({
             status: event.state,
-            ...(event.state === 'error'
-              ? { reason: 'Агент завершился со статусом error.' }
-              : {}),
+            logSnippet: sanitizeGitHubTokenFromText(textTail.trim(), this.deps.getToken()),
+          });
+        } else if (event.type === 'status' && event.state === 'error') {
+          if (event.error?.trim()) {
+            textTail = (textTail + (textTail ? '\n' : '') + event.error.trim()).slice(
+              -MAX_ERROR_LOG_CHARS,
+            );
+          }
+          finish({
+            status: event.state,
+            reason: 'Агент завершился со статусом error.',
             logSnippet: sanitizeGitHubTokenFromText(textTail.trim(), this.deps.getToken()),
           });
         }

@@ -3498,6 +3498,7 @@ app.whenReady().then(() => {
       const detected = await detectInstalledAgents();
       return Boolean(detected.find((a) => a.type === provider && a.available));
     },
+    fetchAgentModels: (provider) => fetchAgentModels(provider),
     createIssueWorktree,
     getWorktreeChangeState,
     commitSafeWorktreeChanges,

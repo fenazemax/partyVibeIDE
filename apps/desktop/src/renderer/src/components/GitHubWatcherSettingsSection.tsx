@@ -646,6 +646,91 @@ export function GitHubWatcherSettingsSection() {
         </div>
       </div>
 
+      {/* Fallback Route */}
+      <div className="space-y-2.5 border-t border-[var(--border-hairline)] pt-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[13px] font-medium text-[var(--text-primary)]">
+            Резервный маршрут при лимитах
+          </div>
+          <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={settings.fallbackRoute.enabled}
+              onChange={(e) =>
+                void applyPatch({
+                  fallbackRoute: {
+                    ...settings.fallbackRoute,
+                    enabled: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[var(--accent)]"
+            />
+            <span>Включён</span>
+          </label>
+        </div>
+        <div className="grid grid-cols-[124px_112px_1fr_92px] items-center gap-2">
+          <span className="font-mono-code text-[12px] text-[var(--text-secondary)]">
+            fallback
+          </span>
+          <select
+            value={settings.fallbackRoute.provider}
+            onChange={(e) =>
+              void applyPatch({
+                fallbackRoute: {
+                  ...settings.fallbackRoute,
+                  provider: e.target.value as GitHubWatcherCliAgent,
+                },
+              })
+            }
+            className="h-7 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)]"
+          >
+            {GITHUB_WATCHER_VALID_AGENTS.map((a) => (
+              <option key={a} value={a}>
+                {AGENT_LABELS[a]}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            defaultValue={settings.fallbackRoute.model}
+            key={`fallback-${settings.fallbackRoute.provider}-${settings.fallbackRoute.model}`}
+            onBlur={(e) =>
+              void applyPatch({
+                fallbackRoute: {
+                  ...settings.fallbackRoute,
+                  model: e.target.value.trim(),
+                },
+              })
+            }
+            placeholder="Модель резервного агента"
+            className="h-7 min-w-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 font-mono-code text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+          />
+          <select
+            value={settings.fallbackRoute.effort ?? ''}
+            onChange={(e) =>
+              void applyPatch({
+                fallbackRoute: {
+                  ...settings.fallbackRoute,
+                  effort: (e.target.value || undefined) as GitHubWatcherEffort | undefined,
+                },
+              })
+            }
+            className="h-7 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 text-[12px] text-[var(--text-primary)]"
+          >
+            <option value="">effort: auto</option>
+            {GITHUB_WATCHER_VALID_EFFORTS.map((ef) => (
+              <option key={ef} value={ef}>
+                {ef}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="text-[11px] text-[var(--text-muted)]">
+          Если агент упёрся в лимит или квоту, задача один раз перезапускается на этом агенте и модели.
+        </div>
+      </div>
+
       {/* Provider default models */}
       <div className="space-y-2.5 border-t border-[var(--border-hairline)] pt-5">
         <div className="text-[13px] font-medium text-[var(--text-primary)]">
