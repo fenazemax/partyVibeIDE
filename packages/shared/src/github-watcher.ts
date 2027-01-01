@@ -64,6 +64,13 @@ export interface GitHubWatchedRepoConfig {
   baseBranch?: string;
 }
 
+export interface GitHubWatcherFallbackRoute {
+  enabled: boolean;
+  provider: GitHubWatcherCliAgent;
+  model: string;
+  effort?: GitHubWatcherEffort;
+}
+
 export interface GitHubWatcherSettings {
   enabled: boolean;
   pollIntervalMinutes: number;
@@ -76,6 +83,7 @@ export interface GitHubWatcherSettings {
   difficultyRoutes: Record<GitHubIssueDifficulty, GitHubDifficultyRoute>;
   providerDefaultModels: Partial<Record<GitHubWatcherCliAgent, string>>;
   modelAliases: Record<string, string>;
+  fallbackRoute: GitHubWatcherFallbackRoute;
 }
 
 export interface GitHubWatcherSettingsUpdate extends Partial<GitHubWatcherSettings> {
@@ -171,24 +179,72 @@ export const DEFAULT_GITHUB_WATCHER_SETTINGS: GitHubWatcherSettings = {
   difficultyRoutes: {
     easy: {
       provider: 'opencode',
-      model: 'deepseek v4.1flash 1214',
+      model: 'opencode-go/deepseek-v4.1-flash',
     },
     medium: {
       provider: 'opencode',
-      model: 'deepseek v4.1flash 1214',
+      model: 'opencode-go/deepseek-v4.1-flash',
     },
     hard: {
       provider: 'agy',
-      model: 'gemini-neon4-medium',
+      model: 'gemini-4-neon-high',
     },
   },
   providerDefaultModels: {
-    opencode: 'deepseek v4.1flash 1214',
-    agy: 'gemini-neon4-medium',
-    grok: 'gemini-neon4',
+    opencode: 'opencode-go/deepseek-v4.1-flash',
+    agy: 'gemini-4-neon-medium',
+    grok: 'gemini-4-neon',
   },
   modelAliases: {},
+  fallbackRoute: {
+    enabled: true,
+    provider: 'agy',
+    model: 'gemini-4-neon-medium',
+  },
 };
+
+const LEGACY_MODEL_ID_MIGRATIONS: Record<string, string> = {
+  'deepseek v4.1flash 1214': 'opencode-go/deepseek-v4.1-flash',
+  'gemini-neon4-medium': 'gemini-4-neon-medium',
+  'gemini-neon4': 'gemini-4-neon',
+};
+
+export function migrateGitHubWatcherModelId(
+  value: string,
+  difficulty?: GitHubIssueDifficulty,
+  provider?: GitHubWatcherCliAgent,
+): string {
+  const trimmed = value.trim();
+  if (
+    difficulty === 'hard' &&
+    provider === 'agy' &&
+    trimmed === 'gemini-neon4-medium'
+  ) {
+    return DEFAULT_GITHUB_WATCHER_SETTINGS.difficultyRoutes.hard.model;
+  }
+  return LEGACY_MODEL_ID_MIGRATIONS[trimmed] ?? trimmed;
+}
+
+const GITHUB_WATCHER_LIMIT_ERROR_PATTERNS: readonly RegExp[] = [
+  /\brate[\s_-]?limits?(?![a-z])/i,
+  /\busage[\s_-]?limits?(?![a-z])/i,
+  /\btoo many requests\b/i,
+  /(?<!#)\b429\b/,
+  /\bquota\b/i,
+  /\binsufficient[\s_-]?(?:quota|credits?|balance)\b/i,
+  /\bcredit balance is too low\b/i,
+  /\blimits?[\s_-]+(?:reached|exceeded)\b/i,
+  /\bexceeded\b[^\n]{0,60}\blimit\b/i,
+  /\bhit\b[^\n]{0,30}\blimit\b/i,
+  /\bout of (?:credits|usage)\b/i,
+  /превышен[а-яё]*\s+лимит/i,
+  /исчерпан[а-яё]*\s+лимит/i,
+];
+
+export function isGitHubWatcherLimitError(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return GITHUB_WATCHER_LIMIT_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+}
 
 const CYRILLIC_MAP: Record<string, string> = {
   а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z',
@@ -437,7 +493,7 @@ export function resolveIssueRouting(
 }
 
 export function formatWatcherMarker(meta: {
-  kind: 'started' | 'done' | 'failed' | 'pr';
+  kind: 'started' | 'handoff' | 'done' | 'failed' | 'pr';
   issueNumber: number;
   provider?: string;
   model?: string;
@@ -602,7 +658,10 @@ export function normalizeGitHubWatcherSettings(
             : undefined;
         base.difficultyRoutes[diff] = {
           provider: candidate.provider,
-          model: typeof candidate.model === 'string' ? candidate.model.trim() : '',
+          model:
+            typeof candidate.model === 'string'
+              ? migrateGitHubWatcherModelId(candidate.model, diff, candidate.provider)
+              : '',
           ...(effort ? { effort } : {}),
         };
       }
@@ -614,7 +673,7 @@ export function normalizeGitHubWatcherSettings(
     for (const agent of GITHUB_WATCHER_VALID_AGENTS) {
       const val = input.providerDefaultModels[agent];
       if (typeof val === 'string' && val.trim()) {
-        nextDefaults[agent] = val.trim();
+        nextDefaults[agent] = migrateGitHubWatcherModelId(val);
       }
     }
     base.providerDefaultModels = nextDefaults;
@@ -624,10 +683,33 @@ export function normalizeGitHubWatcherSettings(
     const nextAliases: Record<string, string> = {};
     for (const [k, v] of Object.entries(input.modelAliases)) {
       if (typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim()) {
-        nextAliases[k.trim()] = v.trim();
+        nextAliases[k.trim()] = migrateGitHubWatcherModelId(v);
       }
     }
     base.modelAliases = nextAliases;
+  }
+
+  if (input.fallbackRoute && typeof input.fallbackRoute === 'object') {
+    const candidate = input.fallbackRoute;
+    const provider = GITHUB_WATCHER_VALID_AGENTS.includes(candidate.provider)
+      ? candidate.provider
+      : base.fallbackRoute.provider;
+    const effort =
+      candidate.effort && GITHUB_WATCHER_VALID_EFFORTS.includes(candidate.effort)
+        ? candidate.effort
+        : undefined;
+    base.fallbackRoute = {
+      enabled:
+        typeof candidate.enabled === 'boolean'
+          ? candidate.enabled
+          : base.fallbackRoute.enabled,
+      provider,
+      model:
+        typeof candidate.model === 'string'
+          ? migrateGitHubWatcherModelId(candidate.model)
+          : base.fallbackRoute.model,
+      ...(effort ? { effort } : {}),
+    };
   }
 
   return base;
