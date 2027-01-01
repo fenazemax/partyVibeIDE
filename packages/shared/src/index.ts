@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { redactAssignments, sensitivePrompt, StreamRedactor } from './stream-redaction.js';
 export { sensitivePrompt };
 export * from './user-facing-error.js';
+export * from './github-watcher.js';
 
 export const AgentTypeSchema = z.enum([
   'claude',

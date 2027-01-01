@@ -7,6 +7,7 @@ import { readWorktreeFile, worktreeFilePath } from './fs-service';
 import {
   isSecretFile,
   redactSecrets,
+  sanitizeGitHubTokenFromText,
   type FileDiffDetail,
   type DiffFileStatus,
   type DiffFileSummary,
@@ -31,7 +32,12 @@ build/
 Thumbs.db
 `;
 
-async function runGit(cwd: string, args: string[], allowNonZero = false): Promise<{
+async function runGit(
+  cwd: string,
+  args: string[],
+  allowNonZero = false,
+  extraEnv?: Record<string, string>,
+): Promise<{
   stdout: string;
   stderr: string;
   code: number;
@@ -41,6 +47,7 @@ async function runGit(cwd: string, args: string[], allowNonZero = false): Promis
       cwd,
       maxBuffer: 10 * 1024 * 1024,
       windowsHide: true,
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
     });
     return { stdout, stderr, code: 0 };
   } catch (err: unknown) {
@@ -184,6 +191,180 @@ export async function createWorktree(
   await runGit(repoPath, ['worktree', 'add', '-b', branch, targetPath]);
 
   return { path: resolve(targetPath), branch };
+}
+
+function buildGitHubHttpsAuthEnv(githubToken?: string | null): Record<string, string> | undefined {
+  const token = githubToken?.trim();
+  if (!token) return undefined;
+  const basic = Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64');
+  return {
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
+
+function isLikelyGitAuthError(text: string): boolean {
+  return /authentication failed|could not read username|permission denied|terminal prompts disabled|403|401|access denied/i.test(
+    text,
+  );
+}
+
+async function isHttpsGitHubOrigin(repoPath: string): Promise<boolean> {
+  const res = await runGit(repoPath, ['remote', 'get-url', 'origin'], true);
+  if (res.code !== 0) return false;
+  return /^https:\/\/github\.com\//i.test(res.stdout.trim());
+}
+
+async function runGitWithOptionalTokenFallback(
+  cwd: string,
+  args: string[],
+  githubToken?: string | null,
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  const first = await runGit(cwd, args, true, { GIT_TERMINAL_PROMPT: '0' });
+  if (first.code === 0) return first;
+
+  const combined = `${first.stderr}\n${first.stdout}`;
+  if (githubToken?.trim() && isLikelyGitAuthError(combined) && (await isHttpsGitHubOrigin(cwd))) {
+    const authEnv = buildGitHubHttpsAuthEnv(githubToken);
+    const second = await runGit(cwd, args, true, authEnv);
+    return {
+      code: second.code,
+      stdout: sanitizeGitHubTokenFromText(second.stdout, githubToken),
+      stderr: sanitizeGitHubTokenFromText(second.stderr, githubToken),
+    };
+  }
+  return {
+    code: first.code,
+    stdout: sanitizeGitHubTokenFromText(first.stdout, githubToken),
+    stderr: sanitizeGitHubTokenFromText(first.stderr, githubToken),
+  };
+}
+
+export async function createIssueWorktree(
+  repoPath: string,
+  opts: {
+    branchName: string;
+    baseBranch: string;
+    reuseExisting?: boolean;
+    githubToken?: string | null;
+  },
+): Promise<{ path: string; branch: string; reused: boolean }> {
+  const repoSlug = slugify(basename(repoPath));
+  const baseDir = join(homedir(), '.partyvibe', 'worktrees', repoSlug);
+  mkdirSync(baseDir, { recursive: true });
+
+  await runGit(repoPath, ['worktree', 'prune'], true);
+
+  if (opts.reuseExisting) {
+    const existingList = await listWorktrees(repoPath, 'tmp', () => 'private');
+    const existingWt = existingList.find((wt) => wt.branch === opts.branchName);
+    if (existingWt && existsSync(existingWt.path)) {
+      return { path: resolve(existingWt.path), branch: existingWt.branch, reused: true };
+    }
+  }
+
+  const fetchRes = await runGitWithOptionalTokenFallback(
+    repoPath,
+    ['fetch', 'origin', opts.baseBranch],
+    opts.githubToken,
+  );
+  if (fetchRes.code !== 0) {
+    throw new Error(
+      fetchRes.stderr.trim() || `Не удалось выполнить git fetch origin ${opts.baseBranch}`,
+    );
+  }
+
+  let branch = opts.branchName;
+  let suffix = 2;
+  while (true) {
+    const check = await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`], true);
+    if (check.code !== 0) break;
+    branch = `${opts.branchName}-${suffix}`;
+    suffix += 1;
+    if (suffix > 20) {
+      throw new Error(`Не удалось подобрать свободное имя ветки на основе ${opts.branchName}`);
+    }
+  }
+
+  const wtDirSlug = slugify(branch.replace(/\//g, '-'));
+  const targetPath = join(baseDir, `${wtDirSlug}-${Date.now().toString(36).slice(-4)}`);
+  const startPoint = `origin/${opts.baseBranch}`;
+  await runGit(repoPath, ['worktree', 'add', '-b', branch, targetPath, startPoint]);
+
+  return { path: resolve(targetPath), branch, reused: false };
+}
+
+export async function getWorktreeChangeState(
+  worktreePath: string,
+  baseBranch: string,
+): Promise<{
+  aheadCommits: number;
+  uncommittedSafeFiles: string[];
+  skippedSecretFiles: string[];
+}> {
+  const aheadRes = await runGit(
+    worktreePath,
+    ['rev-list', '--count', `origin/${baseBranch}..HEAD`],
+    true,
+  );
+  const aheadCommits = aheadRes.code === 0 ? Number.parseInt(aheadRes.stdout.trim(), 10) || 0 : 0;
+
+  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall'], true);
+  const uncommittedSafeFiles: string[] = [];
+  const skippedSecretFiles: string[] = [];
+
+  if (statusRes.code === 0 && statusRes.stdout) {
+    const tokens = statusRes.stdout.split('\0');
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const filePath = entry.slice(3);
+      if (xy.includes('R') || xy.includes('C')) {
+        i += 1; // skip original path
+      }
+      if (!filePath) continue;
+      if (isSecretFile(filePath)) {
+        skippedSecretFiles.push(filePath);
+      } else {
+        uncommittedSafeFiles.push(filePath);
+      }
+    }
+  }
+
+  return { aheadCommits, uncommittedSafeFiles, skippedSecretFiles };
+}
+
+export async function commitSafeWorktreeChanges(
+  worktreePath: string,
+  message: string,
+  files: readonly string[],
+): Promise<GitCommitResult | null> {
+  if (files.length === 0) return null;
+  const addRes = await runGit(worktreePath, ['add', '--', ...files], true);
+  if (addRes.code !== 0) {
+    throw new Error(addRes.stderr.trim() || 'Не удалось проиндексировать изменения');
+  }
+  const staged = await runGit(worktreePath, ['diff', '--cached', '--quiet'], true);
+  if (staged.code === 0) return null;
+  return commitWorktreeChanges(worktreePath, message, false);
+}
+
+export async function pushWorktreeBranch(
+  worktreePath: string,
+  branchName: string,
+  githubToken?: string | null,
+): Promise<void> {
+  const res = await runGitWithOptionalTokenFallback(
+    worktreePath,
+    ['push', '-u', 'origin', branchName],
+    githubToken,
+  );
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || res.stdout.trim() || `git push origin ${branchName} failed`);
+  }
 }
 
 export function isManagedWorktreePath(targetPath: string, managedRoot?: string): boolean {

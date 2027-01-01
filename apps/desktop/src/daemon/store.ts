@@ -4,20 +4,25 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type {
-  AgentType,
-  AutocompleteEngine,
-  AutocompleteIdleTimeoutMinutes,
-  AutocompleteModelId,
-  AutocompleteSettings,
-  AutocompleteSettingsUpdate,
-  ProjectRecord,
-  SttProvider,
-  TinyAsrLanguage,
-  UiSetupPreference,
-  VoiceDictationSettings,
-  VoiceDictationSettingsUpdate,
-  WorktreeVisibility,
+import {
+  DEFAULT_GITHUB_WATCHER_SETTINGS,
+  normalizeGitHubWatcherSettings,
+  type AgentType,
+  type AutocompleteEngine,
+  type AutocompleteIdleTimeoutMinutes,
+  type AutocompleteModelId,
+  type AutocompleteSettings,
+  type AutocompleteSettingsUpdate,
+  type GitHubWatcherSettings,
+  type GitHubWatcherSettingsUpdate,
+  type GitHubWatcherTaskRecord,
+  type ProjectRecord,
+  type SttProvider,
+  type TinyAsrLanguage,
+  type UiSetupPreference,
+  type VoiceDictationSettings,
+  type VoiceDictationSettingsUpdate,
+  type WorktreeVisibility,
 } from '@partyvibe/shared';
 
 const DEFAULT_AUTOCOMPLETE_SETTINGS: AutocompleteSettings = {
@@ -74,6 +79,10 @@ export interface WindowBounds {
   height: number;
 }
 
+export interface PersistedGitHubWatcherConfig extends GitHubWatcherSettings {
+  githubTokenEncoded?: string;
+}
+
 export interface PersistedState {
   openCodeSessions: Record<string, string>;
   agentSessions: Record<string, PersistedAgentSession>;
@@ -86,6 +95,8 @@ export interface PersistedState {
   streamPopoutWindowBounds?: WindowBounds;
   voiceDictation?: PersistedVoiceDictationConfig;
   autocomplete?: Partial<AutocompleteSettings>;
+  githubWatcher?: Partial<PersistedGitHubWatcherConfig>;
+  githubWatcherTasks?: GitHubWatcherTaskRecord[];
   party: PartyPersistedConfig;
 }
 
@@ -563,5 +574,74 @@ export class LocalStateStore {
     this.state.autocomplete = next;
     this.save();
     return this.getAutocompleteSettings();
+  }
+
+  getGitHubWatcherTokenEncoded(): string | undefined {
+    const raw = this.state.githubWatcher?.githubTokenEncoded;
+    return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+  }
+
+  hasGitHubWatcherToken(): boolean {
+    return Boolean(this.getGitHubWatcherTokenEncoded());
+  }
+
+  getGitHubWatcherSettings(): GitHubWatcherSettings {
+    return normalizeGitHubWatcherSettings(
+      this.state.githubWatcher ?? DEFAULT_GITHUB_WATCHER_SETTINGS,
+    );
+  }
+
+  updateGitHubWatcherSettings(
+    patch: GitHubWatcherSettingsUpdate,
+    encodeKey?: (plain: string) => string,
+  ): GitHubWatcherSettings {
+    const current = this.getGitHubWatcherSettings();
+    const { githubToken, ...restPatch } = patch;
+    const merged = normalizeGitHubWatcherSettings({
+      ...current,
+      ...restPatch,
+      ...(restPatch.difficultyRoutes
+        ? {
+            difficultyRoutes: {
+              ...current.difficultyRoutes,
+              ...restPatch.difficultyRoutes,
+            },
+          }
+        : {}),
+    });
+    const next: PersistedGitHubWatcherConfig = {
+      ...merged,
+      ...(this.state.githubWatcher?.githubTokenEncoded
+        ? { githubTokenEncoded: this.state.githubWatcher.githubTokenEncoded }
+        : {}),
+    };
+    if (githubToken === null || githubToken === '') {
+      delete next.githubTokenEncoded;
+    } else if (typeof githubToken === 'string') {
+      const trimmed = githubToken.trim();
+      if (trimmed) {
+        next.githubTokenEncoded = encodeKey ? encodeKey(trimmed) : `plain:${trimmed}`;
+      }
+    }
+    this.state.githubWatcher = next;
+    this.save();
+    return this.getGitHubWatcherSettings();
+  }
+
+  getGitHubWatcherTasks(): GitHubWatcherTaskRecord[] {
+    const raw = this.state.githubWatcherTasks;
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (t): t is GitHubWatcherTaskRecord =>
+        Boolean(t) &&
+        typeof t.id === 'string' &&
+        typeof t.repoFullName === 'string' &&
+        typeof t.issueNumber === 'number',
+    );
+  }
+
+  setGitHubWatcherTasks(tasks: GitHubWatcherTaskRecord[]): void {
+    this.state.githubWatcherTasks = tasks.slice(0, 50);
+    this.save();
   }
 }

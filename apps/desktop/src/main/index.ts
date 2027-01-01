@@ -26,6 +26,7 @@ import {
   type CanvasStroke,
   type DesktopCaptureSource,
   type DiffFileStatus,
+  type GitHubWatcherSettingsUpdate,
   type MediaReadRpcParams,
   type MediaReadRpcResult,
   type ProjectRecord,
@@ -96,16 +97,22 @@ import {
   writeWorktreeFile,
 } from '../daemon/fs-service';
 import {
+  commitSafeWorktreeChanges,
   commitWorktreeChanges,
+  createIssueWorktree,
   createWorktree,
   ensureGitRepo,
   getDiffSummary,
   getFileDiff,
   getGitLog,
+  getWorktreeChangeState,
   listWorktrees,
   materializeWorktreeSnapshot,
+  pushWorktreeBranch,
   removeWorktree,
 } from '../daemon/git-service';
+import { GitHubClient } from '../daemon/github-client';
+import { GitHubIssueWatcher } from '../daemon/github-issue-watcher';
 import {
   ensureProjectCodeGraphIgnore,
   getCodeGraphStatus,
@@ -167,6 +174,7 @@ let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
 let helperBridge: HelperBridge | null = null;
+let githubWatcher: GitHubIssueWatcher | null = null;
 const activeChatTurnEmitters = new Map<string, (event: AgentEvent) => void>();
 const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
@@ -1758,6 +1766,79 @@ function registerIpcHandlers(): void {
   handleIpc('stt:updateSettings', (_e, patch: VoiceDictationSettingsUpdate) =>
     stateStore.updateVoiceDictationSettings(patch, encodeSttSecret),
   );
+
+  handleIpc('githubWatcher:getSnapshot', () => {
+    if (!githubWatcher) {
+      return {
+        settings: stateStore.getGitHubWatcherSettings(),
+        hasToken: stateStore.hasGitHubWatcherToken(),
+        polling: false,
+        lastPollAt: null,
+        lastPollError: null,
+        tasks: stateStore.getGitHubWatcherTasks(),
+      };
+    }
+    return githubWatcher.getSnapshot();
+  });
+  handleIpc('githubWatcher:updateSettings', (_e, patch: GitHubWatcherSettingsUpdate) => {
+    stateStore.updateGitHubWatcherSettings(patch, encodeSttSecret);
+    if (githubWatcher) {
+      githubWatcher.reschedule();
+      if (stateStore.getGitHubWatcherSettings().enabled && stateStore.hasGitHubWatcherToken()) {
+        void githubWatcher.pollOnce();
+      }
+      return githubWatcher.getSnapshot();
+    }
+    return {
+      settings: stateStore.getGitHubWatcherSettings(),
+      hasToken: stateStore.hasGitHubWatcherToken(),
+      polling: false,
+      lastPollAt: null,
+      lastPollError: null,
+      tasks: stateStore.getGitHubWatcherTasks(),
+    };
+  });
+  handleIpc('githubWatcher:verifyToken', async (_e, tokenOverride?: string | null) => {
+    if (!githubWatcher) {
+      const client = new GitHubClient({
+        getToken: () => decodeSttSecret(stateStore.getGitHubWatcherTokenEncoded()) || null,
+      });
+      return client.verifyToken(tokenOverride);
+    }
+    return githubWatcher.verifyToken(tokenOverride);
+  });
+  handleIpc('githubWatcher:pollNow', async () => {
+    if (!githubWatcher) {
+      return {
+        settings: stateStore.getGitHubWatcherSettings(),
+        hasToken: stateStore.hasGitHubWatcherToken(),
+        polling: false,
+        lastPollAt: null,
+        lastPollError: 'Наблюдатель не инициализирован',
+        tasks: stateStore.getGitHubWatcherTasks(),
+      };
+    }
+    return githubWatcher.pollOnce(true);
+  });
+  handleIpc('githubWatcher:markFailed', async (_e, taskId: string) => {
+    if (!githubWatcher) {
+      return {
+        settings: stateStore.getGitHubWatcherSettings(),
+        hasToken: stateStore.hasGitHubWatcherToken(),
+        polling: false,
+        lastPollAt: null,
+        lastPollError: null,
+        tasks: stateStore.getGitHubWatcherTasks(),
+      };
+    }
+    return githubWatcher.markInterruptedTaskFailed(taskId);
+  });
+  handleIpc('githubWatcher:retryTask', async (_e, taskId: string) => {
+    if (!githubWatcher) {
+      throw new Error('Наблюдатель не инициализирован');
+    }
+    return githubWatcher.retryTask(taskId);
+  });
   handleIpc('stt:listAssets', () => voiceStt.listAssets());
   handleIpc('stt:downloadAssets', async (_e, ids: TinyAsrAssetId[]) => {
     return voiceStt.downloadAssets(ids, (progress) => {
@@ -3391,6 +3472,85 @@ app.whenReady().then(() => {
   void helperBridge.start(app.getPath('userData')).catch((err) => {
     console.error('[helper-bridge] failed to start:', err);
   });
+
+  const decodeGitHubToken = (): string | null => {
+    const encoded = stateStore.getGitHubWatcherTokenEncoded();
+    if (!encoded) return null;
+    if (encoded.startsWith('safe:')) {
+      try {
+        return safeStorage.decryptString(Buffer.from(encoded.slice(5), 'base64')) || null;
+      } catch {
+        return null;
+      }
+    }
+    if (encoded.startsWith('plain:')) return encoded.slice(6) || null;
+    return encoded || null;
+  };
+  const githubClient = new GitHubClient({ getToken: decodeGitHubToken });
+  githubWatcher = new GitHubIssueWatcher({
+    github: githubClient,
+    getToken: decodeGitHubToken,
+    getSettings: () => stateStore.getGitHubWatcherSettings(),
+    getProjects: () => stateStore.getState().projects,
+    loadTasks: () => stateStore.getGitHubWatcherTasks(),
+    saveTasks: (tasks) => stateStore.setGitHubWatcherTasks(tasks),
+    isAgentAvailable: async (provider) => {
+      const detected = await detectInstalledAgents();
+      return Boolean(detected.find((a) => a.type === provider && a.available));
+    },
+    createIssueWorktree,
+    getWorktreeChangeState,
+    commitSafeWorktreeChanges,
+    pushWorktreeBranch,
+    hasAgentsMd: (wtPath) => existsSync(join(wtPath, 'AGENTS.md')),
+    createSession: ({ worktreeId, title, agentType, model, effort }) => {
+      const id = crypto.randomUUID();
+      const now = Date.now();
+      const created = sessionStore.upsertSession({
+        id,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        threadId: id,
+        handoffGroupId: id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sessions:changed', {
+          worktreeId,
+          sessions: sessionStore.listSessions(worktreeId),
+        });
+      }
+      return created;
+    },
+    runSessionTurn: async ({ session, cwd, prompt, onEvent }) => {
+      await runInternalSessionTurn({ session, cwd, prompt, onEvent });
+    },
+    stopSessionTurn: async (worktreeId, sessionId) => {
+      const native = nativeRuns.get(sessionId);
+      if (native) {
+        openCode.stop(native.chatId);
+        await native.done.catch(() => {});
+      }
+      agyAcp.stop(worktreeId, sessionId);
+      agentManager.stop(worktreeId, sessionId);
+    },
+    onStateChanged: (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('githubWatcher:state', snapshot);
+      }
+    },
+    log: (level, message) => {
+      if (level === 'error') console.error('[github-watcher]', message);
+      else if (level === 'warn') console.warn('[github-watcher]', message);
+      else console.log('[github-watcher]', message);
+    },
+  });
+  githubWatcher.start();
   tui.setUnifiedBridge({
     sessionStore,
     onSessionsChanged: (worktreeId, activeSessionId) => {
@@ -3631,6 +3791,7 @@ app.whenReady().then(() => {
   });
   app.on('before-quit', () => {
     isQuitting = true;
+    githubWatcher?.dispose();
     for (const id of [...activeNotifications.keys()]) closeAgentNotification(id);
     cleanupRuntimeResources();
     if (tray) {

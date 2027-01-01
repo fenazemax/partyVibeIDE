@@ -36,6 +36,9 @@ import type {
   FileTreeEntry,
   GitCommitResult,
   GitCommitSummary,
+  GitHubTokenCheckResult,
+  GitHubWatcherSettingsUpdate,
+  GitHubWatcherSnapshot,
   IceServerConfig,
   MediaReadRpcResult,
   PartySessionSnapshot,
@@ -113,6 +116,15 @@ export interface PartyVibeAPI {
   autocompleteComplete: (req: AutocompleteRequest) => Promise<AutocompleteResult>;
   autocompleteCancel: (requestId?: string) => Promise<{ ok: boolean }>;
   autocompleteTest: () => Promise<{ ok: boolean; latencyMs: number; sample: string }>;
+  githubWatcherGetSnapshot: () => Promise<GitHubWatcherSnapshot>;
+  githubWatcherUpdateSettings: (
+    patch: GitHubWatcherSettingsUpdate,
+  ) => Promise<GitHubWatcherSnapshot>;
+  githubWatcherVerifyToken: (tokenOverride?: string | null) => Promise<GitHubTokenCheckResult>;
+  githubWatcherPollNow: () => Promise<GitHubWatcherSnapshot>;
+  githubWatcherMarkFailed: (taskId: string) => Promise<GitHubWatcherSnapshot>;
+  githubWatcherRetryTask: (taskId: string) => Promise<GitHubWatcherSnapshot>;
+  onGitHubWatcherState: (cb: (snapshot: GitHubWatcherSnapshot) => void) => () => void;
   onAutocompleteDownloadProgress: (
     cb: (event: AutocompleteDownloadProgressEvent) => void,
   ) => () => void;
@@ -666,6 +678,20 @@ const api: PartyVibeAPI = {
   autocompleteComplete: (req) => ipcRenderer.invoke('autocomplete:complete', req),
   autocompleteCancel: (requestId) => ipcRenderer.invoke('autocomplete:cancel', requestId),
   autocompleteTest: () => ipcRenderer.invoke('autocomplete:test'),
+  githubWatcherGetSnapshot: () => ipcRenderer.invoke('githubWatcher:getSnapshot'),
+  githubWatcherUpdateSettings: (patch) =>
+    ipcRenderer.invoke('githubWatcher:updateSettings', patch),
+  githubWatcherVerifyToken: (tokenOverride) =>
+    ipcRenderer.invoke('githubWatcher:verifyToken', tokenOverride),
+  githubWatcherPollNow: () => ipcRenderer.invoke('githubWatcher:pollNow'),
+  githubWatcherMarkFailed: (taskId) => ipcRenderer.invoke('githubWatcher:markFailed', taskId),
+  githubWatcherRetryTask: (taskId) => ipcRenderer.invoke('githubWatcher:retryTask', taskId),
+  onGitHubWatcherState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, snapshot: GitHubWatcherSnapshot) =>
+      cb(snapshot);
+    ipcRenderer.on('githubWatcher:state', listener);
+    return () => ipcRenderer.removeListener('githubWatcher:state', listener);
+  },
   onAutocompleteDownloadProgress: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
