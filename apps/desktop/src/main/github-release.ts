@@ -154,10 +154,96 @@ export async function downloadGitHubRelease(
   }
 }
 
-export async function latestGitHubRelease(asset: GitHubAsset, currentVersion: string) {
-  const response = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PartyVibeIDE' },
-    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12_000),
+const RELEASE_TAG_LOCATION_RE = new RegExp(
+  `^https://github\\.com/${REPO.replace('/', '\\/')}/releases/tag/v(\\d+\\.\\d+\\.\\d+)$`,
+);
+
+let cachedApiEtag: string | null = null;
+let cachedApiPayload: unknown = null;
+
+export function resetGitHubReleaseCache(): void {
+  cachedApiEtag = null;
+  cachedApiPayload = null;
+}
+
+async function latestGitHubReleaseViaRedirect(
+  asset: GitHubAsset,
+  currentVersion: string,
+  fetchImpl: typeof fetch,
+): Promise<GitHubRelease | undefined> {
+  const res = await fetchImpl(`https://github.com/${REPO}/releases/latest`, {
+    method: 'HEAD',
+    headers: { 'User-Agent': 'PartyVibeIDE' },
+    redirect: 'manual',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
   });
-  return parseGitHubRelease(JSON.parse(await readManifest(response)), asset, currentVersion);
+  if (res.status < 300 || res.status >= 400) {
+    throw new Error(`Unexpected redirect status: HTTP ${res.status}`);
+  }
+  const location = res.headers.get('location') ?? '';
+  const match = RELEASE_TAG_LOCATION_RE.exec(location);
+  if (!match) {
+    throw new Error('Invalid GitHub release redirect location');
+  }
+  const version = match[1]!;
+  if (!newerVersion(version, currentVersion)) return undefined;
+
+  const release: GitHubRelease = {
+    version,
+    assetName: `PartyVibeIDE-${version}-${asset}`,
+    page: `https://github.com/${REPO}/releases/tag/v${version}`,
+  };
+
+  const sumsRes = await fetchImpl(githubReleaseChecksumsUrl(release), {
+    headers: { 'User-Agent': 'PartyVibeIDE' },
+    redirect: 'follow',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!sumsRes.ok || !sumsRes.url.startsWith('https://')) {
+    throw new Error(`Failed to fetch release checksums: HTTP ${sumsRes.status}`);
+  }
+  const expected = parseSha256Sums(await sumsRes.text(), release.assetName);
+  if (!expected) {
+    throw new Error('Missing GitHub release asset');
+  }
+  return release;
+}
+
+export async function latestGitHubRelease(
+  asset: GitHubAsset,
+  currentVersion: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<GitHubRelease | undefined> {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'PartyVibeIDE',
+  };
+  if (cachedApiEtag && cachedApiPayload !== null) {
+    headers['If-None-Match'] = cachedApiEtag;
+  }
+
+  const response = await fetchImpl(`https://api.github.com/repos/${REPO}/releases/latest`, {
+    headers,
+    redirect: 'error',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
+  });
+
+  if (response.status === 304 && cachedApiPayload !== null) {
+    return parseGitHubRelease(cachedApiPayload, asset, currentVersion);
+  }
+
+  if (response.status === 403 || response.status === 429) {
+    return latestGitHubReleaseViaRedirect(asset, currentVersion, fetchImpl);
+  }
+
+  const parsed: unknown = JSON.parse(await readManifest(response));
+  const etag = response.headers.get('etag');
+  if (etag) {
+    cachedApiEtag = etag;
+    cachedApiPayload = parsed;
+  }
+  return parseGitHubRelease(parsed, asset, currentVersion);
 }
