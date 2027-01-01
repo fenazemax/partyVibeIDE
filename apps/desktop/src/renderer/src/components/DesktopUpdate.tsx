@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Check, Download, RefreshCw, X } from 'lucide-react';
+import { Check, Download, ExternalLink, RefreshCw, X } from 'lucide-react';
 import type { DesktopUpdateState } from '../../../preload/desktop-update';
 import { useAdeStore } from '../store/adeStore';
 import { useUpdateDrafts } from '../store/updateDrafts';
@@ -55,7 +55,7 @@ export function GitHubReleaseButton({ update, header = false }: { update: Deskto
     <button type="button" title={title} aria-label={title} disabled={opening} onClick={() => void openRelease()}
       className="inline-flex items-center justify-center gap-1.5 rounded-md bg-[var(--accent-soft)] px-2.5 py-1 font-medium text-[var(--accent)] hover:bg-[var(--bg-hover)] disabled:opacity-50">
       {header ? <span className="tabular max-w-[14vw] truncate">Update · {update.version}</span> : 'GitHub Releases'}
-      <span aria-hidden="true">↗</span>
+      <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
     </button>
   );
 }
@@ -245,10 +245,11 @@ export function DesktopUpdateToast({ hidden = false }: { hidden?: boolean }) {
                     <button
                       type="button"
                       onClick={() => void window.partyvibe.openDesktopRelease()}
-                      className="rounded-md border border-[var(--border-strong)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       title="Открыть GitHub Releases в браузере"
                     >
-                      GitHub ↗
+                      <span>GitHub</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                     </button>
                   )}
                 </>

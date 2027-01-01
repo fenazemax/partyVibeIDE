@@ -20,6 +20,19 @@ extraResources:
       - "*.png"
 asarUnpack:
   - "**/node-pty/**"
+fileAssociations:
+  - ext: md
+    name: Markdown Document
+    description: Markdown document
+    role: Editor
+  - ext: markdown
+    name: Markdown Document
+    description: Markdown document
+    role: Editor
+  - ext: mdx
+    name: MDX Document
+    description: MDX document
+    role: Editor
 win:
   icon: resources/icon.ico
   target:
@@ -32,6 +45,7 @@ win:
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  include: resources/installer.nsh
   artifactName: "${productName}-${version}-win-${arch}-setup.${ext}"
 portable:
   artifactName: "${productName}-${version}-win-${arch}-portable.${ext}"
@@ -41,3 +55,5 @@ mac:
     - dmg
   artifactName: "${productName}-${version}-mac-${arch}.${ext}"
   category: public.app-category.developer-tools
+  extendInfo:
+    NSMicrophoneUsageDescription: "PartyVibeIDE uses the microphone for voice dictation, Party Chat voice messages, and Party Voice calls."

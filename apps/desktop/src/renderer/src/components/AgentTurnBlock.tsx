@@ -856,7 +856,7 @@ export function AgentTurnBlock({
         return (
         <div className="group space-y-1">
           <div className="flex justify-end">
-            <div className="max-w-[85%] space-y-2 rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)]">
+            <div className="max-w-[85%] space-y-2 rounded-xl bg-[var(--bg-elevated)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)]">
               {imageAttachments.length > 0 && (
                 <div className="flex flex-wrap gap-2">
                   {imageAttachments.map((src, idx) => (
@@ -1192,6 +1192,11 @@ export function AgentTurnBlock({
                     <Users className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                     <span className="truncate">{hlp.title}</span>
                     <ProviderIcon provider={hlp.agentType} className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                    {hlp.model && (
+                      <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]" title={hlp.model}>
+                        · {hlp.model}
+                      </span>
+                    )}
                   </button>
                   {hlp.summary && (
                     <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-secondary)]" title={hlp.summary}>

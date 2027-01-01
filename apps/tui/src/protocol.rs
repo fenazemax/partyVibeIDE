@@ -197,6 +197,10 @@ pub enum Response {
         run: String,
         tool: ToolCall,
     },
+    Subagents {
+        session: String,
+        tasks: Vec<SubagentTask>,
+    },
     Older {
         session: String,
         messages: Vec<Message>,
@@ -265,6 +269,36 @@ pub struct ToolCall {
     pub truncated: bool,
     #[serde(rename = "durationMs")]
     pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Error,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct SubagentTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub status: SubagentStatus,
+    #[serde(rename = "startedAt")]
+    pub started_at: u64,
+    #[serde(rename = "completedAt", default)]
+    pub completed_at: Option<u64>,
+    #[serde(default)]
+    pub activity: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(rename = "resultSnippet", default)]
+    pub result_snippet: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -20,6 +20,7 @@ import {
   MoreHorizontal,
   Music,
   Network,
+  Palette,
   PhoneOff,
   Plus,
   Radio,
@@ -161,6 +162,7 @@ export function Sidebar() {
     addProject,
     createNewProject,
     removeProject,
+    openUiSetupModal,
     syncProjectCodeGraph,
     createWorktree,
     removeWorktree,
@@ -253,9 +255,10 @@ export function Sidebar() {
   useEffect(() => {
     if (party?.serverUrl) setServerUrl(party.serverUrl);
   }, [party?.serverUrl]);
+  const partyUserId = party?.user?.id;
   useEffect(() => {
-    if (party?.user) setLoginPassword('');
-  }, [party?.user?.id]);
+    if (partyUserId) setLoginPassword('');
+  }, [partyUserId]);
   const [spaceInputMode, setSpaceInputMode] = useState<'none' | 'create' | 'join'>('none');
   const [spaceInputValue, setSpaceInputValue] = useState('');
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
@@ -574,6 +577,15 @@ export function Sidebar() {
                                 }`}
                               />
                             )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openUiSetupModal(proj)}
+                            className="rounded p-1 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            title="Настроить AI UI (DESIGN.md + guardrails)…"
+                            aria-label={`Настроить AI UI для ${proj.name}`}
+                          >
+                            <Palette className="h-3.5 w-3.5" />
                           </button>
                           <button
                             type="button"
@@ -1741,7 +1753,7 @@ export function Sidebar() {
                               <span
                                 className={`rounded-full p-[1.5px] transition-shadow duration-150 ${
                                   isSpeaking
-                                    ? 'ring-2 ring-[var(--sem-add)] shadow-[0_0_8px_rgba(56,193,114,0.6)]'
+                                    ? 'ring-2 ring-[var(--sem-add)]'
                                     : ''
                                 } ${isLocallyMuted ? 'opacity-50' : ''}`}
                               >

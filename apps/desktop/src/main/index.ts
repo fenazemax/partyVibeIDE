@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, protocol, screen, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, protocol, safeStorage, screen, session, shell, systemPreferences, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { createReadStream, existsSync, mkdirSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -34,13 +34,18 @@ import {
   type SoundboardSoundId,
   type StreamInfo,
   type TerminalChannel,
+  type TinyAsrAssetId,
+  type UiSetupApplyOptions,
+  type UiSetupPreference,
   type UnifiedSessionRecord,
+  type VoiceDictationSettingsUpdate,
   type WatcherActivity,
   type WorktreeSnapshot,
   type WorktreeVisibility,
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { transcribeWithOpenAiCompatible, VoiceSttManager } from '../daemon/voice-stt';
 import { SharedTerminalMirror } from '../daemon/shared-terminal';
 import {
   isPathInsideAttachmentsDir,
@@ -59,6 +64,18 @@ import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaborati
 import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
 import { OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
+import {
+  extractCliFilePaths,
+  LocalFileWatcher,
+  readLocalFile,
+  readLocalImageDataUrl,
+  writeLocalFile,
+} from '../daemon/reader-files';
+import {
+  getCliInstallStatus,
+  installCliInPath,
+  uninstallCliFromPath,
+} from './cli-installer';
 import {
   discoverComposerCommands,
   listWorktreeMentions,
@@ -90,6 +107,11 @@ import {
   getCodeGraphStatus,
   initOrSyncProjectCodeGraph,
 } from '../daemon/codegraph-service';
+import {
+  applyUiSetup,
+  inspectProjectForUiSetup,
+  planUiSetup,
+} from '../daemon/ui-setup';
 import { PartyNetworkClient } from '../daemon/party-client';
 import { PtyAttentionDetector } from '../daemon/pty-attention';
 import { UnifiedSessionStore } from '../daemon/session-store';
@@ -134,6 +156,7 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
+let voiceStt: VoiceSttManager;
 let sessionStore: UnifiedSessionStore;
 let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
@@ -149,6 +172,8 @@ let pendingNotificationClick: AgentNotificationTarget | null = null;
 let pendingNotificationClickTimer: NodeJS.Timeout | null = null;
 const activeNotifications = new Map<string, Notification>();
 const worktreeWatcher = new WorktreeWatcher();
+const readerWatcher = new LocalFileWatcher();
+let pendingOpenFiles: string[] = [];
 const agentManager = new AgentSessionManager();
 const tunnelProxy = new LocalTunnelProxyManager();
 const ptySessions = new Map<string, pty.IPty>();
@@ -919,6 +944,7 @@ function cleanupRuntimeResources() {
     partyChatWindow = null;
   }
   worktreeWatcher.stop();
+  readerWatcher.stopAll();
   tui.close();
   agentManager.stopAll();
   agyAcp?.stopAll();
@@ -1186,6 +1212,18 @@ function registerIpcHandlers(): void {
     return status;
   });
 
+  handleIpc('projects:inspectUiSetup', (_e, projectRoot: string) => {
+    return inspectProjectForUiSetup(projectRoot);
+  });
+
+  handleIpc('projects:planUiSetup', (_e, opts: UiSetupApplyOptions) => {
+    return planUiSetup(opts);
+  });
+
+  handleIpc('projects:applyUiSetup', (_e, opts: UiSetupApplyOptions) => {
+    return applyUiSetup(opts);
+  });
+
   handleIpc('projects:remove', (_e, projectId: string) => {
     return stateStore.removeProject(projectId);
   });
@@ -1396,6 +1434,64 @@ function registerIpcHandlers(): void {
     },
   );
 
+  // --- Floating Reader & CLI ---
+  readerWatcher.onChange((ev) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('reader:fileChanged', ev);
+    }
+  });
+
+  handleIpc('reader:readFile', (_e, filePath: string) => {
+    return readLocalFile(filePath);
+  });
+
+  handleIpc('reader:writeFile', (_e, opts: { filePath: string; content: string }) => {
+    readerWatcher.markInternalWrite(opts.filePath);
+    return writeLocalFile(opts.filePath, opts.content);
+  });
+
+  handleIpc('reader:pickFiles', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return [];
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: 'Открыть файл в ридере',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Markdown', extensions: ['md', 'markdown', 'mdx'] },
+        { name: 'Текстовые файлы', extensions: ['txt', 'json', 'yaml', 'yml', 'toml', 'ts', 'tsx', 'js', 'jsx', 'css', 'html', 'xml', 'sh', 'py', 'rs', 'go'] },
+        { name: 'Все файлы', extensions: ['*'] },
+      ],
+    });
+    if (picked.canceled || !picked.filePaths.length) return [];
+    return picked.filePaths;
+  });
+
+  handleIpc('reader:watchFiles', (_e, paths: string[]) => {
+    readerWatcher.setWatchedPaths(Array.isArray(paths) ? paths : []);
+    return { ok: true };
+  });
+
+  handleIpc('reader:readImage', (_e, opts: { baseFilePath: string; src: string }) => {
+    return readLocalImageDataUrl(opts.baseFilePath, opts.src);
+  });
+
+  handleIpc('reader:takePendingOpenFiles', () => {
+    const files = pendingOpenFiles;
+    pendingOpenFiles = [];
+    return files;
+  });
+
+  handleIpc('cli:getStatus', async () => {
+    return getCliInstallStatus();
+  });
+
+  handleIpc('cli:install', async () => {
+    return installCliInPath(process.execPath);
+  });
+
+  handleIpc('cli:uninstall', async () => {
+    return uninstallCliFromPath();
+  });
+
   // --- External Editor / Explorer ---
   handleIpc(
     'shell:openInEditor',
@@ -1603,6 +1699,77 @@ function registerIpcHandlers(): void {
   );
   handleIpc('settings:getMinimizeToTray', () => stateStore.getMinimizeToTray());
   handleIpc('settings:setMinimizeToTray', (_e, enabled: boolean) => stateStore.setMinimizeToTray(Boolean(enabled)));
+  handleIpc('settings:getUiSetupMode', () => stateStore.getUiSetupMode());
+  handleIpc('settings:setUiSetupMode', (_e, mode: UiSetupPreference) =>
+    stateStore.setUiSetupMode(mode),
+  );
+
+  const encodeSttSecret = (plain: string): string => {
+    try {
+      if (safeStorage.isEncryptionAvailable()) {
+        return `safe:${safeStorage.encryptString(plain).toString('base64')}`;
+      }
+    } catch {
+      // fallback below
+    }
+    return `plain:${plain}`;
+  };
+
+  const decodeSttSecret = (encoded?: string): string => {
+    if (!encoded) return '';
+    if (encoded.startsWith('safe:')) {
+      try {
+        return safeStorage.decryptString(Buffer.from(encoded.slice(5), 'base64'));
+      } catch {
+        return '';
+      }
+    }
+    if (encoded.startsWith('plain:')) return encoded.slice(6);
+    return encoded;
+  };
+
+  handleIpc('voice:ensureMicPermission', async () => {
+    if (process.platform === 'darwin') {
+      const status = systemPreferences.getMediaAccessStatus('microphone');
+      if (status === 'granted') return { granted: true, status };
+      const granted = await systemPreferences.askForMediaAccess('microphone');
+      return { granted, status: granted ? 'granted' : 'denied' };
+    }
+    return { granted: true, status: 'granted' };
+  });
+
+  handleIpc('stt:getSettings', () => stateStore.getVoiceDictationSettings());
+  handleIpc('stt:updateSettings', (_e, patch: VoiceDictationSettingsUpdate) =>
+    stateStore.updateVoiceDictationSettings(patch, encodeSttSecret),
+  );
+  handleIpc('stt:listAssets', () => voiceStt.listAssets());
+  handleIpc('stt:downloadAssets', async (_e, ids: TinyAsrAssetId[]) => {
+    return voiceStt.downloadAssets(ids, (progress) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('stt:downloadProgress', progress);
+        }
+      }
+    });
+  });
+  handleIpc('stt:deleteAsset', (_e, id: TinyAsrAssetId) => voiceStt.deleteAsset(id));
+  handleIpc('stt:readAsset', (_e, id: TinyAsrAssetId) => voiceStt.readAsset(id));
+  handleIpc(
+    'stt:transcribeCloud',
+    async (_e, opts: { audioBytes: Uint8Array; mimeType: string; language?: string }) => {
+      const raw = stateStore.getVoiceDictationRaw();
+      const apiKey = decodeSttSecret(raw.cloudApiKeyEncoded);
+      const text = await transcribeWithOpenAiCompatible({
+        baseUrl: raw.cloudBaseUrl,
+        apiKey,
+        model: raw.cloudModel,
+        language: opts.language ?? raw.cloudLanguage,
+        audioBytes: opts.audioBytes instanceof Uint8Array ? opts.audioBytes : new Uint8Array(opts.audioBytes),
+        mimeType: opts.mimeType || 'audio/webm',
+      });
+      return { text };
+    },
+  );
   handleIpc(
     'window:setTheme',
     (_e, opts: { themeId?: string; backgroundColor?: string; symbolColor?: string }) => {
@@ -2421,6 +2588,25 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
   handleIpc(
+    'party:sendVoiceNote',
+    async (
+      _e,
+      opts: {
+        spaceId: string;
+        audioBase64: string;
+        mimeType: string;
+        durationMs: number;
+        waveform: number[];
+      },
+    ) => {
+      await partyClient.sendPartyVoiceNote(opts);
+      return { ok: true };
+    },
+  );
+  handleIpc('party:fetchVoiceNote', (_e, opts: { spaceId: string; noteId: string }) =>
+    partyClient.fetchPartyVoiceNote(opts.spaceId, opts.noteId),
+  );
+  handleIpc(
     'party:predictionCreate',
     (
       _e,
@@ -2814,19 +3000,66 @@ function registerIpcHandlers(): void {
   );
 }
 
+function enqueueReaderOpenFiles(paths: string[]): void {
+  const cleaned = paths.map((p) => p.trim()).filter(Boolean);
+  if (cleaned.length === 0) return;
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send('reader:openFiles', cleaned);
+    return;
+  }
+  const existing = new Set(pendingOpenFiles);
+  for (const p of cleaned) {
+    if (!existing.has(p)) {
+      existing.add(p);
+      pendingOpenFiles.push(p);
+    }
+  }
+}
+
+const initialCliFiles = extractCliFilePaths(process.argv, { isPackaged: app.isPackaged });
+if (initialCliFiles.length > 0) {
+  pendingOpenFiles.push(...initialCliFiles);
+}
+
+app.on('open-file', (event, filePath) => {
+  event.preventDefault();
+  enqueueReaderOpenFiles([filePath]);
+  showMainWindow();
+});
+
 const gotSingleInstanceLock = CDP_PORT ? true : app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   isQuitting = true;
   app.quit();
 } else if (!CDP_PORT) {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, commandLine, workingDirectory) => {
+    const files = extractCliFilePaths(commandLine, {
+      cwd: workingDirectory,
+      isPackaged: app.isPackaged,
+    });
     showMainWindow();
+    if (files.length > 0) {
+      enqueueReaderOpenFiles(files);
+    }
   });
 }
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    if (permission === 'media' || permission === 'mediaKeySystem') {
+      const url = webContents.getURL();
+      const trusted =
+        url.startsWith('file://') ||
+        url.startsWith('http://localhost:') ||
+        url.startsWith('http://127.0.0.1:');
+      callback(trusted);
+      return;
+    }
+    callback(true);
+  });
   stateStore = new LocalStateStore(app.getPath('userData'));
+  voiceStt = new VoiceSttManager(app.getPath('userData'));
   sessionStore = new UnifiedSessionStore(join(app.getPath('userData'), 'partyvibe-sessions.sqlite'));
   agentMediaStore = new AgentMediaStore(app.getPath('userData'), {
     createImagePreview: (filePath, mimeType) => {
@@ -3126,6 +3359,7 @@ app.whenReady().then(() => {
       signal,
       onDelta,
       onTool,
+      onSubagents,
     }) => {
       const existing = sessionStore.getSession(sessionId);
       const runId = crypto.randomUUID();
@@ -3213,6 +3447,22 @@ app.whenReady().then(() => {
               startedAt,
               durationMs: Math.max(0, Date.now() - startedAt),
             });
+          } else if (event.type === 'background_tasks' && onSubagents) {
+            const subagents = event.tasks
+              .filter((t) => t.kind === 'subagent')
+              .map((t) => ({
+                id: t.id,
+                title: redactSecrets(t.title),
+                ...(t.role ? { role: redactSecrets(t.role) } : {}),
+                ...(t.model ? { model: redactSecrets(t.model) } : {}),
+                status: t.status,
+                startedAt: t.startedAt,
+                ...(t.completedAt !== undefined ? { completedAt: t.completedAt } : {}),
+                ...(t.progress ? { activity: redactSecrets(t.progress) } : {}),
+                ...(t.description ? { description: redactSecrets(t.description) } : {}),
+                ...(t.resultSnippet ? { resultSnippet: redactSecrets(t.resultSnippet) } : {}),
+              }));
+            onSubagents(subagents);
           } else if (event.type === 'pty_chunk' && event.data.trim()) {
             onDelta(redactSecrets(event.data));
           } else if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {

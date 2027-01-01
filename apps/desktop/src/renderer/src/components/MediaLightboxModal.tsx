@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -57,26 +57,35 @@ export function MediaLightboxModal({
   const currentError = item ? errorById[item.id] : undefined;
   const isLoading = Boolean(item && loadingId === item.id);
 
+  const itemId = item?.id;
+  const itemSrc = item?.src;
+  const itemOffline = item?.offline;
+  const hasLoadSrc = Boolean(item?.loadSrc);
+  const loadedSrcByIdRef = useRef(loadedSrcById);
+  loadedSrcByIdRef.current = loadedSrcById;
+  const itemLoadSrcRef = useRef(item?.loadSrc);
+  itemLoadSrcRef.current = item?.loadSrc;
+
   // Trigger on-demand loading when opening a remote Party media item
   useEffect(() => {
-    if (!item || item.src || loadedSrcById[item.id] || !item.loadSrc || item.offline) return;
+    const loadSrc = itemLoadSrcRef.current;
+    if (!itemId || itemSrc || loadedSrcByIdRef.current[itemId] || !loadSrc || itemOffline) return;
     let cancelled = false;
-    setLoadingId(item.id);
+    setLoadingId(itemId);
     setErrorById((prev) => {
-      if (!prev[item.id]) return prev;
+      if (!prev[itemId]) return prev;
       const next = { ...prev };
-      delete next[item.id];
+      delete next[itemId];
       return next;
     });
-    void item
-      .loadSrc()
+    void loadSrc()
       .then((res) => {
         if (cancelled) return;
-        setLoadedSrcById((prev) => ({ ...prev, [item.id]: res.src }));
+        setLoadedSrcById((prev) => ({ ...prev, [itemId]: res.src }));
         if (res.name || res.sizeBytes !== undefined) {
           setLoadedMetaById((prev) => ({
             ...prev,
-            [item.id]: { name: res.name, sizeBytes: res.sizeBytes },
+            [itemId]: { name: res.name, sizeBytes: res.sizeBytes },
           }));
         }
       })
@@ -84,18 +93,18 @@ export function MediaLightboxModal({
         if (cancelled) return;
         setErrorById((prev) => ({
           ...prev,
-          [item.id]: 'Не удалось загрузить медиафайл. Попробуйте ещё раз.',
+          [itemId]: 'Не удалось загрузить медиафайл. Попробуйте ещё раз.',
         }));
       })
       .finally(() => {
         if (!cancelled) {
-          setLoadingId((prev) => (prev === item.id ? null : prev));
+          setLoadingId((prev) => (prev === itemId ? null : prev));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [item?.id, item?.src, item?.offline]);
+  }, [itemId, itemSrc, itemOffline, hasLoadSrc]);
 
   // Reset zoom when switching slides
   useEffect(() => {
@@ -319,7 +328,7 @@ export function MediaLightboxModal({
             </div>
           ) : currentError && !displaySrc ? (
             <div className="flex flex-col items-center gap-3 rounded-xl border border-white/15 bg-black/60 px-6 py-5 text-center text-white/85">
-              <div className="text-[13.5px] text-red-300">{currentError}</div>
+              <div className="text-[13.5px] text-[var(--sem-del)]">{currentError}</div>
               {item.loadSrc && !item.offline && (
                 <button
                   type="button"

@@ -4,6 +4,12 @@ import type { TuiActivity, TuiAppearance, TuiLaunch } from './tui';
 import type { BranchHealthInfo, OpenCodeSessionAction, ThreadTarget } from './collaboration';
 import type { StreamDisplayInfo, StreamWindowState } from './stream-window';
 import type {
+  CliInstallStatus,
+  LocalReaderFile,
+  LocalReaderWriteResult,
+  ReaderFileChangeEvent,
+} from './reader';
+import type {
   AgentEvent,
   AgentNotificationPayload,
   AgentNotificationTarget,
@@ -40,7 +46,16 @@ import type {
   ShellOption,
   SoundboardSoundId,
   StreamInfo,
+  TinyAsrAssetId,
+  TinyAsrModelStatus,
+  UiSetupApplyOptions,
+  UiSetupApplyResult,
+  UiSetupFilePlanEntry,
+  UiSetupInspection,
+  UiSetupPreference,
   UnifiedSessionRecord,
+  VoiceDictationSettings,
+  VoiceDictationSettingsUpdate,
   WatcherActivity,
   WorktreeInfo,
   WorktreeMention,
@@ -63,6 +78,23 @@ export interface PartyVibeAPI {
   getSystemInfo: () => Promise<SystemInfo>;
   getMinimizeToTray: () => Promise<boolean>;
   setMinimizeToTray: (enabled: boolean) => Promise<boolean>;
+  getUiSetupMode: () => Promise<UiSetupPreference>;
+  setUiSetupMode: (mode: UiSetupPreference) => Promise<UiSetupPreference>;
+  ensureMicPermission: () => Promise<{ granted: boolean; status: string }>;
+  sttGetSettings: () => Promise<VoiceDictationSettings>;
+  sttUpdateSettings: (patch: VoiceDictationSettingsUpdate) => Promise<VoiceDictationSettings>;
+  sttListAssets: () => Promise<TinyAsrModelStatus[]>;
+  sttDownloadAssets: (ids: TinyAsrAssetId[]) => Promise<TinyAsrModelStatus[]>;
+  sttDeleteAsset: (id: TinyAsrAssetId) => Promise<TinyAsrModelStatus[]>;
+  sttReadAsset: (id: TinyAsrAssetId) => Promise<Uint8Array | null>;
+  sttTranscribeCloud: (opts: {
+    audioBytes: Uint8Array;
+    mimeType: string;
+    language?: string;
+  }) => Promise<{ text: string }>;
+  onSttDownloadProgress: (
+    cb: (event: { assetId: TinyAsrAssetId; progress: number }) => void,
+  ) => () => void;
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
   onWindowThemeChanged: (cb: (themeId: string) => void) => () => void;
   openPartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
@@ -107,6 +139,9 @@ export interface PartyVibeAPI {
   removeProject: (projectId: string) => Promise<ProjectRecord[]>;
   getCodeGraphStatus: (projectRoot: string) => Promise<CodeGraphStatus>;
   syncCodeGraph: (projectRoot: string) => Promise<CodeGraphStatus>;
+  inspectProjectUiSetup: (projectRoot: string) => Promise<UiSetupInspection>;
+  planProjectUiSetup: (opts: UiSetupApplyOptions) => Promise<UiSetupFilePlanEntry[]>;
+  applyProjectUiSetup: (opts: UiSetupApplyOptions) => Promise<UiSetupApplyResult>;
   onCodeGraphStatus: (
     cb: (payload: { projectRoot: string; status: CodeGraphStatus }) => void,
   ) => () => void;
@@ -154,6 +189,20 @@ export interface PartyVibeAPI {
     relPath: string,
     content: string,
   ) => Promise<{ ok: boolean }>;
+  readerReadFile: (filePath: string) => Promise<LocalReaderFile>;
+  readerWriteFile: (filePath: string, content: string) => Promise<LocalReaderWriteResult>;
+  readerPickFiles: () => Promise<string[]>;
+  readerWatchFiles: (paths: string[]) => Promise<{ ok: boolean }>;
+  readerReadImage: (
+    baseFilePath: string,
+    src: string,
+  ) => Promise<{ dataUrl: string; mimeType: string } | null>;
+  takePendingReaderOpenFiles: () => Promise<string[]>;
+  onReaderOpenFiles: (cb: (paths: string[]) => void) => () => void;
+  onReaderFileChanged: (cb: (event: ReaderFileChangeEvent) => void) => () => void;
+  getCliInstallStatus: () => Promise<CliInstallStatus>;
+  installCliInPath: () => Promise<CliInstallStatus>;
+  uninstallCliFromPath: () => Promise<CliInstallStatus>;
   openInEditor: (path: string, editor?: 'code' | 'cursor') => Promise<{ ok: boolean }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;
   openAttachment: (targetPath: string) => Promise<{ ok: boolean }>;
@@ -409,6 +458,17 @@ export interface PartyVibeAPI {
     payload: string | { worktreeId: string | null; activity?: WatcherActivity } | null,
   ) => Promise<{ ok: boolean }>;
   partySendChat: (spaceId: string, text: string) => Promise<{ ok: boolean }>;
+  partySendVoiceNote: (opts: {
+    spaceId: string;
+    audioBase64: string;
+    mimeType: string;
+    durationMs: number;
+    waveform: number[];
+  }) => Promise<{ ok: boolean }>;
+  partyFetchVoiceNote: (
+    spaceId: string,
+    noteId: string,
+  ) => Promise<{ audioBase64: string; mimeType: string }>;
   partyPredictionCreate: (opts: {
     spaceId: string;
     preset: PredictionPresetId;
@@ -548,6 +608,24 @@ const api: PartyVibeAPI = {
   getSystemInfo: () => ipcRenderer.invoke('system:info'),
   getMinimizeToTray: () => ipcRenderer.invoke('settings:getMinimizeToTray'),
   setMinimizeToTray: (enabled: boolean) => ipcRenderer.invoke('settings:setMinimizeToTray', enabled),
+  getUiSetupMode: () => ipcRenderer.invoke('settings:getUiSetupMode'),
+  setUiSetupMode: (mode: UiSetupPreference) => ipcRenderer.invoke('settings:setUiSetupMode', mode),
+  ensureMicPermission: () => ipcRenderer.invoke('voice:ensureMicPermission'),
+  sttGetSettings: () => ipcRenderer.invoke('stt:getSettings'),
+  sttUpdateSettings: (patch) => ipcRenderer.invoke('stt:updateSettings', patch),
+  sttListAssets: () => ipcRenderer.invoke('stt:listAssets'),
+  sttDownloadAssets: (ids) => ipcRenderer.invoke('stt:downloadAssets', ids),
+  sttDeleteAsset: (id) => ipcRenderer.invoke('stt:deleteAsset', id),
+  sttReadAsset: (id) => ipcRenderer.invoke('stt:readAsset', id),
+  sttTranscribeCloud: (opts) => ipcRenderer.invoke('stt:transcribeCloud', opts),
+  onSttDownloadProgress: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      event: { assetId: TinyAsrAssetId; progress: number },
+    ) => cb(event);
+    ipcRenderer.on('stt:downloadProgress', listener);
+    return () => ipcRenderer.removeListener('stt:downloadProgress', listener);
+  },
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
     ipcRenderer.invoke('window:setTheme', opts),
   onWindowThemeChanged: (cb) => {
@@ -608,6 +686,9 @@ const api: PartyVibeAPI = {
   removeProject: (projectId) => ipcRenderer.invoke('projects:remove', projectId),
   getCodeGraphStatus: (projectRoot) => ipcRenderer.invoke('codegraph:status', projectRoot),
   syncCodeGraph: (projectRoot) => ipcRenderer.invoke('codegraph:sync', projectRoot),
+  inspectProjectUiSetup: (projectRoot) => ipcRenderer.invoke('projects:inspectUiSetup', projectRoot),
+  planProjectUiSetup: (opts) => ipcRenderer.invoke('projects:planUiSetup', opts),
+  applyProjectUiSetup: (opts) => ipcRenderer.invoke('projects:applyUiSetup', opts),
   onCodeGraphStatus: (cb) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
@@ -645,6 +726,27 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('fs:read', { worktreePath, relPath }),
   writeFile: (worktreePath, relPath, content) =>
     ipcRenderer.invoke('fs:write', { worktreePath, relPath, content }),
+  readerReadFile: (filePath) => ipcRenderer.invoke('reader:readFile', filePath),
+  readerWriteFile: (filePath, content) =>
+    ipcRenderer.invoke('reader:writeFile', { filePath, content }),
+  readerPickFiles: () => ipcRenderer.invoke('reader:pickFiles'),
+  readerWatchFiles: (paths) => ipcRenderer.invoke('reader:watchFiles', paths),
+  readerReadImage: (baseFilePath, src) =>
+    ipcRenderer.invoke('reader:readImage', { baseFilePath, src }),
+  takePendingReaderOpenFiles: () => ipcRenderer.invoke('reader:takePendingOpenFiles'),
+  onReaderOpenFiles: (cb) => {
+    const listener = (_event: Electron.IpcRendererEvent, paths: string[]) => cb(paths);
+    ipcRenderer.on('reader:openFiles', listener);
+    return () => ipcRenderer.removeListener('reader:openFiles', listener);
+  },
+  onReaderFileChanged: (cb) => {
+    const listener = (_event: Electron.IpcRendererEvent, ev: ReaderFileChangeEvent) => cb(ev);
+    ipcRenderer.on('reader:fileChanged', listener);
+    return () => ipcRenderer.removeListener('reader:fileChanged', listener);
+  },
+  getCliInstallStatus: () => ipcRenderer.invoke('cli:getStatus'),
+  installCliInPath: () => ipcRenderer.invoke('cli:install'),
+  uninstallCliFromPath: () => ipcRenderer.invoke('cli:uninstall'),
   openInEditor: (path, editor) =>
     ipcRenderer.invoke('shell:openInEditor', { path, editor }),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
@@ -835,6 +937,9 @@ const api: PartyVibeAPI = {
   partyPublishWorktrees: () => ipcRenderer.invoke('party:publishWorktrees'),
   partyWatchWorktree: (worktreeId) => ipcRenderer.invoke('party:watchWorktree', worktreeId),
   partySendChat: (spaceId, text) => ipcRenderer.invoke('party:sendChat', { spaceId, text }),
+  partySendVoiceNote: (opts) => ipcRenderer.invoke('party:sendVoiceNote', opts),
+  partyFetchVoiceNote: (spaceId, noteId) =>
+    ipcRenderer.invoke('party:fetchVoiceNote', { spaceId, noteId }),
   partyPredictionCreate: (opts) => ipcRenderer.invoke('party:predictionCreate', opts),
   partyPredictionBet: (opts) => ipcRenderer.invoke('party:predictionBet', opts),
   partyPredictionLock: (spaceId, predictionId) =>

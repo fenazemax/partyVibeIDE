@@ -42,10 +42,24 @@ export interface AgentTurn {
   attachments?: TuiAttachmentMeta[];
   signal: AbortSignal;
 }
+export interface TuiSubagentRecord {
+  id: string;
+  title: string;
+  role?: string;
+  model?: string;
+  status: 'running' | 'completed' | 'error' | 'cancelled';
+  startedAt: number;
+  completedAt?: number;
+  activity?: string;
+  description?: string;
+  resultSnippet?: string;
+}
+
 export type NativeAgent = (
   turn: AgentTurn,
   delta: (text: string) => void,
   tool?: (event: ToolCallRecord) => void,
+  subagents?: (tasks: TuiSubagentRecord[]) => void,
 ) => Promise<void>;
 
 // Only curated, local messages can cross the private terminal boundary.
@@ -73,6 +87,7 @@ export type RuntimeEvent =
   | ({ type: 'older'; session: string } & Page)
   | ({ type: 'delta'; session: string } & Omit<Message, 'role' | 'tools' | 'attachments'>)
   | { type: 'tool'; session: string; id: number; run: string; tool: ToolCallRecord }
+  | { type: 'subagents'; session: string; run: string; tasks: TuiSubagentRecord[] }
   | { type: 'error'; message: string };
 
 interface Pane {
@@ -581,6 +596,9 @@ export class TuiRuntime {
         tool => {
           if (current()) this.recordTool(session, tool);
         },
+        tasks => {
+          if (current()) this.emitSubagents(session, tasks);
+        },
       );
       if (current()) this.append(session, '', 'complete');
     } catch (error) {
@@ -663,6 +681,16 @@ export class TuiRuntime {
       }
     } catch {
       // Never fail a turn because of a tool log persistence issue.
+    }
+  }
+
+  private emitSubagents(session: string, tasks: TuiSubagentRecord[]): void {
+    const run = this.runs.get(session);
+    if (!run) return;
+    for (const pane of this.panes.values()) {
+      if (pane.tree === run.tree) {
+        pane.emit({ type: 'subagents', session, run: run.runId, tasks });
+      }
     }
   }
 

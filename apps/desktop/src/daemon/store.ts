@@ -4,7 +4,37 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { AgentType, ProjectRecord, WorktreeVisibility } from '@partyvibe/shared';
+import type {
+  AgentType,
+  ProjectRecord,
+  SttProvider,
+  TinyAsrLanguage,
+  UiSetupPreference,
+  VoiceDictationSettings,
+  VoiceDictationSettingsUpdate,
+  WorktreeVisibility,
+} from '@partyvibe/shared';
+
+export interface PersistedVoiceDictationConfig {
+  provider: SttProvider;
+  tinyAsrLanguage: TinyAsrLanguage;
+  autoSendAfterDictation: boolean;
+  autoMuteVoiceCall: boolean;
+  cloudBaseUrl: string;
+  cloudModel: string;
+  cloudLanguage: string;
+  cloudApiKeyEncoded?: string;
+}
+
+const DEFAULT_VOICE_DICTATION: PersistedVoiceDictationConfig = {
+  provider: 'tinyasr',
+  tinyAsrLanguage: 'auto',
+  autoSendAfterDictation: false,
+  autoMuteVoiceCall: true,
+  cloudBaseUrl: 'https://api.groq.com/openai/v1',
+  cloudModel: 'whisper-large-v3-turbo',
+  cloudLanguage: '',
+};
 
 export type CliAgentType = Exclude<AgentType, 'pty'>;
 
@@ -35,8 +65,10 @@ export interface PersistedState {
   worktreeVisibility: Record<string, WorktreeVisibility>;
   preferredEditor: 'code' | 'cursor';
   minimizeToTray: boolean;
+  uiSetupMode?: UiSetupPreference;
   partyChatWindowBounds?: WindowBounds;
   streamPopoutWindowBounds?: WindowBounds;
+  voiceDictation?: PersistedVoiceDictationConfig;
   party: PartyPersistedConfig;
 }
 
@@ -47,6 +79,7 @@ const DEFAULT_STATE: PersistedState = {
   worktreeVisibility: {},
   preferredEditor: 'code',
   minimizeToTray: true,
+  uiSetupMode: 'ask',
   party: {
     serverUrl: 'http://127.0.0.1:4780',
     token: null,
@@ -331,5 +364,86 @@ export class LocalStateStore {
     this.state.party = { ...this.state.party, ...patch };
     this.save();
     return this.state.party;
+  }
+
+  getUiSetupMode(): UiSetupPreference {
+    const raw = this.state.uiSetupMode;
+    if (raw === 'ask' || raw === 'full' || raw === 'minimal' || raw === 'off') {
+      return raw;
+    }
+    return 'ask';
+  }
+
+  setUiSetupMode(mode: UiSetupPreference): UiSetupPreference {
+    const next: UiSetupPreference =
+      mode === 'ask' || mode === 'full' || mode === 'minimal' || mode === 'off' ? mode : 'ask';
+    this.state.uiSetupMode = next;
+    this.save();
+    return next;
+  }
+
+  getVoiceDictationRaw(): PersistedVoiceDictationConfig {
+    const raw = this.state.voiceDictation;
+    return {
+      ...DEFAULT_VOICE_DICTATION,
+      ...(raw ?? {}),
+    };
+  }
+
+  getVoiceDictationSettings(): VoiceDictationSettings {
+    const raw = this.getVoiceDictationRaw();
+    return {
+      provider: raw.provider === 'openai_compatible' ? 'openai_compatible' : 'tinyasr',
+      tinyAsrLanguage:
+        raw.tinyAsrLanguage === 'ru' ||
+        raw.tinyAsrLanguage === 'en' ||
+        raw.tinyAsrLanguage === 'uk'
+          ? raw.tinyAsrLanguage
+          : 'auto',
+      autoSendAfterDictation: Boolean(raw.autoSendAfterDictation),
+      autoMuteVoiceCall: raw.autoMuteVoiceCall !== false,
+      cloudBaseUrl: raw.cloudBaseUrl || DEFAULT_VOICE_DICTATION.cloudBaseUrl,
+      cloudModel: raw.cloudModel || DEFAULT_VOICE_DICTATION.cloudModel,
+      cloudLanguage: raw.cloudLanguage || '',
+      hasCloudApiKey: Boolean(raw.cloudApiKeyEncoded),
+    };
+  }
+
+  updateVoiceDictationSettings(
+    patch: VoiceDictationSettingsUpdate,
+    encodeKey?: (plain: string) => string,
+  ): VoiceDictationSettings {
+    const cur = this.getVoiceDictationRaw();
+    const next: PersistedVoiceDictationConfig = {
+      ...cur,
+      ...(patch.provider ? { provider: patch.provider } : {}),
+      ...(patch.tinyAsrLanguage ? { tinyAsrLanguage: patch.tinyAsrLanguage } : {}),
+      ...(typeof patch.autoSendAfterDictation === 'boolean'
+        ? { autoSendAfterDictation: patch.autoSendAfterDictation }
+        : {}),
+      ...(typeof patch.autoMuteVoiceCall === 'boolean'
+        ? { autoMuteVoiceCall: patch.autoMuteVoiceCall }
+        : {}),
+      ...(typeof patch.cloudBaseUrl === 'string'
+        ? { cloudBaseUrl: patch.cloudBaseUrl.trim() || DEFAULT_VOICE_DICTATION.cloudBaseUrl }
+        : {}),
+      ...(typeof patch.cloudModel === 'string'
+        ? { cloudModel: patch.cloudModel.trim() || DEFAULT_VOICE_DICTATION.cloudModel }
+        : {}),
+      ...(typeof patch.cloudLanguage === 'string'
+        ? { cloudLanguage: patch.cloudLanguage.trim() }
+        : {}),
+    };
+    if (patch.cloudApiKey === null || patch.cloudApiKey === '') {
+      delete next.cloudApiKeyEncoded;
+    } else if (typeof patch.cloudApiKey === 'string') {
+      const trimmed = patch.cloudApiKey.trim();
+      if (trimmed) {
+        next.cloudApiKeyEncoded = encodeKey ? encodeKey(trimmed) : `plain:${trimmed}`;
+      }
+    }
+    this.state.voiceDictation = next;
+    this.save();
+    return this.getVoiceDictationSettings();
   }
 }

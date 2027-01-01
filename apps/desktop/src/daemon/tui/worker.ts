@@ -5,6 +5,7 @@ import {
   type RuntimeEvent,
   type ToolCallRecord,
   type TuiAttachmentMeta,
+  type TuiSubagentRecord,
 } from './runtime';
 import { chatGptAgent, type HostCall, UsageLimit } from './chatgpt';
 
@@ -14,6 +15,7 @@ export type RuntimeRequest =
   | { type: 'answer'; id: number; value?: string; error?: string }
   | { type: 'cli-delta'; id: number; text: string }
   | { type: 'cli-tool'; id: number; tool: ToolCallRecord }
+  | { type: 'cli-subagents'; id: number; tasks: TuiSubagentRecord[] }
   | { type: 'cli-done'; id: number; error?: string }
   | { type: 'logout'; account: string }
   | { type: 'theme'; name: string }
@@ -54,7 +56,12 @@ let counter = 0;
 const pending = new Map<number, (answer: Extract<RuntimeRequest, { type: 'answer' }>) => void>();
 const cliTurns = new Map<
   number,
-  { delta: (text: string) => void; tool?: (event: ToolCallRecord) => void; done: (error?: string) => void }
+  {
+    delta: (text: string) => void;
+    tool?: (event: ToolCallRecord) => void;
+    subagents?: (tasks: TuiSubagentRecord[]) => void;
+    done: (error?: string) => void;
+  }
 >();
 const agent = chatGptAgent((call, signal) => new Promise((resolve, reject) => {
   signal.throwIfAborted();
@@ -73,7 +80,7 @@ const agent = chatGptAgent((call, signal) => new Promise((resolve, reject) => {
   signal.addEventListener('abort', abort, { once: true });
   post({ type: 'consult', id, call });
 }));
-const runtime = new TuiRuntime(process.argv[2], busy => post({ type: 'activity', busy }), async (turn, delta, tool) => {
+const runtime = new TuiRuntime(process.argv[2], busy => post({ type: 'activity', busy }), async (turn, delta, tool, subagents) => {
   if (turn.account.startsWith('cli:')) {
     const prompt = turn.input[turn.input.length - 1]?.content ?? '';
     await new Promise<void>((resolve, reject) => {
@@ -87,6 +94,7 @@ const runtime = new TuiRuntime(process.argv[2], busy => post({ type: 'activity',
       cliTurns.set(id, {
         delta,
         tool,
+        subagents,
         done: (error) => {
           turn.signal.removeEventListener('abort', onAbort);
           cliTurns.delete(id);
@@ -126,6 +134,9 @@ port.on('message', ({ data }: { data: RuntimeRequest }) => {
       break;
     case 'cli-tool':
       cliTurns.get(data.id)?.tool?.(data.tool);
+      break;
+    case 'cli-subagents':
+      cliTurns.get(data.id)?.subagents?.(data.tasks);
       break;
     case 'cli-done':
       cliTurns.get(data.id)?.done(data.error);

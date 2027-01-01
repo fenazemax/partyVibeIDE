@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   detectInstalledAgents,
   extractAgentSessionId,
+  extractBackgroundTaskUpdateFromLine,
   fetchAgentModels,
   getAgentDescriptor,
   getCachedAgentModels,
@@ -12,7 +13,7 @@ import {
   type AgentEffort,
 } from '@partyvibe/agent-adapters';
 import { formatUserError, redactSecrets, type AgentType } from '@partyvibe/shared';
-import { AgentError, type ToolCallRecord } from './runtime';
+import { AgentError, type ToolCallRecord, type TuiSubagentRecord } from './runtime';
 
 const CLI_PREFIX = 'cli:';
 const CLI_AGENT_TYPES = new Set<string>(REGISTERED_AGENTS.map((a) => a.type));
@@ -125,6 +126,7 @@ export async function runCliTurn(opts: {
   onSessionId: (sid: string) => void;
   onDelta: (text: string) => void;
   onTool?: (tool: ToolCallRecord) => void;
+  onSubagents?: (tasks: TuiSubagentRecord[]) => void;
 }): Promise<void> {
   const descriptor = getAgentDescriptor(opts.agentType);
   if (!descriptor) throw new AgentError(`Unknown agent: ${opts.agentType}`);
@@ -188,10 +190,38 @@ export async function runCliTurn(opts: {
     };
     opts.signal.addEventListener('abort', onAbort, { once: true });
 
+    const subagents = new Map<string, TuiSubagentRecord>();
+    const emitSubagents = () => {
+      if (opts.onSubagents && subagents.size > 0) {
+        opts.onSubagents(Array.from(subagents.values()));
+      }
+    };
+
     const handleLine = (line: string) => {
       if (!line.trim()) return;
       const sid = extractAgentSessionId(line, opts.agentType);
       if (sid) opts.onSessionId(sid);
+
+      const bgTask = extractBackgroundTaskUpdateFromLine(line, Date.now(), {
+        model: opts.model && opts.model !== 'default' ? opts.model : undefined,
+        agentType: opts.agentType,
+      });
+      if (bgTask && bgTask.kind === 'subagent') {
+        const prev = subagents.get(bgTask.id);
+        subagents.set(bgTask.id, {
+          ...prev,
+          id: bgTask.id,
+          title: redactSecrets(bgTask.title),
+          ...(bgTask.role ? { role: redactSecrets(bgTask.role) } : {}),
+          ...(bgTask.model ? { model: redactSecrets(bgTask.model) } : {}),
+          status: bgTask.status,
+          startedAt: prev?.startedAt ?? bgTask.startedAt,
+          ...(bgTask.completedAt !== undefined ? { completedAt: bgTask.completedAt } : {}),
+          ...(bgTask.progress ? { activity: redactSecrets(bgTask.progress) } : {}),
+          ...(bgTask.description ? { description: redactSecrets(bgTask.description) } : {}),
+        });
+        emitSubagents();
+      }
 
       const events = parseAgentOutputLine(line, messageId);
       for (const ev of events) {
@@ -226,6 +256,16 @@ export async function runCliTurn(opts: {
           const truncated = rawOut.length > 2000;
           const output = truncated ? rawOut.slice(0, 2000) : rawOut;
           const status = ev.exitCode && ev.exitCode !== 0 ? 'error' : 'done';
+          const prevSub = subagents.get(ev.callId);
+          if (prevSub && prevSub.status === 'running') {
+            subagents.set(ev.callId, {
+              ...prevSub,
+              status: status === 'error' ? 'error' : 'completed',
+              completedAt: Date.now(),
+              ...(output.trim() ? { resultSnippet: output.trim().slice(0, 400) } : {}),
+            });
+            emitSubagents();
+          }
           if (opts.onTool) {
             opts.onTool({
               callId: ev.callId,

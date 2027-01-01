@@ -75,16 +75,18 @@ export function AgentQuestionDialog({
   const [submitting, setSubmitting] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
 
+  const currentRequestId = current?.requestId;
+
   useEffect(() => {
     setActiveStep(0);
     setSelectedByKey({});
     setCustomByKey({});
     setBoolByKey({});
     setSubmitting(false);
-    if (current && !isSpectator) {
+    if (currentRequestId && !isSpectator) {
       queueMicrotask(() => cardRef.current?.focus());
     }
-  }, [current?.requestId, isSpectator]);
+  }, [currentRequestId, isSpectator]);
 
   if (!current) return null;
 
@@ -717,7 +719,7 @@ export function AgentQuestionDialog({
   );
 
   return (
-    <div className="shrink-0 z-20 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/95 px-4 py-3 backdrop-blur-sm">
+    <div className="shrink-0 z-20 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] px-4 py-3">
       {card}
     </div>
   );

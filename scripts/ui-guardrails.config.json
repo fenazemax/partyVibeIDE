@@ -1,0 +1,32 @@
+{
+  "scanRoot": "apps/desktop/src/renderer/src",
+  "extensions": [".ts", ".tsx"],
+  "baseline": ".ui-guardrails-baseline.json",
+  "rules": {
+    "no-emoji": {
+      "allowFiles": [
+        "components/BingoWidget.tsx",
+        "components/ChallengeWheelWidget.tsx",
+        "components/AgentTurnBlock.tsx",
+        "components/ProfileModal.tsx",
+        "services/soundboard.ts"
+      ]
+    },
+    "no-raw-palette": {
+      "allowFiles": [
+        "components/BingoWidget.tsx",
+        "components/ChallengeWheelWidget.tsx",
+        "components/PredictionWidget.tsx"
+      ]
+    },
+    "no-literal-color": { "allowFiles": [] },
+    "no-gradient": { "allowFiles": [] },
+    "no-glow-neon": {
+      "allowFiles": ["components/ChallengeWheelWidget.tsx"]
+    },
+    "no-decorative-blur": { "allowFiles": [] },
+    "no-transition-all": { "allowFiles": [] },
+    "no-oversized-radius": { "allowFiles": [] },
+    "no-foreign-icon-library": { "allowFiles": [] }
+  }
+}

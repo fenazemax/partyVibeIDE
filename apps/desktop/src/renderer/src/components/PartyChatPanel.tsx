@@ -2,18 +2,22 @@ import { useEffect, useRef, useState } from 'react';
 import {
   CornerDownLeft,
   ExternalLink,
+  Mic,
   Pin,
   PinOff,
   Radio,
   Send,
 } from 'lucide-react';
-import { formatDisplayHandle } from '@partyvibe/shared';
+import { formatDisplayHandle, MAX_VOICE_NOTE_DURATION_MS } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { PinnedActivity } from './PartyThreads';
 import { PredictionPanel } from './PredictionWidget';
 import { BingoDrawer } from './BingoWidget';
 import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
+import { VoiceNotePlayer } from './VoiceNotePlayer';
+import { VoiceRecordingBar } from './VoiceRecordingBar';
+import { MicAudioRecorder, uint8ToBase64, type RecordedAudio } from '../services/audioRecorder';
 import { formatUiError } from '../utils/errors';
 
 export interface PartyChatPanelProps {
@@ -42,18 +46,120 @@ export function PartyChatPanel({
   useUpdateDraft('party', Object.values(chatDrafts).some(Boolean));
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
 
+  const [voiceNoteState, setVoiceNoteState] = useState<'idle' | 'recording' | 'uploading'>('idle');
+  const [voiceElapsedMs, setVoiceElapsedMs] = useState(0);
+  const [voiceBars, setVoiceBars] = useState<number[]>(() => Array.from({ length: 20 }, () => 0.08));
+  const voiceRecorderRef = useRef<MicAudioRecorder | null>(null);
+  const voicePttAtRef = useRef<number | null>(null);
+
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
   const room = `${party?.serverUrl}:${party?.user?.id}:${activeSpace?.id}`;
   const chatInput = chatDrafts[room] ?? '';
   const setChatInput = (value: string) => setChatDrafts((prev) => ({ ...prev, [room]: value }));
 
+  useEffect(() => {
+    return () => {
+      if (voiceRecorderRef.current) {
+        voiceRecorderRef.current.cancel();
+        voiceRecorderRef.current = null;
+      }
+    };
+  }, []);
+
+  const uploadVoiceNote = async (spaceId: string, recorded: RecordedAudio) => {
+    setVoiceNoteState('uploading');
+    try {
+      const audioBase64 = uint8ToBase64(recorded.bytes);
+      await window.partyvibe.partySendVoiceNote({
+        spaceId,
+        audioBase64,
+        mimeType: recorded.mimeType,
+        durationMs: recorded.durationMs,
+        waveform: recorded.waveform,
+      });
+    } catch (err) {
+      useAdeStore
+        .getState()
+        .setToast(formatUiError(err, { action: 'отправить голосовое в Пати' }));
+    } finally {
+      setVoiceNoteState('idle');
+      setVoiceElapsedMs(0);
+    }
+  };
+
+  const startVoiceNoteRecording = async () => {
+    if (!activeSpace || !party?.connected || voiceNoteState !== 'idle') return;
+    const spaceId = activeSpace.id;
+    const recorder = new MicAudioRecorder();
+    voiceRecorderRef.current = recorder;
+    try {
+      const settings = await window.partyvibe.sttGetSettings().catch(() => null);
+      setVoiceElapsedMs(0);
+      setVoiceBars(Array.from({ length: 20 }, () => 0.08));
+      setVoiceNoteState('recording');
+      await recorder.start({
+        maxDurationMs: MAX_VOICE_NOTE_DURATION_MS,
+        autoMuteVoiceCall: settings?.autoMuteVoiceCall ?? true,
+        onLevel: (_level, bars, elapsedMs) => {
+          setVoiceBars(bars.slice(-20));
+          setVoiceElapsedMs(elapsedMs);
+        },
+        onAutoStop: (recorded) => {
+          voiceRecorderRef.current = null;
+          void uploadVoiceNote(spaceId, recorded);
+        },
+        onError: (err) => {
+          voiceRecorderRef.current = null;
+          setVoiceNoteState('idle');
+          useAdeStore
+            .getState()
+            .setToast(formatUiError(err, { action: 'записать голосовое' }));
+        },
+      });
+    } catch (err) {
+      recorder.cancel();
+      voiceRecorderRef.current = null;
+      setVoiceNoteState('idle');
+      useAdeStore
+        .getState()
+        .setToast(formatUiError(err, { action: 'включить микрофон' }));
+    }
+  };
+
+  const stopAndSendVoiceNote = async () => {
+    const recorder = voiceRecorderRef.current;
+    if (!recorder || !activeSpace) return;
+    voiceRecorderRef.current = null;
+    try {
+      const recorded = await recorder.stop();
+      await uploadVoiceNote(activeSpace.id, recorded);
+    } catch (err) {
+      setVoiceNoteState('idle');
+      useAdeStore
+        .getState()
+        .setToast(formatUiError(err, { action: 'отправить голосовое' }));
+    }
+  };
+
+  const cancelVoiceNoteRecording = () => {
+    voicePttAtRef.current = null;
+    if (voiceRecorderRef.current) {
+      voiceRecorderRef.current.cancel();
+      voiceRecorderRef.current = null;
+    }
+    setVoiceNoteState('idle');
+    setVoiceElapsedMs(0);
+  };
+
   const activeSpaceLiveStreams = (activeSpace?.worktrees ?? []).filter(
     (w) => w.streamInfo?.active && w.isOnline && w.ownerId !== party?.user?.id,
   );
 
+  const lastChatMessageId = activeSpace?.chatMessages.at(-1)?.id;
+
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSpace?.chatMessages.at(-1)?.id]);
+  }, [lastChatMessageId]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
@@ -199,52 +305,97 @@ export function PartyChatPanel({
                       })}
                     </span>
                   </div>
-                  <div className="leading-relaxed whitespace-pre-wrap break-words text-[var(--text-primary)]">
-                    {m.text}
-                  </div>
+                  {m.text && (
+                    <div className="leading-relaxed whitespace-pre-wrap break-words text-[var(--text-primary)]">
+                      {m.text}
+                    </div>
+                  )}
+                  {m.voiceNote && (
+                    <VoiceNotePlayer spaceId={activeSpace.id} voiceNote={m.voiceNote} />
+                  )}
                 </div>
               ))
             )}
             <div ref={chatBottomRef} />
           </div>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!chatInput.trim() || !party?.connected) return;
-              void partySendChat(chatInput)
-                .then(() =>
-                  setChatDrafts((prev) =>
-                    prev[room] === chatInput ? { ...prev, [room]: '' } : prev,
-                  ),
-                )
-                .catch((err) =>
-                  useAdeStore
-                    .getState()
-                    .setToast(formatUiError(err, { action: 'отправить сообщение в Пати' })),
-                );
-            }}
-            className="flex shrink-0 gap-2 border-t border-[var(--border-hairline)] p-3"
-          >
-            <input
-              type="text"
-              value={chatInput}
-              maxLength={2000}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder={
-                party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'
-              }
-              className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={!chatInput.trim() || !party?.connected}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
-              aria-label="Отправить сообщение"
+          {voiceNoteState !== 'idle' ? (
+            <div className="shrink-0 border-t border-[var(--border-hairline)] p-2.5">
+              <VoiceRecordingBar
+                compact
+                mode={voiceNoteState === 'uploading' ? 'processing' : 'recording'}
+                elapsedMs={voiceElapsedMs}
+                maxDurationMs={MAX_VOICE_NOTE_DURATION_MS}
+                bars={voiceBars}
+                statusText="Отправка голосового…"
+                confirmLabel="Отправить"
+                confirmVariant="send"
+                onCancel={cancelVoiceNoteRecording}
+                onConfirm={() => void stopAndSendVoiceNote()}
+              />
+            </div>
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!chatInput.trim() || !party?.connected) return;
+                void partySendChat(chatInput)
+                  .then(() =>
+                    setChatDrafts((prev) =>
+                      prev[room] === chatInput ? { ...prev, [room]: '' } : prev,
+                    ),
+                  )
+                  .catch((err) =>
+                    useAdeStore
+                      .getState()
+                      .setToast(formatUiError(err, { action: 'отправить сообщение в Пати' })),
+                  );
+              }}
+              className="flex shrink-0 gap-2 border-t border-[var(--border-hairline)] p-3"
             >
-              <Send className="h-4 w-4" />
-            </button>
-          </form>
+              <input
+                type="text"
+                value={chatInput}
+                maxLength={2000}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={
+                  party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'
+                }
+                className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={!party?.connected}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  voicePttAtRef.current = Date.now();
+                  void startVoiceNoteRecording();
+                }}
+                onPointerUp={() => {
+                  if (voicePttAtRef.current !== null) {
+                    const heldMs = Date.now() - voicePttAtRef.current;
+                    voicePttAtRef.current = null;
+                    if (heldMs >= 280) {
+                      void stopAndSendVoiceNote();
+                    }
+                  }
+                }}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                title="Записать голосовое сообщение (клик или удержание, до 60 сек)"
+                aria-label="Записать голосовое сообщение"
+              >
+                <Mic className="h-4 w-4" />
+              </button>
+              <button
+                type="submit"
+                disabled={!chatInput.trim() || !party?.connected}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                aria-label="Отправить сообщение"
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            </form>
+          )}
         </>
       )}
     </div>

@@ -430,7 +430,10 @@ export function mapFormToQuestionEvent(
   };
 }
 
-export function mapJobToBackgroundTask(job: JobInfo): AgentBackgroundTask {
+export function mapJobToBackgroundTask(
+  job: JobInfo,
+  fallback?: { model?: string },
+): AgentBackgroundTask {
   const status: AgentBackgroundTask['status'] =
     job.status === 'completed' || job.status === 'error' || job.status === 'cancelled'
       ? job.status
@@ -465,10 +468,21 @@ export function mapJobToBackgroundTask(job: JobInfo): AgentBackgroundTask {
     };
   }
   if (job.kind === 'subagent') {
+    const rawModel =
+      'model' in job && typeof (job as { model?: unknown }).model === 'string'
+        ? (job as { model: string }).model.trim()
+        : '';
+    const resolvedModel =
+      rawModel && rawModel.toLowerCase() !== 'inherit'
+        ? rawModel.slice(0, 80)
+        : fallback?.model?.trim()?.slice(0, 80);
     return {
       id: job.id,
       kind: 'subagent',
       title: job.title || job.agent || 'Сабагент',
+      ...(job.agent ? { role: job.agent.slice(0, 60) } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      agentType: 'opencode',
       description: job.description,
       status,
       startedAt,
@@ -1079,7 +1093,7 @@ export class OpenCodeSessions {
         }
         if (event.type === 'experimental.job.updated') {
           if (event.data.info.sessionID !== sessionID || !run.sessionID) continue;
-          const mapped = mapJobToBackgroundTask(event.data.info);
+          const mapped = mapJobToBackgroundTask(event.data.info, { model: model?.id });
           run.jobs.set(mapped.id, mapped);
           emit({
             id: event.id,
@@ -1141,6 +1155,7 @@ export class OpenCodeSessions {
               event.data.id,
               'running',
               event.created,
+              { model: model?.id, agentType: 'opencode' },
             );
             if (bgTask && !run.jobs.has(bgTask.id)) {
               run.jobs.set(bgTask.id, bgTask);

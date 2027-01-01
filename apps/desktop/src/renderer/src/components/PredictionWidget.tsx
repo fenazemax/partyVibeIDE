@@ -157,16 +157,18 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
     [prediction, myUserId],
   );
 
+  const myBetOutcome = myBet?.outcome;
   useEffect(() => {
-    if (myBet) setSelectedOutcome(myBet.outcome);
-  }, [myBet?.outcome]);
+    if (myBetOutcome) setSelectedOutcome(myBetOutcome);
+  }, [myBetOutcome]);
 
+  const predictionId = prediction?.id;
   useEffect(() => {
-    if (prediction) {
+    if (predictionId) {
       setShowCreate(false);
       setCollapsed(false);
     }
-  }, [prediction?.id]);
+  }, [predictionId]);
 
   const remainingSec = useCountdownSeconds(prediction?.lockAt, prediction?.status === 'open');
 
@@ -520,11 +522,11 @@ function PredictionCard({
             {/* Crisp two-tone split progress bar */}
             <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]">
               <div
-                className="bg-sky-400 transition-all duration-300"
+                className="bg-sky-400 transition-[width] duration-300"
                 style={{ width: `${pctA}%` }}
               />
               <div
-                className="bg-rose-400 transition-all duration-300"
+                className="bg-rose-400 transition-[width] duration-300"
                 style={{ width: `${pctB}%` }}
               />
             </div>
@@ -566,7 +568,7 @@ function PredictionCard({
                     type="button"
                     disabled={!interactive}
                     onClick={() => interactive && onSelectOutcome(side.key)}
-                    className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition-all duration-150 ${
+                    className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition-colors duration-150 ${
                       isWinner
                         ? 'border-emerald-400/70 bg-emerald-500/[0.08]'
                         : isSelected

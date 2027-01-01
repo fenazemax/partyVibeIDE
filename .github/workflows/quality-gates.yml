@@ -1,0 +1,29 @@
+name: Quality gates
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Lint (type-aware)
+        run: pnpm lint:ts
+      - name: Test impact map is fresh
+        run: pnpm test:map:check
+      - name: Tests (full suite)
+        run: pnpm test

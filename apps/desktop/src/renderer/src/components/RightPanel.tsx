@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -24,6 +25,7 @@ import { formatDisplayHandle, type BrowserState, type FileTreeEntry } from '@par
 import { streamManager } from '../services/streamManager';
 import { streamPopout } from '../services/streamPopout';
 import { useAdeStore, type RightTab } from '../store/adeStore';
+import { useReaderStore } from '../store/readerStore';
 import { AudioContextMenu, type AudioContextMenuPosition } from './AudioContextMenu';
 import { StreamDisplayMenu } from './StreamDisplayMenu';
 import { BranchHealth } from './BranchHealth';
@@ -620,19 +622,51 @@ export function RightPanel({ visible }: { visible: boolean }) {
                   <span className="truncate font-mono-code text-[12px] text-[var(--text-primary)]">
                     {openFilePath} {openFileDirty ? '*' : ''}
                   </span>
-                  {!isSpectator ? (
-                    <button
-                      type="button"
-                      disabled={!openFileDirty || openFileBinary}
-                      onClick={() => void saveOpenFile()}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
-                    >
-                      <Save className="h-3.5 w-3.5" />
-                      Сохранить
-                    </button>
-                  ) : (
-                    <span className="text-[12px] text-[var(--text-muted)]">Только чтение</span>
-                  )}
+                  <div className="flex items-center gap-1.5">
+                    {!openFileBinary && !remoteFileError && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!isSpectator && activeWorktree) {
+                            const sep = activeWorktree.path.includes('\\') ? '\\' : '/';
+                            const cleanRoot = activeWorktree.path.replace(/[\\/]+$/, '');
+                            const cleanRel = openFilePath.replace(/^[\\/]+/, '').replace(/[\\/]/g, sep);
+                            void useReaderStore.getState().openLocalFile(`${cleanRoot}${sep}${cleanRel}`, {
+                              displayPath: openFilePath,
+                            });
+                          } else if (activeRemoteWorktree) {
+                            const parts = openFilePath.split('/');
+                            const fileName = parts[parts.length - 1] ?? openFilePath;
+                            useReaderStore.getState().openRemoteFile({
+                              path: openFilePath,
+                              name: fileName,
+                              content: openFileContent,
+                              isBinary: openFileBinary,
+                              worktreeLabel: `${formatDisplayHandle(activeRemoteWorktree.ownerHandle, Boolean(party?.user?.anonymousMode))} · ${activeRemoteWorktree.projectName}`,
+                            });
+                          }
+                        }}
+                        title="Открыть в плавающем ридере"
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <BookOpen className="size-3.5" />
+                        <span>В ридер</span>
+                      </button>
+                    )}
+                    {!isSpectator ? (
+                      <button
+                        type="button"
+                        disabled={!openFileDirty || openFileBinary}
+                        onClick={() => void saveOpenFile()}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-white transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-35"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        Сохранить
+                      </button>
+                    ) : (
+                      <span className="text-[12px] text-[var(--text-muted)]">Только чтение</span>
+                    )}
+                  </div>
                 </div>
                 {remoteFileError ? (
                   <div className="p-4 text-[13px] text-[var(--sem-warn)]">{remoteFileError}</div>

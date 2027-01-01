@@ -695,3 +695,85 @@ test('adeStore manages Party Chat sidebar tab, popout hiding, unread counter, an
     }
   }
 });
+
+test('refreshDiffAndFiles syncs updated git branch for activeWorktree, worktreesByProject, and Party (#170)', async () => {
+  const { storage } = createMemoryStorage();
+  const prevWindow = (globalThis as unknown as Record<string, unknown>).window;
+  const prevLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+
+  let currentBranch = 'party/new-features-7o09';
+  let publishCalls = 0;
+
+  const makeWt = (branch: string): WorktreeInfo => ({
+    id: 'proj-1:c:/repo/wt',
+    projectId: 'proj-1',
+    name: 'wt',
+    path: 'C:/repo/wt',
+    branch,
+    isMain: false,
+    visibility: 'party',
+  });
+
+  (globalThis as unknown as Record<string, unknown>).localStorage = storage;
+  (globalThis as unknown as Record<string, unknown>).window = {
+    confirm: () => true,
+    partyvibe: {
+      getDiffSummary: async () => [],
+      getFileTree: async () => [],
+      listWorktrees: async () => [makeWt(currentBranch)],
+      partyPublishWorktrees: async () => {
+        publishCalls += 1;
+        return { ok: true };
+      },
+    },
+  };
+
+  try {
+    const { useAdeStore } = await import('../src/renderer/src/store/adeStore.ts');
+    const initialWt = makeWt(currentBranch);
+    useAdeStore.setState({
+      activeWorktree: initialWt,
+      activeRemoteWorktree: null,
+      worktreesByProject: { 'proj-1': [initialWt] },
+      activeSessionIdByWorktree: { [initialWt.id]: 'sess-1' },
+      party: {
+        connected: true,
+        relayUrl: 'http://localhost:4780',
+        user: null,
+        activeSpaceId: null,
+        spaces: [],
+        friends: [],
+        incomingRequests: [],
+        outgoingRequests: [],
+        supportsDrafts: false,
+      },
+    });
+
+    // Simulate git checkout -b feat/new-branch inside the worktree
+    currentBranch = 'feat/new-branch';
+    await useAdeStore.getState().refreshDiffAndFiles();
+
+    assert.equal(useAdeStore.getState().activeWorktree?.branch, 'feat/new-branch');
+    assert.equal(
+      useAdeStore.getState().worktreesByProject['proj-1']?.[0]?.branch,
+      'feat/new-branch',
+    );
+    assert.equal(useAdeStore.getState().activeSessionIdByWorktree[initialWt.id], 'sess-1');
+    assert.equal(publishCalls, 1);
+
+    // Second refresh without branch change must not re-publish worktrees
+    await useAdeStore.getState().refreshDiffAndFiles();
+    assert.equal(publishCalls, 1);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).window;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as unknown as Record<string, unknown>).localStorage;
+    } else {
+      (globalThis as unknown as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
+  }
+});

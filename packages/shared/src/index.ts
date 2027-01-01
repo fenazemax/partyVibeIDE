@@ -118,12 +118,16 @@ export const AgentBackgroundTaskSchema = z.object({
   id: z.string(),
   kind: z.enum(['shell', 'subagent', 'image', 'video', 'codemode', 'other']),
   title: z.string(),
+  role: z.string().optional(),
+  model: z.string().optional(),
+  agentType: AgentTypeSchema.optional(),
   description: z.string().optional(),
   command: z.string().optional(),
   status: z.enum(['running', 'completed', 'error', 'cancelled']),
   startedAt: z.number(),
   completedAt: z.number().optional(),
   progress: z.string().optional(),
+  resultSnippet: z.string().optional(),
 });
 export type AgentBackgroundTask = z.infer<typeof AgentBackgroundTaskSchema>;
 
@@ -756,6 +760,17 @@ export interface RemoteWorktree {
   lastSeenAt: number;
 }
 
+export const MAX_VOICE_NOTE_DURATION_MS = 60_000;
+export const MAX_VOICE_NOTE_BYTES = 1_200_000;
+
+export interface PartyVoiceNote {
+  id: string;
+  durationMs: number;
+  mimeType: string;
+  sizeBytes: number;
+  waveform: number[];
+}
+
 export interface PartyChatMessage {
   id: string;
   spaceId: string;
@@ -763,7 +778,42 @@ export interface PartyChatMessage {
   authorHandle: string;
   authorColor: string;
   text: string;
+  voiceNote?: PartyVoiceNote;
   createdAt: number;
+}
+
+export type SttProvider = 'tinyasr' | 'openai_compatible';
+export type TinyAsrLanguage = 'auto' | 'ru' | 'en' | 'uk';
+export type TinyAsrAssetId = 'wasm' | 'vad' | 'en-ru-uk' | 'tinylid';
+
+export interface VoiceDictationSettings {
+  provider: SttProvider;
+  tinyAsrLanguage: TinyAsrLanguage;
+  autoSendAfterDictation: boolean;
+  autoMuteVoiceCall: boolean;
+  cloudBaseUrl: string;
+  cloudModel: string;
+  cloudLanguage: string;
+  hasCloudApiKey: boolean;
+}
+
+export interface VoiceDictationSettingsUpdate {
+  provider?: SttProvider;
+  tinyAsrLanguage?: TinyAsrLanguage;
+  autoSendAfterDictation?: boolean;
+  autoMuteVoiceCall?: boolean;
+  cloudBaseUrl?: string;
+  cloudModel?: string;
+  cloudLanguage?: string;
+  cloudApiKey?: string | null;
+}
+
+export interface TinyAsrModelStatus {
+  id: TinyAsrAssetId;
+  fileName: string;
+  label: string;
+  sizeMb: number;
+  installed: boolean;
 }
 
 export interface SideComment {
@@ -1570,9 +1620,12 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
         tasks: event.tasks.map((task) => ({
           ...task,
           title: redactText(task.title),
+          ...(task.role !== undefined ? { role: redactText(task.role) } : {}),
+          ...(task.model !== undefined ? { model: redactText(task.model) } : {}),
           ...(task.description !== undefined ? { description: redactText(task.description) } : {}),
           ...(task.command !== undefined ? { command: redactText(task.command) } : {}),
           ...(task.progress !== undefined ? { progress: redactText(task.progress) } : {}),
+          ...(task.resultSnippet !== undefined ? { resultSnippet: redactText(task.resultSnippet) } : {}),
         })),
       };
     }
@@ -1600,4 +1653,47 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
     default:
       return event;
   }
+}
+
+// ---------------------------------------------------------------------------
+// AI UI Setup (project scaffolding for DESIGN.md, guardrails, skills, CI)
+// ---------------------------------------------------------------------------
+
+export type UiSetupPreference = 'ask' | 'full' | 'minimal' | 'off';
+
+export type UiSetupPreset = 'full' | 'minimal' | 'skip';
+
+export type UiSetupProjectKind = 'ui' | 'non_ui';
+
+export interface UiSetupFilePlanEntry {
+  relPath: string;
+  action: 'create' | 'append' | 'skip';
+  reason?: string;
+}
+
+export interface UiSetupInspection {
+  projectRoot: string;
+  projectName: string;
+  detectedKind: UiSetupProjectKind;
+  detectedStack?: string;
+  defaultScanRoot: string;
+  isGitHubRepo: boolean;
+  hasPackageJson: boolean;
+  extractedCssTokensCount: number;
+  alreadyConfigured: boolean;
+}
+
+export interface UiSetupApplyOptions {
+  projectRoot: string;
+  preset: UiSetupPreset;
+  scanRoot?: string;
+  includeWorkflow?: boolean;
+}
+
+export interface UiSetupApplyResult {
+  preset: UiSetupPreset;
+  alreadyConfigured: boolean;
+  created: string[];
+  updated: string[];
+  skipped: string[];
 }

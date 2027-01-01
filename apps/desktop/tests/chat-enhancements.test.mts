@@ -3,6 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
 import {
+  extractBackgroundTaskFromToolCall,
   extractBackgroundTaskUpdateFromLine,
   extractQuestionFromToolInput,
   extractTodoItemsFromToolInput,
@@ -820,4 +821,68 @@ test('#35 replyAgentQuestion resolves CLI agent questions locally and sends form
   assert.equal(state().pendingQuestionsByChat.chat?.length ?? 0, 0);
   assert.equal(sent.length, 1);
   assert.equal(sent[0]?.prompt, '1. Mode: Modal\n2. Scope: HUD');
+});
+
+test('#153 subagent metadata extraction, model fallback, and secret redaction', () => {
+  const explicit = extractBackgroundTaskFromToolCall(
+    'invoke_subagent',
+    { Role: 'Codebase Auditor', Model: 'gemini-2.5-pro', Prompt: 'Audit auth flow' },
+    'call-1',
+    'running',
+    1000,
+    { model: 'claude-sonnet-4', agentType: 'agy' },
+  );
+  assert.ok(explicit);
+  assert.equal(explicit.kind, 'subagent');
+  assert.equal(explicit.role, 'Codebase Auditor');
+  assert.equal(explicit.model, 'gemini-2.5-pro');
+  assert.equal(explicit.agentType, 'agy');
+  assert.equal(explicit.description, 'Audit auth flow');
+
+  const inherited = extractBackgroundTaskFromToolCall(
+    'Task',
+    { subagent_type: 'general', model: 'inherit', description: 'Run tests' },
+    'call-2',
+    'running',
+    2000,
+    { model: 'claude-sonnet-4', agentType: 'claude' },
+  );
+  assert.ok(inherited);
+  assert.equal(inherited.role, 'general');
+  assert.equal(inherited.model, 'claude-sonnet-4');
+  assert.equal(inherited.agentType, 'claude');
+
+  const opencodeJob = mapJobToBackgroundTask(
+    {
+      id: 'job-sub-1',
+      sessionID: 'sess-1',
+      kind: 'subagent',
+      title: 'Explore',
+      agent: 'explore',
+      description: 'Find routes',
+      status: 'running',
+      progress: { message: 'grep tests' },
+      time: { created: 3000 },
+    } as Parameters<typeof mapJobToBackgroundTask>[0],
+    { model: 'openai/gpt-5.2' },
+  );
+  assert.equal(opencodeJob.role, 'explore');
+  assert.equal(opencodeJob.model, 'openai/gpt-5.2');
+  assert.equal(opencodeJob.progress, 'grep tests');
+
+  const ev: AgentEvent = {
+    id: 'ev-sub-1',
+    ts: 4000,
+    type: 'background_tasks',
+    tasks: [
+      {
+        ...explicit,
+        resultSnippet: 'Found API_KEY=sk-1234567890abcdef1234567890abcdef',
+      },
+    ],
+  };
+  assert.ok(AgentEventSchema.safeParse(ev).success);
+  const redacted = redactAgentEvent(ev);
+  assert.equal(redacted.type, 'background_tasks');
+  assert.ok(!redacted.tasks[0].resultSnippet?.includes('sk-1234567890abcdef1234567890abcdef'));
 });

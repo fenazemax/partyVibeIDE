@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { MessageSquare, PanelLeft, PanelRight, X } from 'lucide-react';
+import { BookOpen, MessageSquare, PanelLeft, PanelRight, X } from 'lucide-react';
 import { formatDisplayHandle } from '@partyvibe/shared';
 import { Sidebar } from './components/Sidebar';
 import { AgentWorkspace } from './components/AgentWorkspace';
@@ -10,12 +10,15 @@ import { ProfileModal } from './components/ProfileModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
+import { FloatingReader } from './components/FloatingReader';
+import { UiSetupModal } from './components/UiSetupModal';
 import { SoundboardFloatingPill, SoundboardPopover } from './components/SoundboardPopover';
 import { UserAvatar } from './components/UserAvatar';
 import { WorkspaceHeaderControls } from './components/WorkspaceHeaderControls';
 import { voiceManager } from './services/voiceManager';
 import { unlockNotificationSounds } from './services/notificationSounds';
 import { useAdeStore } from './store/adeStore';
+import { useReaderStore } from './store/readerStore';
 import { applyThemeToDocument } from './themes';
 
 const SPLITTER_WIDTH = 4;
@@ -28,6 +31,37 @@ function savedPaneWidth(key: string, min: number, max: number) {
   } catch {
     return null;
   }
+}
+
+function ReaderHeaderButton() {
+  const open = useReaderStore((s) => s.open);
+  const minimized = useReaderStore((s) => s.minimized);
+  const tabCount = useReaderStore((s) => s.tabs.length);
+  const toggleOpen = useReaderStore((s) => s.toggleOpen);
+  const active = open && !minimized;
+
+  return (
+    <button
+      type="button"
+      onClick={toggleOpen}
+      aria-label="Плавающий ридер документов"
+      aria-pressed={active}
+      title="Плавающий ридер (Ctrl+Shift+R)"
+      className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[12px] font-medium transition-colors duration-150 ${
+        active
+          ? 'border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--text-primary)]'
+          : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+      }`}
+    >
+      <BookOpen className="size-3.5 shrink-0" />
+      <span className="hidden lg:inline">Ридер</span>
+      {tabCount > 0 && (
+        <span className="rounded bg-[var(--bg-hover)] px-1 font-mono-code text-[11px] tabular text-[var(--text-secondary)]">
+          {tabCount}
+        </span>
+      )}
+    </button>
+  );
 }
 
 export function App() {
@@ -210,11 +244,35 @@ export function App() {
     void window.partyvibe.takePendingNotificationClick?.().then((target) => {
       if (target) void openNotificationTarget(target);
     }).catch(() => {});
+
+    const openFilesInReader = async (paths: string[]) => {
+      const store = useReaderStore.getState();
+      for (const p of paths) {
+        await store.openLocalFile(p);
+      }
+    };
+    const offReaderOpen = window.partyvibe.onReaderOpenFiles?.((paths) => {
+      void openFilesInReader(paths);
+    });
+    const offReaderChanged = window.partyvibe.onReaderFileChanged?.((ev) => {
+      void useReaderStore.getState().handleExternalFileEvent(ev);
+    });
+    void useReaderStore.getState().restorePersistedTabs().then(() =>
+      window.partyvibe.takePendingReaderOpenFiles?.().then((paths) => {
+        if (paths?.length) void openFilesInReader(paths);
+      }),
+    ).catch(() => {});
+
     const unlockSounds = () => unlockNotificationSounds();
     window.addEventListener('pointerdown', unlockSounds, { capture: true, once: true });
     window.addEventListener('keydown', unlockSounds, { capture: true, once: true });
 
     const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        useReaderStore.getState().toggleOpen();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b') {
         const st = useAdeStore.getState();
         if (!st.party?.connected || (!st.voiceSpaceId && !st.party.activeSpaceId)) return;
@@ -239,6 +297,8 @@ export function App() {
       offPartyChatWin?.();
       offSpeaking();
       offNotification?.();
+      offReaderOpen?.();
+      offReaderChanged?.();
       window.removeEventListener('pointerdown', unlockSounds, { capture: true });
       window.removeEventListener('keydown', unlockSounds, { capture: true });
       window.removeEventListener('keydown', onGlobalKeyDown);
@@ -312,6 +372,7 @@ export function App() {
         <WorkspaceHeaderControls tuiEnabled={tuiEnabled} />
 
         <div className="app-no-drag flex min-w-0 flex-1 items-center justify-end gap-2 text-[13px]">
+          <ReaderHeaderButton />
           <DesktopUpdate onDialogChange={setUpdateOpen} />
 
           {party?.user && (
@@ -443,9 +504,11 @@ export function App() {
       </div>
 
       {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}
+      <UiSetupModal />
       <ConfirmDialog />
       <SoundboardPopover open={soundboardOpen} onClose={() => setSoundboardOpen(false)} />
       <SoundboardFloatingPill />
+      <FloatingReader />
 
       {streamPiPMode && remoteVideoStream && (
         <FloatingStreamPiP

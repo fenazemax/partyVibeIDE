@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "note": "Legacy UI guardrail debt. This file may only shrink: fix a finding and rerun with --write-baseline. Never add entries to silence new code.",
+  "counts": {}
+}

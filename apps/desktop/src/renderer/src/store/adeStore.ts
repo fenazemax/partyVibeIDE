@@ -48,6 +48,7 @@ import {
   type SoundboardSoundId,
   type StreamInfo,
   type TerminalChannel,
+  type UiSetupPreference,
   type UnifiedSessionRecord,
   type StreamQuality,
   type VoiceParticipant,
@@ -196,7 +197,7 @@ const activeRunIdBySession = new Map<string, string>();
 function persistSessionToBackend(session: AgentChatSession): void {
   pendingSessionUpserts.add(session.id);
   const promise = window.partyvibe.upsertSession?.(toUnifiedSessionRecord(session));
-  if (!promise) {
+  if (promise === undefined) {
     pendingSessionUpserts.delete(session.id);
     return;
   }
@@ -488,6 +489,8 @@ interface AdeState {
   centerMode: CenterMode;
   remoteCenterMode: RemoteCenterMode;
   rightTab: RightTab;
+  uiSetupMode: UiSetupPreference;
+  uiSetupModalProject: ProjectRecord | null;
   sidebarSection: SidebarSection;
   partyChatPoppedOut: boolean;
   partyChatUnread: number;
@@ -567,6 +570,9 @@ interface AdeState {
   setCenterMode: (mode: CenterMode, worktreeId?: string) => void;
   setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
+  setUiSetupMode: (mode: UiSetupPreference) => Promise<void>;
+  openUiSetupModal: (project: ProjectRecord) => void;
+  closeUiSetupModal: () => void;
   setSidebarSection: (section: SidebarSection) => void;
   setPartyChatPoppedOut: (open: boolean) => void;
   openPartyChat: () => void;
@@ -675,6 +681,9 @@ interface AdeState {
   setChallengeWheelOpen: (open: boolean) => void;
   soundboardOpen: boolean;
   setSoundboardOpen: (open: boolean) => void;
+  pendingComposerInsert: { id: number; text: string } | null;
+  insertIntoComposer: (text: string) => void;
+  clearComposerInsert: () => void;
   soundboardSettings: SoundboardSettings;
   soundboardLastEvent: SoundboardPlayEvent | null;
   soundboardCooldownUntil: number;
@@ -985,6 +994,8 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   centerMode: 'chat',
   remoteCenterMode: 'chat',
   rightTab: 'diff',
+  uiSetupMode: 'ask',
+  uiSetupModalProject: null,
   sidebarSection: 'local',
   partyChatPoppedOut: false,
   partyChatUnread: 0,
@@ -1358,6 +1369,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
   },
   setRightTab: (rightTab) => set({ rightTab }),
+  setUiSetupMode: async (mode) => {
+    const saved = await window.partyvibe.setUiSetupMode(mode);
+    set({ uiSetupMode: saved });
+  },
+  openUiSetupModal: (project) => set({ uiSetupModalProject: project }),
+  closeUiSetupModal: () => set({ uiSetupModalProject: null }),
   setSidebarSection: (sidebarSection) =>
     set((s) => ({
       sidebarSection:
@@ -2538,6 +2555,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     if (wts[0]) {
       await get().selectWorktree(wts[0]);
     }
+
+    const uiMode = await window.partyvibe.getUiSetupMode().catch(() => get().uiSetupMode);
+    set({ uiSetupMode: uiMode });
+    if (uiMode === 'ask') {
+      set({ uiSetupModalProject: res.project });
+    } else if (uiMode === 'full' || uiMode === 'minimal') {
+      try {
+        const applied = await window.partyvibe.applyProjectUiSetup({
+          projectRoot: res.project.rootPath,
+          preset: uiMode,
+        });
+        void get().refreshDiffAndFiles();
+        if (!applied.alreadyConfigured) {
+          get().setToast(
+            `AI UI setup (${uiMode === 'full' ? 'полный набор' : 'дизайн-система'}): создано ${applied.created.length}`,
+          );
+        }
+      } catch {
+        // non-fatal during project creation
+      }
+    }
   },
 
   createNewProject: async (name) => {
@@ -2558,6 +2596,27 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     );
     if (wts[0]) {
       await get().selectWorktree(wts[0]);
+    }
+
+    const uiMode = await window.partyvibe.getUiSetupMode().catch(() => get().uiSetupMode);
+    set({ uiSetupMode: uiMode });
+    if (uiMode === 'ask') {
+      set({ uiSetupModalProject: res.project });
+    } else if (uiMode === 'full' || uiMode === 'minimal') {
+      try {
+        const applied = await window.partyvibe.applyProjectUiSetup({
+          projectRoot: res.project.rootPath,
+          preset: uiMode,
+        });
+        void get().refreshDiffAndFiles();
+        if (!applied.alreadyConfigured) {
+          get().setToast(
+            `AI UI setup (${uiMode === 'full' ? 'полный набор' : 'дизайн-система'}): создано ${applied.created.length}`,
+          );
+        }
+      } catch {
+        // non-fatal during project creation
+      }
     }
   },
 
@@ -3289,6 +3348,13 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set((s) => ({ challengeWheelOpen, bingoOpen: challengeWheelOpen ? false : s.bingoOpen })),
   soundboardOpen: false,
   setSoundboardOpen: (soundboardOpen) => set({ soundboardOpen }),
+  pendingComposerInsert: null,
+  insertIntoComposer: (text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    set({ pendingComposerInsert: { id: Date.now() + Math.random(), text: trimmed } });
+  },
+  clearComposerInsert: () => set({ pendingComposerInsert: null }),
   soundboardSettings: loadSoundboardSettings(),
   soundboardLastEvent: null,
   soundboardCooldownUntil: 0,
@@ -3869,12 +3935,38 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     const wt = get().activeWorktree;
     if (!wt) return;
-    const [diffSummary, fileTree] = await Promise.all([
+    const [diffSummary, fileTree, freshWorktrees] = await Promise.all([
       window.partyvibe.getDiffSummary(wt.path),
       window.partyvibe.getFileTree(wt.path),
+      typeof window.partyvibe.listWorktrees === 'function'
+        ? window.partyvibe.listWorktrees(wt.projectId).catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (request !== refreshRequest || get().activeWorktree?.id !== wt.id) return;
-    set({ diffSummary, fileTree });
+
+    const updatedWt = freshWorktrees?.find((item) => item.id === wt.id) ?? null;
+    const branchChanged = Boolean(updatedWt && updatedWt.branch !== wt.branch);
+    set((state) => ({
+      diffSummary,
+      fileTree,
+      ...(freshWorktrees
+        ? {
+            worktreesByProject: {
+              ...state.worktreesByProject,
+              [wt.projectId]: freshWorktrees,
+            },
+          }
+        : {}),
+      ...(updatedWt && branchChanged ? { activeWorktree: updatedWt } : {}),
+    }));
+
+    if (
+      branchChanged &&
+      get().party?.connected &&
+      typeof window.partyvibe.partyPublishWorktrees === 'function'
+    ) {
+      void window.partyvibe.partyPublishWorktrees().catch(() => {});
+    }
 
     const currentSelected = get().selectedDiffFile;
     if (currentSelected) {
@@ -4065,8 +4157,18 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         const nextRunningChat = chatId
           ? firstRunningSessionIdForWorktree(sessions, nextStatusBySession)
           : state.runningChatByWorktree[worktreeId];
+        const prevTasks = state.backgroundTasksByChat[key];
+        const nextBackgroundTasksByChat =
+          (event.state === 'idle' || event.state === 'error') &&
+          prevTasks?.some((t) => t.kind === 'subagent')
+            ? {
+                ...state.backgroundTasksByChat,
+                [key]: prevTasks.filter((t) => t.kind !== 'subagent'),
+              }
+            : undefined;
         return {
           agentStatusBySession: nextStatusBySession,
+          ...(nextBackgroundTasksByChat ? { backgroundTasksByChat: nextBackgroundTasksByChat } : {}),
           ...(chatId
             ? {
                 runningChatByWorktree: {
