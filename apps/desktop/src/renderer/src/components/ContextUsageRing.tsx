@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useId } from 'react';
 import { Minimize2 } from 'lucide-react';
 import {
   formatTokenCount,
@@ -92,26 +92,7 @@ export function ContextUsageRing({
   disabled,
   onCompact,
 }: ContextUsageRingProps) {
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
+  const popoverId = useId();
 
   const usage = deriveLatestContextUsage(events);
   const metrics = computeContextRingMetrics({
@@ -169,12 +150,11 @@ export function ContextUsageRing({
   }
 
   return (
-    <div ref={rootRef} className="relative">
+    <div>
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        popoverTarget={popoverId}
         aria-label={`Заполнение контекста модели: ${summaryText}`}
-        aria-expanded={open}
         title={`Контекст: ${summaryText}`}
         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
@@ -211,54 +191,60 @@ export function ContextUsageRing({
         </svg>
       </button>
 
-      {open && (
-        <div className="absolute right-0 bottom-full z-50 mb-2 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-3 text-[12px] shadow-2xl">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-medium text-[var(--text-primary)]">Контекст модели</span>
-            <span className={`tabular font-semibold ${textColorClass}`}>
-              {metrics.contextWindow ? `${metrics.percent}%` : formatTokenCount(metrics.usedTokens)}
-            </span>
-          </div>
-
-          {metrics.contextWindow && (
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-              <div
-                className={`h-full rounded-full transition-[width,background-color] duration-200 ${barBgClass}`}
-                style={{ width: `${Math.max(metrics.percent > 0 ? 2 : 0, metrics.percent)}%` }}
-              />
-            </div>
-          )}
-
-          <div className="mt-2 tabular text-[12px] text-[var(--text-secondary)]">
-            {metrics.contextWindow
-              ? `${formatTokenCount(metrics.usedTokens)} / ${formatTokenCount(metrics.contextWindow)} токенов`
-              : `${formatTokenCount(metrics.usedTokens)} токенов использовано`}
-          </div>
-
-          {breakdownParts.length > 0 && (
-            <div className="mt-1.5 text-[11px] tabular text-[var(--text-muted)]">
-              {breakdownParts.join(' · ')}
-            </div>
-          )}
-
-          {onCompact && (
-            <div className="mt-2.5 border-t border-[var(--border-hairline)] pt-2">
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => {
-                  setOpen(false);
-                  onCompact();
-                }}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Minimize2 className="h-3.5 w-3.5" />
-                <span>Скомпактизировать (/compact)</span>
-              </button>
-            </div>
-          )}
+      <div
+        id={popoverId}
+        popover="auto"
+        className="fixed inset-auto m-0 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-rail)] p-3 text-[12px] shadow-2xl"
+        style={{
+          bottom: 'calc(anchor(top) + 8px)',
+          right: 'clamp(8px, anchor(right), 100vw - 16rem - 8px)',
+          positionTryFallbacks: 'flip-block',
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-[var(--text-primary)]">Контекст модели</span>
+          <span className={`tabular font-semibold ${textColorClass}`}>
+            {metrics.contextWindow ? `${metrics.percent}%` : formatTokenCount(metrics.usedTokens)}
+          </span>
         </div>
-      )}
+
+        {metrics.contextWindow && (
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+            <div
+              className={`h-full rounded-full transition-[width,background-color] duration-200 ${barBgClass}`}
+              style={{ width: `${Math.max(metrics.percent > 0 ? 2 : 0, metrics.percent)}%` }}
+            />
+          </div>
+        )}
+
+        <div className="mt-2 tabular text-[12px] text-[var(--text-secondary)]">
+          {metrics.contextWindow
+            ? `${formatTokenCount(metrics.usedTokens)} / ${formatTokenCount(metrics.contextWindow)} токенов`
+            : `${formatTokenCount(metrics.usedTokens)} токенов использовано`}
+        </div>
+
+        {breakdownParts.length > 0 && (
+          <div className="mt-1.5 text-[11px] tabular text-[var(--text-muted)]">
+            {breakdownParts.join(' · ')}
+          </div>
+        )}
+
+        {onCompact && (
+          <div className="mt-2.5 border-t border-[var(--border-hairline)] pt-2">
+            <button
+              type="button"
+              disabled={disabled}
+              popoverTarget={popoverId}
+              popoverTargetAction="hide"
+              onClick={onCompact}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Minimize2 className="h-3.5 w-3.5" />
+              <span>Скомпактизировать (/compact)</span>
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
