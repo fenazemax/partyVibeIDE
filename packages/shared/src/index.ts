@@ -816,6 +816,77 @@ export interface TinyAsrModelStatus {
   installed: boolean;
 }
 
+export type AutocompleteEngine = 'managed_llama' | 'external_localhost';
+export type AutocompleteModelId = 'qwen3.5-0.8b' | 'qwen3-0.6b' | 'lfm2.5-1.2b' | 'qwen3.5-2b';
+export type AutocompleteIdleTimeoutMinutes = 2 | 5 | 15;
+export type AutocompleteRuntimeState = 'unloaded' | 'starting' | 'ready' | 'error';
+
+export interface AutocompleteSettings {
+  enabled: boolean;
+  inlineEnabled: boolean;
+  postResponseEnabled: boolean;
+  engine: AutocompleteEngine;
+  modelId: AutocompleteModelId;
+  idleUnloadMinutes: AutocompleteIdleTimeoutMinutes;
+  externalBaseUrl: string;
+  externalModel: string;
+}
+
+export interface AutocompleteSettingsUpdate {
+  enabled?: boolean;
+  inlineEnabled?: boolean;
+  postResponseEnabled?: boolean;
+  engine?: AutocompleteEngine;
+  modelId?: AutocompleteModelId;
+  idleUnloadMinutes?: AutocompleteIdleTimeoutMinutes;
+  externalBaseUrl?: string;
+  externalModel?: string;
+}
+
+export interface AutocompleteModelStatus {
+  id: AutocompleteModelId;
+  label: string;
+  description: string;
+  fileName: string;
+  sizeMb: number;
+  installed: boolean;
+}
+
+export interface AutocompleteRuntimeStatus {
+  state: AutocompleteRuntimeState;
+  engine: AutocompleteEngine;
+  runtimeInstalled: boolean;
+  activeModelId: AutocompleteModelId | null;
+  lastError?: string;
+  lastLatencyMs?: number;
+}
+
+export interface AutocompleteDownloadProgressEvent {
+  target: 'runtime' | AutocompleteModelId;
+  progress: number;
+}
+
+export interface AutocompleteHistoryMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface AutocompleteRequest {
+  requestId: string;
+  mode: 'inline' | 'next_reply';
+  prefix: string;
+  history: AutocompleteHistoryMessage[];
+  agentName?: string;
+  projectName?: string;
+}
+
+export interface AutocompleteResult {
+  requestId: string;
+  suggestion: string;
+  latencyMs: number;
+  cancelled?: boolean;
+}
+
 export interface SideComment {
   id: string;
   worktreeId: string;

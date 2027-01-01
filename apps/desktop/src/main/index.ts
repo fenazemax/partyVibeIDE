@@ -20,6 +20,9 @@ import {
   type AgentNotificationTarget,
   type AgentType,
   type AssignableSpaceRole,
+  type AutocompleteModelId,
+  type AutocompleteRequest,
+  type AutocompleteSettingsUpdate,
   type CanvasStroke,
   type DesktopCaptureSource,
   type DiffFileStatus,
@@ -45,6 +48,7 @@ import {
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { LocalAutocompleteManager } from '../daemon/local-autocomplete';
 import { transcribeWithOpenAiCompatible, VoiceSttManager } from '../daemon/voice-stt';
 import { SharedTerminalMirror } from '../daemon/shared-terminal';
 import {
@@ -157,6 +161,7 @@ let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let voiceStt: VoiceSttManager;
+let localAutocomplete: LocalAutocompleteManager;
 let sessionStore: UnifiedSessionStore;
 let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
@@ -948,6 +953,7 @@ function cleanupRuntimeResources() {
   tui.close();
   agentManager.stopAll();
   agyAcp?.stopAll();
+  localAutocomplete?.unload();
   void helperBridge?.stop();
   openCode.stopAll();
   tunnelProxy.closeAll();
@@ -1754,6 +1760,48 @@ function registerIpcHandlers(): void {
   });
   handleIpc('stt:deleteAsset', (_e, id: TinyAsrAssetId) => voiceStt.deleteAsset(id));
   handleIpc('stt:readAsset', (_e, id: TinyAsrAssetId) => voiceStt.readAsset(id));
+
+  handleIpc('autocomplete:getSettings', () => stateStore.getAutocompleteSettings());
+  handleIpc('autocomplete:updateSettings', (_e, patch: AutocompleteSettingsUpdate) => {
+    const prev = stateStore.getAutocompleteSettings();
+    const next = stateStore.updateAutocompleteSettings(patch);
+    if (!next.enabled || next.engine !== prev.engine || next.modelId !== prev.modelId) {
+      localAutocomplete.unload();
+    }
+    return next;
+  });
+  handleIpc('autocomplete:listModels', () => localAutocomplete.listModels());
+  handleIpc('autocomplete:getStatus', () =>
+    localAutocomplete.getStatus(stateStore.getAutocompleteSettings()),
+  );
+  handleIpc('autocomplete:downloadModel', async (_e, id: AutocompleteModelId) => {
+    const broadcastProgress = (progress: {
+      target: 'runtime' | AutocompleteModelId;
+      progress: number;
+    }) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('autocomplete:downloadProgress', progress);
+        }
+      }
+    };
+    await localAutocomplete.ensureRuntimeDownloaded(broadcastProgress);
+    return localAutocomplete.downloadModel(id, broadcastProgress);
+  });
+  handleIpc('autocomplete:deleteModel', (_e, id: AutocompleteModelId) =>
+    localAutocomplete.deleteModel(id),
+  );
+  handleIpc('autocomplete:unload', () => localAutocomplete.unload());
+  handleIpc('autocomplete:complete', async (_e, req: AutocompleteRequest) =>
+    localAutocomplete.complete(stateStore.getAutocompleteSettings(), req),
+  );
+  handleIpc('autocomplete:cancel', (_e, requestId?: string) => {
+    localAutocomplete.cancel(requestId);
+    return { ok: true };
+  });
+  handleIpc('autocomplete:test', async () =>
+    localAutocomplete.testConnection(stateStore.getAutocompleteSettings()),
+  );
   handleIpc(
     'stt:transcribeCloud',
     async (_e, opts: { audioBytes: Uint8Array; mimeType: string; language?: string }) => {
@@ -3067,6 +3115,15 @@ app.whenReady().then(() => {
   });
   stateStore = new LocalStateStore(app.getPath('userData'));
   voiceStt = new VoiceSttManager(app.getPath('userData'));
+  localAutocomplete = new LocalAutocompleteManager(app.getPath('userData'), {
+    onStatusChange: (status) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('autocomplete:status', status);
+        }
+      }
+    },
+  });
   sessionStore = new UnifiedSessionStore(join(app.getPath('userData'), 'partyvibe-sessions.sqlite'));
   agentMediaStore = new AgentMediaStore(app.getPath('userData'), {
     createImagePreview: (filePath, mimeType) => {

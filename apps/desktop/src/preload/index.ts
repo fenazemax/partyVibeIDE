@@ -16,6 +16,14 @@ import type {
   AgentType,
   AgentUsageSummary,
   AssignableSpaceRole,
+  AutocompleteDownloadProgressEvent,
+  AutocompleteModelId,
+  AutocompleteModelStatus,
+  AutocompleteRequest,
+  AutocompleteResult,
+  AutocompleteRuntimeStatus,
+  AutocompleteSettings,
+  AutocompleteSettingsUpdate,
   BrowserState,
   CanvasStroke,
   CodeGraphStatus,
@@ -95,6 +103,20 @@ export interface PartyVibeAPI {
   onSttDownloadProgress: (
     cb: (event: { assetId: TinyAsrAssetId; progress: number }) => void,
   ) => () => void;
+  autocompleteGetSettings: () => Promise<AutocompleteSettings>;
+  autocompleteUpdateSettings: (patch: AutocompleteSettingsUpdate) => Promise<AutocompleteSettings>;
+  autocompleteListModels: () => Promise<AutocompleteModelStatus[]>;
+  autocompleteGetStatus: () => Promise<AutocompleteRuntimeStatus>;
+  autocompleteDownloadModel: (id: AutocompleteModelId) => Promise<AutocompleteModelStatus[]>;
+  autocompleteDeleteModel: (id: AutocompleteModelId) => Promise<AutocompleteModelStatus[]>;
+  autocompleteUnload: () => Promise<AutocompleteRuntimeStatus>;
+  autocompleteComplete: (req: AutocompleteRequest) => Promise<AutocompleteResult>;
+  autocompleteCancel: (requestId?: string) => Promise<{ ok: boolean }>;
+  autocompleteTest: () => Promise<{ ok: boolean; latencyMs: number; sample: string }>;
+  onAutocompleteDownloadProgress: (
+    cb: (event: AutocompleteDownloadProgressEvent) => void,
+  ) => () => void;
+  onAutocompleteStatus: (cb: (status: AutocompleteRuntimeStatus) => void) => () => void;
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
   onWindowThemeChanged: (cb: (themeId: string) => void) => () => void;
   openPartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
@@ -625,6 +647,32 @@ const api: PartyVibeAPI = {
     ) => cb(event);
     ipcRenderer.on('stt:downloadProgress', listener);
     return () => ipcRenderer.removeListener('stt:downloadProgress', listener);
+  },
+  autocompleteGetSettings: () => ipcRenderer.invoke('autocomplete:getSettings'),
+  autocompleteUpdateSettings: (patch) => ipcRenderer.invoke('autocomplete:updateSettings', patch),
+  autocompleteListModels: () => ipcRenderer.invoke('autocomplete:listModels'),
+  autocompleteGetStatus: () => ipcRenderer.invoke('autocomplete:getStatus'),
+  autocompleteDownloadModel: (id) => ipcRenderer.invoke('autocomplete:downloadModel', id),
+  autocompleteDeleteModel: (id) => ipcRenderer.invoke('autocomplete:deleteModel', id),
+  autocompleteUnload: () => ipcRenderer.invoke('autocomplete:unload'),
+  autocompleteComplete: (req) => ipcRenderer.invoke('autocomplete:complete', req),
+  autocompleteCancel: (requestId) => ipcRenderer.invoke('autocomplete:cancel', requestId),
+  autocompleteTest: () => ipcRenderer.invoke('autocomplete:test'),
+  onAutocompleteDownloadProgress: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      event: AutocompleteDownloadProgressEvent,
+    ) => cb(event);
+    ipcRenderer.on('autocomplete:downloadProgress', listener);
+    return () => ipcRenderer.removeListener('autocomplete:downloadProgress', listener);
+  },
+  onAutocompleteStatus: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      status: AutocompleteRuntimeStatus,
+    ) => cb(status);
+    ipcRenderer.on('autocomplete:status', listener);
+    return () => ipcRenderer.removeListener('autocomplete:status', listener);
   },
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
     ipcRenderer.invoke('window:setTheme', opts),
