@@ -252,7 +252,15 @@ export interface PartyVibeAPI {
     agentType: AgentType,
     forceRefresh?: boolean,
     cwd?: string,
-  ) => Promise<Array<{ id: string; label: string; contextWindow?: number }>>;
+  ) => Promise<
+    Array<{
+      id: string;
+      label: string;
+      contextWindow?: number;
+      efforts?: string[];
+      defaultEffort?: string;
+    }>
+  >;
   openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
   openCodeCommands: (cwd: string) => Promise<Array<{ name: string; description?: string }>>;
   composerCommands: (
@@ -304,7 +312,7 @@ export interface PartyVibeAPI {
     prompt: string;
     attachments?: PromptAttachment[];
     model?: string;
-    effort?: 'low' | 'medium' | 'high' | 'xhigh';
+    effort?: string;
     contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
     delivery?: PromptDelivery;
   }) => Promise<{ ok: boolean; inboxId?: string; delivery?: PromptDelivery }>;

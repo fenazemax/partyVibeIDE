@@ -2,7 +2,7 @@ import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 
 export type CenterMode = 'chat' | 'pty' | 'tui';
 export type RemoteCenterMode = 'chat' | 'tui' | 'pty';
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
+export type EffortLevel = string;
 
 export interface WorktreePrefs {
   centerMode: CenterMode;
@@ -26,7 +26,7 @@ export const LEGACY_AGENT_STORAGE_KEY = 'partyvibe:agent';
 export const LEGACY_OPENCODE_MODEL_STORAGE_KEY = 'partyvibe:openCodeModel';
 
 const VALID_CENTER_MODES = new Set<CenterMode>(['chat', 'pty', 'tui']);
-const VALID_EFFORTS = new Set<EffortLevel>(['low', 'medium', 'high', 'xhigh']);
+const VALID_EFFORT_RE = /^[a-z0-9._-]{0,32}$/i;
 const VALID_AGENTS = new Set<AgentType>([
   'claude',
   'codex',
@@ -42,7 +42,7 @@ export function isCenterMode(value: unknown): value is CenterMode {
 }
 
 export function isEffortLevel(value: unknown): value is EffortLevel {
-  return typeof value === 'string' && VALID_EFFORTS.has(value as EffortLevel);
+  return typeof value === 'string' && VALID_EFFORT_RE.test(value.trim());
 }
 
 export function isAgentType(value: unknown): value is AgentType {

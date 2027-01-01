@@ -8,9 +8,9 @@ use crossterm::event::{
 use crate::{
     history::History,
     protocol::{
-        Account, AccountStatus, Attachment, EFFORTS, Effort, MAX_ATTACHMENTS, MAX_BYTES,
+        Account, AccountStatus, Attachment, MAX_ATTACHMENTS, MAX_BYTES,
         MAX_TOTAL_ATTACHMENT_BYTES, Model, ProviderCommand, Request, Response, Session, Status,
-        SubagentStatus, SubagentTask, format_size,
+        SubagentStatus, SubagentTask, format_size, normalize_effort_token,
     },
     text::{Draft, clean},
     theme::{THEMES, Theme},
@@ -106,8 +106,57 @@ pub enum Panel {
 struct PendingProvider {
     provider: String,
     model: Option<String>,
-    effort: Option<Effort>,
+    effort: Option<String>,
     resolved_account: Option<String>,
+}
+
+fn match_supported_effort(supported: &[String], raw: &str) -> Option<String> {
+    let token = normalize_effort_token(raw)?;
+    supported
+        .iter()
+        .find(|item| item.eq_ignore_ascii_case(&token))
+        .cloned()
+}
+
+fn resolve_model_effort(
+    model: Option<&Model>,
+    requested: Option<&str>,
+    current: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(m) = model else {
+        return Ok(requested.and_then(normalize_effort_token));
+    };
+    if m.efforts.is_empty() {
+        if let Some(req) = requested.filter(|s| !s.is_empty()) {
+            return Err(format!(
+                "Model {} does not support reasoning effort (got \"{req}\").",
+                m.name
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(req) = requested.filter(|s| !s.is_empty()) {
+        return match_supported_effort(&m.efforts, req)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "Invalid effort \"{req}\" for {}. Supported: {}.",
+                    m.name,
+                    m.efforts.join(", ")
+                )
+            });
+    }
+    if let Some(cur) = current.filter(|s| !s.is_empty())
+        && let Some(matched) = match_supported_effort(&m.efforts, cur)
+    {
+        return Ok(Some(matched));
+    }
+    if let Some(def) = m.default_effort.as_deref()
+        && let Some(matched) = match_supported_effort(&m.efforts, def)
+    {
+        return Ok(Some(matched));
+    }
+    Ok(m.efforts.first().cloned())
 }
 
 enum ModelMatchError {
@@ -264,7 +313,8 @@ pub struct App {
     pub account: Option<String>,
     pub model: Option<String>,
     pub model_name: Option<String>,
-    pub effort: Effort,
+    pub effort: String,
+    pub supported_efforts: Vec<String>,
     pub sessions: Vec<Session>,
     pub history: History,
     pub drafts: HashMap<String, Draft>,
@@ -556,6 +606,7 @@ impl App {
                 model,
                 model_name,
                 effort,
+                supported_efforts,
             } => {
                 if active.is_empty() || !sessions.iter().any(|s| s.id == active) {
                     self.fail("Invalid local session state");
@@ -601,6 +652,7 @@ impl App {
                 });
                 self.model = model;
                 self.effort = effort.unwrap_or_default();
+                self.supported_efforts = supported_efforts;
                 self.active = active;
                 self.sessions = sessions;
                 self.drafts.entry(self.active.clone()).or_default();
@@ -681,16 +733,17 @@ impl App {
                 {
                     let pending = self.pending_provider.take().unwrap();
                     let label = clean(&label, false);
-                    let (slug, effort) = match pending.model {
-                        None => (
-                            default_model_slug(&models),
-                            pending.effort.unwrap_or(Effort::Medium),
-                        ),
+                    let (slug, requested_effort) = match pending.model {
+                        None => (default_model_slug(&models), pending.effort),
                         Some(raw_model) => match match_model(&models, &raw_model) {
-                            Ok(slug) => (slug, pending.effort.unwrap_or(Effort::Medium)),
+                            Ok(slug) => (slug, pending.effort),
                             Err(ModelMatchError::NotFound) if pending.effort.is_none() => {
-                                if let Some(eff) = Effort::parse(&raw_model) {
-                                    (default_model_slug(&models), eff)
+                                let def_slug = default_model_slug(&models);
+                                let def_model = models.iter().find(|m| m.slug == def_slug);
+                                if let Some(m) = def_model
+                                    && let Some(eff) = match_supported_effort(&m.efforts, &raw_model)
+                                {
+                                    (def_slug, Some(eff))
                                 } else {
                                     self.notify(&format!(
                                         "Unknown model \"{raw_model}\" for {label}. Use /models to list models."
@@ -713,11 +766,29 @@ impl App {
                             }
                         },
                     };
+                    let matched_model = models.iter().find(|m| m.slug == slug);
+                    let resolved_effort = match resolve_model_effort(
+                        matched_model,
+                        requested_effort.as_deref(),
+                        None,
+                    ) {
+                        Ok(eff) => eff,
+                        Err(msg) => {
+                            self.notify(&msg);
+                            return;
+                        }
+                    };
                     self.switch(Request::Select {
                         session: self.active.clone(),
                         account,
                         model: slug,
-                        effort: Some(effort),
+                        effort: resolved_effort,
+                        supported_efforts: Some(
+                            matched_model
+                                .map(|m| m.efforts.clone())
+                                .unwrap_or_default(),
+                        ),
+                        default_effort: matched_model.and_then(|m| m.default_effort.clone()),
                     });
                     return;
                 }
@@ -896,7 +967,10 @@ impl App {
                 .models
                 .iter()
                 .position(|m| Some(&m.slug) == self.model.as_ref()),
-            Panel::Effort => EFFORTS.iter().position(|&e| e == self.effort),
+            Panel::Effort => self
+                .supported_efforts
+                .iter()
+                .position(|e| e == &self.effort),
             _ => None,
         }
         .unwrap_or(0);
@@ -922,10 +996,14 @@ impl App {
             self.notify("Stop the reply before changing effort.");
             return;
         }
+        if self.supported_efforts.is_empty() {
+            self.notify("This model does not support reasoning effort.");
+            return;
+        }
         self.panel(Panel::Effort);
     }
 
-    fn set_effort(&mut self, effort: Effort) {
+    fn set_effort(&mut self, effort: String) {
         if self.account.is_none() || self.model.is_none() {
             self.notify("Choose a provider first with /provider.");
             return;
@@ -934,13 +1012,24 @@ impl App {
             self.notify("Stop the reply before changing effort.");
             return;
         }
-        if effort == self.effort {
-            self.notify(&format!("Effort is already {}.", effort.as_str()));
+        if self.supported_efforts.is_empty() {
+            self.notify("This model does not support reasoning effort.");
+            return;
+        }
+        let Some(canonical) = match_supported_effort(&self.supported_efforts, &effort) else {
+            self.notify(&format!(
+                "Invalid effort. Supported: {}.",
+                self.supported_efforts.join(", ")
+            ));
+            return;
+        };
+        if canonical == self.effort {
+            self.notify(&format!("Effort is already {canonical}."));
             return;
         }
         self.switch(Request::Effort {
             session: self.active.clone(),
-            effort,
+            effort: canonical,
         });
     }
 
@@ -962,12 +1051,12 @@ impl App {
         }
         let provider = cleaned[0].to_string();
         let (model, effort) = match cleaned.as_slice() {
-            [_] => (None, Some(Effort::Medium)),
+            [_] => (None, None),
             [_, second] => (Some((*second).to_string()), None),
-            [_, second, third] => match Effort::parse(third) {
+            [_, second, third] => match normalize_effort_token(third) {
                 Some(eff) => (Some((*second).to_string()), Some(eff)),
                 None => {
-                    self.notify("Invalid effort. Use low, medium, high, or xhigh.");
+                    self.notify("Invalid effort format.");
                     return;
                 }
             },
@@ -992,13 +1081,17 @@ impl App {
             return;
         }
         if tokens.len() != 1 {
-            self.notify("Usage: /effort <low|medium|high|xhigh>");
+            if self.supported_efforts.is_empty() {
+                self.notify("This model does not support reasoning effort.");
+            } else {
+                self.notify(&format!(
+                    "Usage: /effort <{}>",
+                    self.supported_efforts.join("|")
+                ));
+            }
             return;
         }
-        match Effort::parse(tokens[0]) {
-            Some(effort) => self.set_effort(effort),
-            None => self.notify("Invalid effort. Use low, medium, high, or xhigh."),
-        }
+        self.set_effort(tokens[0].to_string());
     }
 
     fn models(&mut self, account: String) {
@@ -1282,19 +1375,29 @@ impl App {
             },
             Panel::Models => {
                 if let Some(model) = self.models.get(self.selected) {
-                    let effort = std::mem::take(&mut self.provider_reset_effort)
-                        .then_some(Effort::Medium);
+                    let reset = std::mem::take(&mut self.provider_reset_effort);
+                    let current_effort = if reset || self.account.as_deref() != Some(self.models_account.as_str()) {
+                        None
+                    } else {
+                        Some(self.effort.as_str())
+                    };
+                    let effort = resolve_model_effort(Some(model), None, current_effort)
+                        .ok()
+                        .flatten();
                     self.switch(Request::Select {
                         session: self.active.clone(),
                         account: self.models_account.clone(),
                         model: model.slug.clone(),
                         effort,
+                        supported_efforts: Some(model.efforts.clone()),
+                        default_effort: model.default_effort.clone(),
                     });
                 }
             }
             Panel::Effort => {
-                let effort = EFFORTS[self.selected];
-                if effort != self.effort {
+                if let Some(effort) = self.supported_efforts.get(self.selected).cloned()
+                    && effort != self.effort
+                {
                     self.set_effort(effort);
                 }
             }
@@ -1310,7 +1413,7 @@ impl App {
             Panel::Themes => THEMES.len(),
             Panel::Accounts => self.accounts.len() + 1,
             Panel::Models => self.models.len(),
-            Panel::Effort => EFFORTS.len(),
+            Panel::Effort => self.supported_efforts.len(),
             _ => 0,
         }
     }
@@ -1866,6 +1969,7 @@ mod subagent_tests {
             model: None,
             model_name: None,
             effort: None,
+            supported_efforts: vec![],
         });
         app
     }

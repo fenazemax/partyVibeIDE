@@ -18,7 +18,7 @@ export interface QueuedPromptItem {
   audience?: { target: ThreadTarget; version: number };
   agentType: AgentType;
   model: string;
-  effort: 'low' | 'medium' | 'high' | 'xhigh';
+  effort: string;
   delivery: PromptDelivery;
   status: 'queued' | 'sending';
   inboxId?: string;

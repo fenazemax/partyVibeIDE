@@ -8,7 +8,7 @@ use ratatui::{
 use super::{fit, inset, pair, row};
 use crate::{
     app::{App, HELP, Panel},
-    protocol::{AccountStatus, EFFORTS},
+    protocol::AccountStatus,
     theme::{Palette, THEMES},
 };
 
@@ -203,11 +203,14 @@ fn entry(app: &App, panel: Panel, i: usize, width: usize, p: Palette) -> (Line<'
             }
         }
         Panel::Effort => {
-            let effort = EFFORTS[i];
-            if effort == app.effort {
-                right = "current".fg(p.secondary);
+            if let Some(effort) = app.supported_efforts.get(i) {
+                if effort == &app.effort {
+                    right = "current".fg(p.secondary);
+                }
+                Line::from(effort.as_str())
+            } else {
+                Line::from("No effort levels available.".fg(p.muted))
             }
-            Line::from(effort.as_str())
         }
     };
     (left, right.into())

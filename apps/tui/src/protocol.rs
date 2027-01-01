@@ -30,39 +30,18 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Effort {
-    Low,
-    #[default]
-    Medium,
-    High,
-    Xhigh,
-}
-
-pub const EFFORTS: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh];
-
-impl Effort {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High => "high",
-            Effort::Xhigh => "xhigh",
-        }
+pub fn normalize_effort_token(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    let value = token.strip_prefix("--").unwrap_or(token).trim();
+    if value.is_empty()
+        || value.len() > 32
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
     }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        let token = raw.trim();
-        let value = token.strip_prefix("--").unwrap_or(token);
-        match value.to_ascii_lowercase().as_str() {
-            "low" => Some(Effort::Low),
-            "medium" => Some(Effort::Medium),
-            "high" => Some(Effort::High),
-            "xhigh" => Some(Effort::Xhigh),
-            _ => None,
-        }
-    }
+    Some(value.to_string())
 }
 
 #[derive(Serialize)]
@@ -97,11 +76,15 @@ pub enum Request {
         account: String,
         model: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        effort: Option<Effort>,
+        effort: Option<String>,
+        #[serde(rename = "supportedEfforts", skip_serializing_if = "Option::is_none")]
+        supported_efforts: Option<Vec<String>>,
+        #[serde(rename = "defaultEffort", skip_serializing_if = "Option::is_none")]
+        default_effort: Option<String>,
     },
     Effort {
         session: String,
-        effort: Effort,
+        effort: String,
     },
     Usage,
     Commands,
@@ -160,7 +143,9 @@ pub enum Response {
         #[serde(rename = "modelName")]
         model_name: Option<String>,
         #[serde(default)]
-        effort: Option<Effort>,
+        effort: Option<String>,
+        #[serde(rename = "supportedEfforts", default)]
+        supported_efforts: Vec<String>,
     },
     Theme {
         name: Theme,
@@ -230,6 +215,10 @@ pub enum AccountStatus {
 pub struct Model {
     pub slug: String,
     pub name: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(rename = "defaultEffort", default)]
+    pub default_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

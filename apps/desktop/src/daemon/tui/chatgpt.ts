@@ -2,7 +2,12 @@ import { createParser } from 'eventsource-parser';
 import { AgentError, type NativeAgent } from './runtime';
 
 const API = 'https://api.openai.com/v1';
-export interface ModelChoice { slug: string; name: string }
+export interface ModelChoice {
+  slug: string;
+  name: string;
+  efforts?: string[];
+  defaultEffort?: string;
+}
 export type Inspection = { tool: 'list' | 'read'; path: string };
 export type HostCall =
   | { kind: 'access'; account: string }
@@ -56,7 +61,29 @@ export async function listModels(token: string, signal: AbortSignal, request = f
       if (model?.visibility !== 'list' || typeof model.slug !== 'string' || !model.slug ||
           typeof model.display_name !== 'string' || !model.display_name.trim() ||
           choices.some(item => item.slug === model.slug)) continue;
-      choices.push({ slug: model.slug, name: model.display_name });
+      const efforts: string[] = [];
+      if (Array.isArray(model.supported_reasoning_levels)) {
+        for (const item of model.supported_reasoning_levels) {
+          const eff =
+            typeof item === 'string'
+              ? item.trim()
+              : item && typeof item === 'object' && typeof (item as { effort?: unknown }).effort === 'string'
+                ? (item as { effort: string }).effort.trim()
+                : '';
+          if (eff && !efforts.includes(eff)) efforts.push(eff);
+        }
+      }
+      const rawDefault =
+        typeof model.default_reasoning_level === 'string'
+          ? model.default_reasoning_level.trim()
+          : '';
+      const defaultEffort = rawDefault && efforts.includes(rawDefault) ? rawDefault : undefined;
+      choices.push({
+        slug: model.slug,
+        name: model.display_name,
+        ...(efforts.length > 0 ? { efforts } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+      });
     }
   }
   if (!choices.length) throw new AgentError('No ChatGPT models available. Check /accounts.');

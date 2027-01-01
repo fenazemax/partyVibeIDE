@@ -260,6 +260,7 @@ const tui = new TuiHost(
     }
   },
   (cwd) => openCode.commands(cwd),
+  (cwd) => openCode.models(cwd),
 );
 
 interface SharedPtyInfo {
@@ -1618,8 +1619,17 @@ function registerIpcHandlers(): void {
   });
   handleIpc(
     'agents:models',
-    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) =>
-      fetchAgentModels(opts.agentType, opts.forceRefresh),
+    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) => {
+      if (opts.agentType === 'opencode') {
+        try {
+          const dir = opts.cwd ? (await localWorktree(opts.cwd)).path : process.cwd();
+          return await openCode.models(dir);
+        } catch {
+          return fetchAgentModels('opencode', opts.forceRefresh);
+        }
+      }
+      return fetchAgentModels(opts.agentType, opts.forceRefresh);
+    },
   );
   handleIpc('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
   handleIpc('opencode:commands', async (_e, cwd: string) =>
@@ -2030,7 +2040,7 @@ function registerIpcHandlers(): void {
         prompt: string;
         attachments?: PromptAttachment[];
         model?: string;
-        effort?: 'low' | 'medium' | 'high' | 'xhigh';
+        effort?: string;
         contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
         delivery?: PromptDelivery;
       },
