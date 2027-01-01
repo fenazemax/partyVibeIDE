@@ -6,6 +6,11 @@ import {
 import { dirname, join } from 'node:path';
 import type {
   AgentType,
+  AutocompleteEngine,
+  AutocompleteIdleTimeoutMinutes,
+  AutocompleteModelId,
+  AutocompleteSettings,
+  AutocompleteSettingsUpdate,
   ProjectRecord,
   SttProvider,
   TinyAsrLanguage,
@@ -14,6 +19,17 @@ import type {
   VoiceDictationSettingsUpdate,
   WorktreeVisibility,
 } from '@partyvibe/shared';
+
+const DEFAULT_AUTOCOMPLETE_SETTINGS: AutocompleteSettings = {
+  enabled: false,
+  inlineEnabled: true,
+  postResponseEnabled: true,
+  engine: 'managed_llama',
+  modelId: 'qwen3.5-0.8b',
+  idleUnloadMinutes: 5,
+  externalBaseUrl: 'http://127.0.0.1:11434/v1',
+  externalModel: 'qwen3:0.6b',
+};
 
 export interface PersistedVoiceDictationConfig {
   provider: SttProvider;
@@ -69,6 +85,7 @@ export interface PersistedState {
   partyChatWindowBounds?: WindowBounds;
   streamPopoutWindowBounds?: WindowBounds;
   voiceDictation?: PersistedVoiceDictationConfig;
+  autocomplete?: Partial<AutocompleteSettings>;
   party: PartyPersistedConfig;
 }
 
@@ -470,5 +487,81 @@ export class LocalStateStore {
     this.state.voiceDictation = next;
     this.save();
     return this.getVoiceDictationSettings();
+  }
+
+  getAutocompleteSettings(): AutocompleteSettings {
+    const raw = this.state.autocomplete ?? {};
+    const engine: AutocompleteEngine =
+      raw.engine === 'external_localhost' ? 'external_localhost' : 'managed_llama';
+    const modelId: AutocompleteModelId =
+      raw.modelId === 'qwen3-0.6b' ||
+      raw.modelId === 'lfm2.5-1.2b' ||
+      raw.modelId === 'qwen3.5-2b' ||
+      raw.modelId === 'qwen3.5-0.8b'
+        ? raw.modelId
+        : DEFAULT_AUTOCOMPLETE_SETTINGS.modelId;
+    const idleUnloadMinutes: AutocompleteIdleTimeoutMinutes =
+      raw.idleUnloadMinutes === 2 || raw.idleUnloadMinutes === 15
+        ? raw.idleUnloadMinutes
+        : DEFAULT_AUTOCOMPLETE_SETTINGS.idleUnloadMinutes;
+    return {
+      enabled: Boolean(raw.enabled),
+      inlineEnabled: raw.inlineEnabled !== false,
+      postResponseEnabled: raw.postResponseEnabled !== false,
+      engine,
+      modelId,
+      idleUnloadMinutes,
+      externalBaseUrl:
+        typeof raw.externalBaseUrl === 'string' && raw.externalBaseUrl.trim()
+          ? raw.externalBaseUrl.trim()
+          : DEFAULT_AUTOCOMPLETE_SETTINGS.externalBaseUrl,
+      externalModel:
+        typeof raw.externalModel === 'string' && raw.externalModel.trim()
+          ? raw.externalModel.trim()
+          : DEFAULT_AUTOCOMPLETE_SETTINGS.externalModel,
+    };
+  }
+
+  updateAutocompleteSettings(patch: AutocompleteSettingsUpdate): AutocompleteSettings {
+    const cur = this.getAutocompleteSettings();
+    const next: AutocompleteSettings = {
+      ...cur,
+      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+      ...(typeof patch.inlineEnabled === 'boolean'
+        ? { inlineEnabled: patch.inlineEnabled }
+        : {}),
+      ...(typeof patch.postResponseEnabled === 'boolean'
+        ? { postResponseEnabled: patch.postResponseEnabled }
+        : {}),
+      ...(patch.engine === 'managed_llama' || patch.engine === 'external_localhost'
+        ? { engine: patch.engine }
+        : {}),
+      ...(patch.modelId === 'qwen3.5-0.8b' ||
+      patch.modelId === 'qwen3-0.6b' ||
+      patch.modelId === 'lfm2.5-1.2b' ||
+      patch.modelId === 'qwen3.5-2b'
+        ? { modelId: patch.modelId }
+        : {}),
+      ...(patch.idleUnloadMinutes === 2 ||
+      patch.idleUnloadMinutes === 5 ||
+      patch.idleUnloadMinutes === 15
+        ? { idleUnloadMinutes: patch.idleUnloadMinutes }
+        : {}),
+      ...(typeof patch.externalBaseUrl === 'string'
+        ? {
+            externalBaseUrl:
+              patch.externalBaseUrl.trim() || DEFAULT_AUTOCOMPLETE_SETTINGS.externalBaseUrl,
+          }
+        : {}),
+      ...(typeof patch.externalModel === 'string'
+        ? {
+            externalModel:
+              patch.externalModel.trim() || DEFAULT_AUTOCOMPLETE_SETTINGS.externalModel,
+          }
+        : {}),
+    };
+    this.state.autocomplete = next;
+    this.save();
+    return this.getAutocompleteSettings();
   }
 }

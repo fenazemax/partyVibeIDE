@@ -5,6 +5,7 @@ import {
   Mic,
   RefreshCw,
   SlidersHorizontal,
+  Sparkles,
   Upload,
   User,
   Users,
@@ -19,6 +20,7 @@ import type { BusySendMode } from '../store/chatQueue';
 import type { UiSetupPreference } from '@partyvibe/shared';
 import { APP_THEMES } from '../themes';
 import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
+import { AutocompleteSettingsSection } from './AutocompleteSettingsSection';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { FriendsSection } from './FriendsSection';
 import { UserAvatar } from './UserAvatar';
@@ -106,7 +108,7 @@ function CliPathSection() {
   );
 }
 
-type SettingsPage = 'profile' | 'general' | 'voice' | 'soundboard' | 'friends';
+type SettingsPage = 'profile' | 'general' | 'voice' | 'autocomplete' | 'soundboard' | 'friends';
 
 const BUSY_SEND_OPTIONS: Array<{ value: BusySendMode; label: string; hint: string }> = [
   {
@@ -321,6 +323,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     { id: 'profile', label: 'Профиль', icon: User },
     { id: 'general', label: 'Общие', icon: SlidersHorizontal },
     { id: 'voice', label: 'Голос и диктовка', icon: Mic },
+    { id: 'autocomplete', label: 'Автокомплит', icon: Sparkles },
     { id: 'soundboard', label: 'Саундборд', icon: Volume2 },
     { id: 'friends', label: 'Друзья', icon: Users, badge: incomingFriends, dividerBefore: true },
   ];
@@ -788,6 +791,8 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
               )}
 
               {activePage === 'voice' && <VoiceSettingsSection />}
+
+              {activePage === 'autocomplete' && <AutocompleteSettingsSection />}
 
               {activePage === 'soundboard' && (
                 <div className="space-y-5">
