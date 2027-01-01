@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseAgyUsageOutput } from '../src/daemon/agent-usage-service.ts';
+import { parseAgyUsageOutput, parseGrokUsageOutput } from '../src/daemon/agent-usage-service.ts';
 
 function agyUsageLine(groups: unknown[]): string {
   return JSON.stringify({
@@ -113,4 +113,16 @@ test('parseAgyUsageOutput ignores errors and unrelated JSON lines', () => {
     ),
     null,
   );
+});
+
+test('parseGrokUsageOutput parses Plan, Weekly limit %, and Next reset from grok usage', () => {
+  const parsed = parseGrokUsageOutput(
+    ['Plan: Premium', 'Weekly limit: 4%', 'Next reset: January 8, 12:06'].join('\n'),
+  );
+  assert.deepEqual(parsed, {
+    plan: 'Premium',
+    weeklyPercent: 4,
+    resetLabel: 'January 8, 12:06',
+  });
+  assert.equal(parseGrokUsageOutput('Not logged in. Run grok login.'), null);
 });

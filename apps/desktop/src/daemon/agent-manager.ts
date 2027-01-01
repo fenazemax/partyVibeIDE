@@ -9,6 +9,7 @@ import {
   parseAgentOutputLine,
   resolveAgentLaunch,
   type AgentEffort,
+  type AgentOutputParserState,
   type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import type { AgentBackgroundTask, AgentEvent, AgentType, PromptDelivery } from '@partyvibe/shared';
@@ -192,6 +193,7 @@ export class AgentSessionManager {
       const bufferedStderr: string[] = [];
       const diagnosticLines: string[] = [];
       const bgTasks = new Map<string, AgentBackgroundTask>();
+      const parserState: AgentOutputParserState = {};
 
       const emitBackgroundTasks = () => {
         if (bgTasks.size === 0) return;
@@ -242,7 +244,7 @@ export class AgentSessionManager {
           });
           emitBackgroundTasks();
         }
-        const events = parseAgentOutputLine(line, messageId);
+        const events = parseAgentOutputLine(line, messageId, parserState);
         if (events.length === 0) {
           recordDiagnostic(line);
         }

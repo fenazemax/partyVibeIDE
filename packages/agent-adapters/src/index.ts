@@ -344,12 +344,13 @@ function resolveWindowsPathCommand(command: string): { file: string; useShell: b
 }
 
 export function resolveAgentExecutable(command: string): { file: string; useShell: boolean } {
-  if (command === 'cursor-agent' && process.platform !== 'win32') {
+  if (command === 'grok' && process.platform !== 'win32') {
     const direct = [
       ...(process.env.PATH ?? '').split(':').filter(Boolean).map((dir) => join(dir, command)),
+      join(homedir(), '.grok', 'bin', command),
       join(homedir(), '.local', 'bin', command),
-      '/opt/homebrew/bin/cursor-agent',
-      '/usr/local/bin/cursor-agent',
+      '/opt/homebrew/bin/grok',
+      '/usr/local/bin/grok',
     ].find((path): path is string => existsSync(path));
     if (direct) return { file: direct, useShell: false };
   }
@@ -409,6 +410,16 @@ export function resolveAgentExecutable(command: string): { file: string; useShel
       ];
       const directCmd = cmdCandidates.find((p) => existsSync(p));
       if (directCmd) return { file: directCmd, useShell: true };
+    }
+    if (command === 'grok') {
+      const fromPath = resolveWindowsPathCommand('grok');
+      if (fromPath) return fromPath;
+      const direct = [
+        join(homedir(), '.grok', 'bin', 'grok.exe'),
+        join(homedir(), '.local', 'bin', 'grok.exe'),
+        join(localAppData, 'grok', 'bin', 'grok.exe'),
+      ].find((p) => existsSync(p));
+      if (direct) return { file: direct, useShell: false };
     }
     return { file: command, useShell: true };
   }
@@ -474,7 +485,7 @@ export function defaultPromptForAttachments(attachmentPaths?: string[]): string 
 
 /**
  * Formats prompt text with saved attachment file paths for CLI agents that do not
- * have a dedicated `--image` / `--file` flag in print mode (agy, claude, kimi, cursor,
+ * have a dedicated `--image` / `--file` flag in print mode (agy, claude, kimi, grok,
  * and non-image files for codex).
  */
 export function buildPromptWithAttachments(prompt: string, attachmentPaths?: string[]): string {
@@ -610,7 +621,7 @@ export function extractAgentSessionId(
     }
   }
 
-  if (!agentType || agentType === 'cursor') {
+  if (!agentType || agentType === 'grok') {
     if (
       obj.type === 'system' ||
       obj.type === 'result' ||
@@ -796,24 +807,26 @@ export const REGISTERED_AGENTS: readonly AgentDescriptor[] = [
     ],
   },
   {
-    type: 'cursor',
-    label: 'Cursor CLI',
-    command: 'cursor-agent',
+    type: 'grok',
+    label: 'Grok CLI',
+    command: 'grok',
     versionArgs: ['--version'],
     interactiveArgs: [],
     buildInteractiveArgs: (opts) => (opts?.sessionId ? ['--resume', opts.sessionId] : []),
     models: [
       { id: '', label: 'По умолчанию' },
     ],
-    buildPromptArgs: (prompt, model, _effort, imagePaths, sessionId) => [
+    buildPromptArgs: (prompt, model, effort, imagePaths, sessionId) => [
       ...(sessionId ? ['--resume', sessionId] : []),
       '-p',
       buildPromptWithImagePaths(prompt, imagePaths),
+      ...uniqueImageDirs(imagePaths).flatMap((dir) => ['--add-dir', dir]),
       ...(model ? ['--model', model] : []),
+      ...(effort ? ['--reasoning-effort', effort] : []),
       '--output-format',
       'stream-json',
-      '--stream-partial-output',
-      '--force',
+      '--include-partial-messages',
+      '--always-approve',
     ],
   },
 ] as const;
@@ -968,6 +981,27 @@ export function parseKimiModelsOutput(stdout: string): AgentModelOption[] {
           : id;
       out.push({ id, label });
     }
+  }
+  return out;
+}
+
+export function parseGrokModelsOutput(stdout: string): AgentModelOption[] {
+  const seen = new Set<string>();
+  const out: AgentModelOption[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^available models|^default model|^you are logged in|^fetching/i.test(line)) {
+      continue;
+    }
+    const bulletMatch = line.match(/^[-*]\s+([a-z0-9][a-z0-9._:/-]*)(?:\s+\([^)]*\))?$/i);
+    const id = bulletMatch
+      ? bulletMatch[1]!.trim()
+      : /^[a-z0-9][a-z0-9._:/-]+$/i.test(line)
+        ? line
+        : '';
+    if (!id || id.toLowerCase() === 'default' || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label: id });
   }
   return out;
 }
@@ -1170,7 +1204,7 @@ export async function fetchAgentModels(
           parsed.push({ id: line, label: line });
         }
       }
-    } else if (type === 'cursor') {
+    } else if (type === 'grok') {
       const resolved = await resolveAgentLaunch(descriptor.command);
       const { stdout } = await execFileAsync(resolved.file, ['models'], {
         timeout: MODELS_FETCH_TIMEOUT_MS,
@@ -1178,23 +1212,7 @@ export async function fetchAgentModels(
         windowsHide: true,
         env: resolved.env,
       });
-      for (const rawLine of stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || /^available models|^fetching/i.test(line)) continue;
-        const tabIdx = line.indexOf('\t');
-        const dashMatch = line.match(/^([a-z0-9][a-z0-9._:/-]+)\s+-\s+(.+)$/i);
-        if (tabIdx > 0) {
-          const id = line.slice(0, tabIdx).trim();
-          const label = line.slice(tabIdx + 1).trim();
-          if (id) parsed.push({ id, label: label || id });
-        } else if (dashMatch) {
-          const id = dashMatch[1]!.trim();
-          const label = dashMatch[2]!.trim().replace(/\s*\([^)]*default[^)]*\)/i, '');
-          if (id) parsed.push({ id, label: label || id });
-        } else if (/^[a-z0-9][a-z0-9._:/-]+$/i.test(line)) {
-          parsed.push({ id: line, label: line });
-        }
-      }
+      parsed = parseGrokModelsOutput(stdout);
     } else if (type === 'codex') {
       const resolved = await resolveAgentLaunch(descriptor.command);
       const { stdout } = await execFileAsync(resolved.file, ['debug', 'models'], {
@@ -1701,10 +1719,17 @@ function extractContextUsageEvent(
   const inputTokens = asNonNegInt(usage.input_tokens ?? usage.inputTokens ?? usage.input);
   const outputTokens = asNonNegInt(usage.output_tokens ?? usage.outputTokens ?? usage.output);
   const cacheReadTokens = asNonNegInt(
-    usage.cache_read_input_tokens ?? usage.cacheReadInputTokens ?? usage.cached_input_tokens ?? usage.cacheRead,
+    usage.cache_read_input_tokens ??
+      usage.cacheReadInputTokens ??
+      usage.cacheReadTokens ??
+      usage.cached_input_tokens ??
+      usage.cacheRead,
   );
   const cacheWriteTokens = asNonNegInt(
-    usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens ?? usage.cacheWrite,
+    usage.cache_creation_input_tokens ??
+      usage.cacheCreationInputTokens ??
+      usage.cacheWriteTokens ??
+      usage.cacheWrite,
   );
   const reasoningTokens = asNonNegInt(usage.reasoning_tokens ?? usage.reasoningTokens ?? usage.reasoning);
   const explicitTotal = asNonNegInt(usage.total_tokens ?? usage.totalTokens ?? usage.used);
@@ -1737,9 +1762,15 @@ function extractContextUsageEvent(
   };
 }
 
+export interface AgentOutputParserState {
+  jsonStream?: boolean;
+  streamedAssistantText?: string;
+}
+
 export function parseAgentOutputLine(
   line: string,
   messageId: string,
+  state?: AgentOutputParserState,
 ): AgentEvent[] {
   const trimmed = line.trim();
   if (!trimmed) return [];
@@ -1748,6 +1779,7 @@ export function parseAgentOutputLine(
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (state) state.jsonStream = true;
 
       // 1. Antigravity CLI (agy --output-format stream-json)
       if (obj.event === 'init') return [];
@@ -2086,9 +2118,21 @@ export function parseAgentOutputLine(
           content?: Array<Record<string, unknown>>;
           usage?: Record<string, unknown>;
         };
+        const isPartial = typeof obj.timestamp_ms === 'number';
         const events: AgentEvent[] = [];
         (msg.content ?? []).forEach((block, blockIdx) => {
           if (block.type === 'text' && typeof block.text === 'string') {
+            if (state) {
+              if (isPartial) {
+                state.streamedAssistantText = (state.streamedAssistantText ?? '') + block.text;
+              } else if (state.streamedAssistantText) {
+                const alreadyStreamed = state.streamedAssistantText;
+                state.streamedAssistantText = '';
+                if (block.text === alreadyStreamed || block.text.trim() === alreadyStreamed.trim()) {
+                  return;
+                }
+              }
+            }
             events.push({
               id: makeId(),
               ts,
@@ -2167,7 +2211,7 @@ export function parseAgentOutputLine(
         return events;
       }
 
-      // 3b. Cursor CLI stream-json thinking & tool_call events
+      // 3b. Grok CLI stream-json thinking & tool_call events
       if (obj.type === 'thinking') {
         if (typeof obj.text === 'string' && obj.text) {
           return [
@@ -2175,7 +2219,7 @@ export function parseAgentOutputLine(
               id: makeId(),
               ts,
               type: 'thinking',
-              messageId: `${messageId}:cursor-think`,
+              messageId: `${messageId}:grok-think`,
               delta: obj.text,
               collapsed: true,
             },
@@ -2184,6 +2228,7 @@ export function parseAgentOutputLine(
         return [];
       }
       if (obj.type === 'tool_call') {
+        if (state) state.streamedAssistantText = '';
         const callId = String(obj.call_id ?? obj.tool_call_id ?? makeId());
         const subtype = String(obj.subtype ?? '');
         const nested =
@@ -2253,8 +2298,9 @@ export function parseAgentOutputLine(
         return events;
       }
 
-      // Claude / Cursor final result
+      // Claude / Grok final result
       if (obj.type === 'result' && (typeof obj.result === 'string' || obj.usage || obj.modelUsage)) {
+        if (state) state.streamedAssistantText = '';
         const events: AgentEvent[] = [];
         let modelWindow: number | undefined;
         let modelName: string | undefined;
@@ -2367,6 +2413,8 @@ export function parseAgentOutputLine(
       // fall through to plain text
     }
   }
+
+  if (state?.jsonStream) return [];
 
   return [
     {

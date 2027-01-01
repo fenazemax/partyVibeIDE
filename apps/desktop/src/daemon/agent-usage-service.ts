@@ -9,6 +9,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 const AGY_USAGE_TTL_MS = 60_000;
 const AGY_USAGE_TIMEOUT_MS = 20_000;
+const GROK_USAGE_TTL_MS = 60_000;
+const GROK_USAGE_TIMEOUT_MS = 10_000;
 
 function formatResetCountdown(isoOrEpochMs: string | number | null | undefined): string | null {
   if (!isoOrEpochMs) return null;
@@ -548,11 +550,96 @@ async function scanAgyUsage(
   }
 }
 
+export interface GrokUsageQuota {
+  plan: string | null;
+  weeklyPercent: number | null;
+  resetLabel: string | null;
+}
+
+export function parseGrokUsageOutput(stdout: string): GrokUsageQuota | null {
+  let plan: string | null = null;
+  let weeklyPercent: number | null = null;
+  let resetLabel: string | null = null;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const planMatch = /^Plan:\s*(.+)$/i.exec(line);
+    if (planMatch?.[1]) {
+      plan = planMatch[1].trim();
+      continue;
+    }
+    const weeklyMatch = /^Weekly\s+limit:\s*(\d+(?:\.\d+)?)%/i.exec(line);
+    if (weeklyMatch?.[1]) {
+      const pct = Number.parseFloat(weeklyMatch[1]);
+      if (Number.isFinite(pct)) {
+        weeklyPercent = Math.min(100, Math.max(0, Math.round(pct)));
+      }
+      continue;
+    }
+    const resetMatch = /^Next\s+reset:\s*(.+)$/i.exec(line);
+    if (resetMatch?.[1]) {
+      resetLabel = resetMatch[1].trim();
+      continue;
+    }
+  }
+
+  if (plan === null && weeklyPercent === null && resetLabel === null) return null;
+  return { plan, weeklyPercent, resetLabel };
+}
+
+function normalizeGrokDetail(text: string): string {
+  const firstLine = text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? '';
+  if (/not logged in|not signed in|not authenticated|login|sign in/i.test(firstLine)) {
+    return 'Войди в grok (grok login) для показа квоты';
+  }
+  return firstLine.length > 160 ? `${firstLine.slice(0, 157)}...` : firstLine;
+}
+
+let grokUsageCache: { ts: number; quota: GrokUsageQuota | null; detail: string } | null = null;
+
+async function scanGrokUsage(
+  forceRefresh: boolean,
+): Promise<{ quota: GrokUsageQuota | null; detail: string }> {
+  if (!forceRefresh && grokUsageCache && Date.now() - grokUsageCache.ts < GROK_USAGE_TTL_MS) {
+    return { quota: grokUsageCache.quota, detail: grokUsageCache.detail };
+  }
+  try {
+    const resolved = await resolveAgentLaunch('grok');
+    const result = await runAgyUsageCommand(resolved.file, ['usage'], {
+      env: resolved.env,
+      useShell: resolved.useShell,
+      timeoutMs: GROK_USAGE_TIMEOUT_MS,
+    });
+    if (result.timedOut) {
+      return { quota: null, detail: 'grok usage не ответил вовремя' };
+    }
+    const quota = parseGrokUsageOutput(result.stdout);
+    if (quota) {
+      const parts: string[] = [];
+      if (quota.plan) parts.push(quota.plan);
+      if (quota.resetLabel) parts.push(`сброс ${quota.resetLabel}`);
+      const detail = parts.length > 0 ? parts.join(' · ') : 'Grok CLI';
+      grokUsageCache = { ts: Date.now(), quota, detail };
+      return { quota, detail };
+    }
+    const rawDetail =
+      result.code === 0
+        ? 'Подключён'
+        : result.stderr.trim() || result.stdout.trim() || `grok usage завершился с кодом ${result.code ?? '?'}`;
+    return { quota: null, detail: normalizeGrokDetail(rawDetail) };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { quota: null, detail: normalizeGrokDetail(message) };
+  }
+}
+
 export async function getAgentsUsage(forceRefresh = false): Promise<AgentUsageSummary[]> {
-  const [detected, claudeOAuth, agyUsage] = await Promise.all([
+  const [detected, claudeOAuth, agyUsage, grokUsage] = await Promise.all([
     detectInstalledAgents(),
     fetchClaudeOAuthUsage(),
     scanAgyUsage(forceRefresh),
+    scanGrokUsage(forceRefresh),
   ]);
   const byType = new Map(detected.map((d) => [d.type, d]));
 
@@ -562,6 +649,7 @@ export async function getAgentsUsage(forceRefresh = false): Promise<AgentUsageSu
   const agyResetLabel = agyUsage.quota?.resetTime
     ? formatResetCountdown(agyUsage.quota.resetTime)
     : null;
+  const grokAvailable = Boolean(byType.get('grok')?.available || grokUsage.quota);
 
   const claudeLimit = claudeOAuth?.limitPercent ?? null;
   const claudeSecondary = claudeOAuth?.secondaryPercent ?? null;
@@ -647,15 +735,15 @@ export async function getAgentsUsage(forceRefresh = false): Promise<AgentUsageSu
       detail: byType.get('kimi')?.available ? 'Подключён' : 'CLI не установлен',
     },
     {
-      type: 'cursor',
-      label: 'Cursor',
-      available: Boolean(byType.get('cursor')?.available),
+      type: 'grok',
+      label: 'Grok',
+      available: grokAvailable,
       todayTokens: 0,
       weekTokens: 0,
       sessionsToday: 0,
-      limitPercent: null,
-      resetLabel: null,
-      detail: byType.get('cursor')?.available ? 'Подключён' : 'CLI не установлен',
+      limitPercent: grokUsage.quota?.weeklyPercent ?? null,
+      resetLabel: grokUsage.quota?.resetLabel ?? null,
+      detail: grokAvailable ? grokUsage.detail : 'CLI не установлен',
     },
   ];
 

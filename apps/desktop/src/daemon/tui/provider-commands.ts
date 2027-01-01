@@ -45,10 +45,11 @@ const BUILTIN_PROVIDER_COMMANDS: Record<Exclude<AgentType, 'pty'>, Array<{ name:
     { name: '/clear', description: 'Clear conversation history' },
     { name: '/reset', description: 'Reset session state' },
   ],
-  cursor: [
+  grok: [
     { name: '/plan', description: 'Plan before editing' },
     { name: '/review', description: 'Review current changes' },
     { name: '/compact', description: 'Compact conversation context' },
+    { name: '/hooks', description: 'Inspect configured hooks' },
   ],
 };
 

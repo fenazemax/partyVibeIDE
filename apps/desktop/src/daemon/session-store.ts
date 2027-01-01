@@ -14,8 +14,14 @@ import type {
 import type { AgentSessionStore } from './agent-manager';
 import type { CliAgentType, PersistedAgentSession } from './store';
 
-const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor']);
+const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi', 'grok']);
 const VALID_MODES = new Set<string>(['chat', 'tui', 'pty']);
+
+function normalizeLegacyAgentType(value: unknown): AgentType | null {
+  const mapped = value === 'cursor' ? 'grok' : value;
+  if (mapped === 'pty') return 'pty';
+  return typeof mapped === 'string' && VALID_CLI_AGENTS.has(mapped) ? (mapped as AgentType) : null;
+}
 
 function isCliAgent(value: unknown): value is CliAgentType {
   return typeof value === 'string' && VALID_CLI_AGENTS.has(value);
@@ -95,7 +101,7 @@ function mapSessionRow(row: RawSessionRow): UnifiedSessionRecord {
     worktreeId: String(row.worktree_id),
     mode: normalizeMode(row.mode),
     title: String(row.title),
-    agentType: (row.agent_type as AgentType) || 'claude',
+    agentType: normalizeLegacyAgentType(row.agent_type) ?? 'claude',
     ...(row.model ? { model: String(row.model) } : {}),
     ...(row.effort === 'low' || row.effort === 'medium' || row.effort === 'high' || row.effort === 'xhigh'
       ? { effort: row.effort }
@@ -194,6 +200,12 @@ export class UnifiedSessionStore implements AgentSessionStore {
       if (!colNames.has('helper_summary')) {
         this.db.exec('ALTER TABLE sessions ADD COLUMN helper_summary TEXT');
       }
+      // Migrate legacy Cursor CLI sessions and bindings to Grok CLI.
+      this.db.exec(`
+        UPDATE sessions SET agent_type = 'grok' WHERE agent_type = 'cursor';
+        UPDATE OR IGNORE provider_sessions SET agent_type = 'grok' WHERE agent_type = 'cursor';
+        DELETE FROM provider_sessions WHERE agent_type = 'cursor';
+      `);
     } catch (error) {
       this.db.close();
       throw error;
@@ -843,8 +855,8 @@ export class UnifiedSessionStore implements AgentSessionStore {
 
           let agentType: AgentType = 'agy';
           if (binding?.account?.startsWith('cli:')) {
-            const parsed = binding.account.slice(4);
-            if (isCliAgent(parsed)) agentType = parsed;
+            const parsed = normalizeLegacyAgentType(binding.account.slice(4));
+            if (parsed && parsed !== 'pty') agentType = parsed;
           }
           const createdAt = messages[0]?.created || Date.now();
           const updatedAt = messages[messages.length - 1]?.created || createdAt;
@@ -925,7 +937,7 @@ export class UnifiedSessionStore implements AgentSessionStore {
               worktreeId: s.worktreeId || worktreeId,
               mode: normalizeMode(s.mode ?? 'chat'),
               title: s.title || 'Новая сессия',
-              agentType: s.agentType || 'claude',
+              agentType: normalizeLegacyAgentType(s.agentType) ?? 'claude',
               threadId: s.threadId || randomUUID(),
               ...(s.privateChat ? { privateChat: true } : {}),
               handoffGroupId: s.id,
@@ -967,18 +979,17 @@ export class UnifiedSessionStore implements AgentSessionStore {
               : this.listSessions(worktreeId)[0] ?? null;
           if (!target) continue;
 
+          const normalizedTui = normalizeLegacyAgentType(pref.tuiAgent);
+          const normalizedPty = normalizeLegacyAgentType(pref.ptyAgent);
+          const normalizedChat = normalizeLegacyAgentType(pref.chatAgent);
           const preferredAgent =
             target.mode === 'tui'
-              ? isCliAgent(pref.tuiAgent)
-                ? pref.tuiAgent
+              ? normalizedTui && normalizedTui !== 'pty'
+                ? normalizedTui
                 : null
               : target.mode === 'pty'
-                ? isValidAgentType(pref.ptyAgent)
-                  ? pref.ptyAgent
-                  : null
-                : isValidAgentType(pref.chatAgent)
-                  ? pref.chatAgent
-                  : null;
+                ? normalizedPty
+                : normalizedChat;
 
           if (preferredAgent && preferredAgent !== target.agentType) {
             this.updateSession(target.id, {

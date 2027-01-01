@@ -9,6 +9,7 @@ import {
   getCachedAgentModels,
   parseAnthropicModelsResponse,
   parseCodexModelsOutput,
+  parseGrokModelsOutput,
   parseKimiModelsOutput,
 } from '@partyvibe/agent-adapters';
 import { PROVIDER_BRAND_ASSETS } from '../src/renderer/src/components/ProviderIcon.tsx';
@@ -25,7 +26,7 @@ const PROVIDERS_DIR = join(
 );
 
 test('#93: all 7 providers use vendored official SVGs with attribution and no unknown provider entries', () => {
-  const expected = ['claude', 'codex', 'opencode', 'agy', 'kimi', 'cursor', 'gemini'];
+  const expected = ['claude', 'codex', 'opencode', 'agy', 'kimi', 'grok', 'gemini'];
   const attribution = readFileSync(join(PROVIDERS_DIR, 'ATTRIBUTION.md'), 'utf8');
 
   for (const key of expected) {
@@ -118,6 +119,27 @@ test('#97: parseAnthropicModelsResponse parses /v1/models payload and deduplicat
     { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
     { id: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
     { id: 'claude-haiku-4-5', label: 'claude-haiku-4-5' },
+  ]);
+});
+
+test('#181: parseGrokModelsOutput parses grok models output, strips default marker, and skips default alias', () => {
+  const stdout = [
+    'You are logged in with cursor.com.',
+    '',
+    'Default model: gemini-4-neon',
+    '',
+    'Available models:',
+    '  - default',
+    '  - grok-4.7',
+    '  * gemini-4-neon (default)',
+    '  - claude-opus-4-7',
+    '  - grok-4.7',
+  ].join('\n');
+  const parsed = parseGrokModelsOutput(stdout);
+  assert.deepEqual(parsed, [
+    { id: 'grok-4.7', label: 'grok-4.7' },
+    { id: 'gemini-4-neon', label: 'gemini-4-neon' },
+    { id: 'claude-opus-4-7', label: 'claude-opus-4-7' },
   ]);
 });
 

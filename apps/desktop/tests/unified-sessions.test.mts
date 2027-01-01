@@ -29,9 +29,9 @@ test('buildInteractiveLaunchArgs produces provider-specific resume flags', () =>
     'agy-11',
     '--dangerously-skip-permissions',
   ]);
-  assert.deepEqual(buildInteractiveLaunchArgs('cursor', { sessionId: 'cur-22' }), [
+  assert.deepEqual(buildInteractiveLaunchArgs('grok', { sessionId: 'grok-22' }), [
     '--resume',
-    'cur-22',
+    'grok-22',
   ]);
   assert.deepEqual(buildInteractiveLaunchArgs('kimi', { sessionId: 'km-33' }), [
     '-S',
@@ -425,5 +425,34 @@ test('UnifiedSessionStore protects active processes from in-place handoff and pr
     assert.equal(promoted.parentSessionId, null);
   } finally {
     store.close();
+  }
+});
+
+test('UnifiedSessionStore migrates legacy cursor sessions and provider bindings to grok (#181)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pv-cursor-sql-mig-'));
+  try {
+    const dbPath = join(dir, 'unified.sqlite');
+    const seed = new UnifiedSessionStore(dbPath);
+    seed.close();
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO sessions(
+        id, worktree_id, mode, title, agent_type, thread_id, handoff_group_id, created_at, updated_at
+      ) VALUES ('sess-cur', 'proj1:/wt', 'chat', 'Old Cursor', 'cursor', 'thr-cur', 'sess-cur', 1000, 1000);
+      INSERT INTO provider_sessions(session_id, agent_type, provider_session_id, cwd, updated_at)
+      VALUES ('sess-cur', 'cursor', 'cur-sid-1', '/wt', 1000);
+    `);
+    raw.close();
+
+    const reopened = new UnifiedSessionStore(dbPath);
+    try {
+      assert.equal(reopened.getSession('sess-cur')?.agentType, 'grok');
+      assert.equal(reopened.getAgentSession('grok', 'sess-cur', '/wt')?.sessionId, 'cur-sid-1');
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
