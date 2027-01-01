@@ -9,6 +9,7 @@ import {
   parseAgentOutputLine,
   resolveAgentLaunch,
   type AgentEffort,
+  type AgentOutputParserState,
   type ConversationTurn,
 } from '@partyvibe/agent-adapters';
 import type { AgentBackgroundTask, AgentEvent, AgentType, PromptDelivery } from '@partyvibe/shared';
@@ -128,7 +129,13 @@ export class AgentSessionManager {
       if (this.preparing.get(runKey) !== launch) return false;
     } catch (error) {
       if (this.preparing.get(runKey) !== launch) return false;
-      emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
+      emit(worktreeId, {
+        id: makeId(),
+        ts: Date.now(),
+        type: 'status',
+        state: 'error',
+        error: error instanceof Error ? error.message : String(error),
+      });
       throw error;
     } finally {
       if (this.preparing.get(runKey) === launch) {
@@ -166,7 +173,13 @@ export class AgentSessionManager {
           env: options?.extraEnv ? { ...resolved.env, ...options.extraEnv } : resolved.env,
         });
       } catch (error) {
-        emit(worktreeId, { id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
+        emit(worktreeId, {
+          id: makeId(),
+          ts: Date.now(),
+          type: 'status',
+          state: 'error',
+          error: error instanceof Error ? error.message : String(error),
+        });
         throw error;
       }
 
@@ -192,6 +205,7 @@ export class AgentSessionManager {
       const bufferedStderr: string[] = [];
       const diagnosticLines: string[] = [];
       const bgTasks = new Map<string, AgentBackgroundTask>();
+      const parserState: AgentOutputParserState = {};
 
       const emitBackgroundTasks = () => {
         if (bgTasks.size === 0) return;
@@ -242,7 +256,7 @@ export class AgentSessionManager {
           });
           emitBackgroundTasks();
         }
-        const events = parseAgentOutputLine(line, messageId);
+        const events = parseAgentOutputLine(line, messageId, parserState);
         if (events.length === 0) {
           recordDiagnostic(line);
         }
@@ -331,6 +345,7 @@ export class AgentSessionManager {
           ts: Date.now(),
           type: 'status',
           state: 'error',
+          error: `Не удалось запустить "${descriptor.command}": ${err.message}`,
         });
       });
 
@@ -397,11 +412,16 @@ export class AgentSessionManager {
           delta: '',
           done: true,
         });
+        const errorDetail =
+          code === 0
+            ? undefined
+            : diagnosticLines.slice(-3).join('\n') || `CLI завершился с кодом ${code ?? 'unknown'}`;
         emit(worktreeId, {
           id: makeId(),
           ts: Date.now(),
           type: 'status',
           state: code === 0 ? 'idle' : 'error',
+          ...(errorDetail ? { error: errorDetail } : {}),
         });
       });
 

@@ -216,3 +216,106 @@ test('#98: PrivateOpenCodeServer spawns hidden non-detached server without --ser
   server.stop();
   assert.equal(killCount, 2);
 });
+
+test('#179: PrivateOpenCodeServer passes Basic auth credentials to opencode serve and client headers', async () => {
+  let spawnEnv: NodeJS.ProcessEnv | undefined;
+  let capturedHeaders: Record<string, string> | undefined;
+
+  const fakeSpawn = ((_cmd: string, _args: readonly string[], opts: SpawnOptions) => {
+    spawnEnv = opts.env;
+    const child = new EventEmitter() as unknown as ChildProcess & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      exitCode: number | null;
+      killed: boolean;
+      pid?: number;
+      kill: () => boolean;
+    };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.killed = false;
+    child.pid = undefined;
+    child.kill = () => {
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+      return true;
+    };
+    queueMicrotask(() => {
+      child.stdout.emit('data', Buffer.from('server listening on http://127.0.0.1:31337\n'));
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const server = new PrivateOpenCodeServer(
+    async () => ({ file: 'C:\\opencode\\opencode.exe', useShell: false, env: {} }),
+    fakeSpawn,
+    (baseUrl, headers) => {
+      capturedHeaders = headers;
+      return { baseUrl } as unknown as OpenCodeClient;
+    },
+  );
+
+  await server.connect();
+  server.stop();
+
+  const username = spawnEnv?.OPENCODE_SERVER_USERNAME;
+  const password = spawnEnv?.OPENCODE_SERVER_PASSWORD;
+  assert.ok(username && username.length > 0, 'OPENCODE_SERVER_USERNAME must be passed to opencode serve');
+  assert.ok(password && password.length >= 16, 'OPENCODE_SERVER_PASSWORD must be passed to opencode serve');
+  assert.equal(
+    capturedHeaders?.authorization,
+    `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`,
+  );
+});
+
+test('#179: PrivateOpenCodeServer prefers printed server password when opencode serve outputs one', async () => {
+  let capturedHeaders: Record<string, string> | undefined;
+
+  const fakeSpawn = ((_cmd: string, _args: readonly string[], _opts: SpawnOptions) => {
+    const child = new EventEmitter() as unknown as ChildProcess & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      exitCode: number | null;
+      killed: boolean;
+      pid?: number;
+      kill: () => boolean;
+    };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.killed = false;
+    child.pid = undefined;
+    child.kill = () => {
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+      return true;
+    };
+    queueMicrotask(() => {
+      child.stdout.emit(
+        'data',
+        Buffer.from('server listening on http://127.0.0.1:31338\nserver password printed-secret-42\n'),
+      );
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const server = new PrivateOpenCodeServer(
+    async () => ({ file: 'C:\\opencode\\opencode.exe', useShell: false, env: {} }),
+    fakeSpawn,
+    (baseUrl, headers) => {
+      capturedHeaders = headers;
+      return { baseUrl } as unknown as OpenCodeClient;
+    },
+  );
+
+  await server.connect();
+  server.stop();
+
+  assert.equal(
+    capturedHeaders?.authorization,
+    `Basic ${Buffer.from('opencode:printed-secret-42').toString('base64')}`,
+  );
+});

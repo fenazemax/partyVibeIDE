@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { redactAssignments, sensitivePrompt, StreamRedactor } from './stream-redaction.js';
 export { sensitivePrompt };
 export * from './user-facing-error.js';
+export * from './github-watcher.js';
 
 export const AgentTypeSchema = z.enum([
   'claude',
@@ -9,7 +10,7 @@ export const AgentTypeSchema = z.enum([
   'agy',
   'opencode',
   'kimi',
-  'cursor',
+  'grok',
   'pty',
 ]);
 export type AgentType = z.infer<typeof AgentTypeSchema>;
@@ -27,7 +28,7 @@ export interface UnifiedSessionRecord {
   title: string;
   agentType: AgentType;
   model?: string;
-  effort?: 'low' | 'medium' | 'high' | 'xhigh';
+  effort?: string;
   threadId: string;
   privateChat?: boolean;
   sessionKind?: SessionKind;
@@ -256,7 +257,7 @@ export function resolveKnownModelContextWindow(
       return 1_000_000;
     case 'opencode':
       return 200_000;
-    case 'cursor':
+    case 'grok':
       return 200_000;
     default:
       return undefined;
@@ -337,6 +338,7 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     ...agentEventFields,
     type: z.literal('status'),
     state: AgentStatusSchema,
+    error: z.string().optional(),
   }),
   z.object({
     ...agentEventFields,
@@ -814,6 +816,77 @@ export interface TinyAsrModelStatus {
   label: string;
   sizeMb: number;
   installed: boolean;
+}
+
+export type AutocompleteEngine = 'managed_llama' | 'external_localhost';
+export type AutocompleteModelId = 'qwen3.5-0.8b' | 'qwen3-0.6b' | 'lfm2.5-1.2b' | 'qwen3.5-2b';
+export type AutocompleteIdleTimeoutMinutes = 2 | 5 | 15;
+export type AutocompleteRuntimeState = 'unloaded' | 'starting' | 'ready' | 'error';
+
+export interface AutocompleteSettings {
+  enabled: boolean;
+  inlineEnabled: boolean;
+  postResponseEnabled: boolean;
+  engine: AutocompleteEngine;
+  modelId: AutocompleteModelId;
+  idleUnloadMinutes: AutocompleteIdleTimeoutMinutes;
+  externalBaseUrl: string;
+  externalModel: string;
+}
+
+export interface AutocompleteSettingsUpdate {
+  enabled?: boolean;
+  inlineEnabled?: boolean;
+  postResponseEnabled?: boolean;
+  engine?: AutocompleteEngine;
+  modelId?: AutocompleteModelId;
+  idleUnloadMinutes?: AutocompleteIdleTimeoutMinutes;
+  externalBaseUrl?: string;
+  externalModel?: string;
+}
+
+export interface AutocompleteModelStatus {
+  id: AutocompleteModelId;
+  label: string;
+  description: string;
+  fileName: string;
+  sizeMb: number;
+  installed: boolean;
+}
+
+export interface AutocompleteRuntimeStatus {
+  state: AutocompleteRuntimeState;
+  engine: AutocompleteEngine;
+  runtimeInstalled: boolean;
+  activeModelId: AutocompleteModelId | null;
+  lastError?: string;
+  lastLatencyMs?: number;
+}
+
+export interface AutocompleteDownloadProgressEvent {
+  target: 'runtime' | AutocompleteModelId;
+  progress: number;
+}
+
+export interface AutocompleteHistoryMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface AutocompleteRequest {
+  requestId: string;
+  mode: 'inline' | 'next_reply';
+  prefix: string;
+  history: AutocompleteHistoryMessage[];
+  agentName?: string;
+  projectName?: string;
+}
+
+export interface AutocompleteResult {
+  requestId: string;
+  suggestion: string;
+  latencyMs: number;
+  cancelled?: boolean;
 }
 
 export interface SideComment {
@@ -1549,6 +1622,10 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
         ...(attachments ? { attachments } : {}),
       };
     }
+    case 'status':
+      return event.error !== undefined
+        ? { ...event, error: redactAssignments(redactSecrets(event.error)) }
+        : event;
     case 'assistant_text':
       return { ...event, delta: redactSecrets(event.delta) };
     case 'thinking':

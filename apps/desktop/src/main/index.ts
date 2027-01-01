@@ -20,9 +20,13 @@ import {
   type AgentNotificationTarget,
   type AgentType,
   type AssignableSpaceRole,
+  type AutocompleteModelId,
+  type AutocompleteRequest,
+  type AutocompleteSettingsUpdate,
   type CanvasStroke,
   type DesktopCaptureSource,
   type DiffFileStatus,
+  type GitHubWatcherSettingsUpdate,
   type MediaReadRpcParams,
   type MediaReadRpcResult,
   type ProjectRecord,
@@ -45,6 +49,7 @@ import {
 } from '@partyvibe/shared';
 import * as pty from 'node-pty';
 import { AgentSessionManager } from '../daemon/agent-manager';
+import { LocalAutocompleteManager } from '../daemon/local-autocomplete';
 import { transcribeWithOpenAiCompatible, VoiceSttManager } from '../daemon/voice-stt';
 import { SharedTerminalMirror } from '../daemon/shared-terminal';
 import {
@@ -92,16 +97,22 @@ import {
   writeWorktreeFile,
 } from '../daemon/fs-service';
 import {
+  commitSafeWorktreeChanges,
   commitWorktreeChanges,
+  createIssueWorktree,
   createWorktree,
   ensureGitRepo,
   getDiffSummary,
   getFileDiff,
   getGitLog,
+  getWorktreeChangeState,
   listWorktrees,
   materializeWorktreeSnapshot,
+  pushWorktreeBranch,
   removeWorktree,
 } from '../daemon/git-service';
+import { GitHubClient } from '../daemon/github-client';
+import { GitHubIssueWatcher } from '../daemon/github-issue-watcher';
 import {
   ensureProjectCodeGraphIgnore,
   getCodeGraphStatus,
@@ -157,11 +168,13 @@ let isQuitting = false;
 let browserManager: EmbeddedBrowserManager | null = null;
 let stateStore: LocalStateStore;
 let voiceStt: VoiceSttManager;
+let localAutocomplete: LocalAutocompleteManager;
 let sessionStore: UnifiedSessionStore;
 let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
 let helperBridge: HelperBridge | null = null;
+let githubWatcher: GitHubIssueWatcher | null = null;
 const activeChatTurnEmitters = new Map<string, (event: AgentEvent) => void>();
 const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
@@ -255,6 +268,7 @@ const tui = new TuiHost(
     }
   },
   (cwd) => openCode.commands(cwd),
+  (cwd) => openCode.models(cwd),
 );
 
 interface SharedPtyInfo {
@@ -948,6 +962,7 @@ function cleanupRuntimeResources() {
   tui.close();
   agentManager.stopAll();
   agyAcp?.stopAll();
+  localAutocomplete?.unload();
   void helperBridge?.stop();
   openCode.stopAll();
   tunnelProxy.closeAll();
@@ -1612,8 +1627,17 @@ function registerIpcHandlers(): void {
   });
   handleIpc(
     'agents:models',
-    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) =>
-      fetchAgentModels(opts.agentType, opts.forceRefresh),
+    async (_e, opts: { agentType: AgentType; forceRefresh?: boolean; cwd?: string }) => {
+      if (opts.agentType === 'opencode') {
+        try {
+          const dir = opts.cwd ? (await localWorktree(opts.cwd)).path : process.cwd();
+          return await openCode.models(dir);
+        } catch {
+          return fetchAgentModels('opencode', opts.forceRefresh);
+        }
+      }
+      return fetchAgentModels(opts.agentType, opts.forceRefresh);
+    },
   );
   handleIpc('opencode:history', (_e, id: string, cwd: string) => openCode.history(id, cwd));
   handleIpc('opencode:commands', async (_e, cwd: string) =>
@@ -1621,7 +1645,7 @@ function registerIpcHandlers(): void {
   handleIpc(
     'composer:commands',
     async (_e, opts: { agentType: AgentType; cwd: string }) => {
-      if (!opts || !['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor'].includes(opts.agentType)) {
+      if (!opts || !['agy', 'claude', 'codex', 'opencode', 'kimi', 'grok'].includes(opts.agentType)) {
         return [];
       }
       const agentType = opts.agentType as Exclude<AgentType, 'pty'>;
@@ -1742,6 +1766,79 @@ function registerIpcHandlers(): void {
   handleIpc('stt:updateSettings', (_e, patch: VoiceDictationSettingsUpdate) =>
     stateStore.updateVoiceDictationSettings(patch, encodeSttSecret),
   );
+
+  handleIpc('githubWatcher:getSnapshot', () => {
+    if (!githubWatcher) {
+      return {
+        settings: stateStore.getGitHubWatcherSettings(),
+        hasToken: stateStore.hasGitHubWatcherToken(),
+        polling: false,
+        lastPollAt: null,
+        lastPollError: null,
+        tasks: stateStore.getGitHubWatcherTasks(),
+      };
+    }
+    return githubWatcher.getSnapshot();
+  });
+  handleIpc('githubWatcher:updateSettings', (_e, patch: GitHubWatcherSettingsUpdate) => {
+    stateStore.updateGitHubWatcherSettings(patch, encodeSttSecret);
+    if (githubWatcher) {
+      githubWatcher.reschedule();
+      if (stateStore.getGitHubWatcherSettings().enabled && stateStore.hasGitHubWatcherToken()) {
+        void githubWatcher.pollOnce();
+      }
+      return githubWatcher.getSnapshot();
+    }
+    return {
+      settings: stateStore.getGitHubWatcherSettings(),
+      hasToken: stateStore.hasGitHubWatcherToken(),
+      polling: false,
+      lastPollAt: null,
+      lastPollError: null,
+      tasks: stateStore.getGitHubWatcherTasks(),
+    };
+  });
+  handleIpc('githubWatcher:verifyToken', async (_e, tokenOverride?: string | null) => {
+    if (!githubWatcher) {
+      const client = new GitHubClient({
+        getToken: () => decodeSttSecret(stateStore.getGitHubWatcherTokenEncoded()) || null,
+      });
+      return client.verifyToken(tokenOverride);
+    }
+    return githubWatcher.verifyToken(tokenOverride);
+  });
+  handleIpc('githubWatcher:pollNow', async () => {
+    if (!githubWatcher) {
+      return {
+        settings: stateStore.getGitHubWatcherSettings(),
+        hasToken: stateStore.hasGitHubWatcherToken(),
+        polling: false,
+        lastPollAt: null,
+        lastPollError: 'Наблюдатель не инициализирован',
+        tasks: stateStore.getGitHubWatcherTasks(),
+      };
+    }
+    return githubWatcher.pollOnce(true);
+  });
+  handleIpc('githubWatcher:markFailed', async (_e, taskId: string) => {
+    if (!githubWatcher) {
+      return {
+        settings: stateStore.getGitHubWatcherSettings(),
+        hasToken: stateStore.hasGitHubWatcherToken(),
+        polling: false,
+        lastPollAt: null,
+        lastPollError: null,
+        tasks: stateStore.getGitHubWatcherTasks(),
+      };
+    }
+    return githubWatcher.markInterruptedTaskFailed(taskId);
+  });
+  handleIpc('githubWatcher:retryTask', async (_e, taskId: string) => {
+    if (!githubWatcher) {
+      throw new Error('Наблюдатель не инициализирован');
+    }
+    return githubWatcher.retryTask(taskId);
+  });
   handleIpc('stt:listAssets', () => voiceStt.listAssets());
   handleIpc('stt:downloadAssets', async (_e, ids: TinyAsrAssetId[]) => {
     return voiceStt.downloadAssets(ids, (progress) => {
@@ -1754,6 +1851,48 @@ function registerIpcHandlers(): void {
   });
   handleIpc('stt:deleteAsset', (_e, id: TinyAsrAssetId) => voiceStt.deleteAsset(id));
   handleIpc('stt:readAsset', (_e, id: TinyAsrAssetId) => voiceStt.readAsset(id));
+
+  handleIpc('autocomplete:getSettings', () => stateStore.getAutocompleteSettings());
+  handleIpc('autocomplete:updateSettings', (_e, patch: AutocompleteSettingsUpdate) => {
+    const prev = stateStore.getAutocompleteSettings();
+    const next = stateStore.updateAutocompleteSettings(patch);
+    if (!next.enabled || next.engine !== prev.engine || next.modelId !== prev.modelId) {
+      localAutocomplete.unload();
+    }
+    return next;
+  });
+  handleIpc('autocomplete:listModels', () => localAutocomplete.listModels());
+  handleIpc('autocomplete:getStatus', () =>
+    localAutocomplete.getStatus(stateStore.getAutocompleteSettings()),
+  );
+  handleIpc('autocomplete:downloadModel', async (_e, id: AutocompleteModelId) => {
+    const broadcastProgress = (progress: {
+      target: 'runtime' | AutocompleteModelId;
+      progress: number;
+    }) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('autocomplete:downloadProgress', progress);
+        }
+      }
+    };
+    await localAutocomplete.ensureRuntimeDownloaded(broadcastProgress);
+    return localAutocomplete.downloadModel(id, broadcastProgress);
+  });
+  handleIpc('autocomplete:deleteModel', (_e, id: AutocompleteModelId) =>
+    localAutocomplete.deleteModel(id),
+  );
+  handleIpc('autocomplete:unload', () => localAutocomplete.unload());
+  handleIpc('autocomplete:complete', async (_e, req: AutocompleteRequest) =>
+    localAutocomplete.complete(stateStore.getAutocompleteSettings(), req),
+  );
+  handleIpc('autocomplete:cancel', (_e, requestId?: string) => {
+    localAutocomplete.cancel(requestId);
+    return { ok: true };
+  });
+  handleIpc('autocomplete:test', async () =>
+    localAutocomplete.testConnection(stateStore.getAutocompleteSettings()),
+  );
   handleIpc(
     'stt:transcribeCloud',
     async (_e, opts: { audioBytes: Uint8Array; mimeType: string; language?: string }) => {
@@ -1982,7 +2121,7 @@ function registerIpcHandlers(): void {
         prompt: string;
         attachments?: PromptAttachment[];
         model?: string;
-        effort?: 'low' | 'medium' | 'high' | 'xhigh';
+        effort?: string;
         contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
         delivery?: PromptDelivery;
       },
@@ -2039,6 +2178,13 @@ function registerIpcHandlers(): void {
       };
       const turnEmitter = (event: AgentEvent) => emit(event);
       activeChatTurnEmitters.set(opts.chatId, turnEmitter);
+      if (sessionStore?.getSession(opts.chatId)) {
+        sessionStore.updateSession(opts.chatId, {
+          agentType: opts.agentType,
+          model: opts.model || undefined,
+          ...(opts.effort ? { effort: opts.effort } : {}),
+        });
+      }
       const baseContextTurns =
         opts.contextTurns && opts.contextTurns.length > 0
           ? opts.contextTurns
@@ -3060,6 +3206,15 @@ app.whenReady().then(() => {
   });
   stateStore = new LocalStateStore(app.getPath('userData'));
   voiceStt = new VoiceSttManager(app.getPath('userData'));
+  localAutocomplete = new LocalAutocompleteManager(app.getPath('userData'), {
+    onStatusChange: (status) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('autocomplete:status', status);
+        }
+      }
+    },
+  });
   sessionStore = new UnifiedSessionStore(join(app.getPath('userData'), 'partyvibe-sessions.sqlite'));
   agentMediaStore = new AgentMediaStore(app.getPath('userData'), {
     createImagePreview: (filePath, mimeType) => {
@@ -3317,6 +3472,86 @@ app.whenReady().then(() => {
   void helperBridge.start(app.getPath('userData')).catch((err) => {
     console.error('[helper-bridge] failed to start:', err);
   });
+
+  const decodeGitHubToken = (): string | null => {
+    const encoded = stateStore.getGitHubWatcherTokenEncoded();
+    if (!encoded) return null;
+    if (encoded.startsWith('safe:')) {
+      try {
+        return safeStorage.decryptString(Buffer.from(encoded.slice(5), 'base64')) || null;
+      } catch {
+        return null;
+      }
+    }
+    if (encoded.startsWith('plain:')) return encoded.slice(6) || null;
+    return encoded || null;
+  };
+  const githubClient = new GitHubClient({ getToken: decodeGitHubToken });
+  githubWatcher = new GitHubIssueWatcher({
+    github: githubClient,
+    getToken: decodeGitHubToken,
+    getSettings: () => stateStore.getGitHubWatcherSettings(),
+    getProjects: () => stateStore.getState().projects,
+    loadTasks: () => stateStore.getGitHubWatcherTasks(),
+    saveTasks: (tasks) => stateStore.setGitHubWatcherTasks(tasks),
+    isAgentAvailable: async (provider) => {
+      const detected = await detectInstalledAgents();
+      return Boolean(detected.find((a) => a.type === provider && a.available));
+    },
+    fetchAgentModels: (provider) => fetchAgentModels(provider),
+    createIssueWorktree,
+    getWorktreeChangeState,
+    commitSafeWorktreeChanges,
+    pushWorktreeBranch,
+    hasAgentsMd: (wtPath) => existsSync(join(wtPath, 'AGENTS.md')),
+    createSession: ({ worktreeId, title, agentType, model, effort }) => {
+      const id = crypto.randomUUID();
+      const now = Date.now();
+      const created = sessionStore.upsertSession({
+        id,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        threadId: id,
+        handoffGroupId: id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sessions:changed', {
+          worktreeId,
+          sessions: sessionStore.listSessions(worktreeId),
+        });
+      }
+      return created;
+    },
+    runSessionTurn: async ({ session, cwd, prompt, onEvent }) => {
+      await runInternalSessionTurn({ session, cwd, prompt, onEvent });
+    },
+    stopSessionTurn: async (worktreeId, sessionId) => {
+      const native = nativeRuns.get(sessionId);
+      if (native) {
+        openCode.stop(native.chatId);
+        await native.done.catch(() => {});
+      }
+      agyAcp.stop(worktreeId, sessionId);
+      agentManager.stop(worktreeId, sessionId);
+    },
+    onStateChanged: (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('githubWatcher:state', snapshot);
+      }
+    },
+    log: (level, message) => {
+      if (level === 'error') console.error('[github-watcher]', message);
+      else if (level === 'warn') console.warn('[github-watcher]', message);
+      else console.log('[github-watcher]', message);
+    },
+  });
+  githubWatcher.start();
   tui.setUnifiedBridge({
     sessionStore,
     onSessionsChanged: (worktreeId, activeSessionId) => {
@@ -3465,11 +3700,11 @@ app.whenReady().then(() => {
             onSubagents(subagents);
           } else if (event.type === 'pty_chunk' && event.data.trim()) {
             onDelta(redactSecrets(event.data));
-          } else if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {
-            if (agentType === 'opencode') {
-              const ocId = stateStore.getState().openCodeSessions[sessionId];
-              if (ocId) sessionStore.setAgentSession('opencode', sessionId, ocId, cwd);
-            }
+          } else if (
+            agentType !== 'opencode' &&
+            event.type === 'status' &&
+            (event.state === 'idle' || event.state === 'error')
+          ) {
             done();
           }
         };
@@ -3482,6 +3717,10 @@ app.whenReady().then(() => {
                 stateStore.setOpenCodeSession(sessionId, existingOc.sessionId);
               }
               await submitOpenCode(worktreeId, sessionId, cwd, prompt, emit, model, attachments, share);
+              const activeRun = nativeRuns.get(sessionId);
+              if (activeRun) {
+                await activeRun.done;
+              }
               const ocId = stateStore.getState().openCodeSessions[sessionId];
               if (ocId) sessionStore.setAgentSession('opencode', sessionId, ocId, cwd);
               done();
@@ -3553,6 +3792,7 @@ app.whenReady().then(() => {
   });
   app.on('before-quit', () => {
     isQuitting = true;
+    githubWatcher?.dispose();
     for (const id of [...activeNotifications.keys()]) closeAgentNotification(id);
     cleanupRuntimeResources();
     if (tray) {

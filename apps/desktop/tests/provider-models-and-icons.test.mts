@@ -9,9 +9,20 @@ import {
   getCachedAgentModels,
   parseAnthropicModelsResponse,
   parseCodexModelsOutput,
+  parseGrokModelsOutput,
   parseKimiModelsOutput,
+  resolveValidEffort,
 } from '@partyvibe/agent-adapters';
 import { PROVIDER_BRAND_ASSETS } from '../src/renderer/src/components/ProviderIcon.tsx';
+import {
+  groupModelsIntoFamilies,
+  resolveEffortForFamily,
+  resolveModelForFamily,
+} from '../src/renderer/src/components/ProviderModelPopover.tsx';
+import { listCliModels } from '../src/daemon/tui/cli-runner.ts';
+import { TuiRuntime } from '../src/daemon/tui/runtime.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const PROVIDERS_DIR = join(
   process.cwd(),
@@ -25,7 +36,7 @@ const PROVIDERS_DIR = join(
 );
 
 test('#93: all 7 providers use vendored official SVGs with attribution and no unknown provider entries', () => {
-  const expected = ['claude', 'codex', 'opencode', 'agy', 'kimi', 'cursor', 'gemini'];
+  const expected = ['claude', 'codex', 'opencode', 'agy', 'kimi', 'grok', 'gemini'];
   const attribution = readFileSync(join(PROVIDERS_DIR, 'ATTRIBUTION.md'), 'utf8');
 
   for (const key of expected) {
@@ -97,7 +108,7 @@ test('#97: parseKimiModelsOutput extracts public models and ignores secrets and 
   });
   const parsed = parseKimiModelsOutput(stdout);
   assert.deepEqual(parsed, [
-    { id: 'kimi-code/k3', label: 'Kimi K3' },
+    { id: 'kimi-code/k3', label: 'Kimi K3', efforts: ['medium', 'high'] },
     { id: 'kimi-code/k3.1-pro', label: 'Kimi K3.1 Pro' },
   ]);
   const serialized = JSON.stringify(parsed);
@@ -121,6 +132,27 @@ test('#97: parseAnthropicModelsResponse parses /v1/models payload and deduplicat
   ]);
 });
 
+test('#181: parseGrokModelsOutput parses grok models output, strips default marker, and skips default alias', () => {
+  const stdout = [
+    'You are logged in with cursor.com.',
+    '',
+    'Default model: gemini-4-neon',
+    '',
+    'Available models:',
+    '  - default',
+    '  - grok-4.7',
+    '  * gemini-4-neon (default)',
+    '  - claude-opus-4-7',
+    '  - grok-4.7',
+  ].join('\n');
+  const parsed = parseGrokModelsOutput(stdout);
+  assert.deepEqual(parsed, [
+    { id: 'grok-4.7', label: 'grok-4.7' },
+    { id: 'gemini-4-neon', label: 'gemini-4-neon' },
+    { id: 'claude-opus-4-7', label: 'claude-opus-4-7' },
+  ]);
+});
+
 test('#97: failed fetchAgentModels rejects with a clear error and does not cache failure', async () => {
   clearAgentModelsCache('codex');
   // Point codex to a guaranteed nonexistent binary via env override
@@ -139,5 +171,153 @@ test('#97: failed fetchAgentModels rejects with a clear error and does not cache
     if (prevConfig === undefined) delete process.env.PARTYVIBE_AGENT_CONFIG;
     else process.env.PARTYVIBE_AGENT_CONFIG = prevConfig;
     clearAgentModelsCache();
+  }
+});
+
+test('#185: parseCodexModelsOutput extracts fetched supported_reasoning_levels and default_reasoning_level without fallbacks', () => {
+  const stdout = JSON.stringify({
+    models: [
+      {
+        slug: 'gpt-5.4',
+        display_name: 'GPT-5.4',
+        visibility: 'list',
+        default_reasoning_level: 'medium',
+        supported_reasoning_levels: [
+          { effort: 'low', description: 'Fast' },
+          { effort: 'medium', description: 'Balanced' },
+          { effort: 'high', description: 'Deep' },
+          { effort: 'xhigh', description: 'Extra' },
+          { effort: 'max', description: 'Max' },
+        ],
+      },
+      {
+        slug: 'gpt-plain',
+        display_name: 'GPT Plain',
+        visibility: 'list',
+      },
+    ],
+  });
+  const parsed = parseCodexModelsOutput(stdout);
+  assert.deepEqual(parsed, [
+    {
+      id: 'gpt-5.4',
+      label: 'GPT-5.4',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'medium',
+    },
+    {
+      id: 'gpt-plain',
+      label: 'GPT Plain',
+    },
+  ]);
+});
+
+test('#185: ProviderModelPopover groups OpenCode #variant and Agy -effort strictly from fetched metadata without invented fallbacks', () => {
+  const openCodeModels = [
+    { id: '', label: 'OpenCode · по умолчанию' },
+    { id: 'opencode-go/deepseek-flash', label: 'opencode-go/deepseek-flash', efforts: ['high'] },
+    { id: 'opencode-go/deepseek-flash#high', label: 'opencode-go/deepseek-flash#high' },
+    { id: 'opencode-go/plain-chat', label: 'opencode-go/plain-chat' },
+  ];
+  const families = groupModelsIntoFamilies(openCodeModels);
+  assert.equal(families.length, 3);
+
+  const deepseek = families.find((f) => f.baseId === 'opencode-go/deepseek-flash');
+  assert.ok(deepseek);
+  assert.deepEqual(deepseek.efforts, ['high']);
+  assert.equal(resolveEffortForFamily(deepseek, 'medium'), 'high');
+  assert.equal(resolveModelForFamily(deepseek, 'medium'), 'opencode-go/deepseek-flash#high');
+
+  const plain = families.find((f) => f.baseId === 'opencode-go/plain-chat');
+  assert.ok(plain);
+  assert.deepEqual(plain.efforts, []);
+  assert.equal(resolveEffortForFamily(plain, 'high'), '');
+  assert.equal(resolveModelForFamily(plain, 'high'), 'opencode-go/plain-chat');
+
+  assert.equal(resolveValidEffort('medium', ['high', 'max'], 'high'), 'high');
+  assert.equal(resolveValidEffort('high', []), '');
+});
+
+test('#185: listCliModels for opencode uses openCodeModels callback and collapses #variant into per-model efforts', async () => {
+  const catalog = await listCliModels('opencode', {
+    openCodeModels: async () => [
+      { id: '', label: 'OpenCode · по умолчанию' },
+      { id: 'opencode-go/deepseek-flash', label: 'opencode-go/deepseek-flash', efforts: ['high'] },
+      { id: 'opencode-go/deepseek-flash#high', label: 'opencode-go/deepseek-flash#high' },
+      { id: 'opencode-go/no-effort', label: 'opencode-go/no-effort' },
+    ],
+  });
+  assert.deepEqual(catalog.models, [
+    { slug: 'default', name: 'OpenCode (default)' },
+    { slug: 'opencode-go/deepseek-flash', name: 'opencode-go/deepseek-flash', efforts: ['high'] },
+    { slug: 'opencode-go/no-effort', name: 'opencode-go/no-effort' },
+  ]);
+});
+
+test('#185: TuiRuntime validates effort strictly against per-model supportedEfforts and reconciles on model switch', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'partyvibe-tui-efforts-185-'));
+  try {
+    const dbPath = join(dir, 'sessions.sqlite');
+    const rt = new TuiRuntime(dbPath, () => {}, async () => {});
+    const events: Array<Record<string, unknown>> = [];
+    rt.attach('c1', dir, 'wt', (ev) => events.push(ev as Record<string, unknown>));
+    const initState = events[events.length - 1] as { active: string };
+
+    // Select a model supporting only ['high', 'max'] with defaultEffort 'high'
+    rt.dispatch('c1', {
+      type: 'select',
+      session: initState.active,
+      account: 'cli:opencode',
+      model: 'opencode-go/deepseek-flash',
+      name: 'DeepSeek Flash',
+      supportedEfforts: ['high', 'max'],
+      defaultEffort: 'high',
+    });
+    const afterSelect = events[events.length - 1] as {
+      type: string;
+      effort: string;
+      supportedEfforts: string[];
+    };
+    assert.equal(afterSelect.type, 'state');
+    assert.equal(afterSelect.effort, 'high');
+    assert.deepEqual(afterSelect.supportedEfforts, ['high', 'max']);
+
+    // Unsupported effort 'medium' must be rejected
+    rt.dispatch('c1', { type: 'effort', session: initState.active, effort: 'medium' });
+    const rejected = events[events.length - 1] as { type: string; message: string };
+    assert.equal(rejected.type, 'error');
+    assert.match(rejected.message, /high, max/);
+
+    // Supported effort 'max' succeeds
+    rt.dispatch('c1', { type: 'effort', session: initState.active, effort: 'max' });
+    const afterMax = events[events.length - 1] as { type: string; effort: string };
+    assert.equal(afterMax.type, 'state');
+    assert.equal(afterMax.effort, 'max');
+
+    // Switching to a model with supportedEfforts: [] clears effort to '' and rejects /effort
+    rt.dispatch('c1', {
+      type: 'select',
+      session: initState.active,
+      account: 'cli:grok',
+      model: 'grok-4.7',
+      name: 'Grok 4.7',
+      supportedEfforts: [],
+    });
+    const afterPlain = events[events.length - 1] as {
+      type: string;
+      effort: string;
+      supportedEfforts: string[];
+    };
+    assert.equal(afterPlain.type, 'state');
+    assert.equal(afterPlain.effort, '');
+    assert.deepEqual(afterPlain.supportedEfforts, []);
+
+    rt.dispatch('c1', { type: 'effort', session: initState.active, effort: 'high' });
+    const rejectedPlain = events[events.length - 1] as { type: string; message: string };
+    assert.equal(rejectedPlain.type, 'error');
+    assert.match(rejectedPlain.message, /does not support/i);
+    rt.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

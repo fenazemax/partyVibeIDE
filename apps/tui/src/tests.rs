@@ -45,6 +45,7 @@ fn state(active: &str, messages: Vec<Message>) -> Response {
         model: None,
         model_name: None,
         effort: None,
+        supported_efforts: vec![],
     }
 }
 
@@ -649,8 +650,8 @@ fn accounts() -> Response {
 fn models() -> Response {
     serde_json::from_str(
         r#"{"type":"models","account":"work","label":"Day job","models":[
-        {"slug":"alpha","name":"Alpha"},
-        {"slug":"beta","name":"Beta Reasoning"}
+        {"slug":"alpha","name":"Alpha","efforts":["low","medium","high"]},
+        {"slug":"beta","name":"Beta Reasoning","efforts":["low","medium","high","xhigh"],"defaultEffort":"medium"}
     ]}"#,
     )
     .unwrap()
@@ -784,7 +785,7 @@ fn successful_browser_login_and_failed_selection_keep_the_current_draft() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"select","session":"a","account":"work","model":"alpha"}"#]
+        [r#"{"type":"select","session":"a","account":"work","model":"alpha","effort":"low","supportedEfforts":["low","medium","high"]}"#]
     );
     key(&mut app, KeyCode::Enter);
     app.receive(Response::Error {
@@ -913,7 +914,7 @@ fn model_selection_waits_for_its_snapshot_and_preserves_each_sessions_input() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"select","session":"a","account":"work","model":"beta"}"#]
+        [r#"{"type":"select","session":"a","account":"work","model":"beta","effort":"medium","supportedEfforts":["low","medium","high","xhigh"],"defaultEffort":"medium"}"#]
     );
     app.receive(Response::Paste {
         text: "new draft".into(),
@@ -1180,6 +1181,7 @@ fn structured_tool_events_and_scroll_pinning_during_streaming() {
         model: Some("default".into()),
         model_name: Some("Claude".into()),
         effort: None,
+        supported_efforts: vec![],
     });
 
     app.receive(Response::Tool {
@@ -1271,6 +1273,7 @@ fn tool_calls_collapse_by_default_and_toggle_with_ctrl_o() {
         model: Some("default".into()),
         model_name: Some("Claude".into()),
         effort: None,
+        supported_efforts: vec![],
     });
 
     // Collapsed by default: compact summary with error count and exact hint
@@ -1315,6 +1318,7 @@ fn cli_provider_commands_palette_forwarding_and_binding() {
         model: Some("default".into()),
         model_name: Some("Antigravity".into()),
         effort: None,
+        supported_efforts: vec![],
     });
     // Switching to CLI account requests provider commands
     let reqs = wire(&mut app);
@@ -1373,6 +1377,7 @@ fn cli_provider_commands_palette_forwarding_and_binding() {
         model: Some("default".into()),
         model_name: Some("Antigravity".into()),
         effort: None,
+        supported_efforts: vec![],
     });
     app.input(Event::Paste("/custom-skill arg1".into()));
     key(&mut app, KeyCode::Enter);
@@ -1420,14 +1425,20 @@ fn claude_models() -> Response {
             Model {
                 slug: "default".into(),
                 name: "Claude Code (default)".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("medium".into()),
             },
             Model {
                 slug: "claude-sonnet-4-5".into(),
                 name: "Claude Sonnet 4.5".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("medium".into()),
             },
             Model {
                 slug: "claude-opus-4-1".into(),
                 name: "Claude Opus 4.1".into(),
+                efforts: vec![],
+                default_effort: None,
             },
         ],
     }
@@ -1445,11 +1456,11 @@ fn provider_command_supports_flags_shorthands_fuzzy_models_and_errors() {
     app.receive(claude_models());
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"select","session":"a","account":"cli:claude","model":"claude-sonnet-4-5","effort":"high"}"#]
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"claude-sonnet-4-5","effort":"high","supportedEfforts":["low","medium","high"],"defaultEffort":"medium"}"#]
     );
     app.receive(state("a", vec![]));
 
-    // 1-arg form defaults model to default and effort to medium
+    // 1-arg form defaults model to default and uses its defaultEffort (medium)
     enter(&mut app, "/provider --claude");
     assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
     app.receive(cli_accounts());
@@ -1457,7 +1468,7 @@ fn provider_command_supports_flags_shorthands_fuzzy_models_and_errors() {
     app.receive(claude_models());
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"select","session":"a","account":"cli:claude","model":"default","effort":"medium"}"#]
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"default","effort":"medium","supportedEfforts":["low","medium","high","xhigh"],"defaultEffort":"medium"}"#]
     );
     app.receive(state("a", vec![]));
 
@@ -1469,7 +1480,7 @@ fn provider_command_supports_flags_shorthands_fuzzy_models_and_errors() {
     app.receive(claude_models());
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"select","session":"a","account":"cli:claude","model":"default","effort":"xhigh"}"#]
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"default","effort":"xhigh","supportedEfforts":["low","medium","high","xhigh"],"defaultEffort":"medium"}"#]
     );
     app.receive(state("a", vec![]));
 
@@ -1481,7 +1492,7 @@ fn provider_command_supports_flags_shorthands_fuzzy_models_and_errors() {
     app.receive(models());
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"select","session":"a","account":"work","model":"beta","effort":"low"}"#]
+        [r#"{"type":"select","session":"a","account":"work","model":"beta","effort":"low","supportedEfforts":["low","medium","high","xhigh"],"defaultEffort":"medium"}"#]
     );
     app.receive(state("a", vec![]));
 
@@ -1492,9 +1503,22 @@ fn provider_command_supports_flags_shorthands_fuzzy_models_and_errors() {
     assert!(app.notice.contains("not installed"), "{}", app.notice);
     assert!(wire(&mut app).is_empty());
 
-    // Invalid effort fails before sending any request
+    // Unsupported effort for the chosen model is rejected after model catalog arrives
     enter(&mut app, "/provider --claude --sonnet --turbo");
+    let _ = wire(&mut app);
+    app.receive(cli_accounts());
+    let _ = wire(&mut app);
+    app.receive(claude_models());
     assert!(app.notice.contains("Invalid effort"), "{}", app.notice);
+    assert!(wire(&mut app).is_empty());
+
+    // Model without efforts rejects explicit effort
+    enter(&mut app, "/provider --claude --opus --high");
+    let _ = wire(&mut app);
+    app.receive(cli_accounts());
+    let _ = wire(&mut app);
+    app.receive(claude_models());
+    assert!(app.notice.contains("does not support reasoning effort"), "{}", app.notice);
     assert!(wire(&mut app).is_empty());
 
     // Unknown model produces clear notice
@@ -1526,7 +1550,7 @@ fn provider_without_args_opens_interactive_flow_and_resets_effort_to_medium() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"select","session":"a","account":"cli:claude","model":"claude-sonnet-4-5","effort":"medium"}"#]
+        [r#"{"type":"select","session":"a","account":"cli:claude","model":"claude-sonnet-4-5","effort":"medium","supportedEfforts":["low","medium","high"],"defaultEffort":"medium"}"#]
     );
 }
 
@@ -1539,7 +1563,7 @@ fn effort_command_picker_shortcut_and_status_line() {
     assert!(app.notice.contains("/provider"), "{}", app.notice);
     assert!(wire(&mut app).is_empty());
 
-    // Bind to a provider and verify default effort in binding status line
+    // Bind to a provider with dynamic per-model supported_efforts (e.g. only high and max)
     app.receive(Response::State {
         worktree: "sandbox".into(),
         active: "a".into(),
@@ -1552,20 +1576,26 @@ fn effort_command_picker_shortcut_and_status_line() {
         more: false,
         accepted: None,
         theme: Theme::LucentOrange,
-        account: Some("cli:agy".into()),
-        model: Some("default".into()),
-        model_name: Some("Antigravity".into()),
-        effort: Some(crate::protocol::Effort::High),
+        account: Some("cli:opencode".into()),
+        model: Some("opencode-go/deepseek-flash".into()),
+        model_name: Some("DeepSeek Flash".into()),
+        effort: Some("high".into()),
+        supported_efforts: vec!["high".into(), "max".into()],
     });
     let _ = wire(&mut app);
     let view = screen(&mut app, 70, 18);
-    assert!(view.contains("Antigravity · high"), "{view}");
+    assert!(view.contains("DeepSeek Flash · high"), "{view}");
 
-    // Direct /effort with -- prefix
-    enter(&mut app, "/effort --xhigh");
+    // Unsupported effort (medium) is rejected when not in supported_efforts
+    enter(&mut app, "/effort medium");
+    assert!(app.notice.contains("Invalid effort"), "{}", app.notice);
+    assert!(wire(&mut app).is_empty());
+
+    // Direct /effort with -- prefix for a supported effort
+    enter(&mut app, "/effort --max");
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"effort","session":"a","effort":"xhigh"}"#]
+        [r#"{"type":"effort","session":"a","effort":"max"}"#]
     );
     app.receive(Response::State {
         worktree: "sandbox".into(),
@@ -1579,26 +1609,54 @@ fn effort_command_picker_shortcut_and_status_line() {
         more: false,
         accepted: None,
         theme: Theme::LucentOrange,
-        account: Some("cli:agy".into()),
-        model: Some("default".into()),
-        model_name: Some("Antigravity".into()),
-        effort: Some(crate::protocol::Effort::Xhigh),
+        account: Some("cli:opencode".into()),
+        model: Some("opencode-go/deepseek-flash".into()),
+        model_name: Some("DeepSeek Flash".into()),
+        effort: Some("max".into()),
+        supported_efforts: vec!["high".into(), "max".into()],
     });
 
-    // Ctrl+X E opens effort picker focused on current effort (xhigh = index 3)
+    // Ctrl+X E opens effort picker showing ONLY supported_efforts (high, max) focused on max (index 1)
     ctrl(&mut app, 'x');
     key(&mut app, KeyCode::Char('e'));
     assert!(app.panel == Some(Panel::Effort));
-    assert_eq!(app.selected, 3);
+    assert_eq!(app.selected, 1);
     let picker_view = screen(&mut app, 70, 18);
     assert!(picker_view.contains("Reasoning effort"), "{picker_view}");
-    assert!(picker_view.contains("xhigh"), "{picker_view}");
-    key(&mut app, KeyCode::Home); // low = index 0
+    assert!(picker_view.contains("max"), "{picker_view}");
+    assert!(!picker_view.contains("medium"), "{picker_view}");
+    key(&mut app, KeyCode::Home); // high = index 0
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         wire(&mut app),
-        [r#"{"type":"effort","session":"a","effort":"low"}"#]
+        [r#"{"type":"effort","session":"a","effort":"high"}"#]
     );
+
+    // Model with no supported_efforts hides effort from status line and blocks /effort picker
+    app.receive(Response::State {
+        worktree: "sandbox".into(),
+        active: "a".into(),
+        sessions: vec![Session {
+            id: "a".into(),
+            title: "Session a".into(),
+            busy: false,
+        }],
+        messages: vec![],
+        more: false,
+        accepted: None,
+        theme: Theme::LucentOrange,
+        account: Some("cli:grok".into()),
+        model: Some("grok-4.7".into()),
+        model_name: Some("Grok 4.7".into()),
+        effort: None,
+        supported_efforts: vec![],
+    });
+    let no_effort_view = screen(&mut app, 70, 18);
+    assert!(no_effort_view.contains("Grok 4.7"), "{no_effort_view}");
+    assert!(!no_effort_view.contains("Grok 4.7 ·"), "{no_effort_view}");
+    enter(&mut app, "/effort");
+    assert!(app.panel.is_none());
+    assert!(app.notice.contains("does not support reasoning effort"), "{}", app.notice);
 }
 
 #[test]
@@ -1673,6 +1731,7 @@ fn attach_detach_chips_send_and_history_rendering() {
         model: None,
         model_name: None,
         effort: None,
+        supported_efforts: vec![],
     });
     assert!(app.active_attachments().is_empty());
     let history_view = screen(&mut app, 76, 18);
@@ -1718,6 +1777,7 @@ fn main() { println!(\"hello\"); }\n\
         model: Some("gpt-5".into()),
         model_name: Some("GPT-5".into()),
         effort: None,
+        supported_efforts: vec![],
     });
 
     let view = screen(&mut app, 80, 34);
@@ -1763,6 +1823,7 @@ fn markdown_links_support_hover_click_and_reject_unsafe_schemes() {
         model: None,
         model_name: None,
         effort: None,
+        supported_efforts: vec![],
     });
 
     let _ = screen(&mut app, 80, 18);
@@ -1908,6 +1969,7 @@ fn scroll_avoids_full_clear_and_skips_redraw_when_noop() {
         model: None,
         model_name: None,
         effort: None,
+        supported_efforts: vec![],
     });
     let _ = screen(&mut app, 60, 16);
     assert!(!app.input(scroll_up.clone()));
@@ -1934,6 +1996,7 @@ fn scroll_avoids_full_clear_and_skips_redraw_when_noop() {
         model: None,
         model_name: None,
         effort: None,
+        supported_efforts: vec![],
     });
     let _ = screen(&mut app, 60, 12);
     assert!(!app.take_force_clear());
@@ -1982,6 +2045,7 @@ fn mouse_move_only_redraws_when_hovered_link_changes() {
         model: None,
         model_name: None,
         effort: None,
+        supported_efforts: vec![],
     });
     let _ = screen(&mut app, 80, 18);
     let hit = app.link_hits[0].clone();
@@ -2139,4 +2203,30 @@ fn conpty_decodes_ctrl_and_alt_up_down_csi_sequences() {
         feed(&mut dec, "\x1b[1;3B"),
         Some(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)))
     );
+}
+
+#[test]
+fn singular_builtin_slash_aliases_work_for_cli_accounts() {
+    let mut app = app();
+    let mut s = bound("a");
+    if let Response::State { ref mut account, .. } = s {
+        *account = Some("cli:opencode".into());
+    }
+    app.receive(s);
+    let _ = wire(&mut app);
+
+    enter(&mut app, "/model");
+    assert_eq!(
+        wire(&mut app),
+        [r#"{"type":"models","account":"cli:opencode"}"#]
+    );
+    key(&mut app, KeyCode::Esc);
+
+    enter(&mut app, "/agent");
+    assert_eq!(wire(&mut app), [r#"{"type":"accounts"}"#]);
+    key(&mut app, KeyCode::Esc);
+
+    enter(&mut app, "/session");
+    assert!(app.panel == Some(Panel::Sessions));
+    assert!(wire(&mut app).is_empty());
 }

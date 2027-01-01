@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Copy,
   EyeOff,
+  GitPullRequest,
   Mic,
   RefreshCw,
   SlidersHorizontal,
+  Sparkles,
   Upload,
   User,
   Users,
@@ -19,8 +21,10 @@ import type { BusySendMode } from '../store/chatQueue';
 import type { UiSetupPreference } from '@partyvibe/shared';
 import { APP_THEMES } from '../themes';
 import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
+import { AutocompleteSettingsSection } from './AutocompleteSettingsSection';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { FriendsSection } from './FriendsSection';
+import { GitHubWatcherSettingsSection } from './GitHubWatcherSettingsSection';
 import { UserAvatar } from './UserAvatar';
 import { VoiceSettingsSection } from './VoiceSettingsSection';
 
@@ -106,7 +110,14 @@ function CliPathSection() {
   );
 }
 
-type SettingsPage = 'profile' | 'general' | 'voice' | 'soundboard' | 'friends';
+export type SettingsPage =
+  | 'profile'
+  | 'general'
+  | 'voice'
+  | 'autocomplete'
+  | 'github'
+  | 'soundboard'
+  | 'friends';
 
 const BUSY_SEND_OPTIONS: Array<{ value: BusySendMode; label: string; hint: string }> = [
   {
@@ -219,7 +230,13 @@ async function compressAvatarFile(file: File): Promise<string> {
   return canvas.toDataURL('image/webp', 0.82);
 }
 
-export function ProfileModal({ onClose }: { onClose: () => void }) {
+export function ProfileModal({
+  onClose,
+  initialPage = 'profile',
+}: {
+  onClose: () => void;
+  initialPage?: SettingsPage;
+}) {
   const {
     party,
     partyUpdateProfile,
@@ -237,7 +254,7 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
   } = useAdeStore();
   const user = party?.user;
 
-  const [activePage, setActivePage] = useState<SettingsPage>('profile');
+  const [activePage, setActivePage] = useState<SettingsPage>(initialPage);
   const [username, setUsername] = useState(user?.realUsername ?? user?.username ?? '');
   const [statusText, setStatusText] = useState(user?.statusText ?? '');
   const [avatarColor, setAvatarColor] = useState(user?.avatarColor ?? '#e85d2a');
@@ -321,6 +338,8 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
     { id: 'profile', label: 'Профиль', icon: User },
     { id: 'general', label: 'Общие', icon: SlidersHorizontal },
     { id: 'voice', label: 'Голос и диктовка', icon: Mic },
+    { id: 'autocomplete', label: 'Автокомплит', icon: Sparkles },
+    { id: 'github', label: 'GitHub', icon: GitPullRequest },
     { id: 'soundboard', label: 'Саундборд', icon: Volume2 },
     { id: 'friends', label: 'Друзья', icon: Users, badge: incomingFriends, dividerBefore: true },
   ];
@@ -789,6 +808,8 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
 
               {activePage === 'voice' && <VoiceSettingsSection />}
 
+              {activePage === 'autocomplete' && <AutocompleteSettingsSection />}
+
               {activePage === 'soundboard' && (
                 <div className="space-y-5">
                   <div>
@@ -881,6 +902,8 @@ export function ProfileModal({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
               )}
+
+              {activePage === 'github' && <GitHubWatcherSettingsSection />}
 
               {activePage === 'friends' && (
                 <div className="space-y-4">

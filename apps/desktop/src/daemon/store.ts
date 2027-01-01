@@ -4,16 +4,37 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type {
-  AgentType,
-  ProjectRecord,
-  SttProvider,
-  TinyAsrLanguage,
-  UiSetupPreference,
-  VoiceDictationSettings,
-  VoiceDictationSettingsUpdate,
-  WorktreeVisibility,
+import {
+  DEFAULT_GITHUB_WATCHER_SETTINGS,
+  normalizeGitHubWatcherSettings,
+  type AgentType,
+  type AutocompleteEngine,
+  type AutocompleteIdleTimeoutMinutes,
+  type AutocompleteModelId,
+  type AutocompleteSettings,
+  type AutocompleteSettingsUpdate,
+  type GitHubWatcherSettings,
+  type GitHubWatcherSettingsUpdate,
+  type GitHubWatcherTaskRecord,
+  type ProjectRecord,
+  type SttProvider,
+  type TinyAsrLanguage,
+  type UiSetupPreference,
+  type VoiceDictationSettings,
+  type VoiceDictationSettingsUpdate,
+  type WorktreeVisibility,
 } from '@partyvibe/shared';
+
+const DEFAULT_AUTOCOMPLETE_SETTINGS: AutocompleteSettings = {
+  enabled: false,
+  inlineEnabled: true,
+  postResponseEnabled: true,
+  engine: 'managed_llama',
+  modelId: 'qwen3.5-0.8b',
+  idleUnloadMinutes: 5,
+  externalBaseUrl: 'http://127.0.0.1:11434/v1',
+  externalModel: 'qwen3:0.6b',
+};
 
 export interface PersistedVoiceDictationConfig {
   provider: SttProvider;
@@ -58,6 +79,10 @@ export interface WindowBounds {
   height: number;
 }
 
+export interface PersistedGitHubWatcherConfig extends GitHubWatcherSettings {
+  githubTokenEncoded?: string;
+}
+
 export interface PersistedState {
   openCodeSessions: Record<string, string>;
   agentSessions: Record<string, PersistedAgentSession>;
@@ -69,6 +94,9 @@ export interface PersistedState {
   partyChatWindowBounds?: WindowBounds;
   streamPopoutWindowBounds?: WindowBounds;
   voiceDictation?: PersistedVoiceDictationConfig;
+  autocomplete?: Partial<AutocompleteSettings>;
+  githubWatcher?: Partial<PersistedGitHubWatcherConfig>;
+  githubWatcherTasks?: GitHubWatcherTaskRecord[];
   party: PartyPersistedConfig;
 }
 
@@ -91,7 +119,27 @@ function isRecord(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor']);
+const VALID_CLI_AGENTS = new Set<string>(['agy', 'claude', 'codex', 'opencode', 'kimi', 'grok']);
+
+function migrateLegacyAgentSessions(
+  raw: Record<string, PersistedAgentSession> | undefined,
+): Record<string, PersistedAgentSession> | undefined {
+  if (!raw || !isRecord(raw)) return raw;
+  let changed = false;
+  const normalized: Record<string, PersistedAgentSession> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    if (isRecord(entry) && (entry as { agentType?: unknown }).agentType === 'cursor') {
+      const nextKey = key.startsWith('cursor:') ? `grok:${key.slice('cursor:'.length)}` : key;
+      if (!(nextKey in normalized)) {
+        normalized[nextKey] = { ...(entry as PersistedAgentSession), agentType: 'grok' };
+      }
+      changed = true;
+    } else {
+      normalized[key] = entry;
+    }
+  }
+  return changed ? normalized : raw;
+}
 
 function validAgentSession(value: unknown): value is PersistedAgentSession {
   if (!isRecord(value)) return false;
@@ -169,7 +217,12 @@ export class LocalStateStore {
     }
 
     // Default absent legacy fields, but never replace malformed data with defaults.
-    const state = { ...defaults, ...parsed, party: { ...defaults.party, ...parsed.party } };
+    const state = {
+      ...defaults,
+      ...parsed,
+      agentSessions: migrateLegacyAgentSessions(parsed.agentSessions) ?? defaults.agentSessions,
+      party: { ...defaults.party, ...parsed.party },
+    };
     if (!validState(state)) throw new Error(invalid);
     if (!state.party.serverUrl) state.party.serverUrl = defaults.party.serverUrl;
     return state;
@@ -445,5 +498,150 @@ export class LocalStateStore {
     this.state.voiceDictation = next;
     this.save();
     return this.getVoiceDictationSettings();
+  }
+
+  getAutocompleteSettings(): AutocompleteSettings {
+    const raw = this.state.autocomplete ?? {};
+    const engine: AutocompleteEngine =
+      raw.engine === 'external_localhost' ? 'external_localhost' : 'managed_llama';
+    const modelId: AutocompleteModelId =
+      raw.modelId === 'qwen3-0.6b' ||
+      raw.modelId === 'lfm2.5-1.2b' ||
+      raw.modelId === 'qwen3.5-2b' ||
+      raw.modelId === 'qwen3.5-0.8b'
+        ? raw.modelId
+        : DEFAULT_AUTOCOMPLETE_SETTINGS.modelId;
+    const idleUnloadMinutes: AutocompleteIdleTimeoutMinutes =
+      raw.idleUnloadMinutes === 2 || raw.idleUnloadMinutes === 15
+        ? raw.idleUnloadMinutes
+        : DEFAULT_AUTOCOMPLETE_SETTINGS.idleUnloadMinutes;
+    return {
+      enabled: Boolean(raw.enabled),
+      inlineEnabled: raw.inlineEnabled !== false,
+      postResponseEnabled: raw.postResponseEnabled !== false,
+      engine,
+      modelId,
+      idleUnloadMinutes,
+      externalBaseUrl:
+        typeof raw.externalBaseUrl === 'string' && raw.externalBaseUrl.trim()
+          ? raw.externalBaseUrl.trim()
+          : DEFAULT_AUTOCOMPLETE_SETTINGS.externalBaseUrl,
+      externalModel:
+        typeof raw.externalModel === 'string' && raw.externalModel.trim()
+          ? raw.externalModel.trim()
+          : DEFAULT_AUTOCOMPLETE_SETTINGS.externalModel,
+    };
+  }
+
+  updateAutocompleteSettings(patch: AutocompleteSettingsUpdate): AutocompleteSettings {
+    const cur = this.getAutocompleteSettings();
+    const next: AutocompleteSettings = {
+      ...cur,
+      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+      ...(typeof patch.inlineEnabled === 'boolean'
+        ? { inlineEnabled: patch.inlineEnabled }
+        : {}),
+      ...(typeof patch.postResponseEnabled === 'boolean'
+        ? { postResponseEnabled: patch.postResponseEnabled }
+        : {}),
+      ...(patch.engine === 'managed_llama' || patch.engine === 'external_localhost'
+        ? { engine: patch.engine }
+        : {}),
+      ...(patch.modelId === 'qwen3.5-0.8b' ||
+      patch.modelId === 'qwen3-0.6b' ||
+      patch.modelId === 'lfm2.5-1.2b' ||
+      patch.modelId === 'qwen3.5-2b'
+        ? { modelId: patch.modelId }
+        : {}),
+      ...(patch.idleUnloadMinutes === 2 ||
+      patch.idleUnloadMinutes === 5 ||
+      patch.idleUnloadMinutes === 15
+        ? { idleUnloadMinutes: patch.idleUnloadMinutes }
+        : {}),
+      ...(typeof patch.externalBaseUrl === 'string'
+        ? {
+            externalBaseUrl:
+              patch.externalBaseUrl.trim() || DEFAULT_AUTOCOMPLETE_SETTINGS.externalBaseUrl,
+          }
+        : {}),
+      ...(typeof patch.externalModel === 'string'
+        ? {
+            externalModel:
+              patch.externalModel.trim() || DEFAULT_AUTOCOMPLETE_SETTINGS.externalModel,
+          }
+        : {}),
+    };
+    this.state.autocomplete = next;
+    this.save();
+    return this.getAutocompleteSettings();
+  }
+
+  getGitHubWatcherTokenEncoded(): string | undefined {
+    const raw = this.state.githubWatcher?.githubTokenEncoded;
+    return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+  }
+
+  hasGitHubWatcherToken(): boolean {
+    return Boolean(this.getGitHubWatcherTokenEncoded());
+  }
+
+  getGitHubWatcherSettings(): GitHubWatcherSettings {
+    return normalizeGitHubWatcherSettings(
+      this.state.githubWatcher ?? DEFAULT_GITHUB_WATCHER_SETTINGS,
+    );
+  }
+
+  updateGitHubWatcherSettings(
+    patch: GitHubWatcherSettingsUpdate,
+    encodeKey?: (plain: string) => string,
+  ): GitHubWatcherSettings {
+    const current = this.getGitHubWatcherSettings();
+    const { githubToken, ...restPatch } = patch;
+    const merged = normalizeGitHubWatcherSettings({
+      ...current,
+      ...restPatch,
+      ...(restPatch.difficultyRoutes
+        ? {
+            difficultyRoutes: {
+              ...current.difficultyRoutes,
+              ...restPatch.difficultyRoutes,
+            },
+          }
+        : {}),
+    });
+    const next: PersistedGitHubWatcherConfig = {
+      ...merged,
+      ...(this.state.githubWatcher?.githubTokenEncoded
+        ? { githubTokenEncoded: this.state.githubWatcher.githubTokenEncoded }
+        : {}),
+    };
+    if (githubToken === null || githubToken === '') {
+      delete next.githubTokenEncoded;
+    } else if (typeof githubToken === 'string') {
+      const trimmed = githubToken.trim();
+      if (trimmed) {
+        next.githubTokenEncoded = encodeKey ? encodeKey(trimmed) : `plain:${trimmed}`;
+      }
+    }
+    this.state.githubWatcher = next;
+    this.save();
+    return this.getGitHubWatcherSettings();
+  }
+
+  getGitHubWatcherTasks(): GitHubWatcherTaskRecord[] {
+    const raw = this.state.githubWatcherTasks;
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (t): t is GitHubWatcherTaskRecord =>
+        Boolean(t) &&
+        typeof t.id === 'string' &&
+        typeof t.repoFullName === 'string' &&
+        typeof t.issueNumber === 'number',
+    );
+  }
+
+  setGitHubWatcherTasks(tasks: GitHubWatcherTaskRecord[]): void {
+    this.state.githubWatcherTasks = tasks.slice(0, 50);
+    this.save();
   }
 }

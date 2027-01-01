@@ -119,8 +119,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let (cursor, column) = draft.position(app.editor_width);
     let lines = draft.rows.len().min(h.div_ceil(3).clamp(1, 6) as usize) as u16;
     let split = app.model_name.as_ref().is_some_and(|name| {
+        let effort_extra = if app.effort.is_empty() {
+            0
+        } else {
+            3 + app.effort.len()
+        };
         h >= 9
-            && name.width() + 3 + app.effort.as_str().len() + "  Using ChatGPT plan  /usage".len()
+            && name.width() + effort_extra + "  Using ChatGPT plan  /usage".len()
                 > area.width as usize - 3
     });
     let context = u16::from(h >= 6) + u16::from(split);
@@ -318,7 +323,11 @@ fn binding(frame: &mut Frame, app: &App, area: Rect, p: Palette) {
         Some(provider) => format!("{provider} CLI"),
         None => "Using ChatGPT plan".to_string(),
     };
-    let model_effort = format!("{name} · {}", app.effort.as_str());
+    let model_effort = if app.effort.is_empty() {
+        name.clone()
+    } else {
+        format!("{name} · {}", app.effort)
+    };
     let mut plan = vec![plan_label.fg(p.muted), "  /usage".fg(p.secondary)];
     if area.height == 2 {
         frame.render_widget(

@@ -58,6 +58,7 @@ import {
 } from '../utils/imageAttachments';
 import { DraftPreview, ThreadPicker, useLiveDraft } from './PartyThreads';
 import { ComposerSuggestions, useComposerSuggestions } from './ComposerSuggestions';
+import { useChatAutocomplete } from '../hooks/useChatAutocomplete';
 import { formatUiError } from '../utils/errors';
 import { OpenCodeControls } from './OpenCodeControls';
 import { AgentHud } from './AgentHud';
@@ -73,7 +74,12 @@ import { parseFileUri, toWorktreeRelativePath } from '../utils/markdown';
 import { ChatCanvasOverlay, type DrawTool } from './ChatCanvasOverlay';
 import { OwnerChallengeBanner } from './ChallengeWheelWidget';
 import { CanvasToolPopover } from './CanvasToolPopover';
-import { ProviderModelPopover } from './ProviderModelPopover';
+import {
+  ProviderModelPopover,
+  groupModelsIntoFamilies,
+  resolveEffortForFamily,
+  type PopoverModelOption,
+} from './ProviderModelPopover';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
 
 const DEFAULT_CANVAS_COLOR = '#e85d2a';
@@ -307,7 +313,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   };
   const [selectedScript, setSelectedScript] = useState('');
   const [modelsByAgent, setModelsByAgent] = useState<
-    Partial<Record<AgentType, Array<{ id: string; label: string; contextWindow?: number }>>>
+    Partial<Record<AgentType, PopoverModelOption[]>>
   >({});
   const [loadingModels, setLoadingModels] = useState(false);
   const modelsRequest = useRef(0);
@@ -426,6 +432,32 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     }
   }, [selectedAgent, activeWorktreeId, agents.length, isTui, loadModels]);
 
+  // Reconcile selectedEffort whenever the fetched model catalog or selectedModel changes
+  useEffect(() => {
+    if (isTui || selectedAgent === 'pty') return;
+    const list = modelsByAgent[selectedAgent];
+    if (!list || list.length === 0) return;
+    const families = groupModelsIntoFamilies(list);
+    const activeFam =
+      families.find(
+        (f) =>
+          f.directId === selectedModel ||
+          f.baseId === selectedModel ||
+          Object.values(f.variants).includes(selectedModel),
+      ) ?? null;
+    if (!activeFam) return;
+    let expectedEffort = resolveEffortForFamily(activeFam, selectedEffort);
+    for (const [eff, variantModelId] of Object.entries(activeFam.variants)) {
+      if (variantModelId === selectedModel) {
+        expectedEffort = eff;
+        break;
+      }
+    }
+    if (expectedEffort !== selectedEffort) {
+      setSelectedEffort(expectedEffort);
+    }
+  }, [isTui, selectedAgent, selectedModel, selectedEffort, modelsByAgent, setSelectedEffort]);
+
   useEffect(() => {
     if (isTui || selectedAgent !== 'opencode' || !chatId || !localKey || !activeWorktreePath ||
         useAdeStore.getState().chatEventsBySession[localKey]) return;
@@ -508,6 +540,20 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     value: prompt,
     setValue: setPrompt,
     enabled: suggestionsEnabled,
+  });
+  const ghostMirrorRef = useRef<HTMLDivElement | null>(null);
+  const autocomplete = useChatAutocomplete({
+    textareaRef: inputRef,
+    chatKey: localKey ?? '',
+    events,
+    value: prompt,
+    setValue: setPrompt,
+    isRunning,
+    isSpectator,
+    isPty: selectedAgent === 'pty',
+    suggestionsOpen: suggestions.open,
+    agentName: selectedCliAgent ?? undefined,
+    projectName: activeWorktree?.branch ?? undefined,
   });
   const activeQueue = !isSpectator && chatId ? promptQueueByChat[chatId] ?? [] : [];
   const activeQueuePause = !isSpectator && chatId ? queuePausedByChat[chatId] : undefined;
@@ -1858,49 +1904,79 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 </div>
               )}
               <ComposerSuggestions state={suggestions} agentType={selectedCliAgent} />
-              <textarea
-                ref={inputRef}
-                rows={composerExpanded || composerHeight !== null ? undefined : 2}
-                value={prompt}
-                maxLength={isSpectator ? 2000 : undefined}
-                disabled={!isSpectator && (!agents.length || selectedAgent === 'pty')}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (suggestions.handleKeyDown(e)) return;
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void handleSubmit();
+              <div className="relative flex min-h-[28px] flex-1">
+                {autocomplete.ghostText && (
+                  <div
+                    ref={ghostMirrorRef}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words text-[14px] leading-relaxed"
+                  >
+                    <span className="invisible">{prompt}</span>
+                    <span className="text-[var(--text-muted)]/75">{autocomplete.ghostText}</span>
+                  </div>
+                )}
+                <textarea
+                  ref={inputRef}
+                  rows={composerExpanded || composerHeight !== null ? undefined : 2}
+                  value={prompt}
+                  maxLength={isSpectator ? 2000 : undefined}
+                  disabled={!isSpectator && (!agents.length || selectedAgent === 'pty')}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onScroll={(e) => {
+                    if (ghostMirrorRef.current) {
+                      ghostMirrorRef.current.scrollTop = e.currentTarget.scrollTop;
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (suggestions.handleKeyDown(e)) return;
+                    if (autocomplete.handleKeyDown(e)) return;
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSubmit();
+                    }
+                  }}
+                  placeholder={
+                    autocomplete.ghostText
+                      ? ''
+                      : isSpectator
+                        ? (() => {
+                            const remotePaused = Boolean(
+                              activeRemoteWorktree &&
+                                (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
+                                  activeRemoteWorktree.suggestionsPaused),
+                            );
+                            if (remotePaused) {
+                              return 'Владелец поставил приём промптов на паузу — сообщение уйдёт в пати-чат...';
+                            }
+                            return spectatorComposeMode === 'suggest' &&
+                              activeRemoteWorktree?.isOnline &&
+                              activeRemoteWorktree.visibility === 'party'
+                              ? `Подбросить идею промпта для ${activeRemoteWorktree.ownerHandle.split('#')[0]} (агент не видит, пока друг не примет)...`
+                              : 'Написать в общий пати-чат комнаты (агент друга это не видит)...';
+                          })()
+                        : !agents.length ? 'Поиск агентов…'
+                        : selectedAgent === 'pty' ? 'Для чата выбери агента или открой терминал'
+                        : isRunning && !runningElsewhere
+                          ? busySendMode === 'steer'
+                            ? selectedAgent === 'opencode'
+                              ? 'Steer: уточнить задачу на лету (Enter)...'
+                              : 'Steer: прервёт текущий ход и отправит новый промпт (Enter)...'
+                            : 'Поставить следующее сообщение в очередь (Enter)...'
+                          : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
                   }
-                }}
-                placeholder={
-                  isSpectator
-                    ? (() => {
-                        const remotePaused = Boolean(
-                          activeRemoteWorktree &&
-                            (suggestionsPausedByWorktree[activeRemoteWorktree.id] ??
-                              activeRemoteWorktree.suggestionsPaused),
-                        );
-                        if (remotePaused) {
-                          return 'Владелец поставил приём промптов на паузу — сообщение уйдёт в пати-чат...';
-                        }
-                        return spectatorComposeMode === 'suggest' &&
-                          activeRemoteWorktree?.isOnline &&
-                          activeRemoteWorktree.visibility === 'party'
-                          ? `Подбросить идею промпта для ${activeRemoteWorktree.ownerHandle.split('#')[0]} (агент не видит, пока друг не примет)...`
-                          : 'Написать в общий пати-чат комнаты (агент друга это не видит)...';
-                      })()
-                    : !agents.length ? 'Поиск агентов…'
-                    : selectedAgent === 'pty' ? 'Для чата выбери агента или открой терминал'
-                    : isRunning && !runningElsewhere
-                      ? busySendMode === 'steer'
-                        ? selectedAgent === 'opencode'
-                          ? 'Steer: уточнить задачу на лету (Enter)...'
-                          : 'Steer: прервёт текущий ход и отправит новый промпт (Enter)...'
-                        : 'Поставить следующее сообщение в очередь (Enter)...'
-                      : `Задача для ${selectedAgent}${selectedModel ? ` (${selectedModel})` : ''}...`
-                }
-                className="min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-              />
+                  className="relative z-10 min-h-[28px] w-full flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                />
+                {autocomplete.ghostText && (
+                  <div className="pointer-events-none absolute right-0 bottom-0 z-20 flex items-center gap-1 rounded bg-[var(--bg-elevated)]/90 px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+                    <kbd className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1 font-mono-code text-[11px] text-[var(--text-secondary)]">
+                      Tab
+                    </kbd>
+                    <kbd className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1 font-mono-code text-[11px] text-[var(--text-muted)]">
+                      Esc
+                    </kbd>
+                  </div>
+                )}
+              </div>
               {dictationState !== 'idle' && (
                 <div className="mt-2">
                   <VoiceRecordingBar
@@ -1954,7 +2030,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                         if (agent !== selectedAgent) {
                           setSelectedAgent(agent);
                         }
-                        if (effort && effort !== selectedEffort) {
+                        if (effort !== undefined && effort !== selectedEffort) {
                           setSelectedEffort(effort);
                         }
                         setSelectedModel(model);

@@ -10,7 +10,7 @@ import {
 import { TuiInput } from '../src/daemon/tui/input.ts';
 
 test('CLI account helpers recognize all registered providers and reject unknown or non-CLI IDs', () => {
-  for (const agent of ['agy', 'claude', 'codex', 'opencode', 'kimi', 'cursor'] as const) {
+  for (const agent of ['agy', 'claude', 'codex', 'opencode', 'kimi', 'grok'] as const) {
     const id = cliAccountId(agent);
     assert.equal(isCliAccount(id), true);
     assert.equal(parseCliAgentType(id), agent);

@@ -9,6 +9,7 @@ import {
   FolderPlus,
   Gauge,
   GitBranch,
+  GitPullRequest,
   Headphones,
   HeadphoneOff,
   Lock,
@@ -40,6 +41,7 @@ import {
   canModerateVoice,
   getAssignableSpaceRoles,
   getSpaceRole,
+  type GitHubWatcherSnapshot,
   type RemoteWorktree,
   type SessionMode,
   type SpaceRole,
@@ -132,7 +134,25 @@ function buildSessionTree(
   return result;
 }
 
-export function Sidebar() {
+export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () => void } = {}) {
+  const [githubWatcher, setGithubWatcher] = useState<GitHubWatcherSnapshot | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void window.partyvibe
+      .githubWatcherGetSnapshot()
+      .then((snap) => {
+        if (active) setGithubWatcher(snap);
+      })
+      .catch(() => {});
+    const unsub = window.partyvibe.onGitHubWatcherState((snap) => {
+      setGithubWatcher(snap);
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
   const {
     projects,
     projectLinks,
@@ -1952,6 +1972,43 @@ export function Sidebar() {
           )}
         </div>
       )}
+      {/* Compact GitHub Watcher status strip when enabled or active */}
+      {githubWatcher &&
+        (githubWatcher.settings.enabled ||
+          githubWatcher.tasks.some((t) => t.status === 'running' || t.status === 'interrupted')) && (
+          <button
+            type="button"
+            onClick={() => onOpenGitHubSettings?.()}
+            className="flex h-7 w-full shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3 text-left text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            title="Открыть настройки GitHub Issue Watcher"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <GitPullRequest
+                className={`size-3.5 shrink-0 ${
+                  githubWatcher.lastPollError
+                    ? 'text-[var(--sem-del)]'
+                    : githubWatcher.tasks.some((t) => t.status === 'running')
+                      ? 'text-[var(--accent)]'
+                      : 'text-[var(--sem-add)]'
+                }`}
+              />
+              <span className="truncate font-medium">GitHub Watcher</span>
+            </span>
+            <span className="shrink-0 font-mono-code text-[11px] text-[var(--text-muted)] tabular">
+              {(() => {
+                const running = githubWatcher.tasks.filter((t) => t.status === 'running').length;
+                const interrupted = githubWatcher.tasks.filter(
+                  (t) => t.status === 'interrupted',
+                ).length;
+                if (running > 0) return `${running} в работе`;
+                if (interrupted > 0) return `${interrupted} прерв.`;
+                if (githubWatcher.lastPollError) return 'ошибка';
+                return 'активен';
+              })()}
+            </span>
+          </button>
+        )}
+
       {/* Global bottom sticky bar (Friends + Usage popovers, Discord-style) */}
       <div
         ref={stickyBarRef}

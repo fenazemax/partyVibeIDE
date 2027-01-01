@@ -14,64 +14,128 @@ import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 import type { EffortLevel } from '../store/adeStore';
 import { ProviderIcon } from './ProviderIcon';
 
-export const DEFAULT_MODELS: Array<{ id: string; label: string }> = [
+export interface PopoverModelOption {
+  id: string;
+  label: string;
+  contextWindow?: number;
+  efforts?: string[];
+  defaultEffort?: string;
+}
+
+export const DEFAULT_MODELS: PopoverModelOption[] = [
   { id: '', label: 'Модель: по умолчанию' },
 ];
 
-export const EFFORT_LEVELS: Array<{ id: EffortLevel; short: string; label: string }> = [
-  { id: 'low', short: 'Low', label: 'Low' },
-  { id: 'medium', short: 'Med', label: 'Medium' },
-  { id: 'high', short: 'High', label: 'High' },
-  { id: 'xhigh', short: 'XHigh', label: 'XHigh' },
-];
+const EFFORT_SHORT_LABELS: Record<string, string> = {
+  none: 'None',
+  minimal: 'Min',
+  low: 'Low',
+  medium: 'Med',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+};
+
+export function formatEffortShort(id: string): string {
+  const key = id.trim().toLowerCase();
+  if (!key) return '';
+  return EFFORT_SHORT_LABELS[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
+}
 
 export interface ModelFamily {
   baseId: string;
   label: string;
-  variants: Partial<Record<EffortLevel, string>>;
+  efforts: string[];
+  defaultEffort?: string;
+  variants: Record<string, string>;
   directId?: string;
 }
 
+function appendUniqueEffort(list: string[], effort: string) {
+  const clean = effort.trim();
+  if (clean && !list.includes(clean)) {
+    list.push(clean);
+  }
+}
+
 export function groupModelsIntoFamilies(
-  models: Array<{ id: string; label: string }>,
+  models: PopoverModelOption[],
 ): ModelFamily[] {
   const families: ModelFamily[] = [];
   const byBase = new Map<string, ModelFamily>();
+
+  const ensureFamily = (baseId: string, label: string): ModelFamily => {
+    let fam = byBase.get(baseId);
+    if (!fam) {
+      fam = { baseId, label, efforts: [], variants: {} };
+      byBase.set(baseId, fam);
+      families.push(fam);
+    }
+    return fam;
+  };
+
   for (const m of models) {
     if (!m.id) {
-      families.push({ baseId: '', label: m.label, variants: {}, directId: '' });
+      families.push({ baseId: '', label: m.label, efforts: [], variants: {}, directId: '' });
       continue;
     }
-    const idMatch = m.id.match(/^(.+)-(low|medium|high|xhigh)$/i);
+
+    // OpenCode variant syntax: provider/model#variant
+    const hashIdx = m.id.indexOf('#');
+    if (hashIdx > 0 && hashIdx < m.id.length - 1) {
+      const baseId = m.id.slice(0, hashIdx);
+      const variantId = m.id.slice(hashIdx + 1);
+      const fam = ensureFamily(baseId, baseId);
+      fam.variants[variantId] = m.id;
+      appendUniqueEffort(fam.efforts, variantId);
+      continue;
+    }
+
+    // Agy suffix syntax: model-(low|medium|high|xhigh|max)
+    const idMatch = m.id.match(/^(.+)-(low|medium|high|xhigh|max)$/i);
     if (idMatch) {
       const baseId = idMatch[1]!;
-      const eff = idMatch[2]!.toLowerCase() as EffortLevel;
+      const eff = idMatch[2]!.toLowerCase();
       const cleanLabel =
-        m.label.replace(/\s*\((Low|Medium|High|XHigh)\)\s*$/i, '').trim() || baseId;
-      let fam = byBase.get(baseId);
-      if (!fam) {
-        fam = { baseId, label: cleanLabel, variants: {} };
-        byBase.set(baseId, fam);
-        families.push(fam);
-      }
+        m.label.replace(/\s*\((Low|Medium|High|XHigh|Max)\)\s*$/i, '').trim() || baseId;
+      const fam = ensureFamily(baseId, cleanLabel);
       fam.variants[eff] = m.id;
-    } else {
-      families.push({ baseId: m.id, label: m.label, variants: {}, directId: m.id });
+      appendUniqueEffort(fam.efforts, eff);
+      continue;
+    }
+
+    const fam = ensureFamily(m.id, m.label);
+    fam.label = m.label;
+    fam.directId = m.id;
+    if (m.efforts) {
+      for (const eff of m.efforts) {
+        appendUniqueEffort(fam.efforts, eff);
+      }
+    }
+    if (m.defaultEffort && fam.efforts.includes(m.defaultEffort)) {
+      fam.defaultEffort = m.defaultEffort;
     }
   }
   return families;
 }
 
+export function resolveEffortForFamily(
+  fam: ModelFamily | null | undefined,
+  currentEffort: EffortLevel,
+): EffortLevel {
+  if (!fam || fam.efforts.length === 0) return '';
+  if (currentEffort && fam.efforts.includes(currentEffort)) return currentEffort;
+  if (fam.defaultEffort && fam.efforts.includes(fam.defaultEffort)) return fam.defaultEffort;
+  return fam.efforts[0]!;
+}
+
 export function resolveModelForFamily(fam: ModelFamily, effort: EffortLevel): string {
+  const validEffort = resolveEffortForFamily(fam, effort);
+  if (validEffort && fam.variants[validEffort]) {
+    return fam.variants[validEffort]!;
+  }
   if (fam.directId !== undefined) return fam.directId;
-  if (fam.variants[effort]) return fam.variants[effort]!;
-  return (
-    fam.variants.medium ??
-    fam.variants.high ??
-    fam.variants.low ??
-    fam.variants.xhigh ??
-    fam.baseId
-  );
+  return (validEffort && fam.variants[validEffort]) || fam.baseId;
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -80,7 +144,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   claude: 'Claude',
   agy: 'Antigravity',
   kimi: 'Kimi',
-  cursor: 'Cursor',
+  grok: 'Grok',
   gemini: 'Gemini',
 };
 
@@ -94,7 +158,7 @@ interface ProviderModelPopoverProps {
   selectedModel: string;
   selectedEffort: EffortLevel;
   isRunning: boolean;
-  modelsByAgent: Partial<Record<AgentType, Array<{ id: string; label: string }>>>;
+  modelsByAgent: Partial<Record<AgentType, PopoverModelOption[]>>;
   loadingModels: boolean;
   modelError: string;
   onLoadModels: (agent: AgentType, forceRefresh?: boolean) => void;
@@ -183,11 +247,8 @@ export function ProviderModelPopover({
   const activeAgentInfo = agents.find((a) => a.type === selectedAgent);
   const activeModels = modelsByAgent[selectedAgent] ?? DEFAULT_MODELS;
   const activeFamilies = useMemo(
-    () =>
-      selectedAgent === 'opencode'
-        ? activeModels.map(({ id, label }) => ({ baseId: id, directId: id, label, variants: {} }))
-        : groupModelsIntoFamilies(activeModels),
-    [selectedAgent, activeModels],
+    () => groupModelsIntoFamilies(activeModels),
+    [activeModels],
   );
   const activeFamily =
     activeFamilies.find(
@@ -202,11 +263,8 @@ export function ProviderModelPopover({
 
   const previewModels = modelsByAgent[previewAgent] ?? DEFAULT_MODELS;
   const previewFamilies = useMemo(
-    () =>
-      previewAgent === 'opencode'
-        ? previewModels.map(({ id, label }) => ({ baseId: id, directId: id, label, variants: {} }))
-        : groupModelsIntoFamilies(previewModels),
-    [previewAgent, previewModels],
+    () => groupModelsIntoFamilies(previewModels),
+    [previewModels],
   );
 
   const filteredFamilies = useMemo(() => {
@@ -232,24 +290,24 @@ export function ProviderModelPopover({
 
   const handleSelectFamily = (fam: ModelFamily) => {
     if (providerSwitchBlocked) return;
-    const effortToUse = isPreviewDifferentProvider ? previewEffort : selectedEffort;
-    const resolved = resolveModelForFamily(fam, effortToUse);
-    onCommitSelection(
-      previewAgent,
-      resolved,
-      previewAgent !== 'opencode' ? effortToUse : undefined,
-    );
+    const rawEffort = isPreviewDifferentProvider ? previewEffort : selectedEffort;
+    const validEffort = resolveEffortForFamily(fam, rawEffort);
+    const resolved = resolveModelForFamily(fam, validEffort);
+    onCommitSelection(previewAgent, resolved, validEffort);
     setOpen(false);
   };
 
   const handleApplyCustom = () => {
     if (providerSwitchBlocked) return;
     const trimmed = customDraft.trim();
-    onCommitSelection(
-      previewAgent,
-      trimmed,
-      previewAgent !== 'opencode' ? previewEffort : undefined,
+    const matched = previewFamilies.find(
+      (f) =>
+        f.directId === trimmed ||
+        f.baseId === trimmed ||
+        Object.values(f.variants).includes(trimmed),
     );
+    const validEffort = matched ? resolveEffortForFamily(matched, previewEffort) : '';
+    onCommitSelection(previewAgent, trimmed, validEffort);
     setOpen(false);
   };
 
@@ -257,7 +315,7 @@ export function ProviderModelPopover({
     setPreviewEffort(level);
     if (!isPreviewDifferentProvider) {
       const resolved =
-        activeFamily && activeFamily.directId === undefined
+        activeFamily && Object.keys(activeFamily.variants).length > 0
           ? resolveModelForFamily(activeFamily, level)
           : undefined;
       onChangeEffort(level, resolved);
@@ -274,8 +332,18 @@ export function ProviderModelPopover({
     ? activeFamily?.label ?? selectedModel
     : 'По умолчанию';
 
-  const activeEffortShort =
-    EFFORT_LEVELS.find((e) => e.id === selectedEffort)?.short ?? 'Med';
+  const activeValidEffort = useMemo(() => {
+    if (!activeFamily || activeFamily.efforts.length === 0) return '';
+    // If model ID encodes a specific variant (e.g. provider/model#high or model-high), reflect it directly
+    for (const [eff, variantModelId] of Object.entries(activeFamily.variants)) {
+      if (variantModelId === selectedModel) return eff;
+    }
+    return resolveEffortForFamily(activeFamily, selectedEffort);
+  }, [activeFamily, selectedModel, selectedEffort]);
+
+  const activeEffortShort = activeValidEffort ? formatEffortShort(activeValidEffort) : '';
+
+  const footerEfforts = !isPreviewDifferentProvider && activeFamily ? activeFamily.efforts : [];
 
   return (
     <>
@@ -285,7 +353,7 @@ export function ProviderModelPopover({
         disabled={!agents.length}
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label={`Провайдер ${triggerProviderLabel}, модель ${triggerModelLabel}${selectedAgent !== 'opencode' ? `, усилие ${activeEffortShort}` : ''}`}
+        aria-label={`Провайдер ${triggerProviderLabel}, модель ${triggerModelLabel}${activeEffortShort ? `, усилие ${activeEffortShort}` : ''}`}
         onClick={() => setOpen((v) => !v)}
         className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
           open
@@ -297,7 +365,7 @@ export function ProviderModelPopover({
         title={
           isSelectedModelMissing
             ? `${triggerProviderLabel} · Модель «${selectedModel}» не найдена в актуальном списке провайдера`
-            : `${triggerProviderLabel} · ${selectedModel || 'По умолчанию'}${selectedAgent !== 'opencode' ? ` · ${activeEffortShort}` : ''}`
+            : `${triggerProviderLabel} · ${selectedModel || 'По умолчанию'}${activeEffortShort ? ` · ${activeEffortShort}` : ''}`
         }
       >
         <ProviderIcon provider={selectedAgent} className="h-4 w-4 shrink-0 text-[var(--accent)]" />
@@ -314,7 +382,7 @@ export function ProviderModelPopover({
             className="h-3.5 w-3.5 shrink-0 text-[var(--sem-warn)]"
           />
         )}
-        {selectedAgent !== 'opencode' && (
+        {activeEffortShort && (
           <span className="shrink-0 text-[12px] text-[var(--text-muted)]">
             {activeEffortShort}
           </span>
@@ -522,34 +590,30 @@ export function ProviderModelPopover({
               </div>
             </div>
 
-            {/* Reasoning / Effort footer */}
-            {previewAgent !== 'opencode' && (
+            {/* Reasoning / Effort footer — strictly only fetched per-model efforts */}
+            {footerEfforts.length > 0 && (
               <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-2.5 py-2">
                 <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                   <span className="inline-flex items-center gap-1">
                     <Sparkles className="h-3 w-3 text-[var(--accent)]" />
                     Reasoning
                   </span>
-                  {isPreviewDifferentProvider && (
-                    <span>применится при выборе модели</span>
-                  )}
                 </div>
-                <div className="grid grid-cols-4 gap-1">
-                  {EFFORT_LEVELS.map((lvl) => {
-                    const active =
-                      (isPreviewDifferentProvider ? previewEffort : selectedEffort) === lvl.id;
+                <div className="flex flex-wrap gap-1">
+                  {footerEfforts.map((effId) => {
+                    const active = activeValidEffort === effId;
                     return (
                       <button
-                        key={lvl.id}
+                        key={effId}
                         type="button"
-                        onClick={() => handleSelectEffort(lvl.id)}
-                        className={`rounded-md py-1 text-center font-mono-code text-[11.5px] font-medium transition-colors duration-100 ${
+                        onClick={() => handleSelectEffort(effId)}
+                        className={`min-w-[54px] flex-1 rounded-md px-2 py-1 text-center font-mono-code text-[11.5px] font-medium transition-colors duration-100 ${
                           active
                             ? 'bg-[var(--accent)] text-white'
                             : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        {lvl.short}
+                        {formatEffortShort(effId)}
                       </button>
                     );
                   })}

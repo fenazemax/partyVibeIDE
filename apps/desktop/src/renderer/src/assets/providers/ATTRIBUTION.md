@@ -9,7 +9,7 @@ All provider brand SVGs in this directory are vendored from [`@lobehub/icons-sta
 | `opencode.svg` | `opencode` | `icons/opencode.svg` | MIT |
 | `agy.svg` | `agy` | `icons/antigravity.svg` | MIT |
 | `kimi.svg` | `kimi` | `icons/kimi.svg` | MIT |
-| `cursor.svg` | `cursor` | `icons/cursor.svg` | MIT |
+| `grok.svg` | `grok` | `icons/grok.svg` | MIT |
 | `gemini.svg` | `gemini` | `icons/gemini.svg` | MIT |
 
 Unknown/custom providers fall back to the neutral `Cpu` icon from `lucide-react`.

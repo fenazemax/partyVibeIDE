@@ -2,7 +2,7 @@ import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 
 export type CenterMode = 'chat' | 'pty' | 'tui';
 export type RemoteCenterMode = 'chat' | 'tui' | 'pty';
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
+export type EffortLevel = string;
 
 export interface WorktreePrefs {
   centerMode: CenterMode;
@@ -26,14 +26,14 @@ export const LEGACY_AGENT_STORAGE_KEY = 'partyvibe:agent';
 export const LEGACY_OPENCODE_MODEL_STORAGE_KEY = 'partyvibe:openCodeModel';
 
 const VALID_CENTER_MODES = new Set<CenterMode>(['chat', 'pty', 'tui']);
-const VALID_EFFORTS = new Set<EffortLevel>(['low', 'medium', 'high', 'xhigh']);
+const VALID_EFFORT_RE = /^[a-z0-9._-]{0,32}$/i;
 const VALID_AGENTS = new Set<AgentType>([
   'claude',
   'codex',
   'agy',
   'opencode',
   'kimi',
-  'cursor',
+  'grok',
   'pty',
 ]);
 
@@ -42,17 +42,22 @@ export function isCenterMode(value: unknown): value is CenterMode {
 }
 
 export function isEffortLevel(value: unknown): value is EffortLevel {
-  return typeof value === 'string' && VALID_EFFORTS.has(value as EffortLevel);
+  return typeof value === 'string' && VALID_EFFORT_RE.test(value.trim());
 }
 
 export function isAgentType(value: unknown): value is AgentType {
   return typeof value === 'string' && VALID_AGENTS.has(value as AgentType);
 }
 
+function normalizePersistedAgent(value: unknown): AgentType | null {
+  const mapped = value === 'cursor' ? 'grok' : value;
+  return isAgentType(mapped) ? mapped : null;
+}
+
 export function parseTuiAccountAgent(account: string | undefined): AgentType | null {
   if (!account || !account.startsWith('cli:')) return null;
-  const candidate = account.slice(4);
-  if (!isAgentType(candidate) || candidate === 'pty') return null;
+  const candidate = normalizePersistedAgent(account.slice(4));
+  if (!candidate || candidate === 'pty') return null;
   return candidate;
 }
 
@@ -230,13 +235,14 @@ function sanitizeWorktreePrefs(raw: unknown, fallbackAgent: AgentType): Worktree
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const centerMode = isCenterMode(obj.centerMode) ? obj.centerMode : 'chat';
-  const chatAgent = isAgentType(obj.chatAgent) ? obj.chatAgent : fallbackAgent;
-  const tuiAgent = isAgentType(obj.tuiAgent) && obj.tuiAgent !== 'pty'
-    ? obj.tuiAgent
+  const chatAgent = normalizePersistedAgent(obj.chatAgent) ?? fallbackAgent;
+  const normalizedTui = normalizePersistedAgent(obj.tuiAgent);
+  const tuiAgent = normalizedTui && normalizedTui !== 'pty'
+    ? normalizedTui
     : chatAgent !== 'pty'
       ? chatAgent
       : 'agy';
-  const ptyAgent = isAgentType(obj.ptyAgent) ? obj.ptyAgent : chatAgent;
+  const ptyAgent = normalizePersistedAgent(obj.ptyAgent) ?? chatAgent;
   const effort = isEffortLevel(obj.effort) ? obj.effort : 'medium';
   const modelByAgent: Partial<Record<AgentType, string>> = {};
   if (obj.modelByAgent && typeof obj.modelByAgent === 'object' && !Array.isArray(obj.modelByAgent)) {
@@ -266,7 +272,8 @@ export function loadPersistedWorktreePrefs(): PersistedWorktreePrefs {
   let legacyOpenCodeModel: string | undefined;
   try {
     const rawAgent = localStorage.getItem(LEGACY_AGENT_STORAGE_KEY);
-    if (isAgentType(rawAgent)) legacyAgent = rawAgent;
+    const normalizedLegacy = normalizePersistedAgent(rawAgent);
+    if (normalizedLegacy) legacyAgent = normalizedLegacy;
     const rawModel = localStorage.getItem(LEGACY_OPENCODE_MODEL_STORAGE_KEY);
     if (typeof rawModel === 'string' && rawModel.length > 0) legacyOpenCodeModel = rawModel;
   } catch {
@@ -283,7 +290,7 @@ export function loadPersistedWorktreePrefs(): PersistedWorktreePrefs {
       };
     }
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const lastAgent = isAgentType(parsed.lastAgent) ? parsed.lastAgent : legacyAgent;
+    const lastAgent = normalizePersistedAgent(parsed.lastAgent) ?? legacyAgent;
     const lastOpenCodeModel =
       typeof parsed.lastOpenCodeModel === 'string' ? parsed.lastOpenCodeModel : legacyOpenCodeModel;
     const fallbackAgent = lastAgent ?? 'agy';

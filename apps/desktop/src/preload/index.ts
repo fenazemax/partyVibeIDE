@@ -16,6 +16,14 @@ import type {
   AgentType,
   AgentUsageSummary,
   AssignableSpaceRole,
+  AutocompleteDownloadProgressEvent,
+  AutocompleteModelId,
+  AutocompleteModelStatus,
+  AutocompleteRequest,
+  AutocompleteResult,
+  AutocompleteRuntimeStatus,
+  AutocompleteSettings,
+  AutocompleteSettingsUpdate,
   BrowserState,
   CanvasStroke,
   CodeGraphStatus,
@@ -28,6 +36,9 @@ import type {
   FileTreeEntry,
   GitCommitResult,
   GitCommitSummary,
+  GitHubTokenCheckResult,
+  GitHubWatcherSettingsUpdate,
+  GitHubWatcherSnapshot,
   IceServerConfig,
   MediaReadRpcResult,
   PartySessionSnapshot,
@@ -95,6 +106,29 @@ export interface PartyVibeAPI {
   onSttDownloadProgress: (
     cb: (event: { assetId: TinyAsrAssetId; progress: number }) => void,
   ) => () => void;
+  autocompleteGetSettings: () => Promise<AutocompleteSettings>;
+  autocompleteUpdateSettings: (patch: AutocompleteSettingsUpdate) => Promise<AutocompleteSettings>;
+  autocompleteListModels: () => Promise<AutocompleteModelStatus[]>;
+  autocompleteGetStatus: () => Promise<AutocompleteRuntimeStatus>;
+  autocompleteDownloadModel: (id: AutocompleteModelId) => Promise<AutocompleteModelStatus[]>;
+  autocompleteDeleteModel: (id: AutocompleteModelId) => Promise<AutocompleteModelStatus[]>;
+  autocompleteUnload: () => Promise<AutocompleteRuntimeStatus>;
+  autocompleteComplete: (req: AutocompleteRequest) => Promise<AutocompleteResult>;
+  autocompleteCancel: (requestId?: string) => Promise<{ ok: boolean }>;
+  autocompleteTest: () => Promise<{ ok: boolean; latencyMs: number; sample: string }>;
+  githubWatcherGetSnapshot: () => Promise<GitHubWatcherSnapshot>;
+  githubWatcherUpdateSettings: (
+    patch: GitHubWatcherSettingsUpdate,
+  ) => Promise<GitHubWatcherSnapshot>;
+  githubWatcherVerifyToken: (tokenOverride?: string | null) => Promise<GitHubTokenCheckResult>;
+  githubWatcherPollNow: () => Promise<GitHubWatcherSnapshot>;
+  githubWatcherMarkFailed: (taskId: string) => Promise<GitHubWatcherSnapshot>;
+  githubWatcherRetryTask: (taskId: string) => Promise<GitHubWatcherSnapshot>;
+  onGitHubWatcherState: (cb: (snapshot: GitHubWatcherSnapshot) => void) => () => void;
+  onAutocompleteDownloadProgress: (
+    cb: (event: AutocompleteDownloadProgressEvent) => void,
+  ) => () => void;
+  onAutocompleteStatus: (cb: (status: AutocompleteRuntimeStatus) => void) => () => void;
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) => Promise<{ ok: boolean }>;
   onWindowThemeChanged: (cb: (themeId: string) => void) => () => void;
   openPartyChatWindow: () => Promise<{ open: boolean; alwaysOnTop: boolean }>;
@@ -230,7 +264,15 @@ export interface PartyVibeAPI {
     agentType: AgentType,
     forceRefresh?: boolean,
     cwd?: string,
-  ) => Promise<Array<{ id: string; label: string; contextWindow?: number }>>;
+  ) => Promise<
+    Array<{
+      id: string;
+      label: string;
+      contextWindow?: number;
+      efforts?: string[];
+      defaultEffort?: string;
+    }>
+  >;
   openCodeHistory: (id: string, cwd: string) => Promise<AgentEvent[]>;
   openCodeCommands: (cwd: string) => Promise<Array<{ name: string; description?: string }>>;
   composerCommands: (
@@ -282,7 +324,7 @@ export interface PartyVibeAPI {
     prompt: string;
     attachments?: PromptAttachment[];
     model?: string;
-    effort?: 'low' | 'medium' | 'high' | 'xhigh';
+    effort?: string;
     contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>;
     delivery?: PromptDelivery;
   }) => Promise<{ ok: boolean; inboxId?: string; delivery?: PromptDelivery }>;
@@ -625,6 +667,46 @@ const api: PartyVibeAPI = {
     ) => cb(event);
     ipcRenderer.on('stt:downloadProgress', listener);
     return () => ipcRenderer.removeListener('stt:downloadProgress', listener);
+  },
+  autocompleteGetSettings: () => ipcRenderer.invoke('autocomplete:getSettings'),
+  autocompleteUpdateSettings: (patch) => ipcRenderer.invoke('autocomplete:updateSettings', patch),
+  autocompleteListModels: () => ipcRenderer.invoke('autocomplete:listModels'),
+  autocompleteGetStatus: () => ipcRenderer.invoke('autocomplete:getStatus'),
+  autocompleteDownloadModel: (id) => ipcRenderer.invoke('autocomplete:downloadModel', id),
+  autocompleteDeleteModel: (id) => ipcRenderer.invoke('autocomplete:deleteModel', id),
+  autocompleteUnload: () => ipcRenderer.invoke('autocomplete:unload'),
+  autocompleteComplete: (req) => ipcRenderer.invoke('autocomplete:complete', req),
+  autocompleteCancel: (requestId) => ipcRenderer.invoke('autocomplete:cancel', requestId),
+  autocompleteTest: () => ipcRenderer.invoke('autocomplete:test'),
+  githubWatcherGetSnapshot: () => ipcRenderer.invoke('githubWatcher:getSnapshot'),
+  githubWatcherUpdateSettings: (patch) =>
+    ipcRenderer.invoke('githubWatcher:updateSettings', patch),
+  githubWatcherVerifyToken: (tokenOverride) =>
+    ipcRenderer.invoke('githubWatcher:verifyToken', tokenOverride),
+  githubWatcherPollNow: () => ipcRenderer.invoke('githubWatcher:pollNow'),
+  githubWatcherMarkFailed: (taskId) => ipcRenderer.invoke('githubWatcher:markFailed', taskId),
+  githubWatcherRetryTask: (taskId) => ipcRenderer.invoke('githubWatcher:retryTask', taskId),
+  onGitHubWatcherState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, snapshot: GitHubWatcherSnapshot) =>
+      cb(snapshot);
+    ipcRenderer.on('githubWatcher:state', listener);
+    return () => ipcRenderer.removeListener('githubWatcher:state', listener);
+  },
+  onAutocompleteDownloadProgress: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      event: AutocompleteDownloadProgressEvent,
+    ) => cb(event);
+    ipcRenderer.on('autocomplete:downloadProgress', listener);
+    return () => ipcRenderer.removeListener('autocomplete:downloadProgress', listener);
+  },
+  onAutocompleteStatus: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      status: AutocompleteRuntimeStatus,
+    ) => cb(status);
+    ipcRenderer.on('autocomplete:status', listener);
+    return () => ipcRenderer.removeListener('autocomplete:status', listener);
   },
   setWindowTheme: (opts: { themeId?: string; backgroundColor: string; symbolColor: string }) =>
     ipcRenderer.invoke('window:setTheme', opts),

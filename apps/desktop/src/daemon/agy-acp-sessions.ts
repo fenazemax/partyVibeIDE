@@ -841,7 +841,7 @@ export class AgyAcpSessionManager {
         delta: `Ошибка Antigravity ACP: ${msg}`,
         done: true,
       });
-      opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'error' });
+      opts.emit({ id: makeId(), ts: Date.now(), type: 'status', state: 'error', error: msg });
     }
   }
 }

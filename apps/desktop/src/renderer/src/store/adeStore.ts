@@ -17,6 +17,8 @@ import {
   type AgentType,
   type AgentUsageSummary,
   type AssignableSpaceRole,
+  type AutocompleteSettings,
+  type AutocompleteSettingsUpdate,
   type CanvasCursor,
   type CanvasPin,
   type CanvasStroke,
@@ -491,6 +493,7 @@ interface AdeState {
   rightTab: RightTab;
   uiSetupMode: UiSetupPreference;
   uiSetupModalProject: ProjectRecord | null;
+  autocompleteSettings: AutocompleteSettings | null;
   sidebarSection: SidebarSection;
   partyChatPoppedOut: boolean;
   partyChatUnread: number;
@@ -571,6 +574,8 @@ interface AdeState {
   setRemoteCenterMode: (mode: RemoteCenterMode) => void;
   setRightTab: (tab: RightTab) => void;
   setUiSetupMode: (mode: UiSetupPreference) => Promise<void>;
+  loadAutocompleteSettings: () => Promise<AutocompleteSettings>;
+  updateAutocompleteSettings: (patch: AutocompleteSettingsUpdate) => Promise<AutocompleteSettings>;
   openUiSetupModal: (project: ProjectRecord) => void;
   closeUiSetupModal: () => void;
   setSidebarSection: (section: SidebarSection) => void;
@@ -996,6 +1001,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   rightTab: 'diff',
   uiSetupMode: 'ask',
   uiSetupModalProject: null,
+  autocompleteSettings: null,
   sidebarSection: 'local',
   partyChatPoppedOut: false,
   partyChatUnread: 0,
@@ -1372,6 +1378,16 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   setUiSetupMode: async (mode) => {
     const saved = await window.partyvibe.setUiSetupMode(mode);
     set({ uiSetupMode: saved });
+  },
+  loadAutocompleteSettings: async () => {
+    const settings = await window.partyvibe.autocompleteGetSettings();
+    set({ autocompleteSettings: settings });
+    return settings;
+  },
+  updateAutocompleteSettings: async (patch) => {
+    const saved = await window.partyvibe.autocompleteUpdateSettings(patch);
+    set({ autocompleteSettings: saved });
+    return saved;
   },
   openUiSetupModal: (project) => set({ uiSetupModalProject: project }),
   closeUiSetupModal: () => set({ uiSetupModalProject: null }),
@@ -4436,7 +4452,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             prompt: prompt.trim(),
             ...(hasImages ? { attachments } : {}),
             model: selectedModel.trim() || undefined,
-            effort: selectedEffort,
+            ...(selectedEffort ? { effort: selectedEffort } : {}),
             delivery,
           });
           if (!res.ok) throw new Error('Отправка отменена');
@@ -4514,7 +4530,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       prompt: prompt.trim(),
       ...(hasImages ? { attachments } : {}),
       model: selectedModel.trim() || undefined,
-      effort: selectedEffort,
+      ...(selectedEffort ? { effort: selectedEffort } : {}),
       ...(contextTurns && contextTurns.length > 0 ? { contextTurns } : {}),
       ...(isThisChatRunning ? { delivery: 'steer' as const } : {}),
     });

@@ -11,6 +11,7 @@ import {
   REGISTERED_AGENTS,
   resolveAgentLaunch,
   type AgentEffort,
+  type AgentOutputParserState,
 } from '@partyvibe/agent-adapters';
 import { formatUserError, redactSecrets, type AgentType } from '@partyvibe/shared';
 import { AgentError, type ToolCallRecord, type TuiSubagentRecord } from './runtime';
@@ -53,24 +54,84 @@ export async function listCliAccounts(): Promise<
   }));
 }
 
-export async function listCliModels(agentType: AgentType): Promise<{
+export async function listCliModels(
+  agentType: AgentType,
+  opts?: { openCodeModels?: () => Promise<Array<{ id: string; label: string; efforts?: string[]; defaultEffort?: string }>> },
+): Promise<{
   type: 'models';
   account: string;
   label: string;
-  models: Array<{ slug: string; name: string }>;
+  models: Array<{ slug: string; name: string; efforts?: string[]; defaultEffort?: string }>;
 }> {
   const descriptor = getAgentDescriptor(agentType);
   if (!descriptor) throw new AgentError(`Unknown agent: ${agentType}`);
-  const models = await fetchAgentModels(agentType).catch(() => [...descriptor.models]);
-  const mapped = (models.length ? models : [{ id: '', label: 'По умолчанию' }]).map((m) => ({
-    slug: m.id || 'default',
-    name: m.id ? m.label : `${descriptor.label} (default)`,
-  }));
+  let models =
+    agentType === 'opencode' && opts?.openCodeModels
+      ? await opts.openCodeModels().catch(() => null)
+      : null;
+  if (!models) {
+    models = await fetchAgentModels(agentType).catch(() => [...descriptor.models]);
+  }
+  const source = models.length ? models : [{ id: '', label: 'По умолчанию' }];
+
+  // Collapse `#variant` (OpenCode) and `-(low|medium|high|xhigh|max)` (Agy) into per-model efforts
+  const grouped: Array<{ slug: string; name: string; efforts: string[]; defaultEffort?: string }> = [];
+  const bySlug = new Map<string, { slug: string; name: string; efforts: string[]; defaultEffort?: string }>();
+
+  const ensureEntry = (slug: string, name: string) => {
+    let entry = bySlug.get(slug);
+    if (!entry) {
+      entry = { slug, name, efforts: [] };
+      bySlug.set(slug, entry);
+      grouped.push(entry);
+    }
+    return entry;
+  };
+
+  for (const m of source) {
+    if (!m.id) {
+      ensureEntry('default', `${descriptor.label} (default)`);
+      continue;
+    }
+    const hashIdx = m.id.indexOf('#');
+    if (hashIdx > 0 && hashIdx < m.id.length - 1) {
+      const baseId = m.id.slice(0, hashIdx);
+      const variantId = m.id.slice(hashIdx + 1);
+      const entry = ensureEntry(baseId, baseId);
+      if (variantId && !entry.efforts.includes(variantId)) entry.efforts.push(variantId);
+      continue;
+    }
+    const suffixMatch = m.id.match(/^(.+)-(low|medium|high|xhigh|max)$/i);
+    if (suffixMatch) {
+      const baseId = suffixMatch[1]!;
+      const eff = suffixMatch[2]!.toLowerCase();
+      const cleanLabel = m.label.replace(/\s*\((Low|Medium|High|XHigh|Max)\)\s*$/i, '').trim() || baseId;
+      const entry = ensureEntry(baseId, cleanLabel);
+      if (!entry.efforts.includes(eff)) entry.efforts.push(eff);
+      continue;
+    }
+    const entry = ensureEntry(m.id, m.label);
+    entry.name = m.label;
+    if (m.efforts) {
+      for (const eff of m.efforts) {
+        if (eff && !entry.efforts.includes(eff)) entry.efforts.push(eff);
+      }
+    }
+    if (m.defaultEffort && entry.efforts.includes(m.defaultEffort)) {
+      entry.defaultEffort = m.defaultEffort;
+    }
+  }
+
   return {
     type: 'models',
     account: cliAccountId(agentType),
     label: descriptor.label,
-    models: mapped,
+    models: grouped.map(({ slug, name, efforts, defaultEffort }) => ({
+      slug,
+      name,
+      ...(efforts.length > 0 ? { efforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    })),
   };
 }
 
@@ -144,11 +205,15 @@ export async function runCliTurn(opts: {
     );
   }
   if (opts.signal.aborted) throw new AgentError('Cancelled.');
-  const modelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
+  const rawModelArg = opts.model && opts.model !== 'default' ? opts.model : undefined;
+  const modelArg =
+    opts.agentType === 'opencode' && rawModelArg && opts.effort && !rawModelArg.includes('#')
+      ? `${rawModelArg}#${opts.effort}`
+      : rawModelArg;
   const rawArgs = descriptor.buildPromptArgs(
     opts.prompt,
     modelArg,
-    opts.effort,
+    opts.effort || undefined,
     opts.attachmentPaths?.length ? opts.attachmentPaths : undefined,
     opts.sessionId,
   );
@@ -191,6 +256,7 @@ export async function runCliTurn(opts: {
     opts.signal.addEventListener('abort', onAbort, { once: true });
 
     const subagents = new Map<string, TuiSubagentRecord>();
+    const parserState: AgentOutputParserState = {};
     const emitSubagents = () => {
       if (opts.onSubagents && subagents.size > 0) {
         opts.onSubagents(Array.from(subagents.values()));
@@ -223,7 +289,7 @@ export async function runCliTurn(opts: {
         emitSubagents();
       }
 
-      const events = parseAgentOutputLine(line, messageId);
+      const events = parseAgentOutputLine(line, messageId, parserState);
       for (const ev of events) {
         if (ev.type === 'assistant_text' && ev.delta) {
           emitted = true;

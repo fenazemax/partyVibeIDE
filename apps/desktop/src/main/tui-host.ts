@@ -118,6 +118,9 @@ export class TuiHost {
       state?: 'idle' | 'error',
     ) => void,
     private readonly openCodeCommands?: (cwd: string) => Promise<Array<{ name: string; description?: string }>>,
+    private readonly openCodeModels?: (
+      cwd: string,
+    ) => Promise<Array<{ id: string; label: string; efforts?: string[]; defaultEffort?: string }>>,
   ) {}
 
   setUnifiedBridge(bridge: TuiUnifiedBridge): void {
@@ -588,7 +591,12 @@ export class TuiHost {
       if (input.type === 'models' && account && isCliAccount(account)) {
         const agentType = parseCliAgentType(account);
         if (!agentType) throw new AgentError('Unsupported CLI agent.');
-        const catalog = await listCliModels(agentType);
+        const catalog = await listCliModels(agentType, {
+          openCodeModels:
+            agentType === 'opencode' && this.openCodeModels
+              ? () => this.openCodeModels!(pane.cwd)
+              : undefined,
+        });
         if (!signal.aborted) channel.send(catalog);
         return;
       }
