@@ -6,7 +6,7 @@ import { AgentWorkspace } from './components/AgentWorkspace';
 import { DesktopUpdate, DesktopUpdateToast } from './components/DesktopUpdate';
 import { TITLEBAR_HEIGHT } from '../../preload/window-chrome';
 import { RightPanel } from './components/RightPanel';
-import { ProfileModal } from './components/ProfileModal';
+import { ProfileModal, type SettingsPage } from './components/ProfileModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
@@ -98,6 +98,7 @@ export function App() {
   } = useAdeStore();
 
   const [profileOpen, setProfileOpen] = useState(false);
+  const [profileInitialPage, setProfileInitialPage] = useState<SettingsPage>('profile');
   const [updateOpen, setUpdateOpen] = useState(false);
   const [sidebar, setSidebar] = useState(true);
   const [panel, setPanel] = useState(true);
@@ -463,7 +464,12 @@ export function App() {
         }}
       >
         <div className="min-h-0 min-w-0 overflow-hidden" inert={!sidebar}>
-          <Sidebar />
+          <Sidebar
+            onOpenGitHubSettings={() => {
+              setProfileInitialPage('github');
+              setProfileOpen(true);
+            }}
+          />
         </div>
         <div
           role="separator"
@@ -503,7 +509,15 @@ export function App() {
         </div>
       </div>
 
-      {profileOpen && <ProfileModal onClose={() => setProfileOpen(false)} />}
+      {profileOpen && (
+        <ProfileModal
+          initialPage={profileInitialPage}
+          onClose={() => {
+            setProfileOpen(false);
+            setProfileInitialPage('profile');
+          }}
+        />
+      )}
       <UiSetupModal />
       <ConfirmDialog />
       <SoundboardPopover open={soundboardOpen} onClose={() => setSoundboardOpen(false)} />
