@@ -1291,3 +1291,277 @@ test('GitHubIssueWatcher handles pre-submission OpenCode HTTP 429 failure as err
   assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
   assert.equal(watcher.getSnapshot().tasks[0]?.provider, 'agy');
 });
+
+test('GitHubIssueWatcher fails immediately with question text and frees slot on question + waiting_input (#197)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const secretToken = 'ghp_QUESTIONSECRET1234567890123456';
+  const issue1 = makeIssue({ number: 399, labels: ['agent:claude'] });
+  const issue2 = makeIssue({ number: 400, labels: ['agent:claude'] });
+  const fakeGh = makeFakeGitHubApi([issue1, issue2]);
+  const stoppedSessions: string[] = [];
+  const turns: Array<{ issueNumber: number; agentType: string }> = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => secretToken,
+    getSettings: () =>
+      makeWatcherTestSettings({
+        maxConcurrent: 1,
+        fallbackRoute: {
+          enabled: true,
+          provider: 'agy',
+          model: 'gemini-4-neon-medium',
+        },
+      }),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: `/worktrees/${opts.branchName}`,
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType }): UnifiedSessionRecord => ({
+      id: `sess-${turns.length + 1}`,
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      threadId: `sess-${turns.length + 1}`,
+      handoffGroupId: `sess-${turns.length + 1}`,
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ session, onEvent }) => {
+      const issueNum = session.title.startsWith('#399') ? 399 : 400;
+      turns.push({ issueNumber: issueNum, agentType: session.agentType });
+      if (issueNum === 399) {
+        // Mirrors agent-manager.ts and agy-acp-sessions.ts: question then waiting_input, no idle/error.
+        onEvent({
+          id: 'q1',
+          ts: 1,
+          type: 'question',
+          requestId: 'req-1',
+          kind: 'question',
+          header: 'Уточнение реализации',
+          question: `Выбрать вариант A или B? (rate limit check ${secretToken})`,
+          options: [
+            { label: 'Вариант A', description: 'Минимальный фикс' },
+            { label: 'Вариант B' },
+          ],
+        });
+        onEvent({ id: 's1', ts: 2, type: 'status', state: 'waiting_input' });
+        return;
+      }
+      onEvent({ id: 's2', ts: 3, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async (_worktreeId, sessionId) => {
+      stoppedSessions.push(sessionId);
+    },
+  });
+
+  await watcher.pollOnce();
+  // Drain microtasks; if watcher hangs waiting for timeout, advance mock timer so test fails fast instead of deadlocking.
+  let settledBeforeTimeout = false;
+  const activePromise = watcher.waitForActiveRuns().then(() => {
+    settledBeforeTimeout = true;
+  });
+  for (let i = 0; i < 10 && !settledBeforeTimeout; i += 1) {
+    await flush();
+  }
+  const hungUntilTimeout = !settledBeforeTimeout;
+  if (hungUntilTimeout) {
+    t.mock.timers.tick(30 * 60_000);
+    await activePromise;
+  }
+
+  assert.equal(hungUntilTimeout, false, 'watcher must finish immediately on waiting_input without hitting timeout');
+  assert.deepEqual(stoppedSessions, ['sess-1']);
+  assert.equal(turns.length, 1, 'waiting_input must not trigger fallback route');
+  assert.ok(issue1.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.ok(!issue1.labels.includes(GITHUB_WATCHER_LABELS.IN_PROGRESS));
+  const comment1 = fakeGh.postedComments.filter((c) => c.issue === 399).at(-1)?.body ?? '';
+  assert.match(comment1, /Агенту нужен ответ/);
+  assert.match(comment1, /Уточнение реализации/);
+  assert.match(comment1, /Выбрать вариант A или B\?/);
+  assert.match(comment1, /Вариант A — Минимальный фикс/);
+  assert.match(comment1, /\[REDACTED_GITHUB_TOKEN\]/);
+  assert.doesNotMatch(comment1, new RegExp(secretToken));
+  assert.doesNotMatch(comment1, /Превышен таймаут/);
+
+  // Slot is freed immediately, so the next poll picks up issue #400.
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+  assert.equal(turns.length, 2);
+  assert.ok(issue2.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+});
+
+test('GitHubIssueWatcher captures question when waiting_input arrives before question event (OpenCode form order, #197)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const issue = makeIssue({ number: 401, labels: ['agent:opencode'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const stoppedSessions: string[] = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [{ id: 'opencode-go/deepseek-v4.1-flash' }],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: '/worktrees/agent-401',
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: 'sess-401',
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: 'sess-401',
+      handoffGroupId: 'sess-401',
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ onEvent }) => {
+      // Mirrors opencode-sessions.ts form.created: waiting_input emitted right before question.
+      onEvent({ id: 's1', ts: 1, type: 'status', state: 'waiting_input' });
+      onEvent({
+        id: 'q1',
+        ts: 2,
+        type: 'question',
+        requestId: 'form-1',
+        kind: 'question',
+        question: 'Нужно подтвердить схему миграции',
+        fields: [{ key: 'mode', title: 'Режим миграции', description: 'safe или fast', type: 'string' }],
+      });
+    },
+    stopSessionTurn: async (_worktreeId, sessionId) => {
+      stoppedSessions.push(sessionId);
+    },
+  });
+
+  await watcher.pollOnce();
+  let settledBeforeTimeout = false;
+  const activePromise = watcher.waitForActiveRuns().then(() => {
+    settledBeforeTimeout = true;
+  });
+  for (let i = 0; i < 10 && !settledBeforeTimeout; i += 1) {
+    await flush();
+  }
+  const hungUntilTimeout = !settledBeforeTimeout;
+  if (hungUntilTimeout) {
+    t.mock.timers.tick(30 * 60_000);
+    await activePromise;
+  }
+
+  assert.equal(hungUntilTimeout, false);
+  assert.deepEqual(stoppedSessions, ['sess-401']);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  const comment = fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.match(comment, /Агенту нужен ответ/);
+  assert.match(comment, /Нужно подтвердить схему миграции/);
+  assert.match(comment, /Режим миграции: safe или fast/);
+});
+
+test('GitHubIssueWatcher fails immediately on bare waiting_input without question event (#197)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const issue = makeIssue({ number: 402, labels: ['agent:agy'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const stoppedSessions: string[] = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [{ id: 'gemini-4-neon-medium' }],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: '/worktrees/agent-402',
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: 'sess-402',
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: 'sess-402',
+      handoffGroupId: 'sess-402',
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ onEvent }) => {
+      onEvent({
+        id: 't1',
+        ts: 1,
+        type: 'assistant_text',
+        messageId: 'm1',
+        delta: 'Уточните, пожалуйста, нужно ли менять API.',
+        done: true,
+      });
+      onEvent({ id: 's1', ts: 2, type: 'status', state: 'waiting_input' });
+    },
+    stopSessionTurn: async (_worktreeId, sessionId) => {
+      stoppedSessions.push(sessionId);
+    },
+  });
+
+  await watcher.pollOnce();
+  let settledBeforeTimeout = false;
+  const activePromise = watcher.waitForActiveRuns().then(() => {
+    settledBeforeTimeout = true;
+  });
+  for (let i = 0; i < 10 && !settledBeforeTimeout; i += 1) {
+    await flush();
+  }
+  const hungUntilTimeout = !settledBeforeTimeout;
+  if (hungUntilTimeout) {
+    t.mock.timers.tick(30 * 60_000);
+    await activePromise;
+  }
+
+  assert.equal(hungUntilTimeout, false);
+  assert.deepEqual(stoppedSessions, ['sess-402']);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  const comment = fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.match(comment, /Агенту нужен ответ/);
+  assert.match(comment, /Уточните, пожалуйста, нужно ли менять API\./);
+  assert.doesNotMatch(comment, /Превышен таймаут/);
+});
