@@ -9,8 +9,8 @@ apps/desktop/src/daemon/attachments.ts -> apps/desktop/tests/agent-media.test.mt
 apps/desktop/src/daemon/branch-health.ts -> apps/desktop/tests/branch-health.test.mts
 apps/desktop/src/daemon/codegraph-service.ts -> apps/desktop/tests/codegraph.test.mts
 apps/desktop/src/daemon/composer-context-service.ts -> apps/desktop/tests/composer-suggestions.test.mts
-apps/desktop/src/daemon/fs-service.ts -> apps/desktop/tests/agent-media.test.mts, apps/desktop/tests/commit-graph.test.mts, apps/desktop/tests/files.test.mts, apps/desktop/tests/tui-provider.test.mts, apps/desktop/tests/worktree-and-markdown.test.mts, apps/desktop/tests/worktree-remove.test.mts, apps/server/tests/agent-media-rpc.test.mts, apps/server/tests/party.test.mts
-apps/desktop/src/daemon/git-service.ts -> apps/desktop/tests/commit-graph.test.mts, apps/desktop/tests/files.test.mts, apps/desktop/tests/worktree-and-markdown.test.mts, apps/desktop/tests/worktree-remove.test.mts, apps/server/tests/agent-media-rpc.test.mts, apps/server/tests/party.test.mts
+apps/desktop/src/daemon/fs-service.ts -> apps/desktop/tests/agent-media.test.mts, apps/desktop/tests/commit-graph.test.mts, apps/desktop/tests/files.test.mts, apps/desktop/tests/github-issue-watcher.test.mts, apps/desktop/tests/tui-provider.test.mts, apps/desktop/tests/worktree-and-markdown.test.mts, apps/desktop/tests/worktree-remove.test.mts, apps/server/tests/agent-media-rpc.test.mts, apps/server/tests/party.test.mts
+apps/desktop/src/daemon/git-service.ts -> apps/desktop/tests/commit-graph.test.mts, apps/desktop/tests/files.test.mts, apps/desktop/tests/github-issue-watcher.test.mts, apps/desktop/tests/worktree-and-markdown.test.mts, apps/desktop/tests/worktree-remove.test.mts, apps/server/tests/agent-media-rpc.test.mts, apps/server/tests/party.test.mts
 apps/desktop/src/daemon/github-client.ts -> apps/desktop/tests/github-issue-watcher.test.mts
 apps/desktop/src/daemon/github-issue-watcher.ts -> apps/desktop/tests/github-issue-watcher.test.mts
 apps/desktop/src/daemon/helper-bridge.ts -> apps/desktop/tests/agent-media.test.mts, apps/desktop/tests/helper-bridge.test.mts
