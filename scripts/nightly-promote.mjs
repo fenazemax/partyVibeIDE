@@ -17,6 +17,7 @@ export const DEFAULT_MAX_HOTFIX_ATTEMPTS = 2;
 export const DEFAULT_AGENT_MODEL = 'opencode-go/deepseek-v4.1-flash';
 export const SELF_WORKFLOW_PATH = '.github/workflows/nightly-promote.yml';
 export const DEFAULT_REQUIRED_WORKFLOWS = ['.github/workflows/release.yml'];
+export const DEFAULT_PR_REQUIRED_WORKFLOWS = ['.github/workflows/quality-gates.yml'];
 export const MAX_LOG_CHARS = 50_000;
 
 const GREEN_CONCLUSIONS = new Set(['success', 'skipped', 'neutral']);
@@ -338,7 +339,7 @@ export async function runNightlyPromote(options, deps) {
     maxHotfixAttempts = DEFAULT_MAX_HOTFIX_ATTEMPTS,
     agentModel = DEFAULT_AGENT_MODEL,
     requiredWorkflows = DEFAULT_REQUIRED_WORKFLOWS,
-    prRequiredWorkflows = [],
+    prRequiredWorkflows = DEFAULT_PR_REQUIRED_WORKFLOWS,
   } = options;
 
   const dateStr = formatDateUtc(deps.now());
@@ -733,7 +734,9 @@ export function createDefaultDeps({ repo, token, opencodeApiKey, cwd = process.c
     async prepareHotfixBranch(branchName, baseSha) {
       assertHotfixBranch(branchName);
       git(['fetch', '--no-tags', 'origin', targetBranch], { auth: true });
-      git(['checkout', '-B', branchName, baseSha]);
+      git(['checkout', '--force', '-B', branchName, baseSha]);
+      git(['reset', '--hard', baseSha]);
+      git(['clean', '-fd']);
     },
 
     async runAgent({ prompt, model }) {
@@ -803,6 +806,9 @@ export function parseCliArgs(argv, env = process.env) {
   const envRequiredWorkflows = env.REQUIRED_WORKFLOWS
     ? env.REQUIRED_WORKFLOWS.split(',').map((entry) => entry.trim()).filter(Boolean)
     : [...DEFAULT_REQUIRED_WORKFLOWS];
+  const envPrRequiredWorkflows = env.PR_REQUIRED_WORKFLOWS
+    ? env.PR_REQUIRED_WORKFLOWS.split(',').map((entry) => entry.trim()).filter(Boolean)
+    : [...DEFAULT_PR_REQUIRED_WORKFLOWS];
   const options = {
     repo: env.GITHUB_REPOSITORY || 'fenazemax/partyVibeIDE',
     sourceBranch: DEFAULT_SOURCE_BRANCH,
@@ -814,6 +820,7 @@ export function parseCliArgs(argv, env = process.env) {
     maxHotfixAttempts: DEFAULT_MAX_HOTFIX_ATTEMPTS,
     agentModel: env.OPENCODE_MODEL || DEFAULT_AGENT_MODEL,
     requiredWorkflows: envRequiredWorkflows,
+    prRequiredWorkflows: envPrRequiredWorkflows,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -829,6 +836,11 @@ export function parseCliArgs(argv, env = process.env) {
     else if (arg === '--model') options.agentModel = argv[++i];
     else if (arg === '--required-workflows') {
       options.requiredWorkflows = String(argv[++i] ?? '')
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+    } else if (arg === '--pr-required-workflows') {
+      options.prRequiredWorkflows = String(argv[++i] ?? '')
         .split(',')
         .map((entry) => entry.trim())
         .filter(Boolean);

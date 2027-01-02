@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
 import {
   DEFAULT_AGENT_MODEL,
+  DEFAULT_PR_REQUIRED_WORKFLOWS,
   DEFAULT_REQUIRED_WORKFLOWS,
   assertHotfixBranch,
   buildAgentEnv,
@@ -10,6 +15,7 @@ import {
   buildHotfixBranchName,
   buildHotfixPrompt,
   classifyWorkflowRuns,
+  createDefaultDeps,
   parseCliArgs,
   runNightlyPromote,
   truncateLog,
@@ -206,6 +212,19 @@ test('CI failure triggers opencode hotfix PR to master, passes CI, and back-merg
           },
         ];
       }
+      // Hotfix PR CI passes Quality gates
+      if (sha.startsWith('hotfixsha')) {
+        return [
+          {
+            id: 803,
+            name: 'Quality gates',
+            path: '.github/workflows/quality-gates.yml',
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/fenazemax/partyVibeIDE/actions/runs/803',
+          },
+        ];
+      }
       // Second merge (hotfix -> master) passes CI
       return [
         {
@@ -324,6 +343,17 @@ test('agent producing no changes on attempt 1 still retries attempt 2 and succee
           },
         ];
       }
+      if (sha.startsWith('hotfixsha')) {
+        return [
+          {
+            id: 952,
+            name: 'Quality gates',
+            path: '.github/workflows/quality-gates.yml',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ];
+      }
       return [
         {
           id: 951,
@@ -425,6 +455,7 @@ test('helpers: classifyWorkflowRuns, truncateLog, parseCliArgs, prompts and issu
   assert.equal(parsed.maxHotfixAttempts, 3);
   assert.equal(parsed.agentModel, 'opencode-go/deepseek-v4.1-flash');
   assert.deepEqual(parsed.requiredWorkflows, DEFAULT_REQUIRED_WORKFLOWS);
+  assert.deepEqual(parsed.prRequiredWorkflows, DEFAULT_PR_REQUIRED_WORKFLOWS);
 
   const parsedCustomWorkflows = parseCliArgs(
     ['--required-workflows', '.github/workflows/release.yml, .github/workflows/quality-gates.yml'],
@@ -681,4 +712,101 @@ test('non-failure CI conclusion (cancelled) does not launch hotfix agent and ope
   assert.equal(result.status, 'failed');
   assert.equal(calls.filter((c) => c.type === 'runAgent').length, 0);
   assert.equal(calls.filter((c) => c.type === 'createIssue').length, 1);
+});
+
+test('hotfix PR requires quality-gates.yml by default and refuses merge when only ui-guardrails succeeded', async () => {
+  const { deps, calls } = createMockDeps({
+    listWorkflowRunsForSha: async (sha) => {
+      calls.push({ type: 'listWorkflowRunsForSha', sha });
+      // Initial dev -> master merge fails release.yml
+      if (sha.endsWith('0001')) {
+        return [
+          {
+            id: 960,
+            name: 'Build & Release PartyVibeIDE',
+            path: '.github/workflows/release.yml',
+            status: 'completed',
+            conclusion: 'failure',
+          },
+        ];
+      }
+      // Hotfix PR only has ui-guardrails.yml green; quality-gates.yml never appeared
+      return [
+        {
+          id: 961,
+          name: 'UI guardrails',
+          path: '.github/workflows/ui-guardrails.yml',
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ];
+    },
+  });
+
+  const result = await runNightlyPromote(
+    { dryRun: false, pollIntervalMs: 15_000, ciAppearTimeoutMs: 60_000 },
+    deps,
+  );
+
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reason, 'ci_missing_required');
+  assert.equal(result.attempts.length, 1);
+  assert.equal(result.attempts[0].outcome, 'pr_ci_missing_required');
+  // Only the initial dev -> master PR was merged; hotfix PR was NOT merged
+  assert.deepEqual(
+    calls.filter((c) => c.type === 'mergePr').map((c) => c.prNumber),
+    [100],
+  );
+  const issues = calls.filter((c) => c.type === 'createIssue');
+  assert.equal(issues.length, 1);
+  assert.match(issues[0].body, /quality-gates\.yml/);
+});
+
+test('prepareHotfixBranch cleans dirty tracked edits and untracked files between attempts', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nightly-promote-clean-'));
+  const remoteDir = join(root, 'remote.git');
+  const workDir = join(root, 'work');
+
+  const runGit = (cwd, args) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+  try {
+    runGit(root, ['init', '--bare', remoteDir]);
+    runGit(root, ['clone', remoteDir, workDir]);
+    runGit(workDir, ['config', 'user.name', 'Test Bot']);
+    runGit(workDir, ['config', 'user.email', 'test@partyvibe.local']);
+    runGit(workDir, ['checkout', '-b', 'master']);
+
+    writeFileSync(join(workDir, '.gitignore'), 'ignored.tmp\n', 'utf8');
+    writeFileSync(join(workDir, 'tracked.txt'), 'clean-content\n', 'utf8');
+    runGit(workDir, ['add', '.gitignore', 'tracked.txt']);
+    runGit(workDir, ['commit', '-m', 'initial']);
+    runGit(workDir, ['push', '-u', 'origin', 'master']);
+    const baseSha = runGit(workDir, ['rev-parse', 'HEAD']);
+
+    const deps = createDefaultDeps({
+      repo: 'fenazemax/partyVibeIDE',
+      token: '',
+      opencodeApiKey: '',
+      cwd: workDir,
+      targetBranch: 'master',
+    });
+
+    await deps.prepareHotfixBranch('hotfix/nightly-2027-01-02', baseSha);
+
+    // Simulate a failed attempt 1 that left modified tracked file, untracked file, and gitignored file
+    writeFileSync(join(workDir, 'tracked.txt'), 'dirty-from-attempt-1\n', 'utf8');
+    writeFileSync(join(workDir, 'leftover.txt'), 'untracked-from-attempt-1\n', 'utf8');
+    writeFileSync(join(workDir, 'ignored.tmp'), 'keep-gitignored\n', 'utf8');
+
+    // Attempt 2 starts on a fresh branch from baseSha
+    await deps.prepareHotfixBranch('hotfix/nightly-2027-01-02-2', baseSha);
+
+    assert.equal(readFileSync(join(workDir, 'tracked.txt'), 'utf8'), 'clean-content\n');
+    assert.equal(existsSync(join(workDir, 'leftover.txt')), false);
+    assert.equal(existsSync(join(workDir, 'ignored.tmp')), true);
+    assert.equal(runGit(workDir, ['status', '--porcelain']), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
