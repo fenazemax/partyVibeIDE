@@ -124,6 +124,7 @@ export interface PartyVibeAPI {
   githubWatcherPollNow: () => Promise<GitHubWatcherSnapshot>;
   githubWatcherMarkFailed: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   githubWatcherRetryTask: (taskId: string) => Promise<GitHubWatcherSnapshot>;
+  githubWatcherRemoveWorktree: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   onGitHubWatcherState: (cb: (snapshot: GitHubWatcherSnapshot) => void) => () => void;
   onAutocompleteDownloadProgress: (
     cb: (event: AutocompleteDownloadProgressEvent) => void,
@@ -686,6 +687,8 @@ const api: PartyVibeAPI = {
   githubWatcherPollNow: () => ipcRenderer.invoke('githubWatcher:pollNow'),
   githubWatcherMarkFailed: (taskId) => ipcRenderer.invoke('githubWatcher:markFailed', taskId),
   githubWatcherRetryTask: (taskId) => ipcRenderer.invoke('githubWatcher:retryTask', taskId),
+  githubWatcherRemoveWorktree: (taskId) =>
+    ipcRenderer.invoke('githubWatcher:removeWorktree', taskId),
   onGitHubWatcherState: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snapshot: GitHubWatcherSnapshot) =>
       cb(snapshot);

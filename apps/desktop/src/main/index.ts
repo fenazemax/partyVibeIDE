@@ -101,11 +101,14 @@ import {
   commitWorktreeChanges,
   createIssueWorktree,
   createWorktree,
+  deleteLocalBranch,
   ensureGitRepo,
   getDiffSummary,
   getFileDiff,
   getGitLog,
   getWorktreeChangeState,
+  getWorktreeCleanupSafety,
+  isManagedWorktreePath,
   listWorktrees,
   materializeWorktreeSnapshot,
   pushWorktreeBranch,
@@ -1127,6 +1130,76 @@ function registerAgentMediaProtocol(): void {
   });
 }
 
+async function stopWorktreeProcessesAndSessions(
+  projectId: string,
+  worktreePath: string,
+): Promise<{ stoppedPtys: number; stoppedWatcher: boolean }> {
+  const targetLower = worktreePath.toLowerCase();
+  const wtId = `${projectId}:${targetLower}`;
+
+  let stoppedWatcher = false;
+  if (
+    activeWatchedWorktreeId === wtId ||
+    (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, worktreePath))
+  ) {
+    worktreeWatcher.stop();
+    activeWatchedWorktreeId = null;
+    activeWatchedWorktreePath = null;
+    stoppedWatcher = true;
+  }
+
+  partyClient?.endAgentRun(wtId);
+
+  const cleanupTasks: Promise<unknown>[] = [
+    agentManager.stopAndWait(wtId),
+    agyAcp.releaseWorktree(wtId),
+    tui.stopWorktree(wtId, worktreePath),
+  ];
+
+  for (const native of [...nativeRuns.values()]) {
+    if (native.worktreeId !== wtId) continue;
+    openCode.stop(native.chatId);
+    cleanupTasks.push(native.done.catch(() => {}));
+  }
+
+  if (helperBridge && sessionStore) {
+    const helpers = sessionStore
+      .listSessions(wtId)
+      .filter((s) => s.sessionKind === 'helper');
+    for (const h of helpers) {
+      cleanupTasks.push(helperBridge.closeHelper({ helperId: h.id }).catch(() => {}));
+    }
+  }
+
+  let stoppedPtys = 0;
+  for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
+    if (isPathInside(cwd, worktreePath)) {
+      const term = ptySessions.get(ptyId);
+      ptySessions.delete(ptyId);
+      ptyCwds.delete(ptyId);
+      disposePtyMirror(ptyId);
+      ptyAttentionDetectors.get(ptyId)?.dispose();
+      ptyAttentionDetectors.delete(ptyId);
+      unsharePty(ptyId, null);
+      stoppedPtys++;
+      if (term) {
+        cleanupTasks.push(
+          terminatePtyAndWait(term).finally(() => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
+            }
+          }),
+        );
+      }
+    }
+  }
+
+  await Promise.allSettled(cleanupTasks);
+  // Release Windows directory handles held by the idle OpenCode background server.
+  await openCode.releaseIdleServer().catch(() => {});
+  return { stoppedPtys, stoppedWatcher };
+}
+
 function registerIpcHandlers(): void {
   handleIpc('system:info', () => ({
     platform: process.platform,
@@ -1264,76 +1337,6 @@ function registerIpcHandlers(): void {
       );
     },
   );
-
-  async function stopWorktreeProcessesAndSessions(
-    projectId: string,
-    worktreePath: string,
-  ): Promise<{ stoppedPtys: number; stoppedWatcher: boolean }> {
-    const targetLower = worktreePath.toLowerCase();
-    const wtId = `${projectId}:${targetLower}`;
-
-    let stoppedWatcher = false;
-    if (
-      activeWatchedWorktreeId === wtId ||
-      (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, worktreePath))
-    ) {
-      worktreeWatcher.stop();
-      activeWatchedWorktreeId = null;
-      activeWatchedWorktreePath = null;
-      stoppedWatcher = true;
-    }
-
-    partyClient?.endAgentRun(wtId);
-
-    const cleanupTasks: Promise<unknown>[] = [
-      agentManager.stopAndWait(wtId),
-      agyAcp.releaseWorktree(wtId),
-      tui.stopWorktree(wtId, worktreePath),
-    ];
-
-    for (const native of [...nativeRuns.values()]) {
-      if (native.worktreeId !== wtId) continue;
-      openCode.stop(native.chatId);
-      cleanupTasks.push(native.done.catch(() => {}));
-    }
-
-    if (helperBridge && sessionStore) {
-      const helpers = sessionStore
-        .listSessions(wtId)
-        .filter((s) => s.sessionKind === 'helper');
-      for (const h of helpers) {
-        cleanupTasks.push(helperBridge.closeHelper({ helperId: h.id }).catch(() => {}));
-      }
-    }
-
-    let stoppedPtys = 0;
-    for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
-      if (isPathInside(cwd, worktreePath)) {
-        const term = ptySessions.get(ptyId);
-        ptySessions.delete(ptyId);
-        ptyCwds.delete(ptyId);
-        disposePtyMirror(ptyId);
-        ptyAttentionDetectors.get(ptyId)?.dispose();
-        ptyAttentionDetectors.delete(ptyId);
-        unsharePty(ptyId, null);
-        stoppedPtys++;
-        if (term) {
-          cleanupTasks.push(
-            terminatePtyAndWait(term).finally(() => {
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
-              }
-            }),
-          );
-        }
-      }
-    }
-
-    await Promise.allSettled(cleanupTasks);
-    // Release Windows directory handles held by the idle OpenCode background server.
-    await openCode.releaseIdleServer().catch(() => {});
-    return { stoppedPtys, stoppedWatcher };
-  }
 
   handleIpc(
     'worktrees:stopProcesses',
@@ -1840,6 +1843,12 @@ function registerIpcHandlers(): void {
       throw new Error('Наблюдатель не инициализирован');
     }
     return githubWatcher.retryTask(taskId);
+  });
+  handleIpc('githubWatcher:removeWorktree', async (_e, taskId: string) => {
+    if (!githubWatcher) {
+      throw new Error('Наблюдатель не инициализирован');
+    }
+    return githubWatcher.removeTaskWorktree(taskId);
   });
   handleIpc('stt:listAssets', () => voiceStt.listAssets());
   handleIpc('stt:downloadAssets', async (_e, ids: TinyAsrAssetId[]) => {
@@ -3517,6 +3526,25 @@ app.whenReady().then(() => {
     getWorktreeChangeState,
     commitSafeWorktreeChanges,
     pushWorktreeBranch,
+    isManagedWorktreePath,
+    getWorktreeCleanupSafety,
+    removeIssueWorktree: async ({ projectId, repoPath, worktreePath, branchName, force }) => {
+      if (!isManagedWorktreePath(worktreePath)) {
+        throw new Error('Worktree находится вне управляемой папки наблюдателя');
+      }
+      removingWorktreePaths.add(worktreePath);
+      try {
+        await stopWorktreeProcessesAndSessions(projectId, worktreePath);
+        await removeWorktree(repoPath, worktreePath, force ?? false);
+        if (branchName) {
+          await deleteLocalBranch(repoPath, branchName, { force: true }).catch((err) => {
+            console.warn(`[github-watcher] Failed to delete local branch ${branchName}:`, err);
+          });
+        }
+      } finally {
+        removingWorktreePaths.delete(worktreePath);
+      }
+    },
     hasAgentsMd: (wtPath) => existsSync(join(wtPath, 'AGENTS.md')),
     createSession: ({ worktreeId, title, agentType, model, effort }) => {
       const id = crypto.randomUUID();

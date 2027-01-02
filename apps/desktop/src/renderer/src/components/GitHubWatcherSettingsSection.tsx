@@ -256,6 +256,19 @@ export function GitHubWatcherSettingsSection() {
     }
   };
 
+  const handleRemoveWorktree = async (taskId: string) => {
+    setBusyTaskId(taskId);
+    setError(null);
+    try {
+      const next = await window.partyvibe.githubWatcherRemoveWorktree(taskId);
+      setSnapshot(next);
+    } catch (err) {
+      setError(formatUiError(err, { fallback: 'Не удалось удалить worktree' }));
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
   const renderTaskStatus = (task: GitHubWatcherTaskRecord) => {
     if (task.status === 'running') {
       return (
@@ -492,6 +505,16 @@ export function GitHubWatcherSettingsSection() {
             className="accent-[var(--accent)]"
           />
           <span>Запускать git-хуки при пуше</span>
+        </label>
+
+        <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+          <input
+            type="checkbox"
+            checked={settings.cleanupMergedWorktrees}
+            onChange={(e) => void applyPatch({ cleanupMergedWorktrees: e.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          <span>Удалять worktree после мерджа PR</span>
         </label>
 
         <div className="space-y-1">
@@ -848,15 +871,29 @@ export function GitHubWatcherSettingsSection() {
                 (task.failedStage === 'commit' ||
                   task.failedStage === 'push' ||
                   task.failedStage === 'pr');
+              const canRemoveWorktree =
+                task.status !== 'running' &&
+                Boolean(task.worktreePath) &&
+                task.worktreeCleanupState !== 'removed';
               return (
                 <div key={task.id} className="space-y-1.5 py-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {renderTaskStatus(task)}
                         <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
                           #{task.issueNumber} {task.issueTitle}
                         </span>
+                        {task.worktreeCleanupState === 'removed' && (
+                          <span className="inline-flex items-center rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                            worktree удалён
+                          </span>
+                        )}
+                        {task.prState === 'closed' && (
+                          <span className="inline-flex items-center rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                            PR закрыт
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 font-mono-code text-[11px] text-[var(--text-muted)]">
                         {task.repoFullName} · {task.provider}
@@ -874,6 +911,17 @@ export function GitHubWatcherSettingsSection() {
                           <span>PR #{task.prNumber}</span>
                           <ExternalLink className="size-3" />
                         </a>
+                      )}
+                      {canRemoveWorktree && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRemoveWorktree(task.id)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors duration-150 hover:border-[var(--sem-del)] hover:text-[var(--sem-del)] disabled:opacity-40"
+                        >
+                          <Trash2 className="size-3" />
+                          <span>Удалить worktree</span>
+                        </button>
                       )}
                       {(task.status === 'interrupted' || task.status === 'failed') && (
                         <button
@@ -898,6 +946,11 @@ export function GitHubWatcherSettingsSection() {
                       )}
                     </div>
                   </div>
+                  {task.worktreeCleanupState === 'skipped' && task.worktreeCleanupReason && (
+                    <div className="font-mono-code text-[11px] text-[var(--sem-warn)]">
+                      {task.worktreeCleanupReason}
+                    </div>
+                  )}
                   {task.error && (
                     <div className="line-clamp-2 font-mono-code text-[11px] text-[var(--sem-del)]">
                       {task.error}

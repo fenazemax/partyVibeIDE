@@ -496,6 +496,128 @@ export async function getWorktreeChangeState(
   return { aheadCommits, uncommittedSafeFiles, skippedSecretFiles };
 }
 
+export type WorktreeCleanupSafetyReason =
+  | 'uncommitted_changes'
+  | 'unmerged_commits'
+  | 'missing_worktree';
+
+export interface WorktreeCleanupSafetyResult {
+  safe: boolean;
+  reason?: WorktreeCleanupSafetyReason;
+  headSha?: string;
+}
+
+export async function getWorktreeCleanupSafety(
+  worktreePath: string,
+  opts: {
+    prHeadSha?: string | null;
+    branchName?: string;
+    baseBranch?: string;
+  } = {},
+): Promise<WorktreeCleanupSafetyResult> {
+  if (!existsSync(worktreePath)) {
+    return { safe: true, reason: 'missing_worktree' };
+  }
+
+  const baseBranch = opts.baseBranch ? normalizeGitBranchName(opts.baseBranch) : '';
+  const changeState = await getWorktreeChangeState(worktreePath, baseBranch || 'HEAD');
+  if (changeState.uncommittedSafeFiles.length > 0 || changeState.skippedSecretFiles.length > 0) {
+    return { safe: false, reason: 'uncommitted_changes' };
+  }
+
+  const headRes = await runGit(worktreePath, ['rev-parse', 'HEAD'], true);
+  if (headRes.code !== 0 || !headRes.stdout.trim()) {
+    return { safe: false, reason: 'unmerged_commits' };
+  }
+  const headSha = headRes.stdout.trim();
+
+  const prHeadSha = opts.prHeadSha?.trim() || '';
+  if (prHeadSha) {
+    if (headSha === prHeadSha) {
+      return { safe: true, headSha };
+    }
+
+    const hasPrHead = await runGit(worktreePath, ['cat-file', '-e', `${prHeadSha}^{commit}`], true);
+    if (hasPrHead.code === 0) {
+      const isAncestor = await runGit(
+        worktreePath,
+        ['merge-base', '--is-ancestor', 'HEAD', prHeadSha],
+        true,
+      );
+      return isAncestor.code === 0
+        ? { safe: true, headSha }
+        : { safe: false, reason: 'unmerged_commits', headSha };
+    }
+
+    // PR head commit is not present locally (e.g. "Update branch" on GitHub).
+    // Check whether local HEAD was already pushed to origin/<branchName> or is in origin/<baseBranch>.
+    const branch = opts.branchName ? normalizeGitBranchName(opts.branchName) : '';
+    if (branch) {
+      const remoteRef = `refs/remotes/origin/${branch}`;
+      const hasRemote = await runGit(worktreePath, ['rev-parse', '--verify', remoteRef], true);
+      if (hasRemote.code === 0) {
+        const isAncRemote = await runGit(
+          worktreePath,
+          ['merge-base', '--is-ancestor', 'HEAD', remoteRef],
+          true,
+        );
+        if (isAncRemote.code === 0) {
+          return { safe: true, headSha };
+        }
+      }
+    }
+  }
+
+  if (baseBranch) {
+    const isAncBase = await runGit(
+      worktreePath,
+      ['merge-base', '--is-ancestor', 'HEAD', `origin/${baseBranch}`],
+      true,
+    );
+    if (isAncBase.code === 0) {
+      return { safe: true, headSha };
+    }
+  }
+
+  return { safe: false, reason: 'unmerged_commits', headSha };
+}
+
+export async function deleteLocalBranch(
+  repoPath: string,
+  branchName: string,
+  opts?: {
+    force?: boolean;
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<boolean> {
+  const branch = normalizeGitBranchName(branchName);
+  if (!branch) return false;
+  const retryDelaysMs = opts?.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+
+  return withRepoGitLock(repoPath, async () => {
+    const existsRes = await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`], true);
+    if (existsRes.code !== 0) return false;
+
+    const flag = opts?.force ? '-D' : '-d';
+    const delRes = await runWithGitLockRetry(
+      () => runGit(repoPath, ['branch', flag, branch], true),
+      retryDelaysMs,
+    );
+    if (delRes.code !== 0) {
+      const combined = `${delRes.stderr}\n${delRes.stdout}`;
+      if (/not found/i.test(combined)) return false;
+      throw new Error(
+        formatGitErrorOutput(
+          delRes.stdout,
+          delRes.stderr,
+          `git branch ${flag} ${branch} failed`,
+        ),
+      );
+    }
+    return true;
+  });
+}
+
 export async function commitSafeWorktreeChanges(
   worktreePath: string,
   message: string,

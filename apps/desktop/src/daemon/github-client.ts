@@ -17,6 +17,16 @@ export interface GitHubPullRequestResult {
   htmlUrl: string;
 }
 
+export interface GitHubPullRequestState {
+  number: number;
+  htmlUrl: string;
+  state: 'open' | 'closed' | string;
+  merged: boolean;
+  mergedAt: string | null;
+  headSha: string | null;
+  headRef: string | null;
+}
+
 interface RawGitHubIssue {
   number: number;
   title?: string;
@@ -43,6 +53,13 @@ interface RawGitHubComment {
 interface RawGitHubPullRequest {
   number: number;
   html_url?: string;
+  state?: string;
+  merged?: boolean;
+  merged_at?: string | null;
+  head?: {
+    sha?: string;
+    ref?: string;
+  } | null;
 }
 
 function splitRepoFullName(repoFullName: string): { owner: string; repo: string } {
@@ -236,6 +253,29 @@ export class GitHubClient {
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments`,
       { method: 'POST', body: { body } },
     );
+  }
+
+  async getPullRequest(
+    repoFullName: string,
+    pullNumber: number,
+  ): Promise<GitHubPullRequestState | null> {
+    const { owner, repo } = splitRepoFullName(repoFullName);
+    const res = await this.request<RawGitHubPullRequest>(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${pullNumber}`,
+      { allow404: true },
+    );
+    if (res.status === 404 || !res.data || typeof res.data.number !== 'number') {
+      return null;
+    }
+    return {
+      number: res.data.number,
+      htmlUrl: res.data.html_url ?? '',
+      state: res.data.state ?? 'open',
+      merged: Boolean(res.data.merged || res.data.merged_at),
+      mergedAt: res.data.merged_at ?? null,
+      headSha: res.data.head?.sha?.trim() || null,
+      headRef: res.data.head?.ref?.trim() || null,
+    };
   }
 
   async findOpenPullRequestByHead(
