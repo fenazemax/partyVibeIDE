@@ -45,6 +45,12 @@ import {
 import { WorktreeTerminals } from './TerminalView';
 import { linkedPeers, overlappingFiles } from '../store/threads';
 import { FLAT_FOCUS_RING, flatIconButton, flatListRow } from '../utils/flatControls';
+import {
+  RIGHT_PANEL_ACTIONS_CLASS,
+  RIGHT_PANEL_HEADER_LAYOUT_CLASS,
+  RIGHT_PANEL_TAB_BASE_CLASS,
+  RIGHT_PANEL_TABLIST_CLASS,
+} from '../utils/rightPanelHeader';
 
 const LazyCodeEditor = lazy(() => import('./CodeEditor'));
 
@@ -438,8 +444,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
   return (
     <section className="flex h-full min-h-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-rail)]">
       {/* Clean underline tab bar */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3">
-        <div role="tablist" className="flex min-w-0 flex-wrap items-center gap-x-3">
+      <div
+        className={`${RIGHT_PANEL_HEADER_LAYOUT_CLASS} border-b border-[var(--border-hairline)] px-3`}
+      >
+        <div role="tablist" className={RIGHT_PANEL_TABLIST_CLASS}>
           {tabs.map((t) => {
             const active = rightTab === t.id;
             return (
@@ -472,7 +480,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                       }
                     : undefined
                 }
-                className={`relative rounded-md px-1.5 py-2 text-[13px] font-medium transition-colors duration-150 ${FLAT_FOCUS_RING} ${
+                className={`${RIGHT_PANEL_TAB_BASE_CLASS} ${FLAT_FOCUS_RING} ${
                   active
                     ? 'text-[var(--accent)]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -494,7 +502,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
         </div>
 
         {(rightTab === 'diff' || rightTab === 'files') && hasAnyWorktree && (
-          <div className="flex shrink-0 items-center gap-1">
+          <div className={RIGHT_PANEL_ACTIONS_CLASS}>
             {rightTab === 'diff' && activeWorktree && !isSpectator && (
               <ReviewLaunchButton
                 worktreePath={activeWorktree.path}
