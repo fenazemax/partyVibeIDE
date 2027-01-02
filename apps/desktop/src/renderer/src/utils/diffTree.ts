@@ -30,10 +30,18 @@ function sortTree(nodes: DiffTreeNode[]): void {
  * Builds a VS Code-like collapsible folder tree from the flat git diff summary.
  * Paths use forward slashes; Windows separators are normalized defensively.
  */
+function isPreferredFile(candidate: DiffFileSummary, current: DiffFileSummary): boolean {
+  if (candidate.path !== current.path) return candidate.path < current.path;
+  if (candidate.status !== current.status) return candidate.status < current.status;
+  if (candidate.additions !== current.additions) return candidate.additions < current.additions;
+  if (candidate.deletions !== current.deletions) return candidate.deletions < current.deletions;
+  return candidate.isSecret === false && current.isSecret === true;
+}
+
 export function buildDiffTree(files: readonly DiffFileSummary[]): DiffTreeNode[] {
   const roots: DiffTreeNode[] = [];
   const directories = new Map<string, Extract<DiffTreeNode, { kind: 'dir' }>>();
-  const seen = new Set<string>();
+  const seen = new Map<string, DiffFileSummary>();
 
   const childrenFor = (segments: string[]): DiffTreeNode[] => {
     let children = roots;
@@ -53,8 +61,12 @@ export function buildDiffTree(files: readonly DiffFileSummary[]): DiffTreeNode[]
 
   for (const file of files) {
     const normalized = file.path.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
+    if (!normalized) continue;
+    const current = seen.get(normalized);
+    if (!current || isPreferredFile(file, current)) seen.set(normalized, file);
+  }
+
+  for (const [normalized, file] of seen) {
     const segments = normalized.split('/').filter(Boolean);
     const name = segments.pop();
     if (!name) continue;
