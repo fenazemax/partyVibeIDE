@@ -4,6 +4,7 @@ import {
   AGENT_DRAFT_TEXT_LIMIT,
   AgentEventRedactor,
   isSecretFile,
+  redactAgentEvent,
   redactDraft,
   redactSecrets,
   REMOTE_TERMINAL_BUFFER_LIMIT,
@@ -26,6 +27,7 @@ import {
   type SoundboardSoundId,
   type StreamInfo,
   type TerminalChannel,
+  type UnifiedSessionRecord,
   type WatcherActivity,
 } from '@partyvibe/shared';
 import { listFileTree, readWorktreeFile } from './fs-service';
@@ -744,6 +746,55 @@ export class PartyNetworkClient {
     const run = this.sharedRuns.get(localId);
     if (!run || (chatId !== undefined && run.chatId !== chatId)) return;
     run.publish({ type: 'status', state: 'idle', id: crypto.randomUUID(), ts: Date.now() });
+  }
+
+  /**
+   * Publishes a standalone event (e.g. workflow_update or workflow report) to the active
+   * Party space when the worktree is shared as 'party' and the session is NOT private.
+   */
+  publishStandaloneSessionEvent(
+    localWorktreeId: string,
+    session: UnifiedSessionRecord,
+    event: AgentEvent,
+  ): boolean {
+    if (session.privateChat) return false;
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected) return false;
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return false;
+    const redacted = redactAgentEvent(event);
+    return this.sendWs({
+      type: 'agent.event',
+      spaceId,
+      localWorktreeId,
+      event: {
+        ...redacted,
+        thread: { id: session.threadId, agentType: session.agentType },
+      },
+    });
+  }
+
+  announceWorkflowToParty(
+    localWorktreeId: string,
+    privateChat: boolean,
+    message: string,
+  ): { sent: boolean; reason?: string } {
+    if (privateChat) return { sent: false, reason: 'private_chat' };
+    const clean = redactSecrets(message.trim());
+    if (!clean) return { sent: false, reason: 'empty' };
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected) {
+      return { sent: false, reason: 'not_connected' };
+    }
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') {
+      return { sent: false, reason: 'worktree_not_shared' };
+    }
+    if (this.submissionsPaused()) {
+      return { sent: false, reason: 'paused' };
+    }
+    const sent = this.sendWs({ type: 'party.chat', spaceId, text: clean });
+    return sent ? { sent: true } : { sent: false, reason: 'send_failed' };
   }
 
   private clearSharedRuns() {

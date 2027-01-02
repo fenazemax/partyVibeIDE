@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -16,6 +17,7 @@ import {
   type WorktreeInfo,
   type WorktreeSnapshot,
   type WorktreeVisibility,
+  type WorkflowChangeSummary,
 } from '@partyvibe/shared';
 
 const execFileAsync = promisify(execFile);
@@ -494,6 +496,97 @@ export async function getWorktreeChangeState(
   }
 
   return { aheadCommits, uncommittedSafeFiles, skippedSecretFiles };
+}
+
+/**
+ * Captures a compact fingerprint of the current worktree state (HEAD + tracked/untracked
+ * status + content hashes of dirty/untracked files) so turn_finished triggers reliably detect
+ * whether an agent turn actually modified anything, including new untracked files or extra
+ * edits to already-dirty files.
+ */
+export async function captureWorktreeFingerprint(worktreePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  const headRes = await runGit(worktreePath, ['rev-parse', 'HEAD'], true);
+  hash.update(`HEAD:${headRes.code === 0 ? headRes.stdout.trim() : ''}\n`);
+
+  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall'], true);
+  if (statusRes.code !== 0) {
+    return hash.digest('hex');
+  }
+  hash.update(`STATUS:${statusRes.stdout}\n`);
+
+  const tokens = statusRes.stdout.split('\0');
+  let inspected = 0;
+  for (let i = 0; i < tokens.length && inspected < 200; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (xy.includes('R') || xy.includes('C')) i++;
+    if (!filePath) continue;
+    inspected++;
+    try {
+      const abs = worktreeFilePath(worktreePath, filePath);
+      const st = lstatSync(abs);
+      if (st.isFile()) {
+        hash.update(`F:${filePath}:${st.size}:${Math.trunc(st.mtimeMs)}\n`);
+        if (st.size <= 128 * 1024) {
+          hash.update(readFileSync(abs));
+        }
+      }
+    } catch {
+      hash.update(`D:${filePath}\n`);
+    }
+  }
+  return hash.digest('hex');
+}
+
+export async function getWorkflowChangeSummary(
+  worktreePath: string,
+  maxDiffBytes = 64 * 1024,
+): Promise<WorkflowChangeSummary> {
+  const summary = await getDiffSummary(worktreePath);
+  const safeFiles = summary.filter((f) => !f.isSecret);
+  const files = safeFiles.map((f) => ({
+    path: f.path,
+    status: f.status,
+    additions: f.additions,
+    deletions: f.deletions,
+  }));
+
+  const diffChunks: string[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  for (const file of safeFiles) {
+    if (truncated) break;
+    try {
+      const detail = await getFileDiff(worktreePath, file.path, file.status);
+      if (detail.isBinary || !detail.unifiedDiff) continue;
+      const safeDiff = redactSecrets(detail.unifiedDiff);
+      const chunk = `${safeDiff}\n`;
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      if (totalBytes + chunkBytes > maxDiffBytes) {
+        const remaining = Math.max(0, maxDiffBytes - totalBytes);
+        if (remaining > 0) {
+          diffChunks.push(chunk.slice(0, remaining));
+        }
+        truncated = true;
+        break;
+      }
+      diffChunks.push(chunk);
+      totalBytes += chunkBytes;
+    } catch {
+      // skip unreadable file
+    }
+  }
+
+  return {
+    files,
+    diff: diffChunks.join(''),
+    truncated,
+    totalFiles: files.length,
+  };
 }
 
 export async function commitSafeWorktreeChanges(

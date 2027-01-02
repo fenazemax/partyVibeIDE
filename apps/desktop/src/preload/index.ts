@@ -68,6 +68,11 @@ import type {
   VoiceDictationSettings,
   VoiceDictationSettingsUpdate,
   WatcherActivity,
+  WorkflowRunRecord,
+  WorkflowRunRequest,
+  WorkflowSettingsUpdate,
+  WorkflowSnapshot,
+  WorkflowValidationResult,
   WorktreeInfo,
   WorktreeMention,
   WorktreeVisibility,
@@ -125,6 +130,17 @@ export interface PartyVibeAPI {
   githubWatcherMarkFailed: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   githubWatcherRetryTask: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   onGitHubWatcherState: (cb: (snapshot: GitHubWatcherSnapshot) => void) => () => void;
+  workflowsGetSnapshot: (projectId?: string) => Promise<WorkflowSnapshot>;
+  workflowsRefresh: (projectId?: string) => Promise<WorkflowSnapshot>;
+  workflowsSetEnabled: (workflowId: string, enabled: boolean) => Promise<WorkflowSnapshot>;
+  workflowsUpdateSettings: (patch: WorkflowSettingsUpdate) => Promise<WorkflowSnapshot>;
+  workflowsRun: (req: WorkflowRunRequest) => Promise<WorkflowRunRecord>;
+  workflowsStop: (runId: string) => Promise<{ ok: boolean }>;
+  workflowsResume: (runId: string) => Promise<WorkflowRunRecord>;
+  workflowsGetRun: (runId: string) => Promise<WorkflowRunRecord | null>;
+  workflowsOpenFile: (filePath: string) => Promise<{ ok: boolean }>;
+  workflowsValidateFile: (filePath: string) => Promise<WorkflowValidationResult>;
+  onWorkflowsState: (cb: (snapshot: WorkflowSnapshot) => void) => () => void;
   onAutocompleteDownloadProgress: (
     cb: (event: AutocompleteDownloadProgressEvent) => void,
   ) => () => void;
@@ -691,6 +707,22 @@ const api: PartyVibeAPI = {
       cb(snapshot);
     ipcRenderer.on('githubWatcher:state', listener);
     return () => ipcRenderer.removeListener('githubWatcher:state', listener);
+  },
+  workflowsGetSnapshot: (projectId) => ipcRenderer.invoke('workflows:getSnapshot', projectId),
+  workflowsRefresh: (projectId) => ipcRenderer.invoke('workflows:refresh', projectId),
+  workflowsSetEnabled: (workflowId, enabled) =>
+    ipcRenderer.invoke('workflows:setEnabled', { workflowId, enabled }),
+  workflowsUpdateSettings: (patch) => ipcRenderer.invoke('workflows:updateSettings', patch),
+  workflowsRun: (req) => ipcRenderer.invoke('workflows:run', req),
+  workflowsStop: (runId) => ipcRenderer.invoke('workflows:stop', runId),
+  workflowsResume: (runId) => ipcRenderer.invoke('workflows:resume', runId),
+  workflowsGetRun: (runId) => ipcRenderer.invoke('workflows:getRun', runId),
+  workflowsOpenFile: (filePath) => ipcRenderer.invoke('workflows:openFile', filePath),
+  workflowsValidateFile: (filePath) => ipcRenderer.invoke('workflows:validateFile', filePath),
+  onWorkflowsState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, snapshot: WorkflowSnapshot) => cb(snapshot);
+    ipcRenderer.on('workflows:state', listener);
+    return () => ipcRenderer.removeListener('workflows:state', listener);
   },
   onAutocompleteDownloadProgress: (cb) => {
     const listener = (
