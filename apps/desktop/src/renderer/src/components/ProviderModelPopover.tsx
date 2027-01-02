@@ -152,6 +152,53 @@ function providerLabel(agent: DetectedAgent): string {
   return PROVIDER_LABELS[agent.type] ?? agent.label;
 }
 
+export type ModelErrorsByAgent = Partial<Record<AgentType, string>>;
+export type ModelLoadingByAgent = Partial<Record<AgentType, boolean>>;
+
+export function getAgentModelError(
+  errorsByAgent: ModelErrorsByAgent,
+  agent: AgentType,
+): string {
+  return errorsByAgent[agent] ?? '';
+}
+
+export function setAgentModelError(
+  errorsByAgent: ModelErrorsByAgent,
+  agent: AgentType,
+  error: string,
+): ModelErrorsByAgent {
+  if (!error) {
+    if (!(agent in errorsByAgent)) return errorsByAgent;
+    const next = { ...errorsByAgent };
+    delete next[agent];
+    return next;
+  }
+  if (errorsByAgent[agent] === error) return errorsByAgent;
+  return { ...errorsByAgent, [agent]: error };
+}
+
+export function getAgentLoadingModels(
+  loadingByAgent: ModelLoadingByAgent,
+  agent: AgentType,
+): boolean {
+  return Boolean(loadingByAgent[agent]);
+}
+
+export function setAgentLoadingModels(
+  loadingByAgent: ModelLoadingByAgent,
+  agent: AgentType,
+  loading: boolean,
+): ModelLoadingByAgent {
+  if (!loading) {
+    if (!loadingByAgent[agent]) return loadingByAgent;
+    const next = { ...loadingByAgent };
+    delete next[agent];
+    return next;
+  }
+  if (loadingByAgent[agent]) return loadingByAgent;
+  return { ...loadingByAgent, [agent]: true };
+}
+
 interface ProviderModelPopoverProps {
   agents: DetectedAgent[];
   selectedAgent: AgentType;
@@ -159,8 +206,8 @@ interface ProviderModelPopoverProps {
   selectedEffort: EffortLevel;
   isRunning: boolean;
   modelsByAgent: Partial<Record<AgentType, PopoverModelOption[]>>;
-  loadingModels: boolean;
-  modelError: string;
+  loadingModelsByAgent: ModelLoadingByAgent;
+  modelErrorByAgent: ModelErrorsByAgent;
   onLoadModels: (agent: AgentType, forceRefresh?: boolean) => void;
   onCommitSelection: (agent: AgentType, model: string, effort?: EffortLevel) => void;
   onChangeEffort: (effort: EffortLevel, resolvedModel?: string) => void;
@@ -173,8 +220,8 @@ export function ProviderModelPopover({
   selectedEffort,
   isRunning,
   modelsByAgent,
-  loadingModels,
-  modelError,
+  loadingModelsByAgent,
+  modelErrorByAgent,
   onLoadModels,
   onCommitSelection,
   onChangeEffort,
@@ -262,6 +309,8 @@ export function ProviderModelPopover({
   );
 
   const previewModels = modelsByAgent[previewAgent] ?? DEFAULT_MODELS;
+  const loadingModels = getAgentLoadingModels(loadingModelsByAgent, previewAgent);
+  const modelError = getAgentModelError(modelErrorByAgent, previewAgent);
   const previewFamilies = useMemo(
     () => groupModelsIntoFamilies(previewModels),
     [previewModels],
