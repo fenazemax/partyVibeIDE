@@ -20,6 +20,7 @@ import {
   type ProjectRecord,
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
+import { normalizeGitBranchName } from './git-service';
 import type { GitHubClient, GitHubPullRequestResult } from './github-client';
 
 const MAX_STORED_TASKS = 50;
@@ -416,10 +417,13 @@ export class GitHubIssueWatcher {
   }
 
   private async resolveBaseBranch(repoConfig: GitHubWatchedRepoConfig): Promise<string> {
-    if (repoConfig.baseBranch?.trim()) return repoConfig.baseBranch.trim();
+    if (repoConfig.baseBranch?.trim()) {
+      return normalizeGitBranchName(repoConfig.baseBranch) || repoConfig.baseBranch.trim();
+    }
     const cached = this.defaultBranchCache.get(repoConfig.repoFullName);
     if (cached) return cached;
-    const detected = await this.deps.github.getRepoDefaultBranch(repoConfig.repoFullName);
+    const rawDetected = await this.deps.github.getRepoDefaultBranch(repoConfig.repoFullName);
+    const detected = normalizeGitBranchName(rawDetected) || rawDetected.trim() || 'main';
     this.defaultBranchCache.set(repoConfig.repoFullName, detected);
     return detected;
   }

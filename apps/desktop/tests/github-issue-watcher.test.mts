@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
 import {
@@ -27,6 +28,7 @@ import {
   type ProjectRecord,
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
+import { createIssueWorktree, isGitLockError } from '../src/daemon/git-service.ts';
 import { GitHubClient } from '../src/daemon/github-client.ts';
 import {
   GitHubIssueWatcher,
@@ -1290,4 +1292,219 @@ test('GitHubIssueWatcher handles pre-submission OpenCode HTTP 429 failure as err
   assert.deepEqual(turns, ['opencode', 'agy']);
   assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
   assert.equal(watcher.getSnapshot().tasks[0]?.provider, 'agy');
+});
+
+function initTempRepoWithOrigin(baseBranch = 'dev'): {
+  root: string;
+  originDir: string;
+  repoDir: string;
+  pushOriginCommit: (fileName: string, content: string) => void;
+} {
+  const root = mkdtempSync(join(tmpdir(), 'partyvibe-issue-wt-'));
+  const originDir = join(root, 'origin.git');
+  const seedDir = join(root, 'seed');
+  const repoDir = join(root, `repo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
+
+  execFileSync('git', ['init', '--bare', originDir], { stdio: 'ignore' });
+  execFileSync('git', ['init', '-b', baseBranch, seedDir], { stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: seedDir });
+  writeFileSync(join(seedDir, 'README.md'), 'init\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: seedDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: seedDir });
+  execFileSync('git', ['remote', 'add', 'origin', originDir], { cwd: seedDir });
+  execFileSync('git', ['push', '-u', 'origin', baseBranch], { cwd: seedDir, stdio: 'ignore' });
+  execFileSync('git', ['symbolic-ref', 'HEAD', `refs/heads/${baseBranch}`], { cwd: originDir });
+  execFileSync('git', ['clone', '--branch', baseBranch, originDir, repoDir], { stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+
+  const pushOriginCommit = (fileName: string, content: string): void => {
+    writeFileSync(join(seedDir, fileName), content, 'utf8');
+    execFileSync('git', ['add', fileName], { cwd: seedDir });
+    execFileSync('git', ['commit', '-m', `update ${fileName}`], { cwd: seedDir, stdio: 'ignore' });
+    execFileSync('git', ['push', 'origin', baseBranch], { cwd: seedDir, stdio: 'ignore' });
+  };
+
+  return { root, originDir, repoDir, pushOriginCommit };
+}
+
+function getGitConfigOptional(cwd: string, key: string): string | null {
+  try {
+    return execFileSync('git', ['config', '--get', key], { cwd, encoding: 'utf8' }).trim();
+  } catch {
+    return null;
+  }
+}
+
+test('createIssueWorktree creates branch with --no-track (no upstream config) and normalizes baseBranch (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    const wt = await createIssueWorktree(repoDir, {
+      branchName: 'agent/206-no-track',
+      baseBranch: 'origin/refs/heads/dev',
+    });
+    createdWorktreeDirs.add(dirname(wt.path));
+
+    assert.equal(wt.branch, 'agent/206-no-track');
+    assert.equal(existsSync(wt.path), true);
+    assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.remote`), null);
+    assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.merge`), null);
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('isGitLockError matches config.lock, index.lock, and ref lock errors (#206)', () => {
+  assert.equal(isGitLockError('error: could not lock config file .git/config: File exists'), true);
+  assert.equal(
+    isGitLockError("fatal: Unable to create '/repo/.git/index.lock': File exists."),
+    true,
+  );
+  assert.equal(
+    isGitLockError("error: cannot lock ref 'refs/remotes/origin/dev': Unable to create '.../dev.lock': File exists."),
+    true,
+  );
+  assert.equal(isGitLockError("fatal: couldn't find remote ref missing"), false);
+});
+
+test('createIssueWorktree retries transient git lock files instead of failing immediately (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    const lockPath = join(repoDir, '.git', 'refs', 'heads', 'agent', '206-lock-retry.lock');
+    mkdirSync(dirname(lockPath), { recursive: true });
+    writeFileSync(lockPath, 'lock', 'utf8');
+    const timer = setTimeout(() => {
+      rmSync(lockPath, { force: true });
+    }, 350);
+
+    try {
+      const wt = await createIssueWorktree(repoDir, {
+        branchName: 'agent/206-lock-retry',
+        baseBranch: 'dev',
+        retryDelaysMs: [150, 300, 500],
+      });
+      createdWorktreeDirs.add(dirname(wt.path));
+      assert.equal(existsSync(wt.path), true);
+      assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.merge`), null);
+    } finally {
+      clearTimeout(timer);
+      rmSync(lockPath, { force: true });
+    }
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createIssueWorktree serializes parallel calls for the same repo and handles leftover branches (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    // Simulate a leftover branch from an earlier failed attempt
+    execFileSync('git', ['branch', 'agent/206-leftover', 'origin/dev'], { cwd: repoDir });
+
+    const results = await Promise.all([
+      createIssueWorktree(repoDir, { branchName: 'agent/206-leftover', baseBranch: 'dev' }),
+      createIssueWorktree(repoDir, { branchName: 'agent/206-parallel-1', baseBranch: 'dev' }),
+      createIssueWorktree(repoDir, { branchName: 'agent/206-parallel-2', baseBranch: 'dev' }),
+      createIssueWorktree(repoDir, { branchName: 'agent/206-parallel-3', baseBranch: 'dev' }),
+    ]);
+
+    for (const wt of results) {
+      createdWorktreeDirs.add(dirname(wt.path));
+      assert.equal(existsSync(wt.path), true);
+      assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.remote`), null);
+      assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.merge`), null);
+    }
+    assert.equal(results[0]!.branch, 'agent/206-leftover-2');
+    assert.equal(new Set(results.map((r) => r.path)).size, 4);
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GitHubIssueWatcher starts two issues in one poll on same repo without lock error while running agents in parallel (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    const issueA = makeIssue({ number: 401, title: 'First parallel task', labels: ['agent:grok'] });
+    const issueB = makeIssue({ number: 402, title: 'Second parallel task', labels: ['agent:grok'] });
+    const fakeGh = makeFakeGitHubApi([issueA, issueB]);
+
+    let activeAgents = 0;
+    let maxConcurrentAgents = 0;
+    let bothStartedResolve: (() => void) | null = null;
+    const bothStarted = new Promise<void>((resolve) => {
+      bothStartedResolve = resolve;
+    });
+
+    const watcher = new GitHubIssueWatcher({
+      github: fakeGh.api,
+      getToken: () => 'ghp_123456789012345678901234567890',
+      getSettings: () => makeWatcherTestSettings({ maxConcurrent: 2 }),
+      getProjects: () => [{ ...makeWatcherTestProject(), rootPath: repoDir }],
+      loadTasks: () => [],
+      saveTasks: () => {},
+      isAgentAvailable: async () => true,
+      fetchAgentModels: async () => [],
+      createIssueWorktree: async (rp, opts) => {
+        const wt = await createIssueWorktree(rp, opts);
+        createdWorktreeDirs.add(dirname(wt.path));
+        return wt;
+      },
+      getWorktreeChangeState: async () => ({
+        aheadCommits: 1,
+        uncommittedSafeFiles: [],
+        skippedSecretFiles: [],
+      }),
+      commitSafeWorktreeChanges: async () => null,
+      pushWorktreeBranch: async () => {},
+      hasAgentsMd: () => false,
+      createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+        id: `sess-${worktreeId}`,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        model,
+        threadId: `sess-${worktreeId}`,
+        handoffGroupId: `sess-${worktreeId}`,
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+      runSessionTurn: async ({ onEvent }) => {
+        activeAgents += 1;
+        maxConcurrentAgents = Math.max(maxConcurrentAgents, activeAgents);
+        if (activeAgents === 2) bothStartedResolve?.();
+        await Promise.race([bothStarted, new Promise((r) => setTimeout(r, 2000))]);
+        activeAgents -= 1;
+        onEvent({ id: 'ev-idle', ts: 2, type: 'status', state: 'idle' });
+      },
+      stopSessionTurn: async () => {},
+    });
+
+    await watcher.pollOnce();
+    await watcher.waitForActiveRuns();
+
+    assert.equal(maxConcurrentAgents, 2, 'agents should still run in parallel');
+    assert.ok(issueA.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+    assert.ok(issueB.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+    assert.equal(fakeGh.createdPrs.length, 2);
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });
