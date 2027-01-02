@@ -12,6 +12,7 @@ import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { FloatingReader } from './components/FloatingReader';
 import { UiSetupModal } from './components/UiSetupModal';
+import { WorkflowsModal } from './components/WorkflowsModal';
 import { SoundboardFloatingPill, SoundboardPopover } from './components/SoundboardPopover';
 import { UserAvatar } from './components/UserAvatar';
 import { WorkspaceHeaderControls } from './components/WorkspaceHeaderControls';
@@ -227,6 +228,9 @@ export function App() {
     const offPartyEv = window.partyvibe.onPartyEvent((msg) => {
       handlePartyEvent(msg);
     });
+    const offReviewState = window.partyvibe.onReviewState?.((reviewState) => {
+      useAdeStore.getState().setReviewState(reviewState);
+    });
     const offPartyChatWin = window.partyvibe.onPartyChatWindowState?.((st) => {
       setPartyChatPoppedOut(Boolean(st.open));
     });
@@ -292,6 +296,7 @@ export function App() {
       offCodeGraph();
       offPartySnap();
       offPartyEv();
+      offReviewState?.();
       offPartyChatWin?.();
       offSpeaking();
       offNotification?.();
@@ -512,6 +517,7 @@ export function App() {
         />
       )}
       <UiSetupModal />
+      <WorkflowsModal />
       <ConfirmDialog />
       <SoundboardPopover open={soundboardOpen} onClose={() => setSoundboardOpen(false)} />
       <SoundboardFloatingPill />

@@ -34,6 +34,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  Workflow,
   X,
 } from 'lucide-react';
 import {
@@ -45,6 +46,7 @@ import {
   type RemoteWorktree,
   type SessionMode,
   type SpaceRole,
+  type WorkflowSnapshot,
   type WorktreeVisibility,
 } from '@partyvibe/shared';
 import { voiceManager } from '../services/voiceManager';
@@ -145,6 +147,8 @@ function buildSessionTree(
 
 export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () => void } = {}) {
   const [githubWatcher, setGithubWatcher] = useState<GitHubWatcherSnapshot | null>(null);
+  const [workflowsSnap, setWorkflowsSnap] = useState<WorkflowSnapshot | null>(null);
+  const openWorkflowsModal = useAdeStore((s) => s.openWorkflowsModal);
 
   useEffect(() => {
     let active = true;
@@ -157,9 +161,19 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
     const unsub = window.partyvibe.onGitHubWatcherState((snap) => {
       setGithubWatcher(snap);
     });
+    void window.partyvibe
+      .workflowsGetSnapshot?.()
+      .then((snap) => {
+        if (active && snap) setWorkflowsSnap(snap);
+      })
+      .catch(() => {});
+    const unsubWf = window.partyvibe.onWorkflowsState?.((snap) => {
+      setWorkflowsSnap(snap);
+    });
     return () => {
       active = false;
       unsub();
+      unsubWf?.();
     };
   }, []);
   const {
@@ -808,31 +822,38 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                     const isSessActive = isActive && activeSid === sess.id;
                                     const mode = sess.mode ?? 'chat';
                                     const isHelper = sess.sessionKind === 'helper';
+                                    const isWorkflowStep = Boolean(sess.workflowRunId);
                                     const sessStatus = agentStatusBySession[sess.id] ?? 'idle';
                                     const isSessRunning =
                                       sessStatus === 'thinking' ||
                                       sessStatus === 'tool_running' ||
                                       sessStatus === 'waiting_input' ||
                                       (isHelper && sess.helperStatus === 'running');
-                                    const ModeIcon = isHelper
-                                      ? Users
-                                      : mode === 'tui'
-                                        ? SquareTerminal
-                                        : mode === 'pty'
-                                          ? Terminal
-                                          : MessageSquare;
-                                    const modeLabel = isHelper
-                                      ? 'Напарник'
-                                      : mode === 'tui'
-                                        ? 'TUI'
-                                        : mode === 'pty'
-                                          ? 'Терминал'
-                                          : 'ChatUI';
-                                    const tooltip = isHelper
-                                      ? `Напарник (${sess.agentType}) · ${sess.helperStatus ?? 'running'}${sess.helperSummary ? ` — ${sess.helperSummary.slice(0, 120)}` : ''}`
-                                      : sess.handoffSourceMode
-                                        ? `${modeLabel} (${sess.agentType}) · передано из ${sess.handoffSourceMode.toUpperCase()}`
-                                        : `${modeLabel} (${sess.agentType})`;
+                                    const ModeIcon = isWorkflowStep
+                                      ? Workflow
+                                      : isHelper
+                                        ? Users
+                                        : mode === 'tui'
+                                          ? SquareTerminal
+                                          : mode === 'pty'
+                                            ? Terminal
+                                            : MessageSquare;
+                                    const modeLabel = isWorkflowStep
+                                      ? 'Workflow'
+                                      : isHelper
+                                        ? 'Напарник'
+                                        : mode === 'tui'
+                                          ? 'TUI'
+                                          : mode === 'pty'
+                                            ? 'Терминал'
+                                            : 'ChatUI';
+                                    const tooltip = isWorkflowStep
+                                      ? `Шаг workflow (${sess.agentType}) · ${sess.helperStatus ?? 'running'}${sess.helperSummary ? ` — ${sess.helperSummary.slice(0, 120)}` : ''}`
+                                      : isHelper
+                                        ? `Напарник (${sess.agentType}) · ${sess.helperStatus ?? 'running'}${sess.helperSummary ? ` — ${sess.helperSummary.slice(0, 120)}` : ''}`
+                                        : sess.handoffSourceMode
+                                          ? `${modeLabel} (${sess.agentType}) · передано из ${sess.handoffSourceMode.toUpperCase()}`
+                                          : `${modeLabel} (${sess.agentType})`;
                                     const indentPx = Math.min(depth, 3) * 14;
                                     return (
                                       <div
@@ -1986,7 +2007,37 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
           </button>
         )}
 
-      {/* Global bottom sticky bar (Friends + Usage popovers) */}
+      {/* Compact Workflows status strip */}
+      <button
+        type="button"
+        onClick={() => openWorkflowsModal()}
+        className="flex h-7 w-full shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3 text-left text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        title="Открыть Workflows (сценарии и запуски)"
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <Workflow
+            className={`size-3.5 shrink-0 ${
+              workflowsSnap?.runs.some((r) => r.status === 'running')
+                ? 'text-[var(--accent)]'
+                : 'text-[var(--text-muted)]'
+            }`}
+          />
+          <span className="truncate font-medium">Workflows</span>
+        </span>
+        <span className="shrink-0 font-mono-code text-[11px] text-[var(--text-muted)] tabular">
+          {(() => {
+            if (!workflowsSnap) return '0';
+            const running = workflowsSnap.runs.filter(
+              (r) => r.status === 'running' || r.status === 'queued',
+            ).length;
+            if (running > 0) return `${running} в работе`;
+            const validCount = workflowsSnap.workflows.filter((w) => w.valid).length;
+            return `${validCount}`;
+          })()}
+        </span>
+      </button>
+
+      {/* Global bottom sticky bar (Friends + Usage popovers, Discord-style) */}
       <div
         ref={stickyBarRef}
         className="flex shrink-0 items-center gap-1 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] px-2.5 py-2"

@@ -4,9 +4,11 @@ import {
   AGENT_DRAFT_TEXT_LIMIT,
   AgentEventRedactor,
   isSecretFile,
+  redactAgentEvent,
   redactDraft,
   redactSecrets,
   REMOTE_TERMINAL_BUFFER_LIMIT,
+  sanitizeReviewText,
   type AgentEvent,
   type AgentType,
   type AssignableSpaceRole,
@@ -26,6 +28,7 @@ import {
   type SoundboardSoundId,
   type StreamInfo,
   type TerminalChannel,
+  type UnifiedSessionRecord,
   type WatcherActivity,
 } from '@partyvibe/shared';
 import { listFileTree, readWorktreeFile } from './fs-service';
@@ -40,6 +43,7 @@ import {
 import type { LocalStateStore } from './store';
 import type { DesktopRestart } from '../preload';
 import type { ThreadTarget } from '../preload/collaboration';
+import type { ReviewSyncPayload } from './review-service';
 import { forwardPreviewRequest, type TunnelHttpResponse } from './tunnel-proxy';
 
 interface PendingRpc {
@@ -746,6 +750,55 @@ export class PartyNetworkClient {
     run.publish({ type: 'status', state: 'idle', id: crypto.randomUUID(), ts: Date.now() });
   }
 
+  /**
+   * Publishes a standalone event (e.g. workflow_update or workflow report) to the active
+   * Party space when the worktree is shared as 'party' and the session is NOT private.
+   */
+  publishStandaloneSessionEvent(
+    localWorktreeId: string,
+    session: UnifiedSessionRecord,
+    event: AgentEvent,
+  ): boolean {
+    if (session.privateChat) return false;
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected) return false;
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') return false;
+    const redacted = redactAgentEvent(event);
+    return this.sendWs({
+      type: 'agent.event',
+      spaceId,
+      localWorktreeId,
+      event: {
+        ...redacted,
+        thread: { id: session.threadId, agentType: session.agentType },
+      },
+    });
+  }
+
+  announceWorkflowToParty(
+    localWorktreeId: string,
+    privateChat: boolean,
+    message: string,
+  ): { sent: boolean; reason?: string } {
+    if (privateChat) return { sent: false, reason: 'private_chat' };
+    const clean = redactSecrets(message.trim());
+    if (!clean) return { sent: false, reason: 'empty' };
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected) {
+      return { sent: false, reason: 'not_connected' };
+    }
+    const meta = this.worktreeMetaByLocalId.get(localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) !== 'party') {
+      return { sent: false, reason: 'worktree_not_shared' };
+    }
+    if (this.submissionsPaused()) {
+      return { sent: false, reason: 'paused' };
+    }
+    const sent = this.sendWs({ type: 'party.chat', spaceId, text: clean });
+    return sent ? { sent: true } : { sent: false, reason: 'send_failed' };
+  }
+
   private clearSharedRuns() {
     this.sharedRuns.clear();
     this.agentStatus.clear();
@@ -1356,6 +1409,37 @@ export class PartyNetworkClient {
         !this.sendWs({ type: 'side.comment', worktreeId, anchorType, anchorId, text, emoji })) {
       throw new Error('Комментарий не отправлен. Попробуй после подключения.');
     }
+  }
+
+  syncReviewComments(payload: ReviewSyncPayload): boolean {
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected || this.submissionsPaused()) return false;
+    const meta = this.worktreeMetaByLocalId.get(payload.localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) === 'private') return false;
+
+    const safeComments = payload.comments
+      .filter((c) => !isSecretFile(c.reviewMeta.file))
+      .map((c) => ({
+        id: c.id,
+        anchorId: c.anchorId,
+        text: sanitizeReviewText(c.text, redactSecrets).slice(0, 1000),
+        reviewMeta: {
+          ...c.reviewMeta,
+          ...(c.reviewMeta.suggestion
+            ? { suggestion: sanitizeReviewText(c.reviewMeta.suggestion, redactSecrets).slice(0, 1000) }
+            : {}),
+        },
+      }))
+      .filter((c) => Boolean(c.text.trim()));
+
+    return this.sendWs({
+      type: 'review.sync',
+      spaceId,
+      localWorktreeId: payload.localWorktreeId,
+      reviewId: payload.reviewId,
+      stale: payload.stale,
+      comments: safeComments,
+    });
   }
 
   callRpc<T>(
