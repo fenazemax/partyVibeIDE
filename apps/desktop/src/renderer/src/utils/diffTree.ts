@@ -16,13 +16,14 @@ export type DiffTreeNode =
 
 function compareNodes(a: DiffTreeNode, b: DiffTreeNode): number {
   if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-  const byName = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-  if (byName !== 0) return byName;
-  // Numeric collation treats names like "01" and "1" as equal; tie-break on the
-  // raw name and path so the tree does not depend on the input file order.
-  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
-  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
-  return 0;
+  const collated = a.name.localeCompare(b.name, undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  });
+  if (collated !== 0) return collated;
+  // Numeric/case-insensitive collation treats e.g. "0/a" and "00/a" as equal;
+  // fall back to code-unit order so the tree stays independent of input order.
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 }
 
 function sortTree(nodes: DiffTreeNode[]): void {
@@ -32,22 +33,22 @@ function sortTree(nodes: DiffTreeNode[]): void {
   }
 }
 
+function compareFileSummaries(a: DiffFileSummary, b: DiffFileSummary): number {
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  if (a.status !== b.status) return a.status < b.status ? -1 : 1;
+  if (a.additions !== b.additions) return a.additions - b.additions;
+  if (a.deletions !== b.deletions) return a.deletions - b.deletions;
+  return Number(a.isSecret) - Number(b.isSecret);
+}
+
 /**
  * Builds a VS Code-like collapsible folder tree from the flat git diff summary.
  * Paths use forward slashes; Windows separators are normalized defensively.
  */
-function isPreferredFile(candidate: DiffFileSummary, current: DiffFileSummary): boolean {
-  if (candidate.path !== current.path) return candidate.path < current.path;
-  if (candidate.status !== current.status) return candidate.status < current.status;
-  if (candidate.additions !== current.additions) return candidate.additions < current.additions;
-  if (candidate.deletions !== current.deletions) return candidate.deletions < current.deletions;
-  return candidate.isSecret === false && current.isSecret === true;
-}
-
 export function buildDiffTree(files: readonly DiffFileSummary[]): DiffTreeNode[] {
   const roots: DiffTreeNode[] = [];
   const directories = new Map<string, Extract<DiffTreeNode, { kind: 'dir' }>>();
-  const seen = new Map<string, DiffFileSummary>();
+  const leaves = new Map<string, Extract<DiffTreeNode, { kind: 'file' }>>();
 
   const childrenFor = (segments: string[]): DiffTreeNode[] => {
     let children = roots;
@@ -68,20 +69,24 @@ export function buildDiffTree(files: readonly DiffFileSummary[]): DiffTreeNode[]
   for (const file of files) {
     const normalized = file.path.replace(/\\/g, '/').replace(/^\/+/, '');
     if (!normalized) continue;
-    const current = seen.get(normalized);
-    if (!current || isPreferredFile(file, current)) seen.set(normalized, file);
-  }
-
-  for (const [normalized, file] of seen) {
+    const existing = leaves.get(normalized);
+    if (existing) {
+      // Pick a deterministic representative when several raw paths normalize
+      // to the same tree path, so input order never changes the result.
+      if (compareFileSummaries(file, existing.file) < 0) existing.file = file;
+      continue;
+    }
     const segments = normalized.split('/').filter(Boolean);
     const name = segments.pop();
     if (!name) continue;
-    childrenFor(segments).push({
+    const leaf: Extract<DiffTreeNode, { kind: 'file' }> = {
       kind: 'file',
       name,
       path: normalized,
       file,
-    });
+    };
+    leaves.set(normalized, leaf);
+    childrenFor(segments).push(leaf);
   }
 
   sortTree(roots);

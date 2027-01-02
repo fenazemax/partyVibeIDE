@@ -26,6 +26,7 @@ export interface AcpTurnState {
   toolNamesByCallId: Map<string, string>;
   bgTasks: Map<string, AgentBackgroundTask>;
   model?: string;
+  lastContextUsage?: { usedTokens: number; contextWindow?: number };
 }
 
 export function createAcpTurnState(model?: string): AcpTurnState {
@@ -248,14 +249,23 @@ export function parseAcpSessionUpdate(
           ? update.contextWindow
           : undefined;
     if (usedRaw !== undefined && Number.isFinite(usedRaw) && usedRaw >= 0) {
+      const usedTokens = Math.round(usedRaw);
+      const contextWindow =
+        sizeRaw !== undefined && Number.isFinite(sizeRaw) && sizeRaw > 0
+          ? Math.round(sizeRaw)
+          : undefined;
+      if (state) {
+        state.lastContextUsage = {
+          usedTokens,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+        };
+      }
       events.push({
         id: makeId(),
         ts,
         type: 'context_usage',
-        usedTokens: Math.round(usedRaw),
-        ...(sizeRaw !== undefined && Number.isFinite(sizeRaw) && sizeRaw > 0
-          ? { contextWindow: Math.round(sizeRaw) }
-          : {}),
+        usedTokens,
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
       });
     }
     return events;
@@ -288,17 +298,83 @@ export function parseAcpSessionUpdate(
       ...(summary ? { summary } : {}),
     });
     if (postTokens !== undefined) {
+      const contextWindow = state?.lastContextUsage?.contextWindow;
+      if (state) {
+        state.lastContextUsage = {
+          usedTokens: postTokens,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+        };
+      }
       events.push({
         id: makeId(),
         ts,
         type: 'context_usage',
         usedTokens: postTokens,
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
       });
     }
     return events;
   }
 
   return events;
+}
+
+export function parseAcpPromptUsage(promptResult: unknown): {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+} | null {
+  if (!promptResult || typeof promptResult !== 'object') return null;
+  const usageObj = (promptResult as Record<string, unknown>).usage;
+  if (!usageObj || typeof usageObj !== 'object') return null;
+  const u = usageObj as Record<string, unknown>;
+  const asPositive = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? Math.round(value)
+      : undefined;
+  const inputTokens = asPositive(u.inputTokens ?? u.input_tokens);
+  const outputTokens = asPositive(u.outputTokens ?? u.output_tokens);
+  const cacheReadTokens = asPositive(
+    u.cachedReadTokens ??
+      u.cached_read_tokens ??
+      u.cacheReadTokens ??
+      u.cache_read_tokens ??
+      u.cache_read_input_tokens,
+  );
+  if (inputTokens === undefined && outputTokens === undefined && cacheReadTokens === undefined) {
+    return null;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+  };
+}
+
+/**
+ * `session/prompt` reports usage summed across every model step of the turn.
+ * It must never replace the context fill measured by ACP `usage_update`; it is
+ * only attached as turn breakdown while `usedTokens` stays from the last
+ * `usage_update` / compaction measurement.
+ */
+export function buildAcpPromptUsageEvent(
+  promptResult: unknown,
+  state: AcpTurnState,
+  opts: { model?: string; ts?: number } = {},
+): Extract<AgentEvent, { type: 'context_usage' }> | null {
+  const breakdown = parseAcpPromptUsage(promptResult);
+  if (!breakdown) return null;
+  const context = state.lastContextUsage;
+  if (!context) return null;
+  return {
+    id: makeId(),
+    ts: opts.ts ?? Date.now(),
+    type: 'context_usage',
+    usedTokens: context.usedTokens,
+    ...(context.contextWindow !== undefined ? { contextWindow: context.contextWindow } : {}),
+    ...breakdown,
+    ...(opts.model ? { model: opts.model } : {}),
+  };
 }
 
 export function splitAgyModelAndEffort(
@@ -801,28 +877,11 @@ export class AgyAcpSessionManager {
 
       if (isSuperseded()) return;
 
-      if (promptResult && typeof promptResult === 'object') {
-        const usageObj = (promptResult as Record<string, unknown>).usage;
-        if (usageObj && typeof usageObj === 'object') {
-          const u = usageObj as Record<string, unknown>;
-          const inp = typeof u.inputTokens === 'number' ? u.inputTokens : typeof u.input_tokens === 'number' ? u.input_tokens : 0;
-          const out = typeof u.outputTokens === 'number' ? u.outputTokens : typeof u.output_tokens === 'number' ? u.output_tokens : 0;
-          const cacheRead = typeof u.cachedReadTokens === 'number' ? u.cachedReadTokens : typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0;
-          const total = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out + cacheRead;
-          if (Number.isFinite(total) && total > 0) {
-            opts.emit({
-              id: makeId(),
-              ts: Date.now(),
-              type: 'context_usage',
-              usedTokens: Math.round(total),
-              ...(inp > 0 ? { inputTokens: Math.round(inp) } : {}),
-              ...(out > 0 ? { outputTokens: Math.round(out) } : {}),
-              ...(cacheRead > 0 ? { cacheReadTokens: Math.round(cacheRead) } : {}),
-              ...(opts.model ? { model: opts.model } : {}),
-            });
-          }
-        }
-      }
+      const promptUsageEvent = buildAcpPromptUsageEvent(promptResult, active.state, {
+        model: opts.model,
+        ts: Date.now(),
+      });
+      if (promptUsageEvent) opts.emit(promptUsageEvent);
 
       if (!active.state.askedQuestionInTurn) {
         opts.emit({ id: makeId(), ts: Date.now(), type: 'assistant_text', messageId, delta: '', done: true });
