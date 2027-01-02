@@ -88,9 +88,14 @@ import {
 } from '../services/soundboard';
 import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
 import {
+  addAttentionChat,
+  attentionChatKey,
   buildAgentDoneNotification,
   buildAgentQuestionNotification,
+  clearAttentionChatsForWorktree,
+  pruneAttentionChatsForWorktree,
   questionNotificationId,
+  removeAttentionChat,
   shouldShowSystemNotification,
   type NotificationContext,
   type NotificationVisibility,
@@ -507,6 +512,7 @@ interface AdeState {
   pinThread: (target: ThreadRef | null) => void;
   sessionsByWorktree: Record<string, AgentChatSession[]>;
   activeSessionIdByWorktree: Record<string, string>;
+  attentionChatKeys: string[];
   chatEventsBySession: Record<string, AgentEvent[]>;
   agentStatusByWorktree: Record<string, AgentStatus>;
   agentStatusBySession: Record<string, AgentStatus>;
@@ -961,6 +967,12 @@ function closeSystemNotification(id: string): void {
   void Promise.resolve(api.closeNotification(id)).catch(() => {});
 }
 
+function setAttentionIndicatorInMain(active: boolean): void {
+  const api = typeof window !== 'undefined' ? window.partyvibe : undefined;
+  if (!api || typeof api.setAttentionIndicator !== 'function') return;
+  void Promise.resolve(api.setAttentionIndicator(active)).catch(() => {});
+}
+
 function cancelDraftExpiry(id: string) {
   clearTimeout(draftExpiry.get(id));
   draftExpiry.delete(id);
@@ -1020,6 +1032,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
   sessionsByWorktree: initialPersistedSessions.sessionsByWorktree,
   activeSessionIdByWorktree: initialPersistedSessions.activeSessionIdByWorktree,
+  attentionChatKeys: [],
   chatEventsBySession: initialPersistedSessions.chatEventsBySession,
   agentStatusByWorktree: {},
   agentStatusBySession: {},
@@ -1096,6 +1109,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   applySessionsChanged: ({ worktreeId, sessions, activeSessionId }) => {
     if (!worktreeId) return;
     const mapped = sessions.map(fromUnifiedSessionRecord);
+    let attentionCleared = false;
     set((s) => {
       const existing = s.sessionsByWorktree[worktreeId] ?? [];
       const mappedIds = new Set(mapped.map((item) => item.id));
@@ -1122,11 +1136,21 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         activeSessionIdByWorktree: nextActiveByWorktree,
         chatEventsBySession: s.chatEventsBySession,
       });
+      const nextAttentionChatKeys = pruneAttentionChatsForWorktree(
+        s.attentionChatKeys,
+        worktreeId,
+        mergedList.map((item) => item.id),
+      );
+      if (s.attentionChatKeys.length > 0 && nextAttentionChatKeys.length === 0) {
+        attentionCleared = true;
+      }
       return {
         sessionsByWorktree: nextSessionsByWorktree,
         activeSessionIdByWorktree: nextActiveByWorktree,
+        attentionChatKeys: nextAttentionChatKeys,
       };
     });
+    if (attentionCleared) setAttentionIndicatorInMain(false);
   },
 
   applySessionHandoff: (result) => {
@@ -2753,6 +2777,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const state = get();
     const { worktreeId, chatId, mode, state: doneState, eventId, detail } = payload;
     if (shouldShowSystemNotification(notificationVisibility(state), worktreeId, chatId, mode)) {
+      const nextAttention = addAttentionChat(
+        state.attentionChatKeys,
+        attentionChatKey(worktreeId, chatId),
+      );
+      if (nextAttention !== state.attentionChatKeys) {
+        set({ attentionChatKeys: nextAttention });
+        if (state.attentionChatKeys.length === 0) setAttentionIndicatorInMain(true);
+      }
       const notification = buildAgentDoneNotification({
         worktreeId,
         chatId,
@@ -2848,10 +2880,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         lastOpenCodeModel: get().defaultOpenCodeModel,
       });
     }
+    const hadAttention = get().attentionChatKeys.length > 0;
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
       worktreePrefsById: nextPrefs,
+      attentionChatKeys: tree
+        ? clearAttentionChatsForWorktree(s.attentionChatKeys, tree.id)
+        : s.attentionChatKeys,
     }));
+    if (hadAttention && get().attentionChatKeys.length === 0) {
+      setAttentionIndicatorInMain(false);
+    }
     void window.partyvibe.partyPublishWorktrees();
     if (get().activeWorktree?.path === worktreePath) {
       await get().selectWorktree(wts[0] ?? null);
@@ -2888,6 +2927,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     let sessionsByWorktree = state.sessionsByWorktree;
     let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
+    let attentionChatKeys = state.attentionChatKeys;
     let worktreePrefsById = state.worktreePrefsById;
     let activePrefs: WorktreePrefs | undefined;
 
@@ -2947,6 +2987,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
 
       const sessionMode: SessionMode = session.mode ?? 'chat';
+      attentionChatKeys = removeAttentionChat(
+        attentionChatKeys,
+        attentionChatKey(wt.id, session.id),
+      );
 
       if (existingPrefs !== prefs) {
         worktreePrefsById = { ...worktreePrefsById, [wt.id]: prefs };
@@ -2992,14 +3036,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const selection = {
       sessionsByWorktree,
       activeSessionIdByWorktree,
+      attentionChatKeys,
       worktreePrefsById,
       ...(activePrefs
         ? deriveActiveWorktreeView(activePrefs, state.defaultOpenCodeModel, activeSelectedSession)
         : {}),
     };
+    const attentionCleared = state.attentionChatKeys.length > 0 && attentionChatKeys.length === 0;
     if (sameWorktree) {
       // Changing chats must not close the editor, restart file watches or discard edits.
       set(selection);
+      if (attentionCleared) setAttentionIndicatorInMain(false);
       return;
     }
     fileRequest++;
@@ -3020,6 +3067,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       openFileDirty: false,
       remoteFileError: null,
     });
+    if (attentionCleared) setAttentionIndicatorInMain(false);
     void window.partyvibe.partyWatchWorktree(null);
     await window.partyvibe.watchWorktree(
       wt ? { worktreePath: wt.path, worktreeId: wt.id } : null,
@@ -3088,6 +3136,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(formatUiError(err, { action: 'удалить сессию OpenCode', subject: 'OpenCode' })));
     void window.partyvibe.clearAgentSession?.(sessionId)?.catch?.(() => {});
     void window.partyvibe.deleteSession?.(sessionId)?.catch?.(() => {});
+    const hadAttention = get().attentionChatKeys.length > 0;
     set((s) => {
       // Promote direct children to root sessions so deleting a parent never loses child handoffs.
       const remaining = (s.sessionsByWorktree[worktreeId] ?? [])
@@ -3124,6 +3173,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return {
         sessionsByWorktree: nextSessions,
         activeSessionIdByWorktree: nextActive,
+        attentionChatKeys: removeAttentionChat(
+          s.attentionChatKeys,
+          attentionChatKey(worktreeId, sessionId),
+        ),
         chatEventsBySession: nextBySession,
         agentStatusBySession: nextStatusBySession,
         agentStatusByWorktree: { ...s.agentStatusByWorktree, [worktreeId]: nextWorktreeStatus },
@@ -3133,6 +3186,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           : {}),
       };
     });
+    if (hadAttention && get().attentionChatKeys.length === 0) {
+      setAttentionIndicatorInMain(false);
+    }
   },
 
   selectRemoteWorktree: async (rwt, threadId) => {
@@ -4101,8 +4157,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     let shouldDrainChatId: string | null = null;
     let notificationToShow: AgentNotificationPayload | null = null;
     let soundToPlay: 'done' | 'error' | 'question' | null = null;
+    let attentionActivated = false;
     const notificationsToClose: string[] = [];
     set((state) => {
+      let nextAttentionChatKeys = state.attentionChatKeys;
       // Local replies stay with the chat that sent the prompt, even if the user
       // switched cards mid-turn. Spectator events stay outside local persisted sessions.
       if (chatId && !state.sessionsByWorktree[worktreeId]?.some((s) => s.id === chatId)) return state;
@@ -4137,6 +4195,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
                 chatId,
               )
             ) {
+              const nextAttention = addAttentionChat(
+                state.attentionChatKeys,
+                attentionChatKey(worktreeId, chatId),
+              );
+              if (nextAttention !== state.attentionChatKeys) {
+                nextAttentionChatKeys = nextAttention;
+                if (state.attentionChatKeys.length === 0) attentionActivated = true;
+              }
               notificationToShow = buildAgentDoneNotification({
                 worktreeId,
                 chatId,
@@ -4184,6 +4250,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             : undefined;
         return {
           agentStatusBySession: nextStatusBySession,
+          attentionChatKeys: nextAttentionChatKeys,
           ...(nextBackgroundTasksByChat ? { backgroundTasksByChat: nextBackgroundTasksByChat } : {}),
           ...(chatId
             ? {
@@ -4228,6 +4295,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
                 chatId,
               )
             ) {
+              const nextAttention = addAttentionChat(
+                state.attentionChatKeys,
+                attentionChatKey(worktreeId, chatId),
+              );
+              if (nextAttention !== state.attentionChatKeys) {
+                nextAttentionChatKeys = nextAttention;
+                if (state.attentionChatKeys.length === 0) attentionActivated = true;
+              }
               notificationToShow = buildAgentQuestionNotification({
                 worktreeId,
                 chatId,
@@ -4241,6 +4316,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           }
         }
         return {
+          attentionChatKeys: nextAttentionChatKeys,
           pendingQuestionsByChat: {
             ...state.pendingQuestionsByChat,
             [key]: [...existing, event],
@@ -4367,6 +4443,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
 
     for (const id of notificationsToClose) closeSystemNotification(id);
+    if (attentionActivated) setAttentionIndicatorInMain(true);
     if (notificationToShow) showSystemNotification(notificationToShow);
     if (soundToPlay) {
       const sbSettings = get().soundboardSettings;

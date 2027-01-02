@@ -157,6 +157,7 @@ export interface PartyVibeAPI {
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
   showNotification: (payload: AgentNotificationPayload) => Promise<boolean>;
   closeNotification: (id: string) => Promise<{ ok: boolean }>;
+  setAttentionIndicator: (active: boolean) => Promise<{ ok: boolean }>;
   onNotificationClick: (cb: (target: AgentNotificationTarget) => void) => () => void;
   takePendingNotificationClick: () => Promise<AgentNotificationTarget | null>;
 
@@ -755,6 +756,7 @@ const api: PartyVibeAPI = {
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
   showNotification: (payload) => ipcRenderer.invoke('notifications:show', payload),
   closeNotification: (id) => ipcRenderer.invoke('notifications:close', id),
+  setAttentionIndicator: (active) => ipcRenderer.invoke('notifications:setAttention', active === true),
   onNotificationClick: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, target: AgentNotificationTarget) => cb(target);
     ipcRenderer.on('notifications:clicked', listener);

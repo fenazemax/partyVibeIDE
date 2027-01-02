@@ -473,6 +473,77 @@ function resolveWindowIcon(): string | undefined {
   return candidates.find((p) => existsSync(p));
 }
 
+const ATTENTION_INDICATOR_DESCRIPTION = 'Агент завершил работу или ждёт ответа';
+let attentionIndicatorActive = false;
+let dockBaseIcon: Electron.NativeImage | null = null;
+
+function resolveResourceAsset(...parts: string[]): string | undefined {
+  const candidates = [
+    ...(app.isPackaged ? [join(process.resourcesPath, ...parts)] : []),
+    join(__dirname, '../../resources', ...parts),
+  ];
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
+function loadAttentionImage(...parts: string[]): Electron.NativeImage | null {
+  const assetPath = resolveResourceAsset(...parts);
+  if (!assetPath) return null;
+  const image = nativeImage.createFromPath(assetPath);
+  return image.isEmpty() ? null : image;
+}
+
+function resolveDockBaseIcon(): Electron.NativeImage | null {
+  if (dockBaseIcon) return dockBaseIcon;
+  const candidates = [
+    ...(app.isPackaged
+      ? [
+          join(process.resourcesPath, 'icon.icns'),
+          join(process.resourcesPath, 'electron.icns'),
+        ]
+      : []),
+    resolveResourceAsset('icon.png'),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    const image = nativeImage.createFromPath(candidate);
+    if (!image.isEmpty()) {
+      dockBaseIcon = image;
+      return image;
+    }
+  }
+  return null;
+}
+
+function applyAttentionOverlay(): void {
+  if (process.platform !== 'win32' || !mainWindow || mainWindow.isDestroyed()) return;
+  if (attentionIndicatorActive) {
+    const overlay = loadAttentionImage('attention', 'overlay.png');
+    if (overlay) mainWindow.setOverlayIcon(overlay, ATTENTION_INDICATOR_DESCRIPTION);
+  } else {
+    mainWindow.setOverlayIcon(null, '');
+  }
+}
+
+function setAttentionIndicator(active: boolean): { ok: boolean } {
+  const next = active === true;
+  if (next === attentionIndicatorActive) return { ok: true };
+  attentionIndicatorActive = next;
+  if (process.platform === 'win32') {
+    applyAttentionOverlay();
+  } else if (process.platform === 'darwin') {
+    const dock = app.dock;
+    if (!dock) return { ok: true };
+    if (next) {
+      const attentionIcon = loadAttentionImage('attention', 'dock.png');
+      const baseIcon = attentionIcon ? resolveDockBaseIcon() : null;
+      if (attentionIcon && baseIcon) dock.setIcon(attentionIcon);
+    } else if (dockBaseIcon) {
+      dock.setIcon(dockBaseIcon);
+    }
+  }
+  return { ok: true };
+}
+
 function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
@@ -609,6 +680,8 @@ function createWindow(): void {
       backgroundThrottling: false,
     },
   });
+
+  if (attentionIndicatorActive) applyAttentionOverlay();
 
   mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
     if (frameName === 'partyvibe-stream-popout' && (url === 'about:blank' || url === '')) {
@@ -1149,6 +1222,8 @@ function registerIpcHandlers(): void {
     if (typeof id === 'string') closeAgentNotification(id);
     return { ok: true };
   });
+  handleIpc('notifications:setAttention', (_e, active: boolean) =>
+    setAttentionIndicator(active === true));
   handleIpc('notifications:takePendingClick', () => {
     const target = pendingNotificationClick;
     pendingNotificationClick = null;
