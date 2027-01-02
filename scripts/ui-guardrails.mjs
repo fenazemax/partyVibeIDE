@@ -25,6 +25,18 @@ const TRANSITION_ALL = /\btransition-all\b/;
 const BIG_RADIUS = /\brounded-(?:2xl|3xl)\b|\brounded-\[(?:1[6-9]|[2-9]\d)px\]/;
 const FOREIGN_ICON_IMPORT =
   /from\s+['"](react-icons(?:\/[^'"]*)?|@heroicons\/react(?:\/[^'"]*)?|@radix-ui\/react-icons(?:\/[^'"]*)?|@tabler\/icons-react(?:\/[^'"]*)?|@phosphor-icons\/react(?:\/[^'"]*)?|@fortawesome\/[^'"]+|@iconify\/react|react-feather|feather-icons|@mdi\/react)['"]/;
+const FLAT_CONTROL_ROLE = /\brole=["'](?:tablist|radiogroup|tab)["']/;
+const RESTING_CARD_FILL = /(?<!hover:|focus:|focus-visible:|active:)bg-\[var\(--bg-(?:canvas|rail|elevated)\)\]/;
+const RESTING_CARD_BORDER = /(?<!hover:|focus:|focus-visible:|active:)border-\[var\(--border-(?:hairline|strong)\)\]/;
+
+/** Extract the JSX opening tag chunk around a line containing role="tablist|radiogroup|tab". */
+function extractOpeningTagSnippet(lines, index) {
+  let start = index;
+  while (start > Math.max(0, index - 8) && !lines[start].includes('<')) start -= 1;
+  let end = index;
+  while (end < Math.min(lines.length - 1, index + 12) && !lines[end].includes('>')) end += 1;
+  return lines.slice(start, end + 1).join(' ');
+}
 
 export const RULES = [
   {
@@ -81,6 +93,16 @@ export const RULES = [
     message: 'Import icons from lucide-react. Do not add another icon package.',
     test: (line) => FOREIGN_ICON_IMPORT.test(line),
   },
+  {
+    id: 'no-boxed-flat-controls',
+    title: 'Segmented controls and tabs must stay flat',
+    message: 'Tabs and segmented controls (role="tablist"|"radiogroup"|"tab") must be flat: transparent at rest without border or card surface fill. Use utils/flatControls.ts.',
+    test: (line, lines, index) => {
+      if (!FLAT_CONTROL_ROLE.test(line)) return false;
+      const tag = extractOpeningTagSnippet(lines, index);
+      return RESTING_CARD_FILL.test(tag) || RESTING_CARD_BORDER.test(tag);
+    },
+  },
 ];
 
 function parseArgs(argv) {
@@ -133,7 +155,7 @@ export function scanText(relativeFile, source, rulesConfig = {}) {
     if (ruleConfig?.allowFiles?.includes(relativeFile)) continue;
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index];
-      if (rule.test(line)) {
+      if (rule.test(line, lines, index)) {
         findings.push({
           rule: rule.id,
           file: relativeFile,

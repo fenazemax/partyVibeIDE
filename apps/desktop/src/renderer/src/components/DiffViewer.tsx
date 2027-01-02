@@ -18,6 +18,7 @@ import {
   UnfoldVertical,
 } from 'lucide-react';
 import { normalizeReviewFilePath, type FileDiffDetail } from '@partyvibe/shared';
+import { FLAT_TABLIST, flatIconButton, flatTabButton } from '../utils/flatControls';
 import { ReviewFindingCard, type DisplayReviewFinding } from './ReviewControls';
 import {
   buildDiffDocument,
@@ -782,23 +783,23 @@ export function DiffViewer({
         <div className="flex shrink-0 items-center gap-1.5">
           {/* Prev / Next Change Navigation */}
           {doc && doc.changeCount > 0 && (
-            <div className="inline-flex items-center rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1 py-0.5">
+            <div className="inline-flex items-center gap-0.5">
               <button
                 type="button"
                 onClick={() => jumpToChange(-1)}
-                className="rounded p-0.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className={`${flatIconButton(false)} h-6 w-6`}
                 title="Предыдущее изменение (Shift+F7 / Alt+↑)"
                 aria-label="Предыдущее изменение"
               >
                 <ChevronUp className="h-3.5 w-3.5" />
               </button>
-              <span className="px-1.5 font-mono-code tabular text-[11px] text-[var(--text-muted)]">
+              <span className="px-1 font-mono-code tabular text-[11px] text-[var(--text-muted)]">
                 {activeChangeIdx >= 0 ? activeChangeIdx + 1 : 0}/{doc.changeCount}
               </span>
               <button
                 type="button"
                 onClick={() => jumpToChange(1)}
-                className="rounded p-0.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className={`${flatIconButton(false)} h-6 w-6`}
                 title="Следующее изменение (F7 / Alt+↓)"
                 aria-label="Следующее изменение"
               >
@@ -812,7 +813,7 @@ export function DiffViewer({
             <button
               type="button"
               onClick={toggleExpandAll}
-              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={flatIconButton(false)}
               title={allExpanded ? 'Свернуть неизменённый контекст' : 'Развернуть весь контекст'}
               aria-label={allExpanded ? 'Свернуть контекст' : 'Развернуть весь контекст'}
             >
@@ -827,18 +828,14 @@ export function DiffViewer({
           {/* Unified / Split Toggle */}
           <div
             role="tablist"
-            className="inline-flex rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12px]"
+            className={FLAT_TABLIST}
           >
             <button
               type="button"
               role="tab"
               aria-selected={mode === 'unified'}
               onClick={diffOnly ? undefined : () => onModeChange('unified')}
-              className={`rounded px-2 py-0.5 transition-colors ${
-                mode === 'unified'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
+              className={`${flatTabButton(mode === 'unified')} px-2 py-0.5 text-[12px]`}
             >
               Unified
             </button>
@@ -848,11 +845,7 @@ export function DiffViewer({
               aria-selected={mode === 'split'}
               disabled={diffOnly}
               onClick={() => onModeChange('split')}
-              className={`rounded px-2 py-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                mode === 'split'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] enabled:hover:text-[var(--text-primary)]'
-              }`}
+              className={`${flatTabButton(mode === 'split')} px-2 py-0.5 text-[12px]`}
             >
               Split
             </button>

@@ -11,6 +11,7 @@ import { voiceManager } from '../services/voiceManager';
 import { disposeTinyAsrWorker } from '../services/sttEngine';
 import { useAdeStore } from '../store/adeStore';
 import { formatUiError } from '../utils/errors';
+import { FLAT_TABLIST, flatTabButton } from '../utils/flatControls';
 
 const CLOUD_PRESETS = [
   {
@@ -265,7 +266,7 @@ export function VoiceSettingsSection() {
           <div
             role="radiogroup"
             aria-label="Движок распознавания речи"
-            className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12.5px]"
+            className={FLAT_TABLIST}
           >
             {(
               [
@@ -281,11 +282,7 @@ export function VoiceSettingsSection() {
                   role="radio"
                   aria-checked={active}
                   onClick={() => void updateSettings({ provider: opt.id })}
-                  className={`rounded-md px-3 py-1.5 font-medium transition-colors duration-150 ${
-                    active
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
+                  className={`${flatTabButton(active)} px-3 py-1.5`}
                 >
                   {opt.label}
                 </button>
