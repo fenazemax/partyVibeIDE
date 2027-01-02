@@ -1,14 +1,19 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import type {
   AgentEvent,
   AgentType,
   HelperStatus,
   UnifiedSessionRecord,
+  WorkflowDefinition,
+  WorkflowRunRecord,
+  WorkflowScope,
+  WorkflowValidationResult,
 } from '@partyvibe/shared';
 import type { UnifiedSessionStore } from './session-store';
+import { parseWorkflowSource } from './workflow-meta';
 
 export const MAX_HELPER_DEPTH = 1;
 export const MAX_CONCURRENT_HELPERS_PER_WORKTREE = 4;
@@ -59,6 +64,19 @@ export interface HelperBridgeCallbacks {
     sizeBytes: number;
     caption?: string;
   }>;
+  workflows?: {
+    list: (opts: { sessionId: string; worktreeId?: string }) => Promise<WorkflowDefinition[]>;
+    run: (opts: {
+      sessionId: string;
+      worktreeId: string;
+      name: string;
+      scope?: WorkflowScope;
+      inputs?: Record<string, unknown>;
+    }) => Promise<WorkflowRunRecord>;
+    status: (runId: string) => Promise<WorkflowRunRecord | null>;
+    stop: (runId: string) => Promise<{ ok: boolean }>;
+    validate?: (opts: { filePath: string; cwd?: string }) => Promise<WorkflowValidationResult>;
+  };
 }
 
 interface ActiveHelperMeta {
@@ -84,6 +102,12 @@ export function buildParentHelpersInstruction(): string {
     '- Отправить доп. сообщение напарнику: `pv helper send <helperId> --message "Уточнение"`',
     '- Закрыть и удалить напарника: `pv helper close <helperId>`',
     '- Показать скриншот, картинку или видео прямо в чате (и друзьям в пати): `pv media send <path> [--caption "Подпись"]` (PNG, JPEG, WebP, GIF до 10 МБ; MP4, WebM, MOV до 25 МБ). Для локальных файлов внутри worktree также работает Markdown `![описание](relative/path.png)`.',
+    '- Workflows (сценарии на JS в песочнице: проектные `.partyvibe/workflows/*.js`, глобальные `~/.partyvibe/workflows/*.js`):',
+    '  * Список: `pv workflow list`',
+    '  * Запуск: `pv workflow run <name> [--scope project|global] [--input key=value]`',
+    '  * Статус / остановка: `pv workflow status <runId>`, `pv workflow stop <runId>`',
+    '  * Проверка синтаксиса и meta: `pv workflow validate <file>`',
+    '  * Структура файла: статический `export const meta = { name, description, triggers: ["manual"|"turn_finished"], inputs?: JSONSchema }` и top-level JS с API `helper(prompt, { title, provider, model, effort, isolated, schema, timeoutMs })` (алиас `agent()`), `pipeline(items, ...stages)`, `parallel([...thunks])`, `phase(name)`, `log(msg)`, `report(res, { wake })`, `party.announce(msg)`, `args`, `ctx`. Прямой доступ к fs/shell/сети в скрипте запрещён.',
     'Когда напарник завершит работу, ты автоматически получишь его итог в следующем сообщении, чтобы выписать результат пользователю.',
     '</partyvibe_helpers>',
   ].join('\n');
@@ -120,11 +144,17 @@ function usage() {
     '  pv helper report --status <done|failed|blocked> --summary <text>',
     '  pv helper close <helperId>',
     '  pv media send <path> [--caption <text>]',
+    '  pv workflow list',
+    '  pv workflow run <name> [--scope project|global] [--input key=val | --input \'{"k":"v"}\']',
+    '  pv workflow status <runId>',
+    '  pv workflow stop <runId>',
+    '  pv workflow validate <file>',
   ].join('\\n'));
 }
 
 function parseFlags(rest) {
   const flags = {};
+  const multiFlags = {};
   const positional = [];
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -133,13 +163,43 @@ function parseFlags(rest) {
       if (key === 'isolated' || key === 'all' || key === 'help') {
         flags[key] = true;
       } else if (i + 1 < rest.length) {
-        flags[key] = rest[++i];
+        const val = rest[++i];
+        flags[key] = val;
+        if (!multiFlags[key]) multiFlags[key] = [];
+        multiFlags[key].push(val);
       }
     } else {
       positional.push(a);
     }
   }
-  return { flags, positional };
+  return { flags, multiFlags, positional };
+}
+
+function parseWorkflowInputs(rawList) {
+  const out = {};
+  if (!Array.isArray(rawList)) return out;
+  for (const item of rawList) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('{')) {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        Object.assign(out, parsed);
+        continue;
+      }
+    }
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx > 0) {
+      const key = trimmed.slice(0, eqIdx).trim();
+      const rawVal = trimmed.slice(eqIdx + 1);
+      try {
+        out[key] = JSON.parse(rawVal);
+      } catch {
+        out[key] = rawVal;
+      }
+    }
+  }
+  return out;
 }
 
 async function api(method, path, body) {
@@ -178,6 +238,59 @@ if (args[0] === 'media') {
       path: mediaPath,
       ...(caption ? { caption } : {}),
     });
+  } else {
+    usage();
+    process.exit(1);
+  }
+} else if (args[0] === 'workflow') {
+  const sub = args[1];
+  const { flags, multiFlags, positional } = parseFlags(args.slice(2));
+  if (flags.help || !sub) { usage(); process.exit(0); }
+  if (sub === 'list') {
+    const qs = new URLSearchParams({ sessionId, ...(worktreeId ? { worktreeId } : {}) });
+    api('GET', '/v1/workflows/list?' + qs.toString());
+  } else if (sub === 'run') {
+    const name = flags.name || positional[0];
+    if (!name) {
+      console.error('Usage: pv workflow run <name> [--scope project|global] [--input key=val]');
+      process.exit(1);
+    }
+    let inputs = {};
+    try {
+      inputs = parseWorkflowInputs(multiFlags.input);
+    } catch (err) {
+      console.error('Invalid --input JSON: ' + (err && err.message ? err.message : String(err)));
+      process.exit(1);
+    }
+    api('POST', '/v1/workflows/run', {
+      sessionId,
+      worktreeId,
+      name,
+      ...(flags.scope ? { scope: flags.scope } : {}),
+      inputs,
+    });
+  } else if (sub === 'status') {
+    const runId = positional[0] || flags.id || '';
+    if (!runId) {
+      console.error('Usage: pv workflow status <runId>');
+      process.exit(1);
+    }
+    const qs = new URLSearchParams({ runId });
+    api('GET', '/v1/workflows/status?' + qs.toString());
+  } else if (sub === 'stop') {
+    const runId = positional[0] || flags.id || '';
+    if (!runId) {
+      console.error('Usage: pv workflow stop <runId>');
+      process.exit(1);
+    }
+    api('POST', '/v1/workflows/stop', { runId });
+  } else if (sub === 'validate') {
+    const filePath = positional[0] || flags.file || '';
+    if (!filePath) {
+      console.error('Usage: pv workflow validate <file>');
+      process.exit(1);
+    }
+    api('POST', '/v1/workflows/validate', { filePath, cwd: process.cwd() });
   } else {
     usage();
     process.exit(1);
@@ -402,7 +515,7 @@ export class HelperBridge {
 
     const worktreeSessions = this.sessionStore.listSessions(parent.worktreeId);
     const runningHelpersCount = worktreeSessions.filter(
-      (s) => s.sessionKind === 'helper' && s.helperStatus === 'running',
+      (s) => s.sessionKind === 'helper' && !s.workflowRunId && s.helperStatus === 'running',
     ).length;
     if (runningHelpersCount >= MAX_CONCURRENT_HELPERS_PER_WORKTREE) {
       throw new Error(
@@ -725,6 +838,37 @@ export class HelperBridge {
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/v1/workflows/list') {
+        if (!this.callbacks.workflows) {
+          sendJson(501, { error: 'Workflows не настроены' });
+          return;
+        }
+        const sessionId = reqUrl.searchParams.get('sessionId') ?? '';
+        const worktreeId = reqUrl.searchParams.get('worktreeId') ?? undefined;
+        const workflows = await this.callbacks.workflows.list({ sessionId, worktreeId });
+        sendJson(200, { workflows });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/workflows/status') {
+        if (!this.callbacks.workflows) {
+          sendJson(501, { error: 'Workflows не настроены' });
+          return;
+        }
+        const runId = reqUrl.searchParams.get('runId') ?? '';
+        if (!runId) {
+          sendJson(400, { error: 'runId is required' });
+          return;
+        }
+        const run = await this.callbacks.workflows.status(runId);
+        if (!run) {
+          sendJson(404, { error: `Запуск workflow не найден: ${runId}` });
+          return;
+        }
+        sendJson(200, { run });
+        return;
+      }
+
       if (req.method === 'POST') {
         const raw = await readBody(req);
         const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
@@ -813,6 +957,87 @@ export class HelperBridge {
             caption,
           });
           sendJson(200, { ok: true, media });
+          return;
+        }
+
+        if (pathname === '/v1/workflows/run') {
+          if (!this.callbacks.workflows) {
+            sendJson(501, { error: 'Workflows не настроены' });
+            return;
+          }
+          const sessionId = String(body.sessionId ?? '').trim();
+          const worktreeId = String(body.worktreeId ?? '').trim();
+          const name = String(body.name ?? '').trim();
+          const scope =
+            body.scope === 'project' || body.scope === 'global'
+              ? (body.scope as WorkflowScope)
+              : undefined;
+          const inputs =
+            body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs)
+              ? (body.inputs as Record<string, unknown>)
+              : {};
+          if (!name) {
+            sendJson(400, { error: 'name is required' });
+            return;
+          }
+          const session = sessionId ? this.sessionStore.getSession(sessionId) : null;
+          const resolvedWorktreeId = worktreeId || session?.worktreeId || '';
+          if (!resolvedWorktreeId) {
+            sendJson(400, { error: 'worktreeId could not be resolved' });
+            return;
+          }
+          const run = await this.callbacks.workflows.run({
+            sessionId,
+            worktreeId: resolvedWorktreeId,
+            name,
+            scope,
+            inputs,
+          });
+          sendJson(200, { ok: true, run });
+          return;
+        }
+
+        if (pathname === '/v1/workflows/stop') {
+          if (!this.callbacks.workflows) {
+            sendJson(501, { error: 'Workflows не настроены' });
+            return;
+          }
+          const runId = String(body.runId ?? '').trim();
+          if (!runId) {
+            sendJson(400, { error: 'runId is required' });
+            return;
+          }
+          const result = await this.callbacks.workflows.stop(runId);
+          sendJson(200, result);
+          return;
+        }
+
+        if (pathname === '/v1/workflows/validate') {
+          const rawFilePath = String(body.filePath ?? '').trim();
+          const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : process.cwd();
+          if (!rawFilePath) {
+            sendJson(400, { error: 'filePath is required' });
+            return;
+          }
+          if (this.callbacks.workflows?.validate) {
+            const result = await this.callbacks.workflows.validate({ filePath: rawFilePath, cwd });
+            sendJson(result.valid ? 200 : 400, result);
+            return;
+          }
+          const resolved = isAbsolute(rawFilePath) ? rawFilePath : resolve(cwd, rawFilePath);
+          if (!existsSync(resolved)) {
+            sendJson(400, { valid: false, error: `Файл не найден: ${resolved}` });
+            return;
+          }
+          try {
+            const parsed = parseWorkflowSource(readFileSync(resolved, 'utf8'));
+            sendJson(200, { valid: true, meta: parsed.meta });
+          } catch (err) {
+            sendJson(400, {
+              valid: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
           return;
         }
       }

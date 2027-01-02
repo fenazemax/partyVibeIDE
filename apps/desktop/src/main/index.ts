@@ -1,6 +1,6 @@
 import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, Notification, protocol, safeStorage, screen, session, shell, systemPreferences, Tray } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
@@ -97,15 +97,20 @@ import {
   writeWorktreeFile,
 } from '../daemon/fs-service';
 import {
+  captureWorktreeFingerprint,
   commitSafeWorktreeChanges,
   commitWorktreeChanges,
   createIssueWorktree,
   createWorktree,
+  deleteLocalBranch,
   ensureGitRepo,
   getDiffSummary,
   getFileDiff,
   getGitLog,
+  getWorkflowChangeSummary,
   getWorktreeChangeState,
+  getWorktreeCleanupSafety,
+  isManagedWorktreePath,
   listWorktrees,
   materializeWorktreeSnapshot,
   pushWorktreeBranch,
@@ -113,6 +118,10 @@ import {
 } from '../daemon/git-service';
 import { GitHubClient } from '../daemon/github-client';
 import { GitHubIssueWatcher } from '../daemon/github-issue-watcher';
+import { WorkflowEngine } from '../daemon/workflow-engine';
+import { parseWorkflowSource } from '../daemon/workflow-meta';
+import { WorkflowRegistry } from '../daemon/workflow-registry';
+import { WorkflowRunStore } from '../daemon/workflow-store';
 import {
   ensureProjectCodeGraphIgnore,
   getCodeGraphStatus,
@@ -177,6 +186,10 @@ let agyAcp: AgyAcpSessionManager;
 let helperBridge: HelperBridge | null = null;
 let reviewService: ReviewService | null = null;
 let githubWatcher: GitHubIssueWatcher | null = null;
+let workflowRegistry: WorkflowRegistry | null = null;
+let workflowRunStore: WorkflowRunStore | null = null;
+let workflowEngine: WorkflowEngine | null = null;
+const stoppedChatTurnIds = new Set<string>();
 const activeChatTurnEmitters = new Map<string, (event: AgentEvent) => void>();
 const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
 let partyClient: PartyNetworkClient;
@@ -1129,6 +1142,76 @@ function registerAgentMediaProtocol(): void {
   });
 }
 
+async function stopWorktreeProcessesAndSessions(
+  projectId: string,
+  worktreePath: string,
+): Promise<{ stoppedPtys: number; stoppedWatcher: boolean }> {
+  const targetLower = worktreePath.toLowerCase();
+  const wtId = `${projectId}:${targetLower}`;
+
+  let stoppedWatcher = false;
+  if (
+    activeWatchedWorktreeId === wtId ||
+    (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, worktreePath))
+  ) {
+    worktreeWatcher.stop();
+    activeWatchedWorktreeId = null;
+    activeWatchedWorktreePath = null;
+    stoppedWatcher = true;
+  }
+
+  partyClient?.endAgentRun(wtId);
+
+  const cleanupTasks: Promise<unknown>[] = [
+    agentManager.stopAndWait(wtId),
+    agyAcp.releaseWorktree(wtId),
+    tui.stopWorktree(wtId, worktreePath),
+  ];
+
+  for (const native of [...nativeRuns.values()]) {
+    if (native.worktreeId !== wtId) continue;
+    openCode.stop(native.chatId);
+    cleanupTasks.push(native.done.catch(() => {}));
+  }
+
+  if (helperBridge && sessionStore) {
+    const helpers = sessionStore
+      .listSessions(wtId)
+      .filter((s) => s.sessionKind === 'helper');
+    for (const h of helpers) {
+      cleanupTasks.push(helperBridge.closeHelper({ helperId: h.id }).catch(() => {}));
+    }
+  }
+
+  let stoppedPtys = 0;
+  for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
+    if (isPathInside(cwd, worktreePath)) {
+      const term = ptySessions.get(ptyId);
+      ptySessions.delete(ptyId);
+      ptyCwds.delete(ptyId);
+      disposePtyMirror(ptyId);
+      ptyAttentionDetectors.get(ptyId)?.dispose();
+      ptyAttentionDetectors.delete(ptyId);
+      unsharePty(ptyId, null);
+      stoppedPtys++;
+      if (term) {
+        cleanupTasks.push(
+          terminatePtyAndWait(term).finally(() => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
+            }
+          }),
+        );
+      }
+    }
+  }
+
+  await Promise.allSettled(cleanupTasks);
+  // Release Windows directory handles held by the idle OpenCode background server.
+  await openCode.releaseIdleServer().catch(() => {});
+  return { stoppedPtys, stoppedWatcher };
+}
+
 function registerIpcHandlers(): void {
   handleIpc('system:info', () => ({
     platform: process.platform,
@@ -1186,6 +1269,8 @@ function registerIpcHandlers(): void {
       addedAt: Date.now(),
     };
     const projects = stateStore.upsertProject(project);
+    workflowRegistry?.refresh();
+    workflowEngine?.emitState();
     // Non-blocking background CodeGraph init/sync so project creation/opening is never blocked
     void initOrSyncProjectCodeGraph(rootPath)
       .then((st) => emitCodeGraphStatus(rootPath, st))
@@ -1244,7 +1329,10 @@ function registerIpcHandlers(): void {
   });
 
   handleIpc('projects:remove', (_e, projectId: string) => {
-    return stateStore.removeProject(projectId);
+    const next = stateStore.removeProject(projectId);
+    workflowRegistry?.refresh();
+    workflowEngine?.emitState();
+    return next;
   });
 
   handleIpc('worktrees:list', async (_e, projectId: string) => {
@@ -1266,76 +1354,6 @@ function registerIpcHandlers(): void {
       );
     },
   );
-
-  async function stopWorktreeProcessesAndSessions(
-    projectId: string,
-    worktreePath: string,
-  ): Promise<{ stoppedPtys: number; stoppedWatcher: boolean }> {
-    const targetLower = worktreePath.toLowerCase();
-    const wtId = `${projectId}:${targetLower}`;
-
-    let stoppedWatcher = false;
-    if (
-      activeWatchedWorktreeId === wtId ||
-      (activeWatchedWorktreePath && isPathInside(activeWatchedWorktreePath, worktreePath))
-    ) {
-      worktreeWatcher.stop();
-      activeWatchedWorktreeId = null;
-      activeWatchedWorktreePath = null;
-      stoppedWatcher = true;
-    }
-
-    partyClient?.endAgentRun(wtId);
-
-    const cleanupTasks: Promise<unknown>[] = [
-      agentManager.stopAndWait(wtId),
-      agyAcp.releaseWorktree(wtId),
-      tui.stopWorktree(wtId, worktreePath),
-    ];
-
-    for (const native of [...nativeRuns.values()]) {
-      if (native.worktreeId !== wtId) continue;
-      openCode.stop(native.chatId);
-      cleanupTasks.push(native.done.catch(() => {}));
-    }
-
-    if (helperBridge && sessionStore) {
-      const helpers = sessionStore
-        .listSessions(wtId)
-        .filter((s) => s.sessionKind === 'helper');
-      for (const h of helpers) {
-        cleanupTasks.push(helperBridge.closeHelper({ helperId: h.id }).catch(() => {}));
-      }
-    }
-
-    let stoppedPtys = 0;
-    for (const [ptyId, cwd] of [...ptyCwds.entries()]) {
-      if (isPathInside(cwd, worktreePath)) {
-        const term = ptySessions.get(ptyId);
-        ptySessions.delete(ptyId);
-        ptyCwds.delete(ptyId);
-        disposePtyMirror(ptyId);
-        ptyAttentionDetectors.get(ptyId)?.dispose();
-        ptyAttentionDetectors.delete(ptyId);
-        unsharePty(ptyId, null);
-        stoppedPtys++;
-        if (term) {
-          cleanupTasks.push(
-            terminatePtyAndWait(term).finally(() => {
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('pty:exit', { id: ptyId, exitCode: 0 });
-              }
-            }),
-          );
-        }
-      }
-    }
-
-    await Promise.allSettled(cleanupTasks);
-    // Release Windows directory handles held by the idle OpenCode background server.
-    await openCode.releaseIdleServer().catch(() => {});
-    return { stoppedPtys, stoppedWatcher };
-  }
 
   handleIpc(
     'worktrees:stopProcesses',
@@ -1844,6 +1862,104 @@ function registerIpcHandlers(): void {
     }
     return githubWatcher.retryTask(taskId);
   });
+  handleIpc('githubWatcher:removeWorktree', async (_e, taskId: string) => {
+    if (!githubWatcher) {
+      throw new Error('Наблюдатель не инициализирован');
+    }
+    return githubWatcher.removeTaskWorktree(taskId);
+  });
+  handleIpc('workflows:getSnapshot', (_e, projectId?: string) => {
+    if (!workflowEngine) {
+      return {
+        workflows: [],
+        runs: [],
+        settings: stateStore.getWorkflowSettings(),
+      };
+    }
+    return workflowEngine.getSnapshot(projectId);
+  });
+  handleIpc('workflows:refresh', (_e, projectId?: string) => {
+    if (!workflowEngine) {
+      return {
+        workflows: [],
+        runs: [],
+        settings: stateStore.getWorkflowSettings(),
+      };
+    }
+    return workflowEngine.refreshWorkflows(projectId);
+  });
+  handleIpc('workflows:setEnabled', (_e, opts: { workflowId: string; enabled: boolean }) => {
+    stateStore.setWorkflowEnabled(opts.workflowId, opts.enabled);
+    if (!workflowEngine) {
+      return {
+        workflows: [],
+        runs: [],
+        settings: stateStore.getWorkflowSettings(),
+      };
+    }
+    return workflowEngine.refreshWorkflows();
+  });
+  handleIpc('workflows:updateSettings', (_e, patch: Record<string, unknown>) => {
+    stateStore.updateWorkflowSettings(patch);
+    if (!workflowEngine) {
+      return {
+        workflows: [],
+        runs: [],
+        settings: stateStore.getWorkflowSettings(),
+      };
+    }
+    return workflowEngine.refreshWorkflows();
+  });
+  handleIpc(
+    'workflows:run',
+    async (
+      _e,
+      req: {
+        workflowId?: string;
+        name?: string;
+        scope?: 'project' | 'global';
+        worktreeId: string;
+        sessionId?: string;
+        inputs?: Record<string, unknown>;
+      },
+    ) => {
+      if (!workflowEngine) throw new Error('Движок workflows не инициализирован');
+      return workflowEngine.startManualRun(req);
+    },
+  );
+  handleIpc('workflows:stop', async (_e, runId: string) => {
+    if (!workflowEngine) return { ok: false };
+    return workflowEngine.stopRun(runId);
+  });
+  handleIpc('workflows:resume', async (_e, runId: string) => {
+    if (!workflowEngine) throw new Error('Движок workflows не инициализирован');
+    return workflowEngine.resumeRun(runId);
+  });
+  handleIpc('workflows:getRun', (_e, runId: string) => {
+    return workflowEngine ? workflowEngine.getRun(runId) : null;
+  });
+  handleIpc('workflows:openFile', async (_e, filePath: string) => {
+    if (!filePath || typeof filePath !== 'string') {
+      throw new Error('Не указан путь к файлу workflow');
+    }
+    const err = await shell.openPath(filePath);
+    if (err) throw new Error(err);
+    return { ok: true };
+  });
+  handleIpc('workflows:validateFile', (_e, filePath: string) => {
+    if (!filePath || !existsSync(filePath)) {
+      return { valid: false, error: `Файл не найден: ${filePath}` };
+    }
+    try {
+      const parsed = parseWorkflowSource(readFileSync(filePath, 'utf8'));
+      return { valid: true, meta: parsed.meta };
+    } catch (err) {
+      return {
+        valid: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
   handleIpc('stt:listAssets', () => voiceStt.listAssets());
   handleIpc('stt:downloadAssets', async (_e, ids: TinyAsrAssetId[]) => {
     return voiceStt.downloadAssets(ids, (progress) => {
@@ -2161,6 +2277,9 @@ function registerIpcHandlers(): void {
         throw new Error('Ответ OpenCode уже завершён. Проверь видимость и отправь сообщение заново.');
       }
       const runId = crypto.randomUUID();
+      stoppedChatTurnIds.delete(opts.chatId);
+      const preTurnFingerprint = await captureWorktreeFingerprint(opts.cwd).catch(() => null);
+      let turnFinalized = false;
       const publish = partyClient.beginAgentRun(opts.worktreeId, opts.cwd, opts.agentType, share, opts.chatId, runId);
       const emit = (event: AgentEvent, localOnly = false) => {
         const enriched = { ...event, runId };
@@ -2174,6 +2293,28 @@ function registerIpcHandlers(): void {
         if (event.type === 'status' && (event.state === 'idle' || event.state === 'error')) {
           if (activeChatTurnEmitters.get(opts.chatId) === turnEmitter) {
             activeChatTurnEmitters.delete(opts.chatId);
+          }
+          if (!turnFinalized) {
+            turnFinalized = true;
+            const wasStopped = stoppedChatTurnIds.delete(opts.chatId);
+            const finalState: 'idle' | 'error' | 'stopped' = wasStopped
+              ? 'stopped'
+              : event.state === 'error'
+                ? 'error'
+                : 'idle';
+            if (finalState === 'idle' && preTurnFingerprint !== null && workflowEngine) {
+              void captureWorktreeFingerprint(opts.cwd)
+                .then((postFingerprint) => {
+                  const hasChanges = postFingerprint !== preTurnFingerprint;
+                  return workflowEngine?.handleTurnFinished({
+                    sessionId: opts.chatId,
+                    worktreeId: opts.worktreeId,
+                    finalState: 'idle',
+                    hasChanges,
+                  });
+                })
+                .catch(() => {});
+            }
           }
         }
         if (opts.worktreeId !== activeWatchedWorktreeId && (event.type === 'tool_result' ||
@@ -2268,6 +2409,7 @@ function registerIpcHandlers(): void {
 
   handleIpc('agents:stop', async (_e, worktreeId: string, chatId?: string) => {
     if (chatId) {
+      stoppedChatTurnIds.add(chatId);
       const run = nativeRuns.get(chatId);
       if (run) {
         openCode.stop(run.chatId);
@@ -2278,6 +2420,9 @@ function registerIpcHandlers(): void {
         partyClient.endAgentRun(worktreeId);
       }
       return { ok: true };
+    }
+    for (const s of sessionStore?.listSessions(worktreeId) ?? []) {
+      stoppedChatTurnIds.add(s.id);
     }
     const matchingNative = [...nativeRuns.values()].filter((r) => r.worktreeId === worktreeId);
     for (const run of matchingNative) {
@@ -3019,6 +3164,8 @@ function registerIpcHandlers(): void {
     };
     stateStore.setWorktreeVisibility(rootPath, 'private');
     const projects = stateStore.upsertProject(project);
+    workflowRegistry?.refresh();
+    workflowEngine?.emitState();
     void initOrSyncProjectCodeGraph(rootPath)
       .then((st) => emitCodeGraphStatus(rootPath, st))
       .catch(() => {});
@@ -3432,11 +3579,43 @@ app.whenReady().then(() => {
               ? 'заблокирован'
               : status;
       const wakePrompt = `[Напарник «${helperSession.title}» (${helperSession.id}) ${statusRu}]\nИтог:\n${summary}\n\nПроверь результат напарника и выпиши итоговый ответ пользователю.`;
-      await runInternalSessionTurn({
-        session: parentSession,
-        cwd: target,
-        prompt: wakePrompt,
-      });
+      workflowEngine?.markSessionWakeTurn(parentSession.id, true);
+      try {
+        await runInternalSessionTurn({
+          session: parentSession,
+          cwd: target,
+          prompt: wakePrompt,
+        });
+      } finally {
+        workflowEngine?.markSessionWakeTurn(parentSession.id, false);
+      }
+    },
+    workflows: {
+      list: async ({ worktreeId }) => {
+        if (!workflowEngine) return [];
+        let projectId: string | undefined;
+        if (worktreeId) {
+          const colon = worktreeId.indexOf(':');
+          if (colon > 0) projectId = worktreeId.slice(0, colon);
+        }
+        return workflowEngine.refreshWorkflows(projectId).workflows;
+      },
+      run: async ({ sessionId, worktreeId, name, scope, inputs }) => {
+        if (!workflowEngine) throw new Error('Движок workflows не инициализирован');
+        return workflowEngine.startManualRun({
+          name,
+          scope,
+          worktreeId,
+          sessionId: sessionId || undefined,
+          inputs,
+        });
+      },
+      status: async (runId) => {
+        return workflowEngine ? workflowEngine.getRun(runId) : null;
+      },
+      stop: async (runId) => {
+        return workflowEngine ? workflowEngine.stopRun(runId) : { ok: false };
+      },
     },
     sendAgentMedia: async ({ sessionId, worktreeId, rawPath, caption }) => {
       const worktreePath = (await resolveLocalWorktreePathById(worktreeId)) ?? undefined;
@@ -3542,21 +3721,180 @@ app.whenReady().then(() => {
         effort?: string;
       },
     ) => {
-      if (!reviewService) throw new Error('Сервис ревью не инициализирован');
+      if (!reviewService) throw new Error('╨б╨╡╤А╨▓╨╕╤Б ╤А╨╡╨▓╤М╤О ╨╜╨╡ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨╕╤А╨╛╨▓╨░╨╜');
       return reviewService.startReview(opts);
     },
   );
   handleIpc('review:cancel', (_e, worktreeId: string) => {
-    if (!reviewService) throw new Error('Сервис ревью не инициализирован');
+    if (!reviewService) throw new Error('╨б╨╡╤А╨▓╨╕╤Б ╤А╨╡╨▓╤М╤О ╨╜╨╡ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨╕╤А╨╛╨▓╨░╨╜');
     return reviewService.cancelReview(worktreeId);
   });
   handleIpc(
     'review:toggleResolved',
     (_e, opts: { worktreeId: string; findingId: string }) => {
-      if (!reviewService) throw new Error('Сервис ревью не инициализирован');
+      if (!reviewService) throw new Error('╨б╨╡╤А╨▓╨╕╤Б ╤А╨╡╨▓╤М╤О ╨╜╨╡ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨╕╤А╨╛╨▓╨░╨╜');
       return reviewService.toggleFindingResolved(opts.worktreeId, opts.findingId);
     },
   );
+
+  workflowRunStore = new WorkflowRunStore(join(app.getPath('userData'), 'workflows.sqlite'));
+  workflowRegistry = new WorkflowRegistry({
+    getProjects: () => stateStore.getState().projects,
+    getSettings: () => stateStore.getWorkflowSettings(),
+    onChanged: () => {
+      workflowEngine?.emitState();
+    },
+  });
+  workflowEngine = new WorkflowEngine({
+    registry: workflowRegistry,
+    runStore: workflowRunStore,
+    getSettings: () => stateStore.getWorkflowSettings(),
+    getProjects: () => stateStore.getState().projects,
+    getSession: (sessionId) => sessionStore.getSession(sessionId),
+    getLastAssistantText: (sessionId) => {
+      const turns = sessionStore.getConversationTurns(sessionId, 6);
+      const last = [...turns].reverse().find((t) => t.role === 'assistant');
+      return last?.text ?? '';
+    },
+    createStepSession: ({
+      worktreeId,
+      parentSessionId,
+      privateChat,
+      title,
+      agentType,
+      model,
+      effort,
+      workflowRunId,
+      workflowStepId,
+    }) => {
+      const now = Date.now();
+      const id = `wfstep_${crypto.randomUUID().slice(0, 12)}`;
+      const parent = parentSessionId ? sessionStore.getSession(parentSessionId) : null;
+      const created = sessionStore.upsertSession({
+        id,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        threadId: crypto.randomUUID(),
+        ...(privateChat ? { privateChat: true } : {}),
+        sessionKind: 'helper',
+        helperStatus: 'running',
+        helperSummary: null,
+        workflowRunId,
+        workflowStepId,
+        handoffGroupId: parent?.handoffGroupId || parent?.id || id,
+        parentSessionId: parentSessionId ?? null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sessions:changed', {
+          worktreeId,
+          sessions: sessionStore.listSessions(worktreeId),
+        });
+      }
+      return created;
+    },
+    updateStepSession: (sessionId, patch) => {
+      const updated = sessionStore.updateSession(sessionId, {
+        ...patch,
+        updatedAt: Date.now(),
+      });
+      if (updated && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sessions:changed', {
+          worktreeId: updated.worktreeId,
+          sessions: sessionStore.listSessions(updated.worktreeId),
+        });
+      }
+    },
+    resolveWorktree: async (worktreeId, isolated) => {
+      for (const project of stateStore.getState().projects) {
+        const trees = await listWorktrees(project.rootPath, project.id, (p) =>
+          stateStore.getWorktreeVisibility(p),
+        ).catch(() => []);
+        const found = trees.find((t) => t.id === worktreeId);
+        if (found) {
+          if (isolated) {
+            const branchName = `workflow/${Date.now().toString(36)}`;
+            const created = await createWorktree(project.rootPath, branchName);
+            return {
+              worktreeId: `${project.id}:${created.path.toLowerCase()}`,
+              path: created.path,
+              branch: created.branch,
+              projectId: project.id,
+              projectName: project.name,
+            };
+          }
+          return {
+            worktreeId: found.id,
+            path: found.path,
+            branch: found.branch,
+            projectId: project.id,
+            projectName: project.name,
+          };
+        }
+      }
+      throw new Error(`Worktree ╨╜╨╡ ╨╜╨░╨╣╨┤╨╡╨╜: ${worktreeId}`);
+    },
+    getChangesContext: (worktreePath) => getWorkflowChangeSummary(worktreePath),
+    isAgentAvailable: async (provider) => {
+      const detected = await detectInstalledAgents();
+      return Boolean(detected.find((a) => a.type === provider && a.available));
+    },
+    fetchAgentModels: (provider) => fetchAgentModels(provider),
+    runSessionTurn: async ({ session, cwd, prompt, onEvent }) => {
+      await runInternalSessionTurn({ session, cwd, prompt, onEvent });
+    },
+    stopSessionTurn: async (worktreeId, sessionId) => {
+      const native = nativeRuns.get(sessionId);
+      if (native) {
+        openCode.stop(native.chatId);
+        await native.done.catch(() => {});
+      }
+      agyAcp.stop(worktreeId, sessionId);
+      agentManager.stop(worktreeId, sessionId);
+    },
+    emitEventToSession: (worktreeId, sessionId, agentType, event, opts) => {
+      sessionStore?.appendEvent(sessionId, event);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('agents:event', {
+          worktreeId,
+          chatId: sessionId,
+          source: agentType,
+          event,
+        });
+      }
+      if (opts?.shareWithParty) {
+        const sess = sessionStore?.getSession(sessionId);
+        if (sess && !sess.privateChat) {
+          partyClient?.publishStandaloneSessionEvent(worktreeId, sess, event);
+        }
+      }
+    },
+    wakeParentSession: async ({ parentSession, workflowName, runId, reportText }) => {
+      const target = await resolveLocalWorktreePathById(parentSession.worktreeId);
+      if (!target) return;
+      const wakePrompt = `[Workflow ┬л${workflowName}┬╗ (${runId}) ╨╖╨░╨▓╨╡╤А╤И╤С╨╜]\n╨а╨╡╨╖╤Г╨╗╤М╤В╨░╤В:\n${reportText}\n\n╨Ю╨╖╨╜╨░╨║╨╛╨╝╤М╤Б╤П ╤Б ╤А╨╡╨╖╤Г╨╗╤М╤В╨░╤В╨╛╨╝ workflow ╨╕ ╨╛╤В╨▓╨╡╤В╤М ╨┐╨╛╨╗╤М╨╖╨╛╨▓╨░╤В╨╡╨╗╤О.`;
+      await runInternalSessionTurn({
+        session: parentSession,
+        cwd: target,
+        prompt: wakePrompt,
+      });
+    },
+    announceToParty: async ({ worktreeId, privateChat, message }) => {
+      if (!partyClient) return { sent: false, reason: 'not_initialized' };
+      return partyClient.announceWorkflowToParty(worktreeId, privateChat, message);
+    },
+    onStateChanged: (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('workflows:state', snapshot);
+      }
+    },
+  });
+  workflowEngine.start();
 
   const decodeGitHubToken = (): string | null => {
     const encoded = stateStore.getGitHubWatcherTokenEncoded();
@@ -3588,6 +3926,25 @@ app.whenReady().then(() => {
     getWorktreeChangeState,
     commitSafeWorktreeChanges,
     pushWorktreeBranch,
+    isManagedWorktreePath,
+    getWorktreeCleanupSafety,
+    removeIssueWorktree: async ({ projectId, repoPath, worktreePath, branchName, force }) => {
+      if (!isManagedWorktreePath(worktreePath)) {
+        throw new Error('Worktree находится вне управляемой папки наблюдателя');
+      }
+      removingWorktreePaths.add(worktreePath);
+      try {
+        await stopWorktreeProcessesAndSessions(projectId, worktreePath);
+        await removeWorktree(repoPath, worktreePath, force ?? false);
+        if (branchName) {
+          await deleteLocalBranch(repoPath, branchName, { force: true }).catch((err) => {
+            console.warn(`[github-watcher] Failed to delete local branch ${branchName}:`, err);
+          });
+        }
+      } finally {
+        removingWorktreePaths.delete(worktreePath);
+      }
+    },
     hasAgentsMd: (wtPath) => existsSync(join(wtPath, 'AGENTS.md')),
     createSession: ({ worktreeId, title, agentType, model, effort }) => {
       const id = crypto.randomUUID();
@@ -3889,6 +4246,9 @@ app.whenReady().then(() => {
   app.on('before-quit', () => {
     isQuitting = true;
     githubWatcher?.dispose();
+    void workflowEngine?.stopAll();
+    workflowRunStore?.close();
+    workflowRunStore = null;
     for (const id of [...activeNotifications.keys()]) closeAgentNotification(id);
     cleanupRuntimeResources();
     if (tray) {

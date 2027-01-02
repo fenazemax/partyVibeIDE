@@ -30,6 +30,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Workflow,
   X,
   Zap,
 } from 'lucide-react';
@@ -161,6 +162,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     respondRemoteExec,
     watchRemoteStream,
     updateWatcherActivity,
+    openWorkflowsModal,
   } = state;
 
   const isSpectator = Boolean(activeRemoteWorktree);
@@ -1467,6 +1469,18 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                           }
                         : undefined
                     }
+                    onOpenWorkflowRun={
+                      !isSpectator
+                        ? (workflowRunId) => openWorkflowsModal(workflowRunId)
+                        : undefined
+                    }
+                    onStopWorkflowRun={
+                      !isSpectator
+                        ? (workflowRunId) => {
+                            void window.partyvibe.workflowsStop?.(workflowRunId).catch(() => {});
+                          }
+                        : undefined
+                    }
                   />
                 ))
               )}
@@ -2133,6 +2147,18 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 )}
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {!isSpectator && (
+                    <button
+                      type="button"
+                      onClick={() => openWorkflowsModal()}
+                      disabled={!activeWorktree}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      title="Запустить или открыть Workflows"
+                      aria-label="Workflows"
+                    >
+                      <Workflow className="size-4" />
+                    </button>
+                  )}
                   {!isSpectator && (
                     <ContextUsageRing
                       events={events}

@@ -132,6 +132,8 @@ export interface AgentChatSession {
   sessionKind?: SessionKind;
   helperStatus?: HelperStatus | null;
   helperSummary?: string | null;
+  workflowRunId?: string | null;
+  workflowStepId?: string | null;
   worktreeId: string;
   title: string;
   agentType: AgentType;
@@ -161,6 +163,8 @@ function toUnifiedSessionRecord(session: AgentChatSession): UnifiedSessionRecord
     ...(session.sessionKind ? { sessionKind: session.sessionKind } : {}),
     ...(session.helperStatus !== undefined ? { helperStatus: session.helperStatus } : {}),
     ...(session.helperSummary !== undefined ? { helperSummary: session.helperSummary } : {}),
+    ...(session.workflowRunId !== undefined ? { workflowRunId: session.workflowRunId } : {}),
+    ...(session.workflowStepId !== undefined ? { workflowStepId: session.workflowStepId } : {}),
     handoffGroupId: session.handoffGroupId ?? session.id,
     parentSessionId: session.parentSessionId ?? null,
     handoffSourceMode: session.handoffSourceMode ?? null,
@@ -179,6 +183,8 @@ function fromUnifiedSessionRecord(rec: UnifiedSessionRecord): AgentChatSession {
     ...(rec.sessionKind ? { sessionKind: rec.sessionKind } : {}),
     ...(rec.helperStatus !== undefined ? { helperStatus: rec.helperStatus } : {}),
     ...(rec.helperSummary !== undefined ? { helperSummary: rec.helperSummary } : {}),
+    ...(rec.workflowRunId !== undefined ? { workflowRunId: rec.workflowRunId } : {}),
+    ...(rec.workflowStepId !== undefined ? { workflowStepId: rec.workflowStepId } : {}),
     worktreeId: rec.worktreeId,
     title: rec.title,
     agentType: rec.agentType,
@@ -692,6 +698,10 @@ interface AdeState {
   pendingComposerInsert: { id: number; text: string } | null;
   insertIntoComposer: (text: string) => void;
   clearComposerInsert: () => void;
+  workflowsModalOpen: boolean;
+  workflowsModalInitialRunId: string | null;
+  openWorkflowsModal: (runId?: string) => void;
+  closeWorkflowsModal: () => void;
   soundboardSettings: SoundboardSettings;
   soundboardLastEvent: SoundboardPlayEvent | null;
   soundboardCooldownUntil: number;
@@ -3404,6 +3414,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set({ pendingComposerInsert: { id: Date.now() + Math.random(), text: trimmed } });
   },
   clearComposerInsert: () => set({ pendingComposerInsert: null }),
+  workflowsModalOpen: false,
+  workflowsModalInitialRunId: null,
+  openWorkflowsModal: (runId) =>
+    set({ workflowsModalOpen: true, workflowsModalInitialRunId: runId ?? null }),
+  closeWorkflowsModal: () =>
+    set({ workflowsModalOpen: false, workflowsModalInitialRunId: null }),
   soundboardSettings: loadSoundboardSettings(),
   soundboardLastEvent: null,
   soundboardCooldownUntil: 0,
