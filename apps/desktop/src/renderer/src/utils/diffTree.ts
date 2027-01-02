@@ -16,7 +16,13 @@ export type DiffTreeNode =
 
 function compareNodes(a: DiffTreeNode, b: DiffTreeNode): number {
   if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-  return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  const byName = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  if (byName !== 0) return byName;
+  // Numeric collation treats names like "01" and "1" as equal; tie-break on the
+  // raw name and path so the tree does not depend on the input file order.
+  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  return 0;
 }
 
 function sortTree(nodes: DiffTreeNode[]): void {

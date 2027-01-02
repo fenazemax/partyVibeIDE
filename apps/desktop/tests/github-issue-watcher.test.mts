@@ -30,11 +30,15 @@ import {
 } from '@partyvibe/shared';
 import {
   createIssueWorktree,
+  deleteLocalBranch,
   formatGitErrorOutput,
+  getWorktreeCleanupSafety,
   isGitLockError,
+  isManagedWorktreePath,
   pushWorktreeBranch,
+  removeWorktree,
 } from '../src/daemon/git-service.ts';
-import { GitHubClient } from '../src/daemon/github-client.ts';
+import { GitHubClient, type GitHubPullRequestState } from '../src/daemon/github-client.ts';
 import {
   GitHubIssueWatcher,
   type GitHubIssueWatcherGitHubApi,
@@ -2111,4 +2115,465 @@ test('GitHubIssueWatcher retry after push failure falls back to running agent if
   assert.equal(agentTurns, 2, 'must re-run agent when saved worktree no longer exists');
   assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
   assert.equal(fakeGh.createdPrs.length, 1);
+});
+
+test('GitHubClient.getPullRequest parses merged, closed, open, and 404 responses (#213)', async () => {
+  const responses: Record<string, { status: number; body: unknown }> = {
+    '/repos/fenazemax/partyVibeIDE/pulls/10': {
+      status: 200,
+      body: {
+        number: 10,
+        html_url: 'https://github.com/fenazemax/partyVibeIDE/pull/10',
+        state: 'closed',
+        merged: true,
+        merged_at: '2027-01-02T10:00:00Z',
+        head: { sha: 'abc123def456', ref: 'agent/10-test' },
+      },
+    },
+    '/repos/fenazemax/partyVibeIDE/pulls/11': {
+      status: 200,
+      body: {
+        number: 11,
+        html_url: 'https://github.com/fenazemax/partyVibeIDE/pull/11',
+        state: 'closed',
+        merged: false,
+        merged_at: null,
+        head: { sha: 'def456', ref: 'agent/11-closed' },
+      },
+    },
+    '/repos/fenazemax/partyVibeIDE/pulls/404': {
+      status: 404,
+      body: { message: 'Not Found' },
+    },
+  };
+
+  const client = new GitHubClient({
+    getToken: () => 'ghp_123456789012345678901234567890',
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const mock = responses[url.pathname];
+      assert.ok(mock, `Unexpected request: ${url.pathname}`);
+      return new Response(JSON.stringify(mock.body), {
+        status: mock.status,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+
+  const mergedPr = await client.getPullRequest('fenazemax/partyVibeIDE', 10);
+  assert.deepEqual(mergedPr, {
+    number: 10,
+    htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/10',
+    state: 'closed',
+    merged: true,
+    mergedAt: '2027-01-02T10:00:00Z',
+    headSha: 'abc123def456',
+    headRef: 'agent/10-test',
+  });
+
+  const closedPr = await client.getPullRequest('fenazemax/partyVibeIDE', 11);
+  assert.equal(closedPr?.state, 'closed');
+  assert.equal(closedPr?.merged, false);
+
+  const missingPr = await client.getPullRequest('fenazemax/partyVibeIDE', 404);
+  assert.equal(missingPr, null);
+
+  assert.equal(normalizeGitHubWatcherSettings({}).cleanupMergedWorktrees, true);
+  assert.equal(
+    normalizeGitHubWatcherSettings({ cleanupMergedWorktrees: false }).cleanupMergedWorktrees,
+    false,
+  );
+});
+
+test('getWorktreeCleanupSafety handles squash-merged PR, uncommitted changes, and unmerged local commits (#213)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'partyvibe-wt-cleanup-'));
+  const originDir = join(root, 'origin.git');
+  const repoDir = join(root, 'repo');
+  const managedRoot = join(root, 'managed-worktrees');
+  const wtDir = join(managedRoot, 'agent-213-squash');
+  mkdirSync(managedRoot, { recursive: true });
+
+  try {
+    execFileSync('git', ['init', '--bare', originDir], { stdio: 'ignore' });
+    execFileSync('git', ['clone', originDir, repoDir], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '-b', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+    writeFileSync(join(repoDir, 'README.md'), 'init\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+
+    const branchName = 'agent/213-squash-test';
+    execFileSync('git', ['worktree', 'add', '--no-track', '-b', branchName, wtDir, 'origin/dev'], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    writeFileSync(join(wtDir, 'feature.txt'), 'v1\n', 'utf8');
+    execFileSync('git', ['add', 'feature.txt'], { cwd: wtDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat: add feature'], { cwd: wtDir, stdio: 'ignore' });
+    const prHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtDir, encoding: 'utf8' }).trim();
+
+    // Simulate a GitHub squash-merge on dev (different commit hash than prHeadSha).
+    writeFileSync(join(repoDir, 'feature.txt'), 'v1\n', 'utf8');
+    execFileSync('git', ['add', 'feature.txt'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat: add feature (#213)'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+
+    // 1. Clean squash-merged worktree -> safe even though commit hash differs from origin/dev.
+    const cleanSafety = await getWorktreeCleanupSafety(wtDir, {
+      prHeadSha,
+      branchName,
+      baseBranch: 'dev',
+    });
+    assert.equal(cleanSafety.safe, true);
+    assert.equal(cleanSafety.headSha, prHeadSha);
+
+    // 2. Uncommitted change -> unsafe with uncommitted_changes.
+    writeFileSync(join(wtDir, 'local-wip.txt'), 'wip\n', 'utf8');
+    const dirtySafety = await getWorktreeCleanupSafety(wtDir, {
+      prHeadSha,
+      branchName,
+      baseBranch: 'dev',
+    });
+    assert.equal(dirtySafety.safe, false);
+    assert.equal(dirtySafety.reason, 'uncommitted_changes');
+
+    // 3. Extra local commit not in PR -> unsafe with unmerged_commits.
+    execFileSync('git', ['add', 'local-wip.txt'], { cwd: wtDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'wip: extra local commit'], { cwd: wtDir, stdio: 'ignore' });
+    const extraCommitSafety = await getWorktreeCleanupSafety(wtDir, {
+      prHeadSha,
+      branchName,
+      baseBranch: 'dev',
+    });
+    assert.equal(extraCommitSafety.safe, false);
+    assert.equal(extraCommitSafety.reason, 'unmerged_commits');
+
+    // 4. Verify removeWorktree + deleteLocalBranch deletes worktree and squash-merged branch cleanly.
+    assert.equal(isManagedWorktreePath(wtDir, managedRoot), true);
+    assert.equal(isManagedWorktreePath(repoDir, managedRoot), false);
+    await removeWorktree(repoDir, wtDir, true, managedRoot, [10, 20]);
+    const deletedBranch = await deleteLocalBranch(repoDir, branchName, {
+      force: true,
+      retryDelaysMs: [10, 20],
+    });
+    assert.equal(deletedBranch, true);
+    assert.equal(existsSync(wtDir), false);
+    const branches = execFileSync('git', ['branch', '--list', branchName], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(branches, '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GitHubIssueWatcher cleans up merged PR worktree, skips dirty/unmerged/unmanaged, leaves closed & failed intact, and supports manual removal (#213)', async () => {
+  const managedRoot = join(tmpdir(), 'partyvibe-managed-wt-test');
+  const managedPath = (name: string) => join(managedRoot, 'partyvibeide', name);
+  const unmanagedPath = join(tmpdir(), 'user-manual-repo');
+
+  const prStateByNumber = new Map<number, GitHubPullRequestState>([
+    [
+      501,
+      {
+        number: 501,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/501',
+        state: 'closed',
+        merged: true,
+        mergedAt: '2027-01-02T10:00:00Z',
+        headSha: 'sha-501',
+        headRef: 'agent/501-merged-clean',
+      },
+    ],
+    [
+      502,
+      {
+        number: 502,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/502',
+        state: 'closed',
+        merged: true,
+        mergedAt: '2027-01-02T10:01:00Z',
+        headSha: 'sha-502',
+        headRef: 'agent/502-merged-dirty',
+      },
+    ],
+    [
+      503,
+      {
+        number: 503,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/503',
+        state: 'closed',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-503',
+        headRef: 'agent/503-closed-unmerged',
+      },
+    ],
+    [
+      504,
+      {
+        number: 504,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/504',
+        state: 'closed',
+        merged: true,
+        mergedAt: '2027-01-02T10:02:00Z',
+        headSha: 'sha-504',
+        headRef: 'agent/504-unmanaged',
+      },
+    ],
+    [
+      506,
+      {
+        number: 506,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/506',
+        state: 'closed',
+        merged: true,
+        mergedAt: '2027-01-02T10:03:00Z',
+        headSha: 'sha-506',
+        headRef: 'agent/506-extra-commits',
+      },
+    ],
+  ]);
+
+  const initialTasks: GitHubWatcherTaskRecord[] = [
+    {
+      id: 'fenazemax/partyVibeIDE#501',
+      projectId: 'proj-1',
+      repoFullName: 'fenazemax/partyVibeIDE',
+      issueNumber: 501,
+      issueTitle: 'Merged clean PR',
+      issueUrl: 'https://github.com/fenazemax/partyVibeIDE/issues/501',
+      provider: 'agy',
+      baseBranch: 'dev',
+      branchName: 'agent/501-merged-clean',
+      worktreePath: managedPath('agent-501'),
+      status: 'done',
+      prNumber: 501,
+      prUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/501',
+      startedAt: 100,
+      updatedAt: 100,
+      finishedAt: 110,
+    },
+    {
+      id: 'fenazemax/partyVibeIDE#502',
+      projectId: 'proj-1',
+      repoFullName: 'fenazemax/partyVibeIDE',
+      issueNumber: 502,
+      issueTitle: 'Merged dirty PR',
+      issueUrl: 'https://github.com/fenazemax/partyVibeIDE/issues/502',
+      provider: 'agy',
+      baseBranch: 'dev',
+      branchName: 'agent/502-merged-dirty',
+      worktreePath: managedPath('agent-502'),
+      status: 'done',
+      prNumber: 502,
+      prUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/502',
+      startedAt: 100,
+      updatedAt: 100,
+      finishedAt: 110,
+    },
+    {
+      id: 'fenazemax/partyVibeIDE#503',
+      projectId: 'proj-1',
+      repoFullName: 'fenazemax/partyVibeIDE',
+      issueNumber: 503,
+      issueTitle: 'Closed unmerged PR',
+      issueUrl: 'https://github.com/fenazemax/partyVibeIDE/issues/503',
+      provider: 'agy',
+      baseBranch: 'dev',
+      branchName: 'agent/503-closed-unmerged',
+      worktreePath: managedPath('agent-503'),
+      status: 'done',
+      prNumber: 503,
+      prUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/503',
+      startedAt: 100,
+      updatedAt: 100,
+      finishedAt: 110,
+    },
+    {
+      id: 'fenazemax/partyVibeIDE#504',
+      projectId: 'proj-1',
+      repoFullName: 'fenazemax/partyVibeIDE',
+      issueNumber: 504,
+      issueTitle: 'Merged unmanaged path',
+      issueUrl: 'https://github.com/fenazemax/partyVibeIDE/issues/504',
+      provider: 'agy',
+      baseBranch: 'dev',
+      branchName: 'agent/504-unmanaged',
+      worktreePath: unmanagedPath,
+      status: 'done',
+      prNumber: 504,
+      prUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/504',
+      startedAt: 100,
+      updatedAt: 100,
+      finishedAt: 110,
+    },
+    {
+      id: 'fenazemax/partyVibeIDE#505',
+      projectId: 'proj-1',
+      repoFullName: 'fenazemax/partyVibeIDE',
+      issueNumber: 505,
+      issueTitle: 'Failed push task',
+      issueUrl: 'https://github.com/fenazemax/partyVibeIDE/issues/505',
+      provider: 'agy',
+      baseBranch: 'dev',
+      branchName: 'agent/505-failed',
+      worktreePath: managedPath('agent-505'),
+      status: 'failed',
+      failedStage: 'push',
+      error: 'push failed',
+      startedAt: 100,
+      updatedAt: 100,
+      finishedAt: 110,
+    },
+    {
+      id: 'fenazemax/partyVibeIDE#506',
+      projectId: 'proj-1',
+      repoFullName: 'fenazemax/partyVibeIDE',
+      issueNumber: 506,
+      issueTitle: 'Merged PR with unmerged local commits',
+      issueUrl: 'https://github.com/fenazemax/partyVibeIDE/issues/506',
+      provider: 'agy',
+      baseBranch: 'dev',
+      branchName: 'agent/506-extra-commits',
+      worktreePath: managedPath('agent-506'),
+      status: 'done',
+      prNumber: 506,
+      prUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/506',
+      startedAt: 100,
+      updatedAt: 100,
+      finishedAt: 110,
+    },
+  ];
+
+  const prChecks: number[] = [];
+  const removedCalls: Array<{ worktreePath: string; branchName?: string; force?: boolean }> = [];
+  const worktreesChangedProjects: string[] = [];
+  const fakeGh = makeFakeGitHubApi([]);
+  fakeGh.api.getPullRequest = async (_repo, pullNumber) => {
+    prChecks.push(pullNumber);
+    return prStateByNumber.get(pullNumber) ?? null;
+  };
+
+  let persistedTasks = initialTasks.map((t) => ({ ...t }));
+  const settings = makeWatcherTestSettings();
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => settings,
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => persistedTasks,
+    saveTasks: (tasks) => {
+      persistedTasks = tasks;
+    },
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async () => {
+      throw new Error('should not create worktree');
+    },
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    isManagedWorktreePath: (p) => isManagedWorktreePath(p, managedRoot),
+    getWorktreeCleanupSafety: async (wtPath) => {
+      if (wtPath === managedPath('agent-502')) {
+        return { safe: false, reason: 'uncommitted_changes' };
+      }
+      if (wtPath === managedPath('agent-506')) {
+        return { safe: false, reason: 'unmerged_commits' };
+      }
+      return { safe: true };
+    },
+    removeIssueWorktree: async ({ worktreePath, branchName, force }) => {
+      removedCalls.push({ worktreePath, branchName, force });
+    },
+    onWorktreesChanged: (projectId) => {
+      worktreesChangedProjects.push(projectId);
+    },
+    hasAgentsMd: () => false,
+    createSession: () => {
+      throw new Error('should not create session');
+    },
+    runSessionTurn: async () => {},
+    stopSessionTurn: async () => {},
+    now: () => 2000,
+  });
+
+  await watcher.pollOnce();
+
+  // Only #501 should be removed automatically.
+  assert.deepEqual(removedCalls, [
+    {
+      worktreePath: managedPath('agent-501'),
+      branchName: 'agent/501-merged-clean',
+      force: false,
+    },
+  ]);
+  assert.deepEqual(worktreesChangedProjects, ['proj-1']);
+
+  const byId = new Map(watcher.getSnapshot().tasks.map((t) => [t.id, t]));
+  assert.equal(byId.get('fenazemax/partyVibeIDE#501')?.prState, 'merged');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#501')?.worktreeCleanupState, 'removed');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#501')?.worktreeCleanedAt, 2000);
+
+  assert.equal(byId.get('fenazemax/partyVibeIDE#502')?.prState, 'merged');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#502')?.worktreeCleanupState, 'skipped');
+  assert.match(
+    byId.get('fenazemax/partyVibeIDE#502')?.worktreeCleanupReason ?? '',
+    /есть локальные изменения/,
+  );
+
+  assert.equal(byId.get('fenazemax/partyVibeIDE#503')?.prState, 'closed');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#503')?.worktreeCleanupState, undefined);
+
+  assert.equal(byId.get('fenazemax/partyVibeIDE#504')?.prState, 'merged');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#504')?.worktreeCleanupState, 'skipped');
+  assert.match(
+    byId.get('fenazemax/partyVibeIDE#504')?.worktreeCleanupReason ?? '',
+    /вне управляемой папки/,
+  );
+
+  assert.equal(byId.get('fenazemax/partyVibeIDE#505')?.status, 'failed');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#505')?.worktreeCleanupState, undefined);
+
+  assert.equal(byId.get('fenazemax/partyVibeIDE#506')?.worktreeCleanupState, 'skipped');
+  assert.match(
+    byId.get('fenazemax/partyVibeIDE#506')?.worktreeCleanupReason ?? '',
+    /локальные коммиты/,
+  );
+
+  // Subsequent poll must not re-query already removed, skipped, or closed PRs.
+  prChecks.length = 0;
+  await watcher.pollOnce();
+  assert.deepEqual(prChecks, []);
+
+  // Manual removal works for closed-without-merge (#503) and failed (#505), and blocks unmanaged (#504).
+  await watcher.removeTaskWorktree('fenazemax/partyVibeIDE#503');
+  await watcher.removeTaskWorktree('fenazemax/partyVibeIDE#505');
+  await assert.rejects(
+    () => watcher.removeTaskWorktree('fenazemax/partyVibeIDE#504'),
+    /вне управляемой папки/,
+  );
+
+  assert.equal(removedCalls.length, 3);
+  assert.deepEqual(removedCalls[1], {
+    worktreePath: managedPath('agent-503'),
+    branchName: 'agent/503-closed-unmerged',
+    force: true,
+  });
+  assert.deepEqual(removedCalls[2], {
+    worktreePath: managedPath('agent-505'),
+    branchName: 'agent/505-failed',
+    force: true,
+  });
+  const afterManual = new Map(watcher.getSnapshot().tasks.map((t) => [t.id, t]));
+  assert.equal(afterManual.get('fenazemax/partyVibeIDE#503')?.worktreeCleanupState, 'removed');
+  assert.equal(afterManual.get('fenazemax/partyVibeIDE#505')?.worktreeCleanupState, 'removed');
 });
