@@ -7,6 +7,15 @@ export type GitHubWatcherTaskStatus = 'running' | 'done' | 'failed' | 'interrupt
 export type GitHubWatcherTaskFailedStage = 'prepare' | 'agent' | 'commit' | 'push' | 'pr';
 export type GitHubWatcherPrState = 'open' | 'merged' | 'closed';
 export type GitHubWatcherWorktreeCleanupState = 'removed' | 'skipped';
+export type GitHubWatcherMergeMethod = 'squash' | 'merge' | 'rebase';
+export type GitHubWatcherAutoMergeState = 'waiting_ci' | 'ci_failed' | 'merged' | 'error';
+export type GitHubWatcherMainRepoSyncState = 'updated' | 'up_to_date' | 'warning' | 'error';
+
+export const GITHUB_WATCHER_VALID_MERGE_METHODS: readonly GitHubWatcherMergeMethod[] = [
+  'squash',
+  'merge',
+  'rebase',
+] as const;
 
 export const GITHUB_WATCHER_VALID_AGENTS: readonly GitHubWatcherCliAgent[] = [
   'claude',
@@ -34,6 +43,7 @@ export const GITHUB_WATCHER_LABELS = {
   IN_PROGRESS: 'agent:in-progress',
   DONE: 'agent:done',
   FAILED: 'agent:failed',
+  CI_FAILED: 'agent:ci-failed',
   REJECTED: 'agent:rejected',
   HOLD: 'agent:hold',
 } as const;
@@ -42,6 +52,7 @@ export const GITHUB_WATCHER_STATUS_LABELS: readonly string[] = [
   GITHUB_WATCHER_LABELS.IN_PROGRESS,
   GITHUB_WATCHER_LABELS.DONE,
   GITHUB_WATCHER_LABELS.FAILED,
+  GITHUB_WATCHER_LABELS.CI_FAILED,
   GITHUB_WATCHER_LABELS.REJECTED,
   GITHUB_WATCHER_LABELS.HOLD,
 ] as const;
@@ -83,6 +94,8 @@ export interface GitHubWatcherSettings {
   openPrAsDraft: boolean;
   runGitHooksOnPush: boolean;
   cleanupMergedWorktrees: boolean;
+  autoMergePrs: boolean;
+  autoMergeMethod: GitHubWatcherMergeMethod;
   trustedCommentLogins: string[];
   repos: GitHubWatchedRepoConfig[];
   difficultyRoutes: Record<GitHubIssueDifficulty, GitHubDifficultyRoute>;
@@ -115,6 +128,12 @@ export interface GitHubWatcherTaskRecord {
   prUrl?: string;
   prNumber?: number;
   prState?: GitHubWatcherPrState;
+  autoMergeState?: GitHubWatcherAutoMergeState;
+  autoMergeMessage?: string;
+  autoMergeCheckedSha?: string;
+  autoMergedAt?: number;
+  mainRepoSyncState?: GitHubWatcherMainRepoSyncState;
+  mainRepoSyncMessage?: string;
   worktreeCleanupState?: GitHubWatcherWorktreeCleanupState;
   worktreeCleanupReason?: string;
   worktreeCleanedAt?: number;
@@ -186,6 +205,8 @@ export const DEFAULT_GITHUB_WATCHER_SETTINGS: GitHubWatcherSettings = {
   openPrAsDraft: false,
   runGitHooksOnPush: false,
   cleanupMergedWorktrees: true,
+  autoMergePrs: false,
+  autoMergeMethod: 'squash',
   trustedCommentLogins: [],
   repos: [],
   difficultyRoutes: {
@@ -505,7 +526,7 @@ export function resolveIssueRouting(
 }
 
 export function formatWatcherMarker(meta: {
-  kind: 'started' | 'handoff' | 'done' | 'failed' | 'pr';
+  kind: 'started' | 'handoff' | 'done' | 'failed' | 'pr' | 'ci-failed';
   issueNumber: number;
   provider?: string;
   model?: string;
@@ -629,6 +650,12 @@ export function normalizeGitHubWatcherSettings(
     typeof input.cleanupMergedWorktrees === 'boolean'
       ? input.cleanupMergedWorktrees
       : base.cleanupMergedWorktrees;
+  base.autoMergePrs = Boolean(input.autoMergePrs);
+  base.autoMergeMethod =
+    input.autoMergeMethod &&
+    GITHUB_WATCHER_VALID_MERGE_METHODS.includes(input.autoMergeMethod)
+      ? input.autoMergeMethod
+      : base.autoMergeMethod;
 
   if (Array.isArray(input.trustedCommentLogins)) {
     base.trustedCommentLogins = Array.from(

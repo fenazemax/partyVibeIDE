@@ -620,6 +620,157 @@ export async function deleteLocalBranch(
   });
 }
 
+export type MainCloneSyncStatus =
+  | 'updated'
+  | 'up_to_date'
+  | 'skipped_wrong_branch'
+  | 'skipped_dirty'
+  | 'failed';
+
+export interface MainCloneSyncResult {
+  status: MainCloneSyncStatus;
+  targetBranch: string;
+  currentBranch: string | null;
+  message: string;
+  gitOutput: string;
+}
+
+export async function syncMainCloneFastForward(
+  repoPath: string,
+  baseBranch: string,
+  githubToken?: string | null,
+  opts?: {
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<MainCloneSyncResult> {
+  const targetBranch = normalizeGitBranchName(baseBranch) || 'dev';
+  const retryDelaysMs = opts?.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+
+  return withRepoGitLock(repoPath, async () => {
+    const logChunks: string[] = [];
+    const appendOutput = (label: string, res: { stdout: string; stderr: string }) => {
+      const out = formatGitErrorOutput(res.stdout, res.stderr, '', {
+        githubToken,
+        maxChars: MAX_GIT_ERROR_OUTPUT_CHARS * 2,
+      }).trim();
+      if (out) {
+        logChunks.push(`$ ${label}\n${out}`);
+      } else {
+        logChunks.push(`$ ${label}`);
+      }
+    };
+
+    const fetchRes = await runWithGitLockRetry(
+      () => runGitWithOptionalTokenFallback(repoPath, ['fetch', 'origin'], githubToken),
+      retryDelaysMs,
+    );
+    appendOutput('git fetch origin', fetchRes);
+    if (fetchRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        fetchRes.stdout,
+        fetchRes.stderr,
+        'git fetch origin failed',
+        { githubToken },
+      );
+      return {
+        status: 'failed',
+        targetBranch,
+        currentBranch: null,
+        message: `Не удалось выполнить git fetch origin в главном клоне: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const branchRes = await runGit(repoPath, ['symbolic-ref', '--short', 'HEAD'], true);
+    const currentBranch = branchRes.code === 0 ? branchRes.stdout.trim() || null : null;
+    if (currentBranch !== targetBranch) {
+      const message = currentBranch
+        ? `Главный клон на ветке ${currentBranch} вместо ${targetBranch} — выполнен только git fetch`
+        : `Главный клон в состоянии detached HEAD вместо ${targetBranch} — выполнен только git fetch`;
+      return {
+        status: 'skipped_wrong_branch',
+        targetBranch,
+        currentBranch,
+        message,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const statusRes = await runGit(repoPath, ['status', '--porcelain=v1', '-uall'], true);
+    if (statusRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        statusRes.stdout,
+        statusRes.stderr,
+        'git status failed',
+        { githubToken },
+      );
+      return {
+        status: 'failed',
+        targetBranch,
+        currentBranch,
+        message: `Не удалось проверить состояние главного клона: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+    if (statusRes.stdout.trim().length > 0) {
+      return {
+        status: 'skipped_dirty',
+        targetBranch,
+        currentBranch,
+        message: `В главном клоне есть незакоммиченные изменения — выполнен только git fetch`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const beforeRes = await runGit(repoPath, ['rev-parse', 'HEAD'], true);
+    const beforeSha = beforeRes.code === 0 ? beforeRes.stdout.trim() : '';
+
+    const mergeRes = await runWithGitLockRetry(
+      () => runGit(repoPath, ['merge', '--ff-only', `origin/${targetBranch}`], true),
+      retryDelaysMs,
+    );
+    appendOutput(`git merge --ff-only origin/${targetBranch}`, mergeRes);
+    if (mergeRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        mergeRes.stdout,
+        mergeRes.stderr,
+        `git merge --ff-only origin/${targetBranch} failed`,
+        { githubToken },
+      );
+      return {
+        status: 'failed',
+        targetBranch,
+        currentBranch,
+        message: `Не удалось обновить ${targetBranch} через --ff-only: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const afterRes = await runGit(repoPath, ['rev-parse', 'HEAD'], true);
+    const afterSha = afterRes.code === 0 ? afterRes.stdout.trim() : '';
+
+    if (beforeSha && afterSha && beforeSha === afterSha) {
+      return {
+        status: 'up_to_date',
+        targetBranch,
+        currentBranch,
+        message: `Главный клон (${targetBranch}) уже актуален`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const range =
+      beforeSha && afterSha ? ` (${beforeSha.slice(0, 7)} → ${afterSha.slice(0, 7)})` : '';
+    return {
+      status: 'updated',
+      targetBranch,
+      currentBranch,
+      message: `Главный клон обновлён: ${targetBranch}${range}`,
+      gitOutput: logChunks.join('\n'),
+    };
+  });
+}
+
 /**
  * Captures a compact fingerprint of the current worktree state (HEAD + tracked/untracked
  * status + content hashes of dirty/untracked files) so turn_finished triggers reliably detect
