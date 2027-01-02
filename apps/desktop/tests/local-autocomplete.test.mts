@@ -505,7 +505,7 @@ test('ensureRuntimeDownloaded falls back to GitHub releases API and tries the ne
 test('download errors include target name, file name, and HTTP status and survive formatUserError', async () => {
   const dir = makeTempDir();
   try {
-    const expectedAsset = expectedRuntimeAssetName('b13865');
+    const expectedAssets = getLlamaRuntimeAssetNames('b13865');
     const manager = new LocalAutocompleteManager(dir, {
       fetchImpl: (async (input) => {
         const url = String(input);
@@ -531,7 +531,10 @@ test('download errors include target name, file name, and HTTP status and surviv
       (err: unknown) => {
         assert.ok(err instanceof Error);
         assert.match(err.message, /llama\.cpp/i);
-        assert.ok(err.message.includes(expectedAsset), `Expected asset name in: ${err.message}`);
+        assert.ok(
+          expectedAssets.some((asset) => err.message.includes(asset)),
+          `Expected asset name in: ${err.message}`,
+        );
         assert.match(err.message, /HTTP 404/);
         const uiText = formatUserError(err, { action: 'скачать модель автокомплита' });
         assert.equal(uiText, err.message);
