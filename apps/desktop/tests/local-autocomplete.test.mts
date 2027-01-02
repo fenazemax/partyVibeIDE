@@ -366,15 +366,14 @@ function makeFakeRuntimeArchiveBytes(): Uint8Array {
     const srcDir = join(workDir, 'src');
     mkdirSync(srcDir, { recursive: true });
     writeFileSync(join(srcDir, binName), 'fake-llama-binary');
-    const archivePath = join(
-      workDir,
-      process.platform === 'win32' ? 'runtime.zip' : 'runtime.tar.gz',
-    );
-    if (process.platform === 'win32') {
-      execFileSync('tar', ['-a', '-cf', archivePath, '-C', srcDir, binName]);
-    } else {
-      execFileSync('tar', ['-czf', archivePath, '-C', srcDir, binName]);
-    }
+    const archiveName = process.platform === 'win32' ? 'runtime.zip' : 'runtime.tar.gz';
+    const archivePath = join(workDir, archiveName);
+    // Use a relative archive path and cwd so GNU tar on Windows does not treat the drive letter as a remote host.
+    const args =
+      process.platform === 'win32'
+        ? ['-a', '-cf', archiveName, '-C', 'src', binName]
+        : ['-czf', archiveName, '-C', 'src', binName];
+    execFileSync('tar', args, { cwd: workDir });
     return new Uint8Array(readFileSync(archivePath));
   } finally {
     rmSync(workDir, { recursive: true, force: true });
