@@ -179,7 +179,7 @@ test('original worktree binding checks external activity before model switch or 
   await assert.rejects(f.run(`${selection}#high`), /занята/);
   await assert.rejects(f.run(), /занята/);
   assert.deepEqual(f.paths(), ['session/s', 'session/active', 'session/s', 'session/active']);
-  assert.deepEqual(f.states(), ['thinking', 'idle', 'thinking', 'idle']);
+  assert.deepEqual(f.states(), ['thinking', 'error', 'thinking', 'error']);
   assert.deepEqual(f.saved, { a: 's' });
 });
 
@@ -191,7 +191,7 @@ test('failed or malformed activity checks never submit, switch models or interru
   f.routes['session/active'] = () => ({ data: [] });
   await assert.rejects(f.run(), /занятость/);
   assert.deepEqual(f.paths(), ['session/s', 'session/active', 'session/s', 'session/active']);
-  assert.deepEqual(f.states(), ['thinking', 'idle', 'thinking', 'idle']);
+  assert.deepEqual(f.states(), ['thinking', 'error', 'thinking', 'error']);
   assert.deepEqual(f.saved, { a: 's' });
 });
 
@@ -228,7 +228,9 @@ test('reports execution and transport failures, interrupting only an unfinished 
   f.send('server.connected');
   f.send('session.execution.failed', { error: { message: 'model failed' } });
   await failed;
-  assert.deepEqual(f.states(), ['thinking', 'user_message', 'idle']);
+  assert.deepEqual(f.states(), ['thinking', 'user_message', 'error']);
+  const failStatus = f.events.at(-1);
+  assert.equal(failStatus?.type === 'status' ? failStatus.error : undefined, 'model failed');
   assert.ok(!f.paths().includes('session/s/interrupt'));
   const dropped = assert.rejects(f.run(), /прервана/);
   await flush();
@@ -236,7 +238,9 @@ test('reports execution and transport failures, interrupting only an unfinished 
   f.close();
   await dropped;
   assert.equal(f.paths().at(-1), 'session/s/interrupt');
-  assert.equal(f.states().at(-1), 'idle');
+  assert.equal(f.states().at(-1), 'error');
+  const dropStatus = f.events.at(-1);
+  assert.match(dropStatus?.type === 'status' ? (dropStatus.error ?? '') : '', /прервана/);
 });
 
 test('a rejected prompt unsubscribes without displaying a queued message or interrupting another turn', async (t) => {
@@ -246,7 +250,7 @@ test('a rejected prompt unsubscribes without displaying a queued message or inte
   await flush();
   f.send('server.connected');
   await result;
-  assert.deepEqual(f.states(), ['thinking', 'idle']);
+  assert.deepEqual(f.states(), ['thinking', 'error']);
   assert.deepEqual(f.paths(), ['session', 'event', 'session/s/prompt']);
   assert.equal(f.calls[1].signal.aborted, true);
   f.sessions.reset('a');
@@ -269,10 +273,11 @@ test('times out a missing handshake; keepalives extend the active stream, not th
   await flush();
   t.mock.timers.tick(45_000);
   await flush();
-  assert.deepEqual(f.states(), ['thinking', 'idle', 'thinking', 'user_message']);
+  assert.deepEqual(f.states(), ['thinking', 'error', 'thinking', 'user_message']);
   t.mock.timers.tick(15_001);
   await stalled;
   assert.equal(f.paths().at(-1), 'session/s/interrupt');
+  assert.equal(f.states().at(-1), 'error');
 });
 
 test('stop aborts saved-session lookup and suppresses wrapped transport errors', async (t) => {
@@ -369,4 +374,21 @@ test('empty session.execution.succeeded emits an explicit fallback notice instea
     assistantTexts[0]?.type === 'assistant_text' &&
       assistantTexts[0].delta.includes('без ответа'),
   );
+});
+
+test('session.execution.failed with HTTP status surfaces status code in error status event (#196)', async (t) => {
+  const f = fixture(t);
+  const failed = assert.rejects(f.run(), /HTTP 429: Provider overloaded/);
+  await flush();
+  f.send('server.connected');
+  f.send('session.execution.failed', {
+    error: { type: 'rate_limit', status: 429, message: 'Provider overloaded' },
+  });
+  await failed;
+  const last = f.events.at(-1);
+  assert.equal(last?.type, 'status');
+  if (last?.type === 'status') {
+    assert.equal(last.state, 'error');
+    assert.equal(last.error, 'HTTP 429: Provider overloaded');
+  }
 });

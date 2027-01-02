@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as flush } from 'node:timers/promises';
+import { OpenCode } from '@opencode/client';
 import {
   buildIssueAgentPrompt,
   DEFAULT_GITHUB_WATCHER_SETTINGS,
@@ -30,6 +32,7 @@ import {
   GitHubIssueWatcher,
   type GitHubIssueWatcherGitHubApi,
 } from '../src/daemon/github-issue-watcher.ts';
+import { OpenCodeSessions } from '../src/daemon/opencode-sessions.ts';
 import { LocalStateStore } from '../src/daemon/store.ts';
 
 function makeIssue(overrides: Partial<GitHubIssueSummary> = {}): GitHubIssueSummary {
@@ -974,4 +977,317 @@ test('GitHubIssueWatcher does not fallback when disabled or when fallback fails'
   assert.equal(failedFallback.watcher.getSnapshot().tasks[0]?.status, 'failed');
   const lastComment = failedFallback.fakeGh.postedComments.at(-1)?.body ?? '';
   assert.match(lastComment, /Резервный маршрут не смог выполнить задачу/);
+});
+
+function makeMockOpenCodeHarness(
+  t: { after: (fn: () => void) => void },
+  cwd: string,
+  modelId: string,
+  opts: {
+    onPrompt?: () => Response | { data: unknown };
+  } = {},
+) {
+  const [providerID, ...rest] = modelId.split('/');
+  const model = { providerID, id: rest.join('/') };
+  const saved: Record<string, string> = {};
+  const store = {
+    getState: () => ({ openCodeSessions: saved }),
+    setOpenCodeSession(id: string, value: string | null) {
+      if (value) saved[id] = value;
+      else delete saved[id];
+    },
+  } as LocalStateStore;
+  const session = { id: 'oc-sess-1', location: { directory: cwd }, model, time: {} };
+  const inbox = { id: 'user-1', sessionID: session.id, time: { created: 42 }, type: 'user' };
+  let feed: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let seq = 0;
+
+  const client = OpenCode.make({
+    baseUrl: 'http://mock.invalid',
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      const path = url.pathname.replace(/^\/api\//, '');
+      const signal = init!.signal!;
+      if (path === 'event') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            feed = controller;
+            signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+          },
+        });
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (path === 'session') return Response.json({ data: session });
+      if (path === 'session/active') return Response.json({ data: {} });
+      if (path === `session/${session.id}`) return Response.json({ data: session });
+      if (path === `session/${session.id}/interrupt`) return Response.json({ interrupted: true });
+      if (path === `session/${session.id}/prompt`) {
+        const res = opts.onPrompt ? opts.onPrompt() : { data: inbox };
+        return res instanceof Response ? res : Response.json(res);
+      }
+      return new Response(null, { status: 204 });
+    },
+  });
+
+  const sessions = new OpenCodeSessions(store, async () => false, async () => client);
+  t.after(() => sessions.stopAll());
+
+  const send = (type: string, fields = {}) => {
+    const data = type === 'server.connected' ? {} : { sessionID: session.id, ...fields };
+    const event = { id: `evt-${++seq}`, created: seq, type, data };
+    feed!.enqueue(Buffer.from(`data: ${JSON.stringify(event)}\n\n`));
+  };
+
+  // Mirrors main/index.ts submitOpenCode + runInternalSessionTurn: resolves once
+  // user_message arrives while openCode.run keeps streaming in the background.
+  const submitTurn = (
+    chatId: string,
+    prompt: string,
+    selectedModel: string | undefined,
+    onEvent: (event: AgentEvent) => void,
+  ) =>
+    new Promise<void>((resolve, reject) => {
+      let submitted = false;
+      void sessions
+        .run(chatId, cwd, prompt, selectedModel, (event) => {
+          if (event.type === 'user_message') {
+            submitted = true;
+            resolve();
+          }
+          onEvent(event);
+        })
+        .catch((err: unknown) => {
+          if (err instanceof Error && err.name === 'AbortError') return;
+          const detail = err instanceof Error ? err.message : String(err);
+          if (!submitted) {
+            reject(new Error(`OpenCode: ${detail}`));
+            return;
+          }
+          onEvent({
+            id: `err-${++seq}`,
+            ts: Date.now(),
+            type: 'assistant_text',
+            messageId: `err-${seq}`,
+            done: true,
+            delta: `OpenCode: ${detail}`,
+          });
+        })
+        .finally(() => {
+          resolve();
+        });
+    });
+
+  return { sessions, send, submitTurn, hasFeed: () => Boolean(feed) };
+}
+
+test('GitHubIssueWatcher treats OpenCode session.execution.failed limit error as error and triggers fallback (#196)', async (t) => {
+  const issue = makeIssue({ number: 396, labels: ['agent:opencode'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const wtPath = '/worktrees/agent-396';
+  const openCode = makeMockOpenCodeHarness(t, wtPath, 'opencode-go/deepseek-v4.1-flash');
+  const turns: string[] = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async (provider) =>
+      provider === 'opencode'
+        ? [{ id: 'opencode-go/deepseek-v4.1-flash' }]
+        : [{ id: 'gemini-4-neon-medium' }],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: wtPath,
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: `sess-396-${turns.length + 1}`,
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: `sess-396-${turns.length + 1}`,
+      handoffGroupId: `sess-396-${turns.length + 1}`,
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ session, prompt, onEvent }) => {
+      turns.push(session.agentType);
+      if (session.agentType === 'opencode') {
+        const submit = openCode.submitTurn(session.id, prompt, session.model, onEvent);
+        while (!openCode.hasFeed()) await flush();
+        openCode.send('server.connected');
+        await submit;
+        openCode.send('session.execution.failed', {
+          error: { type: 'rate_limit', status: 429, message: 'HTTP 429 Too Many Requests: usage limit reached' },
+        });
+        return;
+      }
+      onEvent({ id: 'fallback-idle', ts: 3, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  assert.deepEqual(turns, ['opencode', 'agy']);
+  assert.equal(fakeGh.createdPrs.length, 1);
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
+  assert.equal(watcher.getSnapshot().tasks[0]?.provider, 'agy');
+  assert.ok(fakeGh.postedComments.some((c) => c.body.includes('Передаю задачу резервному маршруту')));
+});
+
+test('GitHubIssueWatcher fails with real OpenCode error instead of committing partial changes on session.execution.failed (#196)', async (t) => {
+  const issue = makeIssue({ number: 397, labels: ['agent:opencode'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const wtPath = '/worktrees/agent-397';
+  const openCode = makeMockOpenCodeHarness(t, wtPath, 'opencode-go/deepseek-v4.1-flash');
+  let committed = false;
+  let pushed = false;
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [{ id: 'opencode-go/deepseek-v4.1-flash' }],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: wtPath,
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: ['src/partial.ts'],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => {
+      committed = true;
+      return { hash: 'bad1234' };
+    },
+    pushWorktreeBranch: async () => {
+      pushed = true;
+    },
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: 'sess-397',
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: 'sess-397',
+      handoffGroupId: 'sess-397',
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ session, prompt, onEvent }) => {
+      const submit = openCode.submitTurn(session.id, prompt, session.model, onEvent);
+      while (!openCode.hasFeed()) await flush();
+      openCode.send('server.connected');
+      await submit;
+      openCode.send('session.execution.failed', {
+        error: { type: 'provider_error', message: 'provider crashed mid-turn' },
+      });
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  assert.equal(committed, false);
+  assert.equal(pushed, false);
+  assert.equal(fakeGh.createdPrs.length, 0);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.ok(!issue.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'failed');
+  const lastComment = fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.match(lastComment, /provider crashed mid-turn/);
+  assert.doesNotMatch(lastComment, /не внёс изменений/);
+});
+
+test('GitHubIssueWatcher handles pre-submission OpenCode HTTP 429 failure as error and triggers fallback (#196)', async (t) => {
+  const issue = makeIssue({ number: 398, labels: ['agent:opencode'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const wtPath = '/worktrees/agent-398';
+  const openCode = makeMockOpenCodeHarness(t, wtPath, 'opencode-go/deepseek-v4.1-flash', {
+    onPrompt: () => Response.json({ message: 'HTTP 429 rate limit exceeded' }, { status: 429 }),
+  });
+  const turns: string[] = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async (provider) =>
+      provider === 'opencode'
+        ? [{ id: 'opencode-go/deepseek-v4.1-flash' }]
+        : [{ id: 'gemini-4-neon-medium' }],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: wtPath,
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: `sess-398-${turns.length + 1}`,
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: `sess-398-${turns.length + 1}`,
+      handoffGroupId: `sess-398-${turns.length + 1}`,
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ session, prompt, onEvent }) => {
+      turns.push(session.agentType);
+      if (session.agentType === 'opencode') {
+        const submit = openCode.submitTurn(session.id, prompt, session.model, onEvent);
+        while (!openCode.hasFeed()) await flush();
+        openCode.send('server.connected');
+        await submit;
+        return;
+      }
+      onEvent({ id: 'fallback-idle', ts: 3, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  assert.deepEqual(turns, ['opencode', 'agy']);
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
+  assert.equal(watcher.getSnapshot().tasks[0]?.provider, 'agy');
 });
