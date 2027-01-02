@@ -1,19 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ChildProcess } from 'node:child_process';
-import type { AgentEvent, AutocompleteSettings } from '@partyvibe/shared';
+import { execFileSync, type ChildProcess } from 'node:child_process';
+import { formatUserError, type AgentEvent, type AutocompleteSettings } from '@partyvibe/shared';
 import { LocalStateStore } from '../src/daemon/store.ts';
 import {
+  AUTOCOMPLETE_MODELS,
   buildAutocompleteMessages,
   cleanAutocompleteSuggestion,
+  getLlamaRuntimeAssetNames,
   isLocalhostUrl,
   LocalAutocompleteManager,
   normalizeChatCompletionsUrl,
+  parseLlamaNightlyTag,
   sanitizeAutocompleteHistory,
+  selectLlamaReleaseCandidates,
 } from '../src/daemon/local-autocomplete.ts';
 import {
   advanceGhostSuggestion,
@@ -338,4 +342,324 @@ test('chatAutocomplete renderer helpers extract redacted history, track turns, a
     }),
     false,
   );
+});
+
+function makeResponseWithUrl(body: BodyInit | null, init: ResponseInit, url: string): Response {
+  const res = new Response(body, init);
+  Object.defineProperty(res, 'url', { value: url });
+  return res;
+}
+
+function expectedRuntimeAssetName(tag: string): string {
+  if (process.platform === 'win32') return `llama-${tag}-bin-win-cpu-x64.zip`;
+  if (process.platform === 'darwin') {
+    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+    return `llama-${tag}-bin-macos-${arch}.tar.gz`;
+  }
+  return `llama-${tag}-bin-ubuntu-x64.tar.gz`;
+}
+
+function makeFakeRuntimeArchiveBytes(): Uint8Array {
+  const workDir = makeTempDir();
+  try {
+    const binName = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
+    const srcDir = join(workDir, 'src');
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(join(srcDir, binName), 'fake-llama-binary');
+    const archivePath = join(
+      workDir,
+      process.platform === 'win32' ? 'runtime.zip' : 'runtime.tar.gz',
+    );
+    if (process.platform === 'win32') {
+      execFileSync('tar', ['-a', '-cf', archivePath, '-C', srcDir, binName]);
+    } else {
+      execFileSync('tar', ['-czf', archivePath, '-C', srcDir, binName]);
+    }
+    return new Uint8Array(readFileSync(archivePath));
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+test('ensureRuntimeDownloaded resolves build tag via nightly-tag.txt when releases/latest points to a versioned release', async () => {
+  const dir = makeTempDir();
+  try {
+    const archiveBytes = makeFakeRuntimeArchiveBytes();
+    const expectedAsset = expectedRuntimeAssetName('b13865');
+    const requestedUrls: string[] = [];
+
+    const manager = new LocalAutocompleteManager(dir, {
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url === 'https://github.com/ggml-org/llama.cpp/releases/latest') {
+          return makeResponseWithUrl(
+            '<html>release v1.3.0</html>',
+            { status: 200 },
+            'https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0',
+          );
+        }
+        if (url === 'https://github.com/ggml-org/llama.cpp/releases/download/v1.3.0/nightly-tag.txt') {
+          return new Response('b13865\n', { status: 200 });
+        }
+        if (url === `https://github.com/ggml-org/llama.cpp/releases/download/b13865/${expectedAsset}`) {
+          return new Response(archiveBytes, {
+            status: 200,
+            headers: { 'content-length': String(archiveBytes.byteLength) },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const binPath = await manager.ensureRuntimeDownloaded();
+    assert.ok(binPath.endsWith(process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'));
+    assert.equal(
+      requestedUrls.some((u) => u.includes(`/b13865/${expectedAsset}`)),
+      true,
+    );
+    assert.equal(
+      requestedUrls.some((u) => u.includes('/v1.3.0/llama-v1.3.0-')),
+      false,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureRuntimeDownloaded falls back to GitHub releases API and tries the next matching build on download failure', async () => {
+  const dir = makeTempDir();
+  try {
+    const archiveBytes = makeFakeRuntimeArchiveBytes();
+    const asset13895 = expectedRuntimeAssetName('b13895');
+    const asset13865 = expectedRuntimeAssetName('b13865');
+    const requestedUrls: string[] = [];
+
+    const manager = new LocalAutocompleteManager(dir, {
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url === 'https://github.com/ggml-org/llama.cpp/releases/latest') {
+          return makeResponseWithUrl(
+            '<html>release v1.3.0</html>',
+            { status: 200 },
+            'https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0',
+          );
+        }
+        if (url === 'https://github.com/ggml-org/llama.cpp/releases/download/v1.3.0/nightly-tag.txt') {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (url.startsWith('https://api.github.com/repos/ggml-org/llama.cpp/releases')) {
+          return new Response(
+            JSON.stringify([
+              {
+                tag_name: 'v1.3.0',
+                draft: false,
+                prerelease: false,
+                assets: [{ name: 'nightly-tag.txt' }],
+              },
+              {
+                tag_name: 'b13895',
+                draft: false,
+                prerelease: true,
+                assets: [{ name: asset13895 }],
+              },
+              {
+                tag_name: 'b13865',
+                draft: false,
+                prerelease: true,
+                assets: [{ name: asset13865 }],
+              },
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === `https://github.com/ggml-org/llama.cpp/releases/download/b13895/${asset13895}`) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        if (url === `https://github.com/ggml-org/llama.cpp/releases/download/b13865/${asset13865}`) {
+          return new Response(archiveBytes, {
+            status: 200,
+            headers: { 'content-length': String(archiveBytes.byteLength) },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const binPath = await manager.ensureRuntimeDownloaded();
+    assert.ok(binPath.endsWith(process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'));
+    assert.equal(
+      requestedUrls.some((u) => u.includes(`/b13895/${asset13895}`)),
+      true,
+    );
+    assert.equal(
+      requestedUrls.some((u) => u.includes(`/b13865/${asset13865}`)),
+      true,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('download errors include target name, file name, and HTTP status and survive formatUserError', async () => {
+  const dir = makeTempDir();
+  try {
+    const expectedAsset = expectedRuntimeAssetName('b13865');
+    const manager = new LocalAutocompleteManager(dir, {
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        if (url === 'https://github.com/ggml-org/llama.cpp/releases/latest') {
+          return makeResponseWithUrl(
+            '<html>release b13865</html>',
+            { status: 200 },
+            'https://github.com/ggml-org/llama.cpp/releases/tag/b13865',
+          );
+        }
+        if (url.startsWith('https://api.github.com/repos/ggml-org/llama.cpp/releases')) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    await assert.rejects(
+      () => manager.ensureRuntimeDownloaded(),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /llama\.cpp/i);
+        assert.ok(err.message.includes(expectedAsset), `Expected asset name in: ${err.message}`);
+        assert.match(err.message, /HTTP 404/);
+        const uiText = formatUserError(err, { action: 'скачать модель автокомплита' });
+        assert.equal(uiText, err.message);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () => manager.downloadModel('qwen3.5-0.8b'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.ok(err.message.includes('Qwen3.5-0.8B'), `Expected model label in: ${err.message}`);
+        assert.ok(
+          err.message.includes('Qwen3.5-0.8B-Q4_K_M.gguf'),
+          `Expected file name in: ${err.message}`,
+        );
+        assert.match(err.message, /HTTP 404/);
+        const uiText = formatUserError(err, { action: 'скачать модель автокомплита' });
+        assert.equal(uiText, err.message);
+        return true;
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('llama.cpp release candidate selection handles all platforms, skips versioned/draft releases, and explains Intel Mac unavailability', async () => {
+  assert.deepEqual(
+    AUTOCOMPLETE_MODELS.map((m) => m.id),
+    ['qwen3.5-0.8b', 'qwen3-0.6b', 'lfm2.5-1.2b', 'qwen3.5-2b'],
+  );
+
+  assert.equal(parseLlamaNightlyTag('  b13865 \r\n'), 'b13865');
+  assert.equal(parseLlamaNightlyTag('invalid tag/with spaces'), null);
+
+  assert.deepEqual(getLlamaRuntimeAssetNames('b13895', 'win32', 'x64'), [
+    'llama-b13895-bin-win-cpu-x64.zip',
+  ]);
+  assert.deepEqual(getLlamaRuntimeAssetNames('b13895', 'darwin', 'arm64'), [
+    'llama-b13895-bin-macos-arm64.tar.gz',
+    'llama-b13895-bin-macos-arm64.zip',
+  ]);
+  assert.deepEqual(getLlamaRuntimeAssetNames('b13895', 'linux', 'x64'), [
+    'llama-b13895-bin-ubuntu-x64.tar.gz',
+    'llama-b13895-bin-ubuntu-x64.zip',
+  ]);
+
+  const mockReleases = [
+    {
+      tag_name: 'v1.3.0',
+      draft: false,
+      prerelease: false,
+      assets: [{ name: 'nightly-tag.txt' }],
+    },
+    {
+      tag_name: 'b99999',
+      draft: true,
+      prerelease: true,
+      assets: [{ name: 'llama-b99999-bin-win-cpu-x64.zip' }],
+    },
+    {
+      tag_name: 'b13895',
+      draft: false,
+      prerelease: true,
+      assets: [
+        { name: 'llama-b13895-bin-win-cpu-x64.zip' },
+        { name: 'llama-b13895-bin-ubuntu-x64.tar.gz' },
+        { name: 'llama-b13895-bin-macos-arm64.tar.gz' },
+      ],
+    },
+  ];
+
+  assert.deepEqual(
+    selectLlamaReleaseCandidates(mockReleases, 'win32', 'x64').map((c) => c.assetName),
+    ['llama-b13895-bin-win-cpu-x64.zip'],
+  );
+  assert.deepEqual(
+    selectLlamaReleaseCandidates(mockReleases, 'darwin', 'arm64').map((c) => c.assetName),
+    ['llama-b13895-bin-macos-arm64.tar.gz'],
+  );
+  assert.deepEqual(
+    selectLlamaReleaseCandidates(mockReleases, 'linux', 'x64').map((c) => c.assetName),
+    ['llama-b13895-bin-ubuntu-x64.tar.gz'],
+  );
+  assert.deepEqual(selectLlamaReleaseCandidates(mockReleases, 'darwin', 'x64'), []);
+
+  // Intel Mac gets a clear Russian error message when no macos-x64 asset exists
+  const dir = makeTempDir();
+  try {
+    const manager = new LocalAutocompleteManager(dir, {
+      platform: 'darwin',
+      arch: 'x64',
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        if (url === 'https://github.com/ggml-org/llama.cpp/releases/latest') {
+          return makeResponseWithUrl(
+            '<html>v1.3.0</html>',
+            { status: 200 },
+            'https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0',
+          );
+        }
+        if (url === 'https://github.com/ggml-org/llama.cpp/releases/download/v1.3.0/nightly-tag.txt') {
+          return new Response('b13865\n', { status: 200 });
+        }
+        if (url.startsWith('https://api.github.com/repos/ggml-org/llama.cpp/releases')) {
+          return new Response(JSON.stringify(mockReleases), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    await assert.rejects(
+      () => manager.ensureRuntimeDownloaded(),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /macOS Intel \(x64\)/i);
+        assert.match(err.message, /HTTP 404/);
+        assert.match(err.message, /Ollama/i);
+        const uiText = formatUserError(err, { action: 'скачать модель автокомплита' });
+        assert.equal(uiText, err.message);
+        return true;
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
