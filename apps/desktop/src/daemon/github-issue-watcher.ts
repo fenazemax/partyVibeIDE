@@ -16,6 +16,7 @@ import {
   type GitHubWatcherEffort,
   type GitHubWatcherSettings,
   type GitHubWatcherSnapshot,
+  type GitHubWatcherTaskFailedStage,
   type GitHubWatcherTaskRecord,
   type ProjectRecord,
   type UnifiedSessionRecord,
@@ -93,6 +94,7 @@ export interface GitHubIssueWatcherDeps {
     worktreePath: string,
     branchName: string,
     githubToken?: string | null,
+    opts?: { noVerify?: boolean },
   ) => Promise<void>;
   hasAgentsMd: (worktreePath: string) => boolean;
   createSession: (opts: {
@@ -118,6 +120,25 @@ export interface GitHubIssueWatcherDeps {
 
 function makeTaskId(repoFullName: string, issueNumber: number): string {
   return `${repoFullName}#${issueNumber}`;
+}
+
+function isPublishRetryableStage(stage?: GitHubWatcherTaskFailedStage): boolean {
+  return stage === 'commit' || stage === 'push' || stage === 'pr';
+}
+
+function truncateErrorTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const prefix = '…(обрезано начало вывода)\n';
+  const budget = Math.max(1, maxChars - prefix.length);
+  return `${prefix}${text.slice(-budget).trimStart()}`;
+}
+
+function formatCodeBlock(text: string): string {
+  let fence = '```';
+  while (text.includes(fence)) {
+    fence += '`';
+  }
+  return `${fence}\n${text}\n${fence}`;
 }
 
 export class GitHubIssueWatcher {
@@ -395,13 +416,23 @@ export class GitHubIssueWatcher {
       .removeLabel(task.repoFullName, task.issueNumber, GITHUB_WATCHER_LABELS.FAILED)
       .catch(() => {});
 
-    const runPromise = this.runIssueTask({
-      project,
-      repoConfig,
-      issue,
-      reuseExistingWorktree: true,
-      preferredBranchName: task.branchName,
-    })
+    const publishOnly = isPublishRetryableStage(task.failedStage) && Boolean(task.branchName);
+    const runPromise = (
+      publishOnly
+        ? this.retryPublishTask({
+            project,
+            repoConfig,
+            issue,
+            previousTask: task,
+          })
+        : this.runIssueTask({
+            project,
+            repoConfig,
+            issue,
+            reuseExistingWorktree: true,
+            preferredBranchName: task.branchName,
+          })
+    )
       .catch((err) => {
         this.log('error', `Retry failed for ${taskId}: ${this.safeError(err)}`);
       })
@@ -517,12 +548,89 @@ export class GitHubIssueWatcher {
     return !(sameProvider && sameModel);
   }
 
+  private async retryPublishTask(opts: {
+    project: ProjectRecord;
+    repoConfig: GitHubWatchedRepoConfig;
+    issue: GitHubIssueSummary;
+    previousTask: GitHubWatcherTaskRecord;
+  }): Promise<void> {
+    const { project, repoConfig, issue, previousTask } = opts;
+    const settings = this.deps.getSettings();
+    const baseBranch = previousTask.baseBranch || (await this.resolveBaseBranch(repoConfig));
+    const wt = await this.deps.createIssueWorktree(project.rootPath, {
+      branchName: previousTask.branchName,
+      baseBranch,
+      reuseExisting: true,
+      githubToken: this.deps.getToken(),
+    });
+
+    if (!wt.reused) {
+      await this.runIssueTask({
+        project,
+        repoConfig,
+        issue,
+        reuseExistingWorktree: true,
+        preferredBranchName: wt.branch,
+        precreatedWorktree: wt,
+      });
+      return;
+    }
+
+    const activeRoute: ActiveRoute = {
+      provider: previousTask.provider,
+      ...(previousTask.model ? { model: previousTask.model } : {}),
+      ...(previousTask.effort ? { effort: previousTask.effort } : {}),
+    };
+    const task: GitHubWatcherTaskRecord = {
+      ...previousTask,
+      baseBranch,
+      branchName: wt.branch,
+      worktreePath: wt.path,
+      worktreeId: `${project.id}:${wt.path.toLowerCase()}`,
+      status: 'running',
+      updatedAt: this.now(),
+    };
+    delete task.error;
+    delete task.failedStage;
+    delete task.finishedAt;
+    this.upsertTask(task);
+    this.deps.onWorktreesChanged?.(project.id);
+
+    try {
+      await this.deps.github.addLabels(repoConfig.repoFullName, issue.number, [
+        GITHUB_WATCHER_LABELS.IN_PROGRESS,
+      ]);
+    } catch (err) {
+      await this.finishTaskFailed(
+        task,
+        `Не удалось обновить метки на GitHub: ${this.safeError(err)}`,
+        {
+          failedStage: previousTask.failedStage ?? 'push',
+          commentBody: `Не удалось повторить публикацию ветки \`${wt.branch}\`: ${this.safeError(err)}`,
+        },
+      );
+      return;
+    }
+
+    this.deps.onLifecycleEvent?.({ type: 'task_started', task: { ...task } });
+    await this.publishWorktreeAndFinish({
+      task,
+      repoConfig,
+      issue,
+      wt,
+      baseBranch,
+      activeRoute,
+      settings,
+    });
+  }
+
   private async runIssueTask(opts: {
     project: ProjectRecord;
     repoConfig: GitHubWatchedRepoConfig;
     issue: GitHubIssueSummary;
     reuseExistingWorktree: boolean;
     preferredBranchName?: string;
+    precreatedWorktree?: { path: string; branch: string; reused: boolean };
   }): Promise<void> {
     const { project, repoConfig, issue } = opts;
     const settings = this.deps.getSettings();
@@ -604,20 +712,31 @@ export class GitHubIssueWatcher {
         `Взято в работу агентом \`${routing.provider}\`${modelNote}${effortNote}.\n\n${startMarker}`,
       );
     } catch (err) {
-      await this.finishTaskFailed(task, `Не удалось обновить метки/комментарий на GitHub: ${this.safeError(err)}`);
+      const detail = this.safeError(err);
+      await this.finishTaskFailed(
+        task,
+        `Не удалось обновить метки/комментарий на GitHub: ${detail}`,
+        {
+          failedStage: 'prepare',
+          commentBody: `Ошибка подготовки задачи наблюдателем:\n\nНе удалось обновить метки/комментарий на GitHub: ${detail}`,
+        },
+      );
       return;
     }
 
     this.deps.onLifecycleEvent?.({ type: 'task_started', task: { ...task } });
 
+    let stage: GitHubWatcherTaskFailedStage = 'prepare';
     try {
       // 2. Create or reuse worktree from origin/<baseBranch>.
-      const wt = await this.deps.createIssueWorktree(project.rootPath, {
-        branchName: requestedBranch,
-        baseBranch,
-        reuseExisting: opts.reuseExistingWorktree,
-        githubToken: this.deps.getToken(),
-      });
+      const wt =
+        opts.precreatedWorktree ??
+        (await this.deps.createIssueWorktree(project.rootPath, {
+          branchName: requestedBranch,
+          baseBranch,
+          reuseExisting: opts.reuseExistingWorktree,
+          githubToken: this.deps.getToken(),
+        }));
       task.branchName = wt.branch;
       task.worktreePath = wt.path;
       task.worktreeId = `${project.id}:${wt.path.toLowerCase()}`;
@@ -644,6 +763,7 @@ export class GitHubIssueWatcher {
       });
 
       // 4. Create visible PartyVibeIDE session and run the agent with timeout.
+      stage = 'agent';
       let session = this.deps.createSession({
         worktreeId: task.worktreeId,
         title: `#${issue.number}: ${issue.title}`.slice(0, 72),
@@ -742,37 +862,116 @@ export class GitHubIssueWatcher {
         await this.finishTaskFailed(
           task,
           `${prefix}${outcome.reason || 'Агент завершился с ошибкой.'}${snippet}`,
+          { failedStage: 'agent' },
         );
         return;
       }
 
       // 5. Inspect changes, commit safe leftovers, push branch, open PR.
-      const changeState = await this.deps.getWorktreeChangeState(wt.path, baseBranch);
-      if (
-        changeState.aheadCommits === 0 &&
-        changeState.uncommittedSafeFiles.length === 0
-      ) {
-        const secretHint =
-          changeState.skippedSecretFiles.length > 0
-            ? ` (проигнорированы секретные файлы: ${changeState.skippedSecretFiles.length})`
-            : '';
-        await this.finishTaskFailed(
-          task,
-          `Агент завершил работу, но не внёс изменений относительно \`origin/${baseBranch}\`${secretHint}.`,
-        );
-        return;
+      await this.publishWorktreeAndFinish({
+        task,
+        repoConfig,
+        issue,
+        wt,
+        baseBranch,
+        activeRoute,
+        settings,
+      });
+    } catch (err) {
+      const detail = truncateErrorTail(this.safeError(err), MAX_ERROR_LOG_CHARS);
+      if (stage === 'prepare') {
+        await this.finishTaskFailed(task, detail, {
+          failedStage: 'prepare',
+          commentBody: `Ошибка подготовки задачи наблюдателем:\n\n${formatCodeBlock(detail)}`,
+        });
+      } else {
+        await this.finishTaskFailed(task, detail, { failedStage: stage });
       }
+    }
+  }
 
-      if (changeState.uncommittedSafeFiles.length > 0) {
+  private async publishWorktreeAndFinish(opts: {
+    task: GitHubWatcherTaskRecord;
+    repoConfig: GitHubWatchedRepoConfig;
+    issue: GitHubIssueSummary;
+    wt: { path: string; branch: string };
+    baseBranch: string;
+    activeRoute: ActiveRoute;
+    settings: GitHubWatcherSettings;
+  }): Promise<void> {
+    const { task, repoConfig, issue, wt, baseBranch, activeRoute, settings } = opts;
+
+    const changeState = await this.deps.getWorktreeChangeState(wt.path, baseBranch);
+    if (
+      changeState.aheadCommits === 0 &&
+      changeState.uncommittedSafeFiles.length === 0
+    ) {
+      const secretHint =
+        changeState.skippedSecretFiles.length > 0
+          ? ` (проигнорированы секретные файлы: ${changeState.skippedSecretFiles.length})`
+          : '';
+      await this.finishTaskFailed(
+        task,
+        `Агент завершил работу, но не внёс изменений относительно \`origin/${baseBranch}\`${secretHint}.`,
+        { failedStage: 'agent' },
+      );
+      return;
+    }
+
+    if (changeState.uncommittedSafeFiles.length > 0) {
+      try {
         await this.deps.commitSafeWorktreeChanges(
           wt.path,
           `feat: resolve #${issue.number} ${issue.title.slice(0, 60)}`,
           changeState.uncommittedSafeFiles,
         );
+      } catch (err) {
+        const detail = truncateErrorTail(this.safeError(err), MAX_ERROR_LOG_CHARS);
+        await this.finishTaskFailed(
+          task,
+          `Не удалось закоммитить изменения в ветке ${wt.branch}: ${detail}`,
+          {
+            failedStage: 'commit',
+            commentBody: [
+              `Агент \`${task.provider}\` завершил работу, но не удалось закоммитить изменения в ветке \`${wt.branch}\`:`,
+              '',
+              formatCodeBlock(detail),
+              '',
+              `Worktree сохранён: \`${wt.path}\``,
+              'Можно исправить вручную или нажать «Повторить пуш» в PartyVibeIDE — агент не будет запускаться заново.',
+            ].join('\n'),
+          },
+        );
+        return;
       }
+    }
 
-      await this.deps.pushWorktreeBranch(wt.path, wt.branch, this.deps.getToken());
+    try {
+      await this.deps.pushWorktreeBranch(wt.path, wt.branch, this.deps.getToken(), {
+        noVerify: !settings.runGitHooksOnPush,
+      });
+    } catch (err) {
+      const detail = truncateErrorTail(this.safeError(err), MAX_ERROR_LOG_CHARS);
+      await this.finishTaskFailed(
+        task,
+        `Не удалось запушить ветку ${wt.branch}: ${detail}`,
+        {
+          failedStage: 'push',
+          commentBody: [
+            `Агент \`${task.provider}\` завершил работу, но не удалось запушить ветку \`${wt.branch}\`:`,
+            '',
+            formatCodeBlock(detail),
+            '',
+            `Worktree сохранён: \`${wt.path}\``,
+            'Можно допушить вручную или нажать «Повторить пуш» в PartyVibeIDE — агент не будет запускаться заново.',
+          ].join('\n'),
+        },
+      );
+      return;
+    }
 
+    let pr: GitHubPullRequestResult;
+    try {
       const prMarker = formatWatcherMarker({
         kind: 'pr',
         issueNumber: issue.number,
@@ -783,7 +982,7 @@ export class GitHubIssueWatcher {
         repoConfig.repoFullName,
         wt.branch,
       );
-      const pr =
+      pr =
         existingPr ??
         (await this.deps.github.createPullRequest(repoConfig.repoFullName, {
           title: `${issue.title} (#${issue.number})`,
@@ -798,8 +997,28 @@ export class GitHubIssueWatcher {
           base: baseBranch,
           draft: settings.openPrAsDraft,
         }));
+    } catch (err) {
+      const detail = truncateErrorTail(this.safeError(err), MAX_ERROR_LOG_CHARS);
+      await this.finishTaskFailed(
+        task,
+        `Не удалось создать Pull Request для ветки ${wt.branch}: ${detail}`,
+        {
+          failedStage: 'pr',
+          commentBody: [
+            `Агент \`${task.provider}\` завершил работу и запушил ветку \`${wt.branch}\`, но не удалось создать Pull Request:`,
+            '',
+            formatCodeBlock(detail),
+            '',
+            `Worktree сохранён: \`${wt.path}\``,
+            'Можно открыть PR вручную или нажать «Повторить пуш» в PartyVibeIDE — агент не будет запускаться заново.',
+          ].join('\n'),
+        },
+      );
+      return;
+    }
 
-      // 6. Update labels and comment PR link on issue.
+    // 6. Update labels and comment PR link on issue.
+    try {
       await this.deps.github.removeLabel(
         repoConfig.repoFullName,
         issue.number,
@@ -819,17 +1038,34 @@ export class GitHubIssueWatcher {
         issue.number,
         `Готово! Открыт Pull Request: ${pr.htmlUrl || `#${pr.number}`}\n\n${doneMarker}`,
       );
-
-      task.status = 'done';
-      task.prUrl = pr.htmlUrl;
-      task.prNumber = pr.number;
-      task.updatedAt = this.now();
-      task.finishedAt = this.now();
-      this.upsertTask(task);
-      this.deps.onLifecycleEvent?.({ type: 'task_done', task: { ...task } });
     } catch (err) {
-      await this.finishTaskFailed(task, this.safeError(err));
+      const detail = truncateErrorTail(this.safeError(err), MAX_ERROR_LOG_CHARS);
+      await this.finishTaskFailed(
+        task,
+        `Pull Request создан (${pr.htmlUrl || `#${pr.number}`}), но не удалось обновить issue: ${detail}`,
+        {
+          failedStage: 'pr',
+          commentBody: [
+            `Агент \`${task.provider}\` завершил работу и запушил ветку \`${wt.branch}\`, но не удалось обновить статус issue:`,
+            '',
+            formatCodeBlock(detail),
+            '',
+            `Worktree сохранён: \`${wt.path}\``,
+          ].join('\n'),
+        },
+      );
+      return;
     }
+
+    task.status = 'done';
+    delete task.error;
+    delete task.failedStage;
+    task.prUrl = pr.htmlUrl;
+    task.prNumber = pr.number;
+    task.updatedAt = this.now();
+    task.finishedAt = this.now();
+    this.upsertTask(task);
+    this.deps.onLifecycleEvent?.({ type: 'task_done', task: { ...task } });
   }
 
   private async executeAgentWithTimeout(opts: {
@@ -903,11 +1139,22 @@ export class GitHubIssueWatcher {
     });
   }
 
-  private async finishTaskFailed(task: GitHubWatcherTaskRecord, rawReason: string): Promise<void> {
-    const reason = sanitizeGitHubTokenFromText(rawReason, this.deps.getToken()).slice(
-      0,
+  private async finishTaskFailed(
+    task: GitHubWatcherTaskRecord,
+    rawReason: string,
+    opts?: {
+      failedStage?: GitHubWatcherTaskFailedStage;
+      commentBody?: string;
+    },
+  ): Promise<void> {
+    const token = this.deps.getToken();
+    const reason = truncateErrorTail(
+      sanitizeGitHubTokenFromText(rawReason, token),
       MAX_ERROR_LOG_CHARS + 400,
     );
+    const commentBody = opts?.commentBody
+      ? sanitizeGitHubTokenFromText(opts.commentBody, token)
+      : `Ошибка выполнения агентом \`${task.provider}\`:\n\n${reason}`;
     const marker = formatWatcherMarker({
       kind: 'failed',
       issueNumber: task.issueNumber,
@@ -926,7 +1173,7 @@ export class GitHubIssueWatcher {
       await this.deps.github.createIssueComment(
         task.repoFullName,
         task.issueNumber,
-        `Ошибка выполнения агентом \`${task.provider}\`:\n\n${reason}\n\n${marker}`,
+        `${commentBody}\n\n${marker}`,
       );
     } catch (err) {
       this.log(
@@ -937,6 +1184,8 @@ export class GitHubIssueWatcher {
 
     task.status = 'failed';
     task.error = reason;
+    if (opts?.failedStage) task.failedStage = opts.failedStage;
+    else delete task.failedStage;
     task.updatedAt = this.now();
     task.finishedAt = this.now();
     this.upsertTask(task);

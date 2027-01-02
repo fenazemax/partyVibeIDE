@@ -20,6 +20,42 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+export const MAX_GIT_ERROR_OUTPUT_CHARS = 1800;
+
+export interface PushWorktreeBranchOptions {
+  noVerify?: boolean;
+}
+
+export function formatGitErrorOutput(
+  stdout: string | null | undefined,
+  stderr: string | null | undefined,
+  fallback: string,
+  opts?: {
+    githubToken?: string | null;
+    maxChars?: number;
+  },
+): string {
+  const maxChars = Math.max(100, opts?.maxChars ?? MAX_GIT_ERROR_OUTPUT_CHARS);
+  const cleanStdout = sanitizeGitHubTokenFromText((stdout ?? '').trim(), opts?.githubToken);
+  const cleanStderr = sanitizeGitHubTokenFromText((stderr ?? '').trim(), opts?.githubToken);
+
+  const parts: string[] = [];
+  if (cleanStdout) parts.push(cleanStdout);
+  if (cleanStderr && cleanStderr !== cleanStdout) parts.push(cleanStderr);
+
+  const combined = parts.join('\n').trim();
+  if (!combined) {
+    return sanitizeGitHubTokenFromText(fallback, opts?.githubToken);
+  }
+  if (combined.length <= maxChars) {
+    return combined;
+  }
+
+  const prefix = '…(обрезано начало вывода)\n';
+  const tailBudget = Math.max(1, maxChars - prefix.length);
+  return `${prefix}${combined.slice(-tailBudget).trimStart()}`;
+}
+
 const DEFAULT_GITIGNORE = `# Added automatically by PartyVibeIDE
 node_modules/
 dist/
@@ -59,7 +95,13 @@ async function runGit(
         code: typeof e.code === 'number' ? e.code : 1,
       };
     }
-    throw new Error(e.stderr?.trim() || e.message || `git ${args.join(' ')} failed`);
+    throw new Error(
+      formatGitErrorOutput(
+        e.stdout,
+        e.stderr,
+        e.message || `git ${args.join(' ')} failed`,
+      ),
+    );
   }
 }
 
@@ -272,7 +314,12 @@ export async function createIssueWorktree(
   );
   if (fetchRes.code !== 0) {
     throw new Error(
-      fetchRes.stderr.trim() || `Не удалось выполнить git fetch origin ${opts.baseBranch}`,
+      formatGitErrorOutput(
+        fetchRes.stdout,
+        fetchRes.stderr,
+        `Не удалось выполнить git fetch origin ${opts.baseBranch}`,
+        { githubToken: opts.githubToken },
+      ),
     );
   }
 
@@ -345,7 +392,9 @@ export async function commitSafeWorktreeChanges(
   if (files.length === 0) return null;
   const addRes = await runGit(worktreePath, ['add', '--', ...files], true);
   if (addRes.code !== 0) {
-    throw new Error(addRes.stderr.trim() || 'Не удалось проиндексировать изменения');
+    throw new Error(
+      formatGitErrorOutput(addRes.stdout, addRes.stderr, 'Не удалось проиндексировать изменения'),
+    );
   }
   const staged = await runGit(worktreePath, ['diff', '--cached', '--quiet'], true);
   if (staged.code === 0) return null;
@@ -356,14 +405,21 @@ export async function pushWorktreeBranch(
   worktreePath: string,
   branchName: string,
   githubToken?: string | null,
+  opts?: PushWorktreeBranchOptions,
 ): Promise<void> {
-  const res = await runGitWithOptionalTokenFallback(
-    worktreePath,
-    ['push', '-u', 'origin', branchName],
-    githubToken,
-  );
+  const args = ['push'];
+  if (opts?.noVerify) args.push('--no-verify');
+  args.push('-u', 'origin', branchName);
+  const res = await runGitWithOptionalTokenFallback(worktreePath, args, githubToken);
   if (res.code !== 0) {
-    throw new Error(res.stderr.trim() || res.stdout.trim() || `git push origin ${branchName} failed`);
+    throw new Error(
+      formatGitErrorOutput(
+        res.stdout,
+        res.stderr,
+        `git push origin ${branchName} failed`,
+        { githubToken },
+      ),
+    );
   }
 }
 
@@ -634,7 +690,9 @@ export async function commitWorktreeChanges(
   if (stageAll) {
     const addRes = await runGit(worktreePath, ['add', '-A'], true);
     if (addRes.code !== 0) {
-      throw new Error(addRes.stderr.trim() || 'Не удалось проиндексировать изменения');
+      throw new Error(
+        formatGitErrorOutput(addRes.stdout, addRes.stderr, 'Не удалось проиндексировать изменения'),
+      );
     }
   }
 
@@ -643,13 +701,19 @@ export async function commitWorktreeChanges(
     throw new Error(stageAll ? 'Нет изменений для коммита' : 'Нет проиндексированных изменений');
   }
   if (staged.code !== 1) {
-    throw new Error(staged.stderr.trim() || 'Не удалось проверить проиндексированные изменения');
+    throw new Error(
+      formatGitErrorOutput(
+        staged.stdout,
+        staged.stderr,
+        'Не удалось проверить проиндексированные изменения',
+      ),
+    );
   }
 
   const commitRes = await runGit(worktreePath, ['commit', '-m', trimmed], true);
   if (commitRes.code !== 0) {
     throw new Error(
-      commitRes.stderr.trim() || commitRes.stdout.trim() || 'Не удалось создать коммит',
+      formatGitErrorOutput(commitRes.stdout, commitRes.stderr, 'Не удалось создать коммит'),
     );
   }
   const hashRes = await runGit(worktreePath, ['rev-parse', '--short', 'HEAD'], true);

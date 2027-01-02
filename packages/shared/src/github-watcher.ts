@@ -4,6 +4,7 @@ export type GitHubWatcherCliAgent = Exclude<AgentType, 'pty'>;
 export type GitHubIssueDifficulty = 'easy' | 'medium' | 'hard';
 export type GitHubWatcherEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export type GitHubWatcherTaskStatus = 'running' | 'done' | 'failed' | 'interrupted';
+export type GitHubWatcherTaskFailedStage = 'prepare' | 'agent' | 'commit' | 'push' | 'pr';
 
 export const GITHUB_WATCHER_VALID_AGENTS: readonly GitHubWatcherCliAgent[] = [
   'claude',
@@ -78,6 +79,7 @@ export interface GitHubWatcherSettings {
   taskTimeoutMinutes: number;
   pickupDelaySeconds: number;
   openPrAsDraft: boolean;
+  runGitHooksOnPush: boolean;
   trustedCommentLogins: string[];
   repos: GitHubWatchedRepoConfig[];
   difficultyRoutes: Record<GitHubIssueDifficulty, GitHubDifficultyRoute>;
@@ -110,6 +112,7 @@ export interface GitHubWatcherTaskRecord {
   prUrl?: string;
   prNumber?: number;
   error?: string;
+  failedStage?: GitHubWatcherTaskFailedStage;
   startedAt: number;
   updatedAt: number;
   finishedAt?: number;
@@ -174,6 +177,7 @@ export const DEFAULT_GITHUB_WATCHER_SETTINGS: GitHubWatcherSettings = {
   taskTimeoutMinutes: 30,
   pickupDelaySeconds: 0,
   openPrAsDraft: false,
+  runGitHooksOnPush: false,
   trustedCommentLogins: [],
   repos: [],
   difficultyRoutes: {
@@ -612,6 +616,7 @@ export function normalizeGitHubWatcherSettings(
   base.taskTimeoutMinutes = clampInt(input.taskTimeoutMinutes, base.taskTimeoutMinutes, 5, 240);
   base.pickupDelaySeconds = clampInt(input.pickupDelaySeconds, base.pickupDelaySeconds, 0, 3600);
   base.openPrAsDraft = Boolean(input.openPrAsDraft);
+  base.runGitHooksOnPush = Boolean(input.runGitHooksOnPush);
 
   if (Array.isArray(input.trustedCommentLogins)) {
     base.trustedCommentLogins = Array.from(
