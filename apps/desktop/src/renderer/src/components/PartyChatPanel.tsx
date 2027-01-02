@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
   CornerDownLeft,
   ExternalLink,
@@ -19,6 +19,7 @@ import { PredictionPanel } from './PredictionWidget';
 import { BingoDrawer } from './BingoWidget';
 import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
 import { VoiceNotePlayer } from './VoiceNotePlayer';
+import { PartyChatMessageText } from './PartyChatMessageText';
 import { PartyChatAttachments } from './PartyChatAttachments';
 import {
   buildPendingPartyFiles,
@@ -77,6 +78,7 @@ export function PartyChatPanel({
   const voiceRecorderRef = useRef<MicAudioRecorder | null>(null);
 
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+  const spaceEmojis = useMemo(() => activeSpace?.emojis ?? [], [activeSpace?.emojis]);
   const room = `${party?.serverUrl}:${party?.user?.id}:${activeSpace?.id}`;
   const chatInput = chatDrafts[room] ?? '';
   const pendingFiles = pendingFilesByRoom[room] ?? [];
@@ -423,9 +425,7 @@ export function PartyChatPanel({
                     </span>
                   </div>
                   {m.text && (
-                    <div className="leading-relaxed whitespace-pre-wrap break-words text-[var(--text-primary)]">
-                      {m.text}
-                    </div>
+                    <PartyChatMessageText text={m.text} emojis={spaceEmojis} />
                   )}
                   {m.voiceNote && (
                     <VoiceNotePlayer spaceId={activeSpace.id} voiceNote={m.voiceNote} />
@@ -440,6 +440,8 @@ export function PartyChatPanel({
           </div>
 
           <PartyChatComposer
+            space={activeSpace}
+            currentUserId={party?.user?.id ?? null}
             spaceId={activeSpace.id}
             spaceName={activeSpace.name}
             connected={Boolean(party?.connected)}

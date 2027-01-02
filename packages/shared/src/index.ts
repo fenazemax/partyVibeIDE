@@ -786,6 +786,38 @@ export interface RemoteWorktree {
 export const MAX_VOICE_NOTE_DURATION_MS = 60_000;
 export const MAX_VOICE_NOTE_BYTES = 1_200_000;
 
+export const PARTY_EMOJI_MAX_PER_SPACE = 50;
+export const PARTY_EMOJI_MAX_SOURCE_BYTES = 1024 * 1024;
+export const PARTY_EMOJI_MAX_OUTPUT_BYTES = 256 * 1024;
+export const PARTY_EMOJI_MAX_DIMENSION = 128;
+export const PARTY_EMOJI_NAME_RE = /^[a-zA-Z0-9_]{2,32}$/;
+
+export interface PartyEmoji {
+  id: string;
+  spaceId: string;
+  name: string;
+  mimeType: 'image/webp';
+  animated: boolean;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  createdById: string;
+  createdByHandle: string;
+  createdAt: number;
+}
+
+export function isValidPartyEmojiName(name: string): boolean {
+  return PARTY_EMOJI_NAME_RE.test(name);
+}
+
+export function canDeletePartyEmoji(
+  spaceOwnerId: string,
+  emojiCreatorId: string,
+  actorUserId: string,
+): boolean {
+  return actorUserId === spaceOwnerId || actorUserId === emojiCreatorId;
+}
+
 export const MAX_PARTY_CHAT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const MAX_PARTY_CHAT_ATTACHMENTS = 5;
 export const DEFAULT_PARTY_FILE_TTL_MS = 5 * 24 * 60 * 60 * 1000; // 5 days
@@ -1178,6 +1210,7 @@ export interface PartySpace {
   members: PartyUser[];
   worktrees: RemoteWorktree[];
   chatMessages: PartyChatMessage[];
+  emojis?: PartyEmoji[];
   voiceParticipants?: VoiceParticipant[];
   predictionState?: SpacePredictionState;
   bingoCard?: PartyBingoCard | null;
@@ -1490,6 +1523,8 @@ export type PartyWsServerMsg =
     }
   | { type: 'pty.clear'; worktreeId: string; channel?: TerminalChannel }
   | { type: 'party.chat'; message: PartyChatMessage }
+  | { type: 'party.emoji.added'; spaceId: string; emoji: PartyEmoji }
+  | { type: 'party.emoji.deleted'; spaceId: string; emojiId: string }
   | { type: 'side.comment'; comment: SideComment }
   | { type: 'review.comments'; worktreeId: string; comments: SideComment[] }
   | { type: 'canvas.stroke'; stroke: CanvasStroke }

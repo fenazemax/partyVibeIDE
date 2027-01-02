@@ -1,8 +1,18 @@
 import { spawn } from 'node:child_process';
-import { createReadStream, createWriteStream, existsSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import WebSocket from 'ws';
 import {
   AGENT_DRAFT_TEXT_LIMIT,
@@ -22,6 +32,7 @@ import {
   type CanvasStroke,
   type DiffFileSummary,
   type IceServerConfig,
+  type PartyEmoji,
   type PartyChatAttachment,
   type PartyChatMessage,
   type PartyFileUploadProgressEvent,
@@ -88,6 +99,8 @@ export class PartyNetworkClient {
   private snapshot: PartySessionSnapshot;
   private restart: DesktopRestart | null = null;
   private agentMediaStore: AgentMediaStore | null = null;
+  private emojiCacheDir: string | null = null;
+  private emojiMemCache = new Map<string, { imageBase64: string; mimeType: string }>();
 
   constructor(
     private readonly stateStore: LocalStateStore,
@@ -114,6 +127,15 @@ export class PartyNetworkClient {
 
   setAgentMediaStore(store: AgentMediaStore): void {
     this.agentMediaStore = store;
+  }
+
+  setEmojiCacheDir(dir: string): void {
+    this.emojiCacheDir = dir;
+    try {
+      mkdirSync(dir, { recursive: true });
+    } catch {
+      // ignore cache dir creation errors
+    }
   }
 
   desktopUpdateBlocker(): string | undefined {
@@ -525,6 +547,20 @@ export class PartyNetworkClient {
         if (space && !space.chatMessages.some((m) => m.id === msg.message.id)) {
           space.chatMessages = [...space.chatMessages, msg.message].slice(-200);
         }
+      } else if (msg.type === 'party.emoji.added') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.spaceId);
+        if (space) {
+          const prev = space.emojis ?? [];
+          if (!prev.some((e) => e.id === msg.emoji.id)) {
+            space.emojis = [...prev, msg.emoji];
+          }
+        }
+      } else if (msg.type === 'party.emoji.deleted') {
+        const space = this.snapshot.spaces.find((s) => s.id === msg.spaceId);
+        if (space && space.emojis) {
+          space.emojis = space.emojis.filter((e) => e.id !== msg.emojiId);
+        }
+        this.evictCachedEmoji(msg.spaceId, msg.emojiId);
       } else if (msg.type === 'diff.update') {
         for (const space of this.snapshot.spaces) {
           const worktree = space.worktrees.find((w) => w.id === msg.worktreeId);
@@ -1232,6 +1268,143 @@ export class PartyNetworkClient {
       audioBase64: buf.toString('base64'),
       mimeType,
     };
+  }
+
+  private getEmojiCacheKey(spaceId: string, emojiId: string): string {
+    return `${spaceId}:${emojiId}`;
+  }
+
+  private getEmojiDiskPath(spaceId: string, emojiId: string): string | null {
+    if (!this.emojiCacheDir) return null;
+    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(spaceId) || !/^emj_[a-f0-9]{16,32}$/.test(emojiId)) {
+      return null;
+    }
+    return join(this.emojiCacheDir, spaceId, `${emojiId}.webp`);
+  }
+
+  private evictCachedEmoji(spaceId: string, emojiId: string): void {
+    this.emojiMemCache.delete(this.getEmojiCacheKey(spaceId, emojiId));
+    const diskPath = this.getEmojiDiskPath(spaceId, emojiId);
+    if (diskPath) {
+      try {
+        if (existsSync(diskPath)) unlinkSync(diskPath);
+      } catch {
+        // ignore cache eviction errors
+      }
+    }
+  }
+
+  async uploadPartyEmoji(opts: {
+    spaceId: string;
+    name: string;
+    imageBase64: string;
+  }): Promise<PartyEmoji> {
+    if (this.submissionsPaused()) {
+      throw new Error('Загрузка приостановлена на время обновления.');
+    }
+    const token = this.getToken();
+    if (!this.snapshot.connected || !token) {
+      throw new Error('Нет связи с пати');
+    }
+    const base = this.getBaseUrl();
+    const res = await fetch(`${base}/spaces/${encodeURIComponent(opts.spaceId)}/emojis`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        name: opts.name,
+        imageBase64: opts.imageBase64,
+      }),
+    });
+    const payload = (await res.json().catch(() => null)) as
+      | { ok?: boolean; emoji?: PartyEmoji; error?: string }
+      | null;
+    if (!res.ok || !payload?.emoji) {
+      throw new Error(payload?.error || `Не удалось загрузить смайлик (HTTP ${res.status})`);
+    }
+    return payload.emoji;
+  }
+
+  async deletePartyEmoji(spaceId: string, emojiId: string): Promise<void> {
+    if (this.submissionsPaused()) {
+      throw new Error('Удаление приостановлено на время обновления.');
+    }
+    const token = this.getToken();
+    if (!this.snapshot.connected || !token) {
+      throw new Error('Нет связи с пати');
+    }
+    const base = this.getBaseUrl();
+    const res = await fetch(
+      `${base}/spaces/${encodeURIComponent(spaceId)}/emojis/${encodeURIComponent(emojiId)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    );
+    if (!res.ok) {
+      const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(payload?.error || `Не удалось удалить смайлик (HTTP ${res.status})`);
+    }
+    this.evictCachedEmoji(spaceId, emojiId);
+  }
+
+  async fetchPartyEmoji(
+    spaceId: string,
+    emojiId: string,
+  ): Promise<{ imageBase64: string; mimeType: string }> {
+    const cacheKey = this.getEmojiCacheKey(spaceId, emojiId);
+    const memHit = this.emojiMemCache.get(cacheKey);
+    if (memHit) return memHit;
+
+    const diskPath = this.getEmojiDiskPath(spaceId, emojiId);
+    if (diskPath && existsSync(diskPath)) {
+      try {
+        const buf = readFileSync(diskPath);
+        const hit = { imageBase64: buf.toString('base64'), mimeType: 'image/webp' };
+        this.emojiMemCache.set(cacheKey, hit);
+        return hit;
+      } catch {
+        // fall through to network fetch
+      }
+    }
+
+    const token = this.getToken();
+    if (!token) {
+      throw new Error('Нет авторизации в пати');
+    }
+    const base = this.getBaseUrl();
+    const res = await fetch(
+      `${base}/spaces/${encodeURIComponent(spaceId)}/emojis/${encodeURIComponent(emojiId)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    );
+    if (!res.ok) {
+      const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(payload?.error || `Смайлик недоступен (HTTP ${res.status})`);
+    }
+    const mimeType = res.headers.get('content-type') || 'image/webp';
+    const buf = Buffer.from(await res.arrayBuffer());
+    const result = {
+      imageBase64: buf.toString('base64'),
+      mimeType,
+    };
+    this.emojiMemCache.set(cacheKey, result);
+    if (diskPath) {
+      try {
+        mkdirSync(join(this.emojiCacheDir!, spaceId), { recursive: true });
+        writeFileSync(diskPath, buf);
+      } catch {
+        // ignore disk cache write failures
+      }
+    }
+    return result;
   }
 
   private markLocalAttachmentExpired(spaceId: string, fileId: string): void {

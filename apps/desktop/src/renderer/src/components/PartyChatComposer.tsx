@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ClipboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import {
   AlertCircle,
   Check,
@@ -11,12 +11,14 @@ import {
   Mic,
   Paperclip,
   Send,
+  Smile,
   X,
 } from 'lucide-react';
 import {
   MAX_PARTY_CHAT_ATTACHMENTS,
   MAX_VOICE_NOTE_DURATION_MS,
   type PartyFileUploadProgressEvent,
+  type PartySpace,
 } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import {
@@ -32,6 +34,11 @@ import {
 } from '../utils/partyChatFiles';
 import { formatUiError } from '../utils/errors';
 import { flatIconButton } from '../utils/flatControls';
+import { PartyEmojiAutocomplete, type EmojiAutocompleteSuggestion } from './PartyEmojiAutocomplete';
+import { PartyEmojiPicker } from './PartyEmojiPicker';
+import { STANDARD_EMOJIS } from '../data/standardEmojis';
+import { recordRecentEmoji } from '../services/partyEmojiCache';
+import { extractEmojiAutocompleteQuery } from '../utils/partyEmojiParser';
 import { VoiceRecordingBar } from './VoiceRecordingBar';
 
 export interface PendingPartyFile {
@@ -54,6 +61,8 @@ interface UploadState {
 }
 
 export interface PartyChatComposerProps {
+  space: PartySpace;
+  currentUserId: string | null;
   spaceId: string;
   spaceName: string;
   connected: boolean;
@@ -120,6 +129,8 @@ export function buildPendingPartyFiles(
 }
 
 export function PartyChatComposer({
+  space,
+  currentUserId,
   spaceId,
   spaceName,
   connected,
@@ -142,13 +153,90 @@ export function PartyChatComposer({
   onSendText,
 }: PartyChatComposerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const voicePttAtRef = useRef<number | null>(null);
   const cancelledRef = useRef(false);
   const activeUploadIdRef = useRef<string | null>(null);
   const uploadedIdsRef = useRef<string[]>([]);
 
   const [uploadState, setUploadState] = useState<UploadState | null>(null);
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [autocompleteIndex, setAutocompleteIndex] = useState(0);
+  const [autocompleteDismissedAt, setAutocompleteDismissedAt] = useState<string | null>(null);
   const uploading = uploadState !== null;
+  const spaceEmojis = useMemo(() => space.emojis ?? [], [space.emojis]);
+
+  const autocompleteMatch = useMemo(() => {
+    const match = extractEmojiAutocompleteQuery(chatInput, cursorPos);
+    if (!match) return null;
+    if (autocompleteDismissedAt === `${match.start}:${match.query}`) return null;
+    return match;
+  }, [chatInput, cursorPos, autocompleteDismissedAt]);
+
+  const autocompleteItems = useMemo<EmojiAutocompleteSuggestion[]>(() => {
+    if (!autocompleteMatch) return [];
+    const q = autocompleteMatch.query.toLowerCase();
+    const custom: EmojiAutocompleteSuggestion[] = spaceEmojis
+      .filter((e) => e.name.toLowerCase().includes(q))
+      .slice(0, 8)
+      .map((emoji) => ({ kind: 'custom', emoji }));
+    const standard: EmojiAutocompleteSuggestion[] = STANDARD_EMOJIS.filter(
+      (item) =>
+        item.shortcode.toLowerCase().includes(q) ||
+        item.keywords.some((kw) => kw.toLowerCase().includes(q)),
+    )
+      .slice(0, Math.max(0, 10 - custom.length))
+      .map((item) => ({ kind: 'standard', item }));
+    return [...custom, ...standard];
+  }, [autocompleteMatch, spaceEmojis]);
+
+  useEffect(() => {
+    setAutocompleteIndex(0);
+  }, [autocompleteMatch?.query, autocompleteMatch?.start]);
+
+  const insertAtCursor = (snippet: string) => {
+    const input = inputRef.current;
+    const start = input?.selectionStart ?? chatInput.length;
+    const end = input?.selectionEnd ?? chatInput.length;
+    const next = `${chatInput.slice(0, start)}${snippet}${chatInput.slice(end)}`;
+    const nextCursor = start + snippet.length;
+    onChatInputChange(next.slice(0, 2000));
+    setCursorPos(Math.min(nextCursor, 2000));
+    requestAnimationFrame(() => {
+      input?.focus();
+      input?.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const applyAutocompleteItem = (item: EmojiAutocompleteSuggestion) => {
+    if (!autocompleteMatch) return;
+    const replacement =
+      item.kind === 'custom' ? `:${item.emoji.name}: ` : `${item.item.char} `;
+    if (item.kind === 'custom') {
+      recordRecentEmoji({
+        kind: 'custom',
+        id: item.emoji.id,
+        name: item.emoji.name,
+        spaceId: item.emoji.spaceId,
+      });
+    } else {
+      recordRecentEmoji({
+        kind: 'standard',
+        char: item.item.char,
+        shortcode: item.item.shortcode,
+      });
+    }
+    const next = `${chatInput.slice(0, autocompleteMatch.start)}${replacement}${chatInput.slice(autocompleteMatch.end)}`;
+    const nextCursor = autocompleteMatch.start + replacement.length;
+    onChatInputChange(next.slice(0, 2000));
+    setCursorPos(Math.min(nextCursor, 2000));
+    setAutocompleteDismissedAt(null);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
 
   useEffect(() => {
     onUploadingChange?.(uploading);
@@ -192,6 +280,7 @@ export function PartyChatComposer({
     if (!connected || uploading) return;
     const trimmed = chatInput.trim();
     if (!trimmed && pendingFiles.length === 0) return;
+    setEmojiPickerOpen(false);
 
     onDismissFileError();
 
@@ -434,7 +523,7 @@ export function PartyChatComposer({
           e.preventDefault();
           void handleSubmit();
         }}
-        className="flex items-center gap-1.5 p-3"
+        className="relative flex items-center gap-1.5 p-3"
       >
         <input
           ref={fileInputRef}
@@ -458,18 +547,82 @@ export function PartyChatComposer({
           <Paperclip className="size-4" />
         </button>
 
+        {autocompleteItems.length > 0 && (
+          <PartyEmojiAutocomplete
+            items={autocompleteItems}
+            activeIndex={autocompleteIndex}
+            onSelect={applyAutocompleteItem}
+            onHoverIndex={setAutocompleteIndex}
+          />
+        )}
+        {emojiPickerOpen && (
+          <PartyEmojiPicker
+            space={space}
+            currentUserId={currentUserId}
+            connected={connected}
+            onInsertText={(snippet) => insertAtCursor(snippet)}
+            onClose={() => setEmojiPickerOpen(false)}
+          />
+        )}
         <input
+          ref={inputRef}
           type="text"
           value={chatInput}
           maxLength={2000}
           disabled={uploading}
-          onChange={(e) => onChatInputChange(e.target.value)}
+          onChange={(e) => {
+            onChatInputChange(e.target.value);
+            setCursorPos(e.target.selectionStart ?? e.target.value.length);
+            setAutocompleteDismissedAt(null);
+          }}
+          onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? chatInput.length)}
+          onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? chatInput.length)}
+          onKeyDown={(e) => {
+            if (autocompleteItems.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setAutocompleteIndex((prev) => (prev + 1) % autocompleteItems.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setAutocompleteIndex(
+                  (prev) => (prev - 1 + autocompleteItems.length) % autocompleteItems.length,
+                );
+                return;
+              }
+              if (e.key === 'Enter' || e.key === 'Tab') {
+                const picked = autocompleteItems[autocompleteIndex];
+                if (picked) {
+                  e.preventDefault();
+                  applyAutocompleteItem(picked);
+                  return;
+                }
+              }
+              if (e.key === 'Escape' && autocompleteMatch) {
+                e.preventDefault();
+                setAutocompleteDismissedAt(`${autocompleteMatch.start}:${autocompleteMatch.query}`);
+                return;
+              }
+            }
+          }}
           onPaste={handlePaste}
           placeholder={
             connected ? `Написать в ${spaceName}...` : 'Ожидание подключения…'
           }
           className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
         />
+
+        <button
+          type="button"
+          onClick={() => setEmojiPickerOpen((prev) => !prev)}
+          className={`${flatIconButton(emojiPickerOpen)} h-9 w-9 shrink-0`}
+          title="Смайлики"
+          aria-label="Смайлики"
+          aria-expanded={emojiPickerOpen}
+        >
+          <Smile className="size-4" />
+        </button>
 
         <button
           type="button"

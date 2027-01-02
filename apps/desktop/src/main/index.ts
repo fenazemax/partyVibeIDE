@@ -2982,6 +2982,18 @@ function registerIpcHandlers(): void {
     partyClient.fetchPartyVoiceNote(opts.spaceId, opts.noteId),
   );
   handleIpc(
+    'party:uploadEmoji',
+    (_e, opts: { spaceId: string; name: string; imageBase64: string }) =>
+      partyClient.uploadPartyEmoji(opts),
+  );
+  handleIpc('party:deleteEmoji', async (_e, opts: { spaceId: string; emojiId: string }) => {
+    await partyClient.deletePartyEmoji(opts.spaceId, opts.emojiId);
+    return { ok: true };
+  });
+  handleIpc('party:fetchEmoji', (_e, opts: { spaceId: string; emojiId: string }) =>
+    partyClient.fetchPartyEmoji(opts.spaceId, opts.emojiId),
+  );
+  handleIpc(
     'party:uploadChatFile',
     async (
       _e,
@@ -4383,6 +4395,7 @@ app.whenReady().then(() => {
     announceSharedPtys,
   );
   partyClient.setAgentMediaStore(agentMediaStore);
+  partyClient.setEmojiCacheDir(join(app.getPath('userData'), 'party-emoji-cache'));
   desktopUpdates = registerDesktopUpdates(() => mainWindow, () => {
     if (nativeRuns.size || agyAcp.hasActiveRun() || agentManager.hasActiveRun() || tui.busy) return 'Дождитесь завершения работы агентов.';
     if (tui.dirtyWorktrees.length) return 'Отправьте или очистите черновики TUI во всех проектах.';

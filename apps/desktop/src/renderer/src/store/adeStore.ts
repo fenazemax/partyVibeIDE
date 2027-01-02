@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { evictPartyEmojiMedia } from '../services/partyEmojiCache';
 import {
   applyThemeToDocument,
   loadSavedThemeId,
@@ -2203,6 +2204,42 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             spaces: s.party.spaces.map((sp) =>
               sp.id === msg.message.spaceId && !sp.chatMessages.some((m) => m.id === msg.message.id)
                 ? { ...sp, chatMessages: [...sp.chatMessages, msg.message].slice(-200) }
+                : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'party.emoji.added') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) => {
+              if (sp.id !== msg.spaceId) return sp;
+              const prev = sp.emojis ?? [];
+              if (prev.some((e) => e.id === msg.emoji.id)) return sp;
+              return { ...sp, emojis: [...prev, msg.emoji] };
+            }),
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'party.emoji.deleted') {
+      evictPartyEmojiMedia(msg.spaceId, msg.emojiId);
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.spaceId
+                ? { ...sp, emojis: (sp.emojis ?? []).filter((e) => e.id !== msg.emojiId) }
                 : sp,
             ),
           },
