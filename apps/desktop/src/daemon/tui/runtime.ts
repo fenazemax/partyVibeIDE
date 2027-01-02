@@ -394,6 +394,63 @@ export class TuiRuntime {
     return true;
   }
 
+  hydrateBindingEfforts(
+    client: string,
+    payload: {
+      session: string;
+      account: string;
+      model: string;
+      nextModel?: string;
+      modelName?: string;
+      effort?: Effort;
+      supportedEfforts: string[];
+      defaultEffort?: string;
+    },
+  ): void {
+    const pane = this.panes.get(client);
+    if (!pane || pane.session !== payload.session) return;
+    if (this.runs.has(payload.session)) return;
+    const supportedEfforts = parseSupportedEfforts(payload.supportedEfforts);
+    if (supportedEfforts === undefined) return;
+    const defaultEffort = parseEffortToken(payload.defaultEffort);
+    try {
+      const previous = this.binding(payload.session);
+      if (
+        !previous ||
+        previous.account !== payload.account ||
+        previous.model !== payload.model ||
+        previous.supportedEfforts !== undefined
+      ) {
+        return;
+      }
+      const requestedEffort = parseEffortToken(payload.effort);
+      let effort: Effort;
+      if (supportedEfforts.length === 0) {
+        effort = '';
+      } else if (requestedEffort && supportedEfforts.includes(requestedEffort)) {
+        effort = requestedEffort;
+      } else if (previous.effort && supportedEfforts.includes(previous.effort)) {
+        effort = previous.effort;
+      } else if (defaultEffort && supportedEfforts.includes(defaultEffort)) {
+        effort = defaultEffort;
+      } else {
+        effort = supportedEfforts[0]!;
+      }
+      const nextModel = payload.nextModel?.trim() || previous.model;
+      const nextModelName = payload.modelName?.trim() || previous.modelName;
+      this.bind(payload.session, {
+        ...previous,
+        model: nextModel,
+        modelName: nextModelName,
+        effort,
+        supportedEfforts,
+      });
+      this.snapshot(pane);
+    } catch {
+      // Best-effort hydration for legacy bindings; ignore storage errors.
+    }
+  }
+
   importSession(
     client: string,
     payload: {
