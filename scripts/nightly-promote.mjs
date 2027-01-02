@@ -16,6 +16,8 @@ export const DEFAULT_CI_APPEAR_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_MAX_HOTFIX_ATTEMPTS = 2;
 export const DEFAULT_AGENT_MODEL = 'opencode-go/deepseek-v4.1-flash';
 export const SELF_WORKFLOW_PATH = '.github/workflows/nightly-promote.yml';
+export const DEFAULT_REQUIRED_WORKFLOWS = ['.github/workflows/release.yml'];
+export const DEFAULT_PR_REQUIRED_WORKFLOWS = ['.github/workflows/quality-gates.yml'];
 export const MAX_LOG_CHARS = 50_000;
 
 const GREEN_CONCLUSIONS = new Set(['success', 'skipped', 'neutral']);
@@ -72,22 +74,46 @@ export function truncateLog(text, maxChars = MAX_LOG_CHARS) {
   return `[... truncated ${omitted} leading characters ...]\n${raw.slice(raw.length - maxChars)}`;
 }
 
-export function classifyWorkflowRuns(runs, selfWorkflowPath = SELF_WORKFLOW_PATH) {
+export function classifyWorkflowRuns(
+  runs,
+  selfWorkflowPath = SELF_WORKFLOW_PATH,
+  requiredWorkflows = [],
+) {
   const relevantRuns = (runs ?? []).filter(
     (run) => run && run.path !== selfWorkflowPath && run.name !== 'Nightly Promote dev -> master',
   );
+  const missingRequiredWorkflows = requiredWorkflows.filter(
+    (requiredPath) => !relevantRuns.some((run) => run.path === requiredPath),
+  );
   if (relevantRuns.length === 0) {
-    return { status: 'none', relevantRuns: [], pendingRuns: [], failedRuns: [] };
+    return { status: 'none', relevantRuns: [], pendingRuns: [], failedRuns: [], missingRequiredWorkflows };
   }
   const pendingRuns = relevantRuns.filter((run) => run.status !== 'completed');
   if (pendingRuns.length > 0) {
-    return { status: 'pending', relevantRuns, pendingRuns, failedRuns: [] };
+    return { status: 'pending', relevantRuns, pendingRuns, failedRuns: [], missingRequiredWorkflows };
   }
   const failedRuns = relevantRuns.filter((run) => !GREEN_CONCLUSIONS.has(run.conclusion));
   if (failedRuns.length > 0) {
-    return { status: 'failure', relevantRuns, pendingRuns: [], failedRuns };
+    return { status: 'failure', relevantRuns, pendingRuns: [], failedRuns, missingRequiredWorkflows };
   }
-  return { status: 'success', relevantRuns, pendingRuns: [], failedRuns: [] };
+  if (missingRequiredWorkflows.length > 0) {
+    return {
+      status: 'missing_required',
+      relevantRuns,
+      pendingRuns: [],
+      failedRuns: [],
+      missingRequiredWorkflows,
+    };
+  }
+  return { status: 'success', relevantRuns, pendingRuns: [], failedRuns: [], missingRequiredWorkflows: [] };
+}
+
+function hasCompletedFailureConclusion(ciResult) {
+  return (
+    ciResult?.reason === 'ci_failed' &&
+    Array.isArray(ciResult.failedRuns) &&
+    ciResult.failedRuns.some((run) => run && run.status === 'completed' && run.conclusion === 'failure')
+  );
 }
 
 export function buildHotfixPrompt({
@@ -134,6 +160,7 @@ export function buildFailureIssueBody({
   attempts,
   lastFailedRuns,
   lastFailedLogs,
+  summary,
 }) {
   const attemptLines = attempts.map(
     (entry) =>
@@ -142,9 +169,12 @@ export function buildFailureIssueBody({
   const runLines = (lastFailedRuns ?? []).map(
     (run) => `- ${run.name || run.path || `Run #${run.id}`}: ${run.conclusion ?? run.status} — ${run.html_url || run.url || run.id}`,
   );
+  const headline =
+    summary ||
+    `Automated nightly promote (\`${sourceBranch}\` → \`${targetBranch}\`) failed CI on \`${targetBranch}\`, and all ${attempts.length} automated hotfix attempt(s) were exhausted.`;
 
   return [
-    `Automated nightly promote (\`${sourceBranch}\` → \`${targetBranch}\`) failed CI on \`${targetBranch}\`, and all ${attempts.length} automated hotfix attempt(s) were exhausted.`,
+    headline,
     '',
     `- **Repository:** \`${repo}\``,
     `- **Initial promote merge SHA:** \`${initialMergeSha}\``,
@@ -173,6 +203,7 @@ export async function waitForCi(
     ciTimeoutMs = DEFAULT_CI_TIMEOUT_MS,
     ciAppearTimeoutMs = DEFAULT_CI_APPEAR_TIMEOUT_MS,
     selfWorkflowPath = SELF_WORKFLOW_PATH,
+    requiredWorkflows = [],
   },
   deps,
 ) {
@@ -182,7 +213,7 @@ export async function waitForCi(
 
   while (true) {
     const runs = await deps.listWorkflowRunsForSha(sha);
-    const classified = classifyWorkflowRuns(runs, selfWorkflowPath);
+    const classified = classifyWorkflowRuns(runs, selfWorkflowPath, requiredWorkflows);
     lastRuns = classified.relevantRuns;
     lastPending = classified.pendingRuns;
 
@@ -206,12 +237,30 @@ export async function waitForCi(
       };
     }
 
-    if (classified.status === 'none') {
+    if (classified.status === 'none' || classified.status === 'missing_required') {
       if (elapsed >= ciAppearTimeoutMs) {
+        if (classified.status === 'none') {
+          deps.log(
+            `[ci] No workflow runs appeared for ${sha.slice(0, 7)} within ${Math.round(ciAppearTimeoutMs / 1000)}s; failing.`,
+          );
+          return {
+            ok: false,
+            reason: 'ci_no_runs',
+            runs: [],
+            failedRuns: [],
+            missingRequiredWorkflows: classified.missingRequiredWorkflows,
+          };
+        }
         deps.log(
-          `[ci] No workflow runs appeared for ${sha.slice(0, 7)} within ${Math.round(ciAppearTimeoutMs / 1000)}s; treating as green.`,
+          `[ci] Required workflow(s) [${classified.missingRequiredWorkflows.join(', ')}] did not appear for ${sha.slice(0, 7)} within ${Math.round(ciAppearTimeoutMs / 1000)}s; failing.`,
         );
-        return { ok: true, runs: [], noWorkflowsTriggered: true };
+        return {
+          ok: false,
+          reason: 'ci_missing_required',
+          runs: classified.relevantRuns,
+          failedRuns: [],
+          missingRequiredWorkflows: classified.missingRequiredWorkflows,
+        };
       }
       const waitMs = Math.min(pollIntervalMs, 15_000, Math.max(0, ciAppearTimeoutMs - elapsed));
       deps.log(`[ci] Waiting for workflow runs to appear for ${sha.slice(0, 7)} (${Math.round(elapsed / 1000)}s elapsed)...`);
@@ -254,7 +303,7 @@ async function collectFailedLogs(failedRuns, deps) {
   return chunks.join('\n\n');
 }
 
-async function createAndMergePr({ base, head, title, body }, deps) {
+async function ensureOpenPr({ base, head, title, body }, deps) {
   let pr = await deps.findOpenPr(base, head);
   if (pr) {
     deps.log(`[pr] Reusing existing open PR #${pr.number} (${head} -> ${base}).`);
@@ -262,9 +311,19 @@ async function createAndMergePr({ base, head, title, body }, deps) {
     pr = await deps.createPr({ base, head, title, body });
     deps.log(`[pr] Created PR #${pr.number} (${head} -> ${base}): ${pr.url || ''}`);
   }
+  return pr;
+}
+
+async function mergeOpenPr(pr, base, deps) {
   const mergeResult = await deps.mergePr(pr.number, { method: 'merge', admin: true });
   const mergeSha = mergeResult?.mergeSha || (await deps.getBranchHeadSha(base));
   deps.log(`[pr] Merged PR #${pr.number} into ${base} (merge commit ${mergeSha.slice(0, 7)}).`);
+  return mergeSha;
+}
+
+async function createAndMergePr({ base, head, title, body }, deps) {
+  const pr = await ensureOpenPr({ base, head, title, body }, deps);
+  const mergeSha = await mergeOpenPr(pr, base, deps);
   return { pr, mergeSha };
 }
 
@@ -279,6 +338,8 @@ export async function runNightlyPromote(options, deps) {
     ciAppearTimeoutMs = DEFAULT_CI_APPEAR_TIMEOUT_MS,
     maxHotfixAttempts = DEFAULT_MAX_HOTFIX_ATTEMPTS,
     agentModel = DEFAULT_AGENT_MODEL,
+    requiredWorkflows = DEFAULT_REQUIRED_WORKFLOWS,
+    prRequiredWorkflows = DEFAULT_PR_REQUIRED_WORKFLOWS,
   } = options;
 
   const dateStr = formatDateUtc(deps.now());
@@ -313,7 +374,7 @@ export async function runNightlyPromote(options, deps) {
   // Step 4: Poll CI on master.
   let currentSha = initialMergeSha;
   let ciResult = await waitForCi(
-    { sha: currentSha, pollIntervalMs, ciTimeoutMs, ciAppearTimeoutMs },
+    { sha: currentSha, pollIntervalMs, ciTimeoutMs, ciAppearTimeoutMs, requiredWorkflows },
     deps,
   );
 
@@ -328,124 +389,204 @@ export async function runNightlyPromote(options, deps) {
     };
   }
 
-  // Step 6 & 7: Hotfix loop (max 2 attempts).
+  // Step 6 & 7: Hotfix loop (max 2 attempts) — only for completed runs with conclusion === 'failure'.
   const attempts = [];
   let lastFailedRuns = ciResult.failedRuns ?? [];
   let lastFailedLogs = '';
 
-  for (let attempt = 1; attempt <= maxHotfixAttempts; attempt += 1) {
-    const hotfixBranch = buildHotfixBranchName(dateStr, attempt);
-    assertHotfixBranch(hotfixBranch);
+  if (hasCompletedFailureConclusion(ciResult)) {
+    for (let attempt = 1; attempt <= maxHotfixAttempts; attempt += 1) {
+      const hotfixBranch = buildHotfixBranchName(dateStr, attempt);
+      assertHotfixBranch(hotfixBranch);
 
-    deps.log(`[hotfix] Starting hotfix attempt ${attempt}/${maxHotfixAttempts} on branch ${hotfixBranch}...`);
-    lastFailedLogs =
-      ciResult.reason === 'ci_timeout'
-        ? `CI timed out after ${Math.round(ciTimeoutMs / 1000)}s while waiting for runs to finish.`
-        : await collectFailedLogs(lastFailedRuns, deps);
+      deps.log(`[hotfix] Starting hotfix attempt ${attempt}/${maxHotfixAttempts} on branch ${hotfixBranch}...`);
+      lastFailedLogs = await collectFailedLogs(lastFailedRuns, deps);
 
-    await deps.prepareHotfixBranch(hotfixBranch, currentSha);
+      await deps.prepareHotfixBranch(hotfixBranch, currentSha);
 
-    const prompt = buildHotfixPrompt({
-      repo,
-      targetBranch,
-      hotfixBranch,
-      mergeSha: currentSha,
-      attempt,
-      maxAttempts: maxHotfixAttempts,
-      failedRuns: lastFailedRuns,
-      failedLogs: lastFailedLogs,
-    });
-
-    const agentResult = await deps.runAgent({ prompt, model: agentModel, hotfixBranch });
-    deps.log(`[hotfix] Agent finished attempt ${attempt} with exitCode=${agentResult?.exitCode ?? 'unknown'}.`);
-
-    const pushResult = await deps.commitAndPushHotfix({
-      branchName: hotfixBranch,
-      baseSha: currentSha,
-      commitMessage: `fix(ci): nightly hotfix attempt ${attempt} (${dateStr})`,
-    });
-
-    if (!pushResult?.pushed) {
-      deps.log(`[hotfix] Attempt ${attempt} produced no changes to push.`);
-      attempts.push({
+      const prompt = buildHotfixPrompt({
+        repo,
+        targetBranch,
+        hotfixBranch,
+        mergeSha: currentSha,
         attempt,
-        branch: hotfixBranch,
-        outcome: 'no_changes',
-        reason: `agent exitCode=${agentResult?.exitCode ?? 'unknown'}`,
+        maxAttempts: maxHotfixAttempts,
+        failedRuns: lastFailedRuns,
+        failedLogs: lastFailedLogs,
       });
-      continue;
-    }
 
-    const { pr: hotfixPr, mergeSha: hotfixMergeSha } = await createAndMergePr(
-      {
-        base: targetBranch,
-        head: hotfixBranch,
-        title: `fix(ci): nightly hotfix ${dateStr} (attempt ${attempt})`,
-        body: [
-          `Automated hotfix generated by OpenCode (\`${agentModel}\`) after CI failure on \`${targetBranch}\` (${currentSha.slice(0, 7)}).`,
-          '',
-          `Attempt ${attempt} of ${maxHotfixAttempts}.`,
-        ].join('\n'),
-      },
-      deps,
-    );
+      const agentResult = await deps.runAgent({ prompt, model: agentModel, hotfixBranch });
+      deps.log(`[hotfix] Agent finished attempt ${attempt} with exitCode=${agentResult?.exitCode ?? 'unknown'}.`);
 
-    currentSha = hotfixMergeSha;
-    ciResult = await waitForCi(
-      { sha: currentSha, pollIntervalMs, ciTimeoutMs, ciAppearTimeoutMs },
-      deps,
-    );
+      if (agentResult?.exitCode !== 0) {
+        deps.log(
+          `[hotfix] Agent exited with non-zero code (${agentResult?.exitCode ?? 'unknown'}); marking attempt ${attempt} as failed without pushing or merging.`,
+        );
+        attempts.push({
+          attempt,
+          branch: hotfixBranch,
+          outcome: 'agent_failed',
+          reason: `agent exitCode=${agentResult?.exitCode ?? 'unknown'}`,
+        });
+        continue;
+      }
 
-    if (ciResult.ok) {
+      const pushResult = await deps.commitAndPushHotfix({
+        branchName: hotfixBranch,
+        baseSha: currentSha,
+        commitMessage: `fix(ci): nightly hotfix attempt ${attempt} (${dateStr})`,
+      });
+
+      if (!pushResult?.pushed) {
+        deps.log(`[hotfix] Attempt ${attempt} produced no changes to push.`);
+        attempts.push({
+          attempt,
+          branch: hotfixBranch,
+          outcome: 'no_changes',
+          reason: `agent exitCode=${agentResult?.exitCode ?? 'unknown'}`,
+        });
+        continue;
+      }
+
+      const hotfixPr = await ensureOpenPr(
+        {
+          base: targetBranch,
+          head: hotfixBranch,
+          title: `fix(ci): nightly hotfix ${dateStr} (attempt ${attempt})`,
+          body: [
+            `Automated hotfix generated by OpenCode (\`${agentModel}\`) after CI failure on \`${targetBranch}\` (${currentSha.slice(0, 7)}).`,
+            '',
+            `Attempt ${attempt} of ${maxHotfixAttempts}.`,
+          ].join('\n'),
+        },
+        deps,
+      );
+
+      const hotfixHeadSha = pushResult.headSha || (await deps.getBranchHeadSha(hotfixBranch));
+      deps.log(`[hotfix] Waiting for CI on hotfix PR #${hotfixPr.number} (${hotfixHeadSha.slice(0, 7)}) before merging...`);
+      const prCiResult = await waitForCi(
+        {
+          sha: hotfixHeadSha,
+          pollIntervalMs,
+          ciTimeoutMs,
+          ciAppearTimeoutMs,
+          requiredWorkflows: prRequiredWorkflows,
+        },
+        deps,
+      );
+
+      if (!prCiResult.ok) {
+        deps.log(
+          `[hotfix] Hotfix PR #${hotfixPr.number} CI did not pass (${prCiResult.reason}); refusing to merge.`,
+        );
+        attempts.push({
+          attempt,
+          branch: hotfixBranch,
+          outcome: `pr_${prCiResult.reason || 'ci_failed'}`,
+          prNumber: hotfixPr.number,
+          prUrl: hotfixPr.url,
+        });
+        if (hasCompletedFailureConclusion(prCiResult)) {
+          lastFailedRuns = prCiResult.failedRuns ?? lastFailedRuns;
+          continue;
+        }
+        ciResult = prCiResult;
+        lastFailedRuns = prCiResult.failedRuns ?? lastFailedRuns;
+        break;
+      }
+
+      const hotfixMergeSha = await mergeOpenPr(hotfixPr, targetBranch, deps);
+      currentSha = hotfixMergeSha;
+      ciResult = await waitForCi(
+        { sha: currentSha, pollIntervalMs, ciTimeoutMs, ciAppearTimeoutMs, requiredWorkflows },
+        deps,
+      );
+
+      if (ciResult.ok) {
+        attempts.push({
+          attempt,
+          branch: hotfixBranch,
+          outcome: 'ci_passed',
+          prNumber: hotfixPr.number,
+          prUrl: hotfixPr.url,
+          mergeSha: currentSha,
+        });
+
+        // Step 8: Back-merge master -> dev so branches stay in sync.
+        deps.log(`[back-merge] Hotfix passed CI; opening back-merge PR ${targetBranch} -> ${sourceBranch}...`);
+        const { pr: backMergePr, mergeSha: backMergeSha } = await createAndMergePr(
+          {
+            base: sourceBranch,
+            head: targetBranch,
+            title: `chore(release): back-merge ${targetBranch} -> ${sourceBranch} after nightly hotfix (${dateStr})`,
+            body: `Syncs hotfix PR #${hotfixPr.number} (\`${hotfixBranch}\`) back into \`${sourceBranch}\`.`,
+          },
+          deps,
+        );
+
+        return {
+          status: 'hotfixed',
+          aheadBy,
+          prNumber: promotePr.number,
+          mergeSha: currentSha,
+          attempts,
+          backMergePrNumber: backMergePr.number,
+          backMergeSha,
+        };
+      }
+
+      lastFailedRuns = ciResult.failedRuns ?? [];
       attempts.push({
         attempt,
         branch: hotfixBranch,
-        outcome: 'ci_passed',
+        outcome: ciResult.reason || 'ci_failed',
         prNumber: hotfixPr.number,
         prUrl: hotfixPr.url,
         mergeSha: currentSha,
       });
 
-      // Step 8: Back-merge master -> dev so branches stay in sync.
-      deps.log(`[back-merge] Hotfix passed CI; opening back-merge PR ${targetBranch} -> ${sourceBranch}...`);
-      const { pr: backMergePr, mergeSha: backMergeSha } = await createAndMergePr(
-        {
-          base: sourceBranch,
-          head: targetBranch,
-          title: `chore(release): back-merge ${targetBranch} -> ${sourceBranch} after nightly hotfix (${dateStr})`,
-          body: `Syncs hotfix PR #${hotfixPr.number} (\`${hotfixBranch}\`) back into \`${sourceBranch}\`.`,
-        },
-        deps,
-      );
-
-      return {
-        status: 'hotfixed',
-        aheadBy,
-        prNumber: promotePr.number,
-        mergeSha: currentSha,
-        attempts,
-        backMergePrNumber: backMergePr.number,
-        backMergeSha,
-      };
+      if (!hasCompletedFailureConclusion(ciResult)) {
+        break;
+      }
     }
-
-    lastFailedRuns = ciResult.failedRuns ?? [];
-    attempts.push({
-      attempt,
-      branch: hotfixBranch,
-      outcome: ciResult.reason || 'ci_failed',
-      prNumber: hotfixPr.number,
-      prUrl: hotfixPr.url,
-      mergeSha: currentSha,
-    });
+  } else {
+    deps.log(`[promote] Skipping hotfix agent because CI result "${ciResult.reason}" is not a completed failure.`);
   }
 
-  // All hotfix attempts exhausted -> open bug issue with latest logs.
-  if (ciResult.reason !== 'ci_timeout' && lastFailedRuns.length > 0) {
-    lastFailedLogs = await collectFailedLogs(lastFailedRuns, deps);
+  // Open bug issue with details and logs.
+  const timeoutMinutes = Math.max(1, Math.round(ciTimeoutMs / 60_000));
+  const appearSeconds = Math.round(ciAppearTimeoutMs / 1000);
+  let issueTitle;
+  let issueSummary;
+
+  if (ciResult.reason === 'ci_timeout') {
+    issueTitle = `Nightly promote CI timed out after ${timeoutMinutes} minutes (${dateStr})`;
+    issueSummary = `Automated nightly promote (\`${sourceBranch}\` → \`${targetBranch}\`) did not finish CI on \`${targetBranch}\` within ${timeoutMinutes} minutes. Hotfix agent was not launched because CI may still be running.`;
+    lastFailedLogs = `CI timed out after ${timeoutMinutes} minutes (${Math.round(ciTimeoutMs / 1000)}s) while waiting for runs to finish.`;
+  } else if (ciResult.reason === 'ci_no_runs' || ciResult.reason === 'ci_missing_required') {
+    const missing = (ciResult.missingRequiredWorkflows ?? []).join(', ');
+    issueTitle = `Nightly promote CI did not start on ${targetBranch} (${dateStr})`;
+    issueSummary =
+      ciResult.reason === 'ci_missing_required'
+        ? `Automated nightly promote (\`${sourceBranch}\` → \`${targetBranch}\`) did not trigger required workflow(s) (${missing}) within ${appearSeconds}s. Hotfix agent was not launched.`
+        : `Automated nightly promote (\`${sourceBranch}\` → \`${targetBranch}\`) triggered no CI workflow runs within ${appearSeconds}s. Hotfix agent was not launched.`;
+    lastFailedLogs =
+      ciResult.reason === 'ci_missing_required'
+        ? `Required workflow(s) did not appear for ${currentSha} within ${appearSeconds}s: ${missing}`
+        : `No CI workflow runs appeared for ${currentSha} within ${appearSeconds}s.`;
+  } else if (attempts.length === 0) {
+    if (lastFailedRuns.length > 0) {
+      lastFailedLogs = await collectFailedLogs(lastFailedRuns, deps);
+    }
+    issueTitle = `Nightly promote CI ended without failure conclusion on ${targetBranch} (${dateStr})`;
+    issueSummary = `Automated nightly promote (\`${sourceBranch}\` → \`${targetBranch}\`) ended with non-failure CI conclusion(s); hotfix agent was not launched.`;
+  } else {
+    if (lastFailedRuns.length > 0) {
+      lastFailedLogs = await collectFailedLogs(lastFailedRuns, deps);
+    }
+    issueTitle = `Nightly promote CI failed after ${maxHotfixAttempts} hotfix attempts (${dateStr})`;
   }
 
-  const issueTitle = `Nightly promote CI failed after ${maxHotfixAttempts} hotfix attempts (${dateStr})`;
   const issueBody = buildFailureIssueBody({
     repo,
     sourceBranch,
@@ -454,6 +595,7 @@ export async function runNightlyPromote(options, deps) {
     attempts,
     lastFailedRuns,
     lastFailedLogs,
+    summary: issueSummary,
   });
 
   const issue = await deps.createIssue({
@@ -462,10 +604,11 @@ export async function runNightlyPromote(options, deps) {
     labels: ['bug'],
   });
 
-  deps.log(`[promote] Exhausted ${maxHotfixAttempts} hotfix attempts. Opened issue: ${issue?.url || issue?.number || 'created'}`);
+  deps.log(`[promote] Nightly promote failed (${ciResult.reason || 'ci_failed'}). Opened issue: ${issue?.url || issue?.number || 'created'}`);
 
   return {
     status: 'failed',
+    reason: ciResult.reason || 'ci_failed',
     aheadBy,
     prNumber: promotePr.number,
     initialMergeSha,
@@ -591,7 +734,9 @@ export function createDefaultDeps({ repo, token, opencodeApiKey, cwd = process.c
     async prepareHotfixBranch(branchName, baseSha) {
       assertHotfixBranch(branchName);
       git(['fetch', '--no-tags', 'origin', targetBranch], { auth: true });
-      git(['checkout', '-B', branchName, baseSha]);
+      git(['checkout', '--force', '-B', branchName, baseSha]);
+      git(['reset', '--hard', baseSha]);
+      git(['clean', '-fd']);
     },
 
     async runAgent({ prompt, model }) {
@@ -658,6 +803,12 @@ export function createDefaultDeps({ repo, token, opencodeApiKey, cwd = process.c
 }
 
 export function parseCliArgs(argv, env = process.env) {
+  const envRequiredWorkflows = env.REQUIRED_WORKFLOWS
+    ? env.REQUIRED_WORKFLOWS.split(',').map((entry) => entry.trim()).filter(Boolean)
+    : [...DEFAULT_REQUIRED_WORKFLOWS];
+  const envPrRequiredWorkflows = env.PR_REQUIRED_WORKFLOWS
+    ? env.PR_REQUIRED_WORKFLOWS.split(',').map((entry) => entry.trim()).filter(Boolean)
+    : [...DEFAULT_PR_REQUIRED_WORKFLOWS];
   const options = {
     repo: env.GITHUB_REPOSITORY || 'fenazemax/partyVibeIDE',
     sourceBranch: DEFAULT_SOURCE_BRANCH,
@@ -668,6 +819,8 @@ export function parseCliArgs(argv, env = process.env) {
     ciAppearTimeoutMs: DEFAULT_CI_APPEAR_TIMEOUT_MS,
     maxHotfixAttempts: DEFAULT_MAX_HOTFIX_ATTEMPTS,
     agentModel: env.OPENCODE_MODEL || DEFAULT_AGENT_MODEL,
+    requiredWorkflows: envRequiredWorkflows,
+    prRequiredWorkflows: envPrRequiredWorkflows,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -681,7 +834,17 @@ export function parseCliArgs(argv, env = process.env) {
     else if (arg === '--ci-appear-timeout-ms') options.ciAppearTimeoutMs = Number(argv[++i]);
     else if (arg === '--max-hotfix-attempts') options.maxHotfixAttempts = Number(argv[++i]);
     else if (arg === '--model') options.agentModel = argv[++i];
-    else throw new Error(`Unknown CLI argument: ${arg}`);
+    else if (arg === '--required-workflows') {
+      options.requiredWorkflows = String(argv[++i] ?? '')
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+    } else if (arg === '--pr-required-workflows') {
+      options.prRequiredWorkflows = String(argv[++i] ?? '')
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+    } else throw new Error(`Unknown CLI argument: ${arg}`);
   }
   return options;
 }
@@ -693,6 +856,7 @@ function writeStepSummary(result, env = process.env) {
     '',
     `- Ahead commits: ${result.aheadBy ?? 0}`,
   ];
+  if (result.reason) lines.push(`- Reason: \`${result.reason}\``);
   if (result.prNumber) lines.push(`- Promote PR: #${result.prNumber}`);
   if (result.mergeSha) lines.push(`- Target HEAD SHA: \`${result.mergeSha}\``);
   if (result.backMergePrNumber) lines.push(`- Back-merge PR: #${result.backMergePrNumber}`);
