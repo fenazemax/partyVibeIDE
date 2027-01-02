@@ -27,6 +27,7 @@ import type {
 } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { formatUiError } from '../utils/errors';
+import { FLAT_TABLIST, flatTabButton } from '../utils/flatControls';
 import { ProviderIcon } from './ProviderIcon';
 
 type WorkflowsTab = 'workflows' | 'runs' | 'limits';
@@ -549,7 +550,7 @@ export function WorkflowsModal() {
             <div
               role="tablist"
               aria-label="Разделы Workflows"
-              className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12px]"
+              className={FLAT_TABLIST}
             >
               {(
                 [
@@ -567,11 +568,7 @@ export function WorkflowsModal() {
                   role="tab"
                   aria-selected={tab === item.id}
                   onClick={() => setTab(item.id)}
-                  className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
-                    tab === item.id
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
+                  className={`${flatTabButton(tab === item.id)} h-7 px-2.5 text-[12px]`}
                 >
                   {item.label}
                 </button>

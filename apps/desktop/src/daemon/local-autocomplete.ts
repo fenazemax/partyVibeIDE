@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { cpus } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   redactSecrets,
@@ -755,7 +755,14 @@ export class LocalAutocompleteManager {
       mkdirSync(stageDir, { recursive: true });
       try {
         try {
-          await execFileAsync('tar', ['-xf', downloadedArchive, '-C', stageDir]);
+          // Run tar from the archive directory with relative paths so GNU tar on Windows
+          // does not treat the drive letter as a remote host.
+          const archiveDir = dirname(downloadedArchive);
+          await execFileAsync(
+            'tar',
+            ['-xf', basename(downloadedArchive), '-C', basename(stageDir)],
+            { cwd: archiveDir },
+          );
         } catch (tarErr) {
           if (process.platform === 'win32' && downloadedArchive.endsWith('.zip')) {
             await execFileAsync('powershell.exe', [
