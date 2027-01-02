@@ -29,12 +29,15 @@ import {
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
 import {
+  abortWorktreeMerge,
   createIssueWorktree,
   deleteLocalBranch,
+  finalizeConflictResolutionMerge,
   formatGitErrorOutput,
   getWorktreeCleanupSafety,
   isGitLockError,
   isManagedWorktreePath,
+  prepareWorktreeForConflictResolution,
   pushWorktreeBranch,
   removeWorktree,
   syncMainCloneFastForward,
@@ -3230,4 +3233,400 @@ test('GitHubIssueWatcher surfaces clear permission errors for missing Actions: r
 
   assert.equal(byId.get('fenazemax/partyVibeIDE#802')?.autoMergeState, 'error');
   assert.match(byId.get('fenazemax/partyVibeIDE#802')?.autoMergeMessage ?? '', /Contents: write/);
+});
+
+test('prepareWorktreeForConflictResolution and finalizeConflictResolutionMerge handle dirty worktree, real conflicts, and missing worktree recreation (#220)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'partyvibe-conflict-git-'));
+  const originDir = join(root, 'origin.git');
+  const repoDir = join(root, 'repo');
+  const managedRoot = join(root, 'managed');
+  const wtDir = join(managedRoot, 'repo', 'agent-901');
+  mkdirSync(dirname(wtDir), { recursive: true });
+
+  try {
+    execFileSync('git', ['init', '--bare', originDir], { stdio: 'ignore' });
+    execFileSync('git', ['clone', originDir, repoDir], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '-b', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+    writeFileSync(join(repoDir, 'shared.txt'), 'line1\n', 'utf8');
+    execFileSync('git', ['add', 'shared.txt'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+
+    const branchName = 'agent/901-conflict-test';
+    execFileSync('git', ['worktree', 'add', '--no-track', '-b', branchName, wtDir, 'origin/dev'], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: wtDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: wtDir, stdio: 'ignore' });
+    writeFileSync(join(wtDir, 'shared.txt'), 'from-agent\n', 'utf8');
+    execFileSync('git', ['add', 'shared.txt'], { cwd: wtDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat: agent edit'], { cwd: wtDir, stdio: 'ignore' });
+    execFileSync('git', ['push', '-u', 'origin', branchName], { cwd: wtDir, stdio: 'ignore' });
+
+    // Conflicting commit on dev pushed to origin/dev.
+    writeFileSync(join(repoDir, 'shared.txt'), 'from-dev\n', 'utf8');
+    execFileSync('git', ['add', 'shared.txt'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat: dev edit'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+
+    // 1. Dirty worktree -> skipped without touching local file.
+    writeFileSync(join(wtDir, 'wip.txt'), 'unsaved\n', 'utf8');
+    const dirtyRes = await prepareWorktreeForConflictResolution(repoDir, {
+      worktreePath: wtDir,
+      branchName,
+      baseBranch: 'dev',
+      managedRoot,
+      retryDelaysMs: [10],
+    });
+    assert.equal(dirtyRes.status, 'dirty');
+    assert.equal(existsSync(join(wtDir, 'wip.txt')), true);
+    rmSync(join(wtDir, 'wip.txt'), { force: true });
+
+    // 2. Clean worktree -> starts merge and reports conflicted file.
+    const conflictRes = await prepareWorktreeForConflictResolution(repoDir, {
+      worktreePath: wtDir,
+      branchName,
+      baseBranch: 'dev',
+      managedRoot,
+      retryDelaysMs: [10],
+    });
+    assert.equal(conflictRes.status, 'conflicts');
+    assert.deepEqual(conflictRes.conflictedFiles, ['shared.txt']);
+
+    // Finalizing before resolving must fail with unmerged_files.
+    const stillConflicted = await finalizeConflictResolutionMerge(wtDir, 'dev');
+    assert.equal(stillConflicted.ok, false);
+    assert.equal(stillConflicted.reason, 'unmerged_files');
+    assert.deepEqual(stillConflicted.unmergedFiles, ['shared.txt']);
+
+    // Resolve conflict and finalize -> completes merge commit cleanly.
+    writeFileSync(join(wtDir, 'shared.txt'), 'from-dev\nfrom-agent\n', 'utf8');
+    execFileSync('git', ['add', 'shared.txt'], { cwd: wtDir, stdio: 'ignore' });
+    const finalized = await finalizeConflictResolutionMerge(wtDir, 'dev');
+    assert.equal(finalized.ok, true);
+    execFileSync('git', ['push', 'origin', branchName], { cwd: wtDir, stdio: 'ignore' });
+
+    // 3. Remove worktree and push non-conflicting change on dev -> recreated worktree merges cleanly.
+    await removeWorktree(repoDir, wtDir, true, managedRoot, [10]);
+    writeFileSync(join(repoDir, 'other.txt'), 'clean\n', 'utf8');
+    execFileSync('git', ['add', 'other.txt'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: non-conflicting'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['push', 'origin', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+
+    const recreatedRes = await prepareWorktreeForConflictResolution(repoDir, {
+      worktreePath: wtDir,
+      branchName,
+      baseBranch: 'dev',
+      managedRoot,
+      retryDelaysMs: [10],
+    });
+    assert.equal(recreatedRes.status, 'merged_cleanly');
+    assert.equal(recreatedRes.reusedWorktree, false);
+    assert.ok(recreatedRes.worktreePath && existsSync(recreatedRes.worktreePath));
+
+    // Verify abortWorktreeMerge is safe no-op when no merge is in progress.
+    await abortWorktreeMerge(recreatedRes.worktreePath!);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GitHubIssueWatcher resolves PR merge conflicts with agent, handles 405 fallback, clean merge without agent, dirty worktree, agent failure, and 2-attempt cap (#220)', async () => {
+  const makeTask = (
+    num: number,
+    overrides: Partial<GitHubWatcherTaskRecord> = {},
+  ): GitHubWatcherTaskRecord => ({
+    id: `fenazemax/partyVibeIDE#${num}`,
+    projectId: 'proj-1',
+    repoFullName: 'fenazemax/partyVibeIDE',
+    issueNumber: num,
+    issueTitle: `Conflict task ${num}`,
+    issueUrl: `https://github.com/fenazemax/partyVibeIDE/issues/${num}`,
+    provider: 'agy',
+    model: 'gemini-4-neon-medium',
+    baseBranch: 'dev',
+    branchName: `agent/${num}-conflict`,
+    worktreePath: `/worktrees/agent-${num}`,
+    status: 'done',
+    prNumber: num,
+    prUrl: `https://github.com/fenazemax/partyVibeIDE/pull/${num}`,
+    prState: 'open',
+    startedAt: 100,
+    updatedAt: 100,
+    finishedAt: 110,
+    ...overrides,
+  });
+
+  assert.equal(
+    isIssueEligibleForWatcher(makeIssue({ labels: ['agent:opencode', GITHUB_WATCHER_LABELS.CONFLICTS] })),
+    false,
+  );
+
+  const prStateByNumber = new Map<number, GitHubPullRequestState>([
+    [
+      911,
+      {
+        number: 911,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/911',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-911-dirty',
+        headRef: 'agent/911-conflict',
+        mergeable: false,
+        mergeableState: 'dirty',
+      },
+    ],
+    [
+      912,
+      {
+        number: 912,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/912',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-912-clean-merge',
+        headRef: 'agent/912-conflict',
+        mergeable: false,
+        mergeableState: 'dirty',
+      },
+    ],
+    [
+      913,
+      {
+        number: 913,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/913',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-913-dirty-wt',
+        headRef: 'agent/913-conflict',
+        mergeable: false,
+        mergeableState: 'dirty',
+      },
+    ],
+    [
+      914,
+      {
+        number: 914,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/914',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-914-405',
+        headRef: 'agent/914-conflict',
+        mergeable: true,
+        mergeableState: 'clean',
+      },
+    ],
+    [
+      915,
+      {
+        number: 915,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/915',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-915-capped',
+        headRef: 'agent/915-conflict',
+        mergeable: false,
+        mergeableState: 'dirty',
+      },
+    ],
+  ]);
+
+  let persistedTasks: GitHubWatcherTaskRecord[] = [
+    makeTask(911),
+    makeTask(912),
+    makeTask(913),
+    makeTask(914),
+    makeTask(915, { conflictResolveAttempts: 2 }),
+  ];
+
+  const agentPrompts: Array<{ cwd: string; prompt: string; agentType: string; model?: string }> = [];
+  const pushedBranches: string[] = [];
+  const abortedWorktrees: string[] = [];
+
+  const fakeGh = makeFakeGitHubApi([]);
+  fakeGh.api.getPullRequest = async (_repo, pullNumber) => prStateByNumber.get(pullNumber) ?? null;
+  fakeGh.api.listWorkflowRunsForCommit = async (_repo, headSha) => [
+    { id: 1, name: 'CI', status: 'completed', conclusion: 'success', htmlUrl: '', headSha },
+  ];
+  fakeGh.api.mergePullRequest = async (_repo, pullNumber) => {
+    if (pullNumber === 914) {
+      throw new GitHubApiError(
+        405,
+        'Pull Request is not mergeable',
+        'GitHub API 405: Pull Request is not mergeable',
+      );
+    }
+    return { merged: true };
+  };
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings({ autoMergePrs: true, maxConcurrent: 5 }),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => persistedTasks,
+    saveTasks: (tasks) => {
+      persistedTasks = tasks;
+    },
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async () => {
+      throw new Error('unused');
+    },
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async (_wt, branch) => {
+      pushedBranches.push(branch);
+    },
+    prepareWorktreeForConflictResolution: async (_repoPath, opts) => {
+      if (opts.branchName === 'agent/911-conflict') {
+        return {
+          status: 'conflicts',
+          worktreePath: '/worktrees/agent-911',
+          branchName: opts.branchName,
+          reusedWorktree: true,
+          conflictedFiles: ['src/app.ts'],
+          message: 'Обнаружены конфликты: src/app.ts',
+          gitOutput: '$ git merge --no-edit origin/dev\nCONFLICT (content): src/app.ts',
+        };
+      }
+      if (opts.branchName === 'agent/912-conflict') {
+        return {
+          status: 'merged_cleanly',
+          worktreePath: '/worktrees/agent-912',
+          branchName: opts.branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message: 'Вмерджено без конфликтов',
+          gitOutput: '$ git merge --no-edit origin/dev\nMerge made',
+        };
+      }
+      if (opts.branchName === 'agent/913-conflict') {
+        return {
+          status: 'dirty',
+          worktreePath: '/worktrees/agent-913',
+          branchName: opts.branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message: 'В worktree задачи есть незакоммиченные изменения',
+          gitOutput: '',
+        };
+      }
+      return {
+        status: 'conflicts',
+        worktreePath: '/worktrees/agent-914',
+        branchName: opts.branchName,
+        reusedWorktree: true,
+        conflictedFiles: ['src/fail.ts'],
+        message: 'Обнаружены конфликты: src/fail.ts',
+        gitOutput: '',
+      };
+    },
+    finalizeConflictResolutionMerge: async (wtPath) => {
+      if (wtPath === '/worktrees/agent-914') {
+        return {
+          ok: false,
+          reason: 'unmerged_files',
+          unmergedFiles: ['src/fail.ts'],
+          message: 'Остались неразрешённые конфликтные файлы: src/fail.ts',
+          gitOutput: '',
+        };
+      }
+      return { ok: true, message: 'OK', gitOutput: '$ git commit --no-edit' };
+    },
+    abortWorktreeMerge: async (wtPath) => {
+      abortedWorktrees.push(wtPath);
+    },
+    hasAgentsMd: () => true,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: `sess-${worktreeId}`,
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: `sess-${worktreeId}`,
+      handoffGroupId: `sess-${worktreeId}`,
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ session, cwd, prompt, onEvent }) => {
+      agentPrompts.push({ cwd, prompt, agentType: session.agentType, model: session.model });
+      onEvent({ id: 'ev-idle', ts: 2, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async () => {},
+    now: () => 9000,
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  const byId = new Map(watcher.getSnapshot().tasks.map((t) => [t.id, t]));
+
+  // #911: agent resolved conflict with original provider/model, pushed, removed agent:conflicts, now waiting_ci.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#911')?.autoMergeState, 'waiting_ci');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#911')?.conflictResolveAttempts, 1);
+  assert.ok(pushedBranches.includes('agent/911-conflict'));
+  assert.ok(
+    fakeGh.removedLabels.some(
+      (entry) => entry.issue === 911 && entry.label === GITHUB_WATCHER_LABELS.CONFLICTS,
+    ),
+  );
+  const prompt911 = agentPrompts.find((p) => p.cwd === '/worktrees/agent-911');
+  assert.ok(prompt911);
+  assert.equal(prompt911.agentType, 'agy');
+  assert.equal(prompt911.model, 'gemini-4-neon-medium');
+  assert.match(prompt911.prompt, /src\/app\.ts/);
+
+  // #912: clean merge pushed WITHOUT launching an agent.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#912')?.autoMergeState, 'waiting_ci');
+  assert.ok(pushedBranches.includes('agent/912-conflict'));
+  assert.equal(agentPrompts.some((p) => p.cwd === '/worktrees/agent-912'), false);
+  assert.ok(
+    fakeGh.removedLabels.some(
+      (entry) => entry.issue === 912 && entry.label === GITHUB_WATCHER_LABELS.CONFLICTS,
+    ),
+  );
+
+  // #913: dirty worktree skipped, agent:conflicts kept, conflict_failed set.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#913')?.autoMergeState, 'conflict_failed');
+  assert.match(byId.get('fenazemax/partyVibeIDE#913')?.autoMergeMessage ?? '', /незакоммиченные/);
+  assert.equal(agentPrompts.some((p) => p.cwd === '/worktrees/agent-913'), false);
+
+  // #914: 405 on merge triggered conflict resolution; finalize failed -> aborted merge, kept agent:conflicts.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#914')?.autoMergeState, 'conflict_failed');
+  assert.ok(abortedWorktrees.includes('/worktrees/agent-914'));
+  assert.equal(
+    fakeGh.removedLabels.some(
+      (entry) => entry.issue === 914 && entry.label === GITHUB_WATCHER_LABELS.CONFLICTS,
+    ),
+    false,
+  );
+
+  // #915: already at 2 attempts -> capped, no agent launched, agent:conflicts added, conflict_failed.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#915')?.autoMergeState, 'conflict_failed');
+  assert.match(byId.get('fenazemax/partyVibeIDE#915')?.autoMergeMessage ?? '', /Исчерпан лимит/);
+  assert.equal(agentPrompts.some((p) => p.cwd === '/worktrees/agent-915'), false);
+  assert.ok(
+    fakeGh.addedLabels.some(
+      (entry) => entry.issue === 915 && entry.labels.includes(GITHUB_WATCHER_LABELS.CONFLICTS),
+    ),
+  );
+
+  // Second poll with same SHAs must NOT retry failed #913, #914, #915.
+  const promptCountBefore = agentPrompts.length;
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+  assert.equal(agentPrompts.length, promptCountBefore);
 });

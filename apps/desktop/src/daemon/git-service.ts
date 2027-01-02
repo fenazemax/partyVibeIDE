@@ -771,6 +771,380 @@ export async function syncMainCloneFastForward(
   });
 }
 
+export type ConflictWorktreePrepareStatus =
+  | 'merged_cleanly'
+  | 'conflicts'
+  | 'dirty'
+  | 'failed';
+
+export interface ConflictWorktreePrepareResult {
+  status: ConflictWorktreePrepareStatus;
+  worktreePath?: string;
+  branchName: string;
+  reusedWorktree: boolean;
+  conflictedFiles: string[];
+  message: string;
+  gitOutput: string;
+}
+
+export async function prepareWorktreeForConflictResolution(
+  repoPath: string,
+  opts: {
+    worktreePath?: string;
+    branchName: string;
+    baseBranch: string;
+    githubToken?: string | null;
+    managedRoot?: string;
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<ConflictWorktreePrepareResult> {
+  const branchName = normalizeGitBranchName(opts.branchName) || opts.branchName.trim();
+  const baseBranch = normalizeGitBranchName(opts.baseBranch) || opts.baseBranch.trim();
+  const retryDelaysMs = opts.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+
+  return withRepoGitLock(repoPath, async () => {
+    const logChunks: string[] = [];
+    const appendOutput = (label: string, res: { stdout: string; stderr: string }) => {
+      const out = formatGitErrorOutput(res.stdout, res.stderr, '', {
+        githubToken: opts.githubToken,
+        maxChars: MAX_GIT_ERROR_OUTPUT_CHARS * 2,
+      }).trim();
+      logChunks.push(out ? `$ ${label}\n${out}` : `$ ${label}`);
+    };
+
+    await runWithGitLockRetry(() => runGit(repoPath, ['worktree', 'prune'], true), retryDelaysMs);
+
+    const fetchRes = await runWithGitLockRetry(
+      () =>
+        runGitWithOptionalTokenFallback(
+          repoPath,
+          ['fetch', 'origin', baseBranch, branchName],
+          opts.githubToken,
+        ),
+      retryDelaysMs,
+    );
+    appendOutput(`git fetch origin ${baseBranch} ${branchName}`, fetchRes);
+    if (fetchRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        fetchRes.stdout,
+        fetchRes.stderr,
+        `git fetch origin ${baseBranch} ${branchName} failed`,
+        { githubToken: opts.githubToken },
+      );
+      return {
+        status: 'failed',
+        branchName,
+        reusedWorktree: false,
+        conflictedFiles: [],
+        message: `Не удалось загрузить ветки с origin: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    let wtPath = '';
+    let reusedWorktree = false;
+
+    const existingCandidate = opts.worktreePath?.trim();
+    if (
+      existingCandidate &&
+      existsSync(existingCandidate) &&
+      existsSync(join(existingCandidate, '.git'))
+    ) {
+      wtPath = resolve(existingCandidate);
+      reusedWorktree = true;
+    } else {
+      const existingList = await listWorktrees(repoPath, 'tmp', () => 'private');
+      const existingWt = existingList.find((wt) => !wt.isMain && wt.branch === branchName);
+      if (existingWt && existsSync(existingWt.path) && existsSync(join(existingWt.path, '.git'))) {
+        wtPath = resolve(existingWt.path);
+        reusedWorktree = true;
+      }
+    }
+
+    if (reusedWorktree) {
+      const statusRes = await runGit(wtPath, ['status', '--porcelain=v1', '-uall'], true);
+      if (statusRes.code !== 0 || statusRes.stdout.trim().length > 0) {
+        return {
+          status: 'dirty',
+          worktreePath: wtPath,
+          branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message:
+            'В worktree задачи есть незакоммиченные изменения — авторазрешение конфликтов пропущено',
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+
+      const isAncRemote = await runGit(
+        wtPath,
+        ['merge-base', '--is-ancestor', 'HEAD', `origin/${branchName}`],
+        true,
+      );
+      if (isAncRemote.code !== 0) {
+        return {
+          status: 'dirty',
+          worktreePath: wtPath,
+          branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message:
+            'В worktree задачи есть локальные незапушенные коммиты — авторазрешение конфликтов пропущено',
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+
+      const ffBranchRes = await runWithGitLockRetry(
+        () => runGit(wtPath, ['merge', '--ff-only', `origin/${branchName}`], true),
+        retryDelaysMs,
+      );
+      appendOutput(`git merge --ff-only origin/${branchName}`, ffBranchRes);
+      if (ffBranchRes.code !== 0) {
+        const detail = formatGitErrorOutput(
+          ffBranchRes.stdout,
+          ffBranchRes.stderr,
+          `git merge --ff-only origin/${branchName} failed`,
+          { githubToken: opts.githubToken },
+        );
+        return {
+          status: 'failed',
+          worktreePath: wtPath,
+          branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message: `Не удалось синхронизировать ветку ${branchName} с origin: ${detail}`,
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+    } else {
+      const repoSlug = slugify(basename(repoPath));
+      const baseDir = join(
+        opts.managedRoot ?? join(homedir(), '.partyvibe', 'worktrees'),
+        repoSlug,
+      );
+      mkdirSync(baseDir, { recursive: true });
+      const wtDirSlug = slugify(branchName.replace(/\//g, '-'));
+      const suffix = `${Date.now().toString(36).slice(-4)}-${Math.random().toString(36).slice(2, 6)}`;
+      const targetPath = join(baseDir, `${wtDirSlug}-${suffix}`);
+
+      const addRes = await runWithGitLockRetry(
+        () =>
+          runGit(
+            repoPath,
+            ['worktree', 'add', '--no-track', '-B', branchName, targetPath, `origin/${branchName}`],
+            true,
+          ),
+        retryDelaysMs,
+      );
+      appendOutput(
+        `git worktree add --no-track -B ${branchName} ${targetPath} origin/${branchName}`,
+        addRes,
+      );
+      if (addRes.code !== 0) {
+        const detail = formatGitErrorOutput(
+          addRes.stdout,
+          addRes.stderr,
+          `git worktree add for ${branchName} failed`,
+          { githubToken: opts.githubToken },
+        );
+        return {
+          status: 'failed',
+          branchName,
+          reusedWorktree: false,
+          conflictedFiles: [],
+          message: `Не удалось создать worktree для разрешения конфликтов: ${detail}`,
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+      wtPath = resolve(targetPath);
+    }
+
+    const mergeRes = await runWithGitLockRetry(
+      () =>
+        runGit(wtPath, ['merge', '--no-edit', `origin/${baseBranch}`], true, {
+          GIT_EDITOR: 'true',
+        }),
+      retryDelaysMs,
+    );
+    appendOutput(`git merge --no-edit origin/${baseBranch}`, mergeRes);
+
+    if (mergeRes.code === 0) {
+      return {
+        status: 'merged_cleanly',
+        worktreePath: wtPath,
+        branchName,
+        reusedWorktree,
+        conflictedFiles: [],
+        message: `Ветка origin/${baseBranch} вмерджена в ${branchName} без конфликтов`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const unmergedRes = await runGit(wtPath, ['diff', '--name-only', '--diff-filter=U'], true);
+    const conflictedFiles =
+      unmergedRes.code === 0
+        ? unmergedRes.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : [];
+
+    if (conflictedFiles.length > 0) {
+      return {
+        status: 'conflicts',
+        worktreePath: wtPath,
+        branchName,
+        reusedWorktree,
+        conflictedFiles,
+        message: `Обнаружены конфликты мерджа с origin/${baseBranch}: ${conflictedFiles.join(', ')}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    await runGit(wtPath, ['merge', '--abort'], true);
+    const detail = formatGitErrorOutput(
+      mergeRes.stdout,
+      mergeRes.stderr,
+      `git merge origin/${baseBranch} failed`,
+      { githubToken: opts.githubToken },
+    );
+    return {
+      status: 'failed',
+      worktreePath: wtPath,
+      branchName,
+      reusedWorktree,
+      conflictedFiles: [],
+      message: `Не удалось выполнить git merge origin/${baseBranch}: ${detail}`,
+      gitOutput: logChunks.join('\n'),
+    };
+  });
+}
+
+export interface ConflictMergeFinalizeResult {
+  ok: boolean;
+  reason?: 'unmerged_files' | 'merge_incomplete' | 'commit_failed';
+  unmergedFiles?: string[];
+  message: string;
+  gitOutput: string;
+}
+
+export async function finalizeConflictResolutionMerge(
+  worktreePath: string,
+  baseBranch: string,
+): Promise<ConflictMergeFinalizeResult> {
+  const cleanBase = normalizeGitBranchName(baseBranch) || baseBranch.trim();
+  const logChunks: string[] = [];
+  const appendOutput = (label: string, res: { stdout: string; stderr: string }) => {
+    const out = formatGitErrorOutput(res.stdout, res.stderr, '', {
+      maxChars: MAX_GIT_ERROR_OUTPUT_CHARS * 2,
+    }).trim();
+    logChunks.push(out ? `$ ${label}\n${out}` : `$ ${label}`);
+  };
+
+  const unmergedRes = await runGit(worktreePath, ['diff', '--name-only', '--diff-filter=U'], true);
+  const unmergedFiles =
+    unmergedRes.code === 0
+      ? unmergedRes.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+  if (unmergedFiles.length > 0) {
+    return {
+      ok: false,
+      reason: 'unmerged_files',
+      unmergedFiles,
+      message: `Остались неразрешённые конфликтные файлы: ${unmergedFiles.join(', ')}`,
+      gitOutput: logChunks.join('\n'),
+    };
+  }
+
+  const mergeHeadRes = await runGit(worktreePath, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], true);
+  const mergeInProgress = mergeHeadRes.code === 0;
+
+  const changeState = await getWorktreeChangeState(worktreePath, cleanBase);
+  if (changeState.uncommittedSafeFiles.length > 0) {
+    const addRes = await runGit(
+      worktreePath,
+      ['add', '--', ...changeState.uncommittedSafeFiles],
+      true,
+    );
+    appendOutput('git add (resolved files)', addRes);
+    if (addRes.code !== 0) {
+      const detail = formatGitErrorOutput(addRes.stdout, addRes.stderr, 'git add failed');
+      return {
+        ok: false,
+        reason: 'commit_failed',
+        message: `Не удалось проиндексировать разрешённые файлы: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+  }
+
+  if (mergeInProgress) {
+    const commitRes = await runGit(worktreePath, ['commit', '--no-edit'], true, {
+      GIT_EDITOR: 'true',
+    });
+    appendOutput('git commit --no-edit', commitRes);
+    if (commitRes.code !== 0) {
+      const detail = formatGitErrorOutput(commitRes.stdout, commitRes.stderr, 'git commit failed');
+      return {
+        ok: false,
+        reason: 'commit_failed',
+        message: `Не удалось завершить merge-коммит: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+  } else {
+    const staged = await runGit(worktreePath, ['diff', '--cached', '--quiet'], true);
+    if (staged.code !== 0) {
+      const commitRes = await runGit(
+        worktreePath,
+        ['commit', '-m', `chore: resolve merge conflicts with ${cleanBase}`],
+        true,
+      );
+      appendOutput('git commit (post-conflict fixes)', commitRes);
+      if (commitRes.code !== 0) {
+        const detail = formatGitErrorOutput(commitRes.stdout, commitRes.stderr, 'git commit failed');
+        return {
+          ok: false,
+          reason: 'commit_failed',
+          message: `Не удалось закоммитить исправления после мерджа: ${detail}`,
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+    }
+  }
+
+  const isMergedBase = await runGit(
+    worktreePath,
+    ['merge-base', '--is-ancestor', `origin/${cleanBase}`, 'HEAD'],
+    true,
+  );
+  if (isMergedBase.code !== 0) {
+    return {
+      ok: false,
+      reason: 'merge_incomplete',
+      message: `Ветка origin/${cleanBase} не вошла в HEAD после работы агента`,
+      gitOutput: logChunks.join('\n'),
+    };
+  }
+
+  return {
+    ok: true,
+    message: `Конфликты с origin/${cleanBase} разрешены и закоммичены`,
+    gitOutput: logChunks.join('\n'),
+  };
+}
+
+export async function abortWorktreeMerge(worktreePath: string): Promise<void> {
+  if (!existsSync(worktreePath)) return;
+  const mergeHeadRes = await runGit(worktreePath, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], true);
+  if (mergeHeadRes.code === 0) {
+    await runGit(worktreePath, ['merge', '--abort'], true);
+  }
+}
+
 /**
  * Captures a compact fingerprint of the current worktree state (HEAD + tracked/untracked
  * status + content hashes of dirty/untracked files) so turn_finished triggers reliably detect
