@@ -5,6 +5,7 @@ import {
   loadSavedThemeId,
   type AppThemeId,
 } from '../themes';
+import { loadSidebarCards, saveSidebarCards } from '../utils/sidebarCards';
 import {
   REMOTE_TERMINAL_BUFFER_LIMIT,
   SOUNDBOARD_SPACE_COOLDOWN_MS,
@@ -529,6 +530,7 @@ interface AdeState {
   tuiActivity: TuiActivity;
   busySendMode: BusySendMode;
   vscodeDiffTree: boolean;
+  sidebarCards: boolean;
   themeId: AppThemeId;
   promptQueueByChat: Record<string, QueuedPromptItem[]>;
   queuePausedByChat: Record<string, QueuePauseReason | undefined>;
@@ -603,6 +605,7 @@ interface AdeState {
   setSelectedEffort: (effort: EffortLevel) => void;
   setBusySendMode: (mode: BusySendMode) => void;
   setVscodeDiffTree: (enabled: boolean) => void;
+  setSidebarCards: (enabled: boolean) => void;
   setThemeId: (themeId: AppThemeId) => void;
   setVoiceSpeakingUserIds: (ids: string[]) => void;
   setCodeGraphStatus: (projectRoot: string, status: CodeGraphStatus) => void;
@@ -1069,6 +1072,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   tuiActivity: { busy: false, dirtyWorktrees: [] },
   busySendMode: loadBusySendMode(),
   vscodeDiffTree: loadVscodeDiffTree(),
+  sidebarCards: loadSidebarCards(),
   themeId: loadSavedThemeId(),
   promptQueueByChat: {},
   queuePausedByChat: {},
@@ -1732,6 +1736,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       // Keep the setting for this session when storage is unavailable.
     }
     set({ vscodeDiffTree: enabled });
+  },
+  setSidebarCards: (enabled) => {
+    saveSidebarCards(enabled);
+    set({ sidebarCards: enabled });
   },
   setThemeId: (themeId) => {
     const applied = applyThemeToDocument(themeId);
