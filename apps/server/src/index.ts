@@ -25,6 +25,7 @@ import { BingoManager } from './bingo.js';
 import { BackseatManager } from './backseat.js';
 import { SoundboardRateLimiter } from './soundboard.js';
 import { VOICE_NOTE_TTL_MS, VoiceNoteStore } from './voice-notes.js';
+import { convertEmojiToWebp, makePartyEmojiId, PartyEmojiStore } from './emojis.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -33,6 +34,7 @@ const SHUTDOWN_GRACE_MS = 3_000;
 
 const store = new PartyServerStore(DATA_DIR);
 const voiceNoteStore = new VoiceNoteStore(DATA_DIR);
+const emojiStore = new PartyEmojiStore(DATA_DIR);
 voiceNoteStore.cleanupExpired(store.getActiveVoiceNoteIds());
 const voiceNoteCleanupTimer = setInterval(() => {
   voiceNoteStore.cleanupExpired(store.getActiveVoiceNoteIds());
@@ -528,6 +530,124 @@ app.get<{ Params: { spaceId: string; noteId: string } }>(
   },
 );
 
+app.get<{ Params: { spaceId: string } }>(
+  '/spaces/:spaceId/emojis',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const space = store.getSpaceById(req.params.spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    return { emojis: store.listPartyEmojis(space.id, userId) };
+  },
+);
+
+app.post<{
+  Params: { spaceId: string };
+  Body: { name?: string; imageBase64?: string };
+}>('/spaces/:spaceId/emojis', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+  const space = store.getSpaceById(req.params.spaceId);
+  if (!space || !space.memberIds.includes(userId)) {
+    return reply.code(403).send({ error: 'Forbidden' });
+  }
+  const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
+  const validation = store.validateNewPartyEmoji(space.id, userId, rawName);
+  if (!validation.ok) {
+    return reply.code(validation.status).send({ error: validation.error });
+  }
+  if (typeof req.body?.imageBase64 !== 'string' || req.body.imageBase64.length === 0) {
+    return reply.code(400).send({ error: 'Отсутствует файл изображения' });
+  }
+  const cleanBase64 = req.body.imageBase64.includes(',')
+    ? req.body.imageBase64.slice(req.body.imageBase64.indexOf(',') + 1)
+    : req.body.imageBase64;
+  const sourceBuf = Buffer.from(cleanBase64, 'base64');
+  const converted = await convertEmojiToWebp(sourceBuf);
+  if (!converted.ok) {
+    return reply.code(converted.status).send({ error: converted.error });
+  }
+
+  const emojiId = makePartyEmojiId();
+  if (!emojiStore.saveEmojiFile(space.id, emojiId, converted.buffer)) {
+    return reply.code(500).send({ error: 'Не удалось сохранить файл смайлика' });
+  }
+  const added = store.addPartyEmoji(space.id, userId, {
+    id: emojiId,
+    name: validation.cleanName,
+    animated: converted.animated,
+    width: converted.width,
+    height: converted.height,
+    sizeBytes: converted.sizeBytes,
+  });
+  if (!added.ok) {
+    emojiStore.deleteEmojiFile(space.id, emojiId);
+    return reply.code(added.status).send({ error: added.error });
+  }
+
+  const creator = store.getUserById(userId);
+  for (const memberId of space.memberIds) {
+    const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+    sendToUser(memberId, {
+      type: 'party.emoji.added',
+      spaceId: space.id,
+      emoji: {
+        ...added.emoji,
+        createdByHandle: creator
+          ? store.getPublicHandle(creator, viewerAnon)
+          : formatDisplayHandle(added.emoji.createdByHandle, viewerAnon),
+      },
+    });
+  }
+  return { ok: true, emoji: added.emoji };
+});
+
+app.get<{ Params: { spaceId: string; emojiId: string } }>(
+  '/spaces/:spaceId/emojis/:emojiId',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const space = store.getSpaceById(req.params.spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    const meta = store.getPartyEmoji(space.id, req.params.emojiId);
+    if (!meta) {
+      return reply.code(404).send({ error: 'Смайлик не найден' });
+    }
+    const data = emojiStore.readEmojiFile(space.id, meta.id);
+    if (!data) {
+      return reply.code(404).send({ error: 'Файл смайлика не найден' });
+    }
+    reply.header('Content-Type', 'image/webp');
+    reply.header('Cache-Control', 'private, max-age=31536000, immutable');
+    return reply.send(data);
+  },
+);
+
+app.delete<{ Params: { spaceId: string; emojiId: string } }>(
+  '/spaces/:spaceId/emojis/:emojiId',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const res = store.deletePartyEmoji(req.params.spaceId, req.params.emojiId, userId);
+    if (!res.ok) {
+      return reply.code(res.status).send({ error: res.error });
+    }
+    emojiStore.deleteEmojiFile(req.params.spaceId, req.params.emojiId);
+    for (const memberId of res.memberIds) {
+      sendToUser(memberId, {
+        type: 'party.emoji.deleted',
+        spaceId: req.params.spaceId,
+        emojiId: req.params.emojiId,
+      });
+    }
+    return { ok: true };
+  },
+);
+
 app.patch<{
   Body: {
     username?: string;
@@ -647,6 +767,7 @@ app.delete<{ Params: { spaceId: string } }>('/spaces/:spaceId', async (req, repl
   if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
   const res = store.deleteSpace(userId, req.params.spaceId);
   if (!res.ok) return reply.code(400).send({ error: res.error });
+  emojiStore.deleteSpaceEmojis(req.params.spaceId);
   voiceBySpace.delete(req.params.spaceId);
   pruneLiveState();
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);

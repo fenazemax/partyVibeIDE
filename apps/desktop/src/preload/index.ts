@@ -41,6 +41,7 @@ import type {
   GitHubWatcherSnapshot,
   IceServerConfig,
   MediaReadRpcResult,
+  PartyEmoji,
   PartySessionSnapshot,
   PartyWsServerMsg,
   PredictionOutcomeKey,
@@ -530,6 +531,16 @@ export interface PartyVibeAPI {
     spaceId: string,
     noteId: string,
   ) => Promise<{ audioBase64: string; mimeType: string }>;
+  partyUploadEmoji: (opts: {
+    spaceId: string;
+    name: string;
+    imageBase64: string;
+  }) => Promise<PartyEmoji>;
+  partyDeleteEmoji: (spaceId: string, emojiId: string) => Promise<{ ok: boolean }>;
+  partyFetchEmoji: (
+    spaceId: string,
+    emojiId: string,
+  ) => Promise<{ imageBase64: string; mimeType: string }>;
   partyPredictionCreate: (opts: {
     spaceId: string;
     preset: PredictionPresetId;
@@ -1076,6 +1087,11 @@ const api: PartyVibeAPI = {
   partySendVoiceNote: (opts) => ipcRenderer.invoke('party:sendVoiceNote', opts),
   partyFetchVoiceNote: (spaceId, noteId) =>
     ipcRenderer.invoke('party:fetchVoiceNote', { spaceId, noteId }),
+  partyUploadEmoji: (opts) => ipcRenderer.invoke('party:uploadEmoji', opts),
+  partyDeleteEmoji: (spaceId, emojiId) =>
+    ipcRenderer.invoke('party:deleteEmoji', { spaceId, emojiId }),
+  partyFetchEmoji: (spaceId, emojiId) =>
+    ipcRenderer.invoke('party:fetchEmoji', { spaceId, emojiId }),
   partyPredictionCreate: (opts) => ipcRenderer.invoke('party:predictionCreate', opts),
   partyPredictionBet: (opts) => ipcRenderer.invoke('party:predictionBet', opts),
   partyPredictionLock: (spaceId, predictionId) =>

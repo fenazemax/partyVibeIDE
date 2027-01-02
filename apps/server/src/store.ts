@@ -6,11 +6,14 @@ import {
 import { dirname, join } from 'node:path';
 import {
   canAssignSpaceRole,
+  canDeletePartyEmoji,
   canKickFromSpace,
   canModerateVoice,
   formatDisplayHandle,
   getSpaceRole,
   isSecretFile,
+  isValidPartyEmojiName,
+  PARTY_EMOJI_MAX_PER_SPACE,
   redactSecrets,
   sanitizeReviewText,
   type AgentEvent,
@@ -20,6 +23,7 @@ import {
   type DiffFileSummary,
   type FriendRequestItem,
   type PartyChatMessage,
+  type PartyEmoji,
   type PartyVoiceNote,
   type PartySpace,
   type PartyThread,
@@ -98,6 +102,7 @@ interface DbSchema {
   worktrees: StoredWorktree[];
   chatMessages: PartyChatMessage[];
   sideComments: SideComment[];
+  partyEmojis: PartyEmoji[];
 }
 
 export const CACHED_EVENT_LIMIT = 500;
@@ -334,6 +339,7 @@ export class PartyServerStore {
       worktrees: [],
       chatMessages: [],
       sideComments: [],
+      partyEmojis: [],
     };
     const file = lstatSync(this.filePath, { throwIfNoEntry: false });
     if (!file) return defaults;
@@ -710,6 +716,7 @@ export class PartyServerStore {
     this.db.spaces.splice(idx, 1);
     this.db.chatMessages = this.db.chatMessages.filter((m) => m.spaceId !== spaceId);
     this.db.sideComments = this.db.sideComments.filter((c) => !removedWtIds.has(c.worktreeId));
+    this.db.partyEmojis = this.db.partyEmojis.filter((e) => e.spaceId !== spaceId);
     this.save();
     return { ok: true, affectedUserIds };
   }
@@ -1119,6 +1126,122 @@ export class PartyServerStore {
     return ids;
   }
 
+  listPartyEmojis(spaceId: string, viewerId?: string): PartyEmoji[] {
+    const viewerAnonymous = Boolean(viewerId && this.getUserById(viewerId)?.anonymousMode);
+    return this.db.partyEmojis
+      .filter((e) => e.spaceId === spaceId)
+      .map((e) => {
+        const creator = this.getUserById(e.createdById);
+        return {
+          ...e,
+          createdByHandle: creator
+            ? this.getPublicHandle(creator, viewerAnonymous)
+            : formatDisplayHandle(e.createdByHandle, viewerAnonymous),
+        };
+      });
+  }
+
+  getPartyEmoji(spaceId: string, emojiId: string): PartyEmoji | null {
+    return this.db.partyEmojis.find((e) => e.spaceId === spaceId && e.id === emojiId) ?? null;
+  }
+
+  validateNewPartyEmoji(
+    spaceId: string,
+    userId: string,
+    rawName: string,
+  ): { ok: true; cleanName: string } | { ok: false; status: number; error: string } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return { ok: false, status: 403, error: 'Нет доступа к этому пространству' };
+    }
+    const cleanName = rawName.trim();
+    if (!isValidPartyEmojiName(cleanName)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Имя смайлика должно содержать 2–32 символа: латиница, цифры и _',
+      };
+    }
+    const existing = this.db.partyEmojis.filter((e) => e.spaceId === spaceId);
+    if (existing.length >= PARTY_EMOJI_MAX_PER_SPACE) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Достигнут лимит: максимум ${PARTY_EMOJI_MAX_PER_SPACE} смайликов на пати`,
+      };
+    }
+    const lower = cleanName.toLowerCase();
+    if (existing.some((e) => e.name.toLowerCase() === lower)) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Смайлик :${cleanName}: уже существует в этой пати`,
+      };
+    }
+    return { ok: true, cleanName };
+  }
+
+  addPartyEmoji(
+    spaceId: string,
+    creatorId: string,
+    input: {
+      id: string;
+      name: string;
+      animated: boolean;
+      width: number;
+      height: number;
+      sizeBytes: number;
+    },
+  ): { ok: true; emoji: PartyEmoji } | { ok: false; status: number; error: string } {
+    const check = this.validateNewPartyEmoji(spaceId, creatorId, input.name);
+    if (!check.ok) return check;
+    const user = this.getUserById(creatorId);
+    if (!user) return { ok: false, status: 404, error: 'Пользователь не найден' };
+
+    const emoji: PartyEmoji = {
+      id: input.id,
+      spaceId,
+      name: check.cleanName,
+      mimeType: 'image/webp',
+      animated: input.animated,
+      width: input.width,
+      height: input.height,
+      sizeBytes: input.sizeBytes,
+      createdById: creatorId,
+      createdByHandle: this.getPublicHandle(user),
+      createdAt: Date.now(),
+    };
+    this.db.partyEmojis.push(emoji);
+    this.save();
+    return { ok: true, emoji };
+  }
+
+  deletePartyEmoji(
+    spaceId: string,
+    emojiId: string,
+    actorId: string,
+  ): { ok: true; emoji: PartyEmoji; memberIds: string[] } | { ok: false; status: number; error: string } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, status: 403, error: 'Нет доступа к этому пространству' };
+    }
+    const idx = this.db.partyEmojis.findIndex((e) => e.spaceId === spaceId && e.id === emojiId);
+    if (idx === -1) {
+      return { ok: false, status: 404, error: 'Смайлик не найден' };
+    }
+    const emoji = this.db.partyEmojis[idx]!;
+    if (!canDeletePartyEmoji(space.ownerId, emoji.createdById, actorId)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Удалить смайлик может только его автор или хост пати',
+      };
+    }
+    this.db.partyEmojis.splice(idx, 1);
+    this.save();
+    return { ok: true, emoji, memberIds: [...space.memberIds] };
+  }
+
   addSideComment(
     authorId: string,
     worktreeId: string,
@@ -1363,6 +1486,7 @@ export class PartyServerStore {
           members,
           worktrees,
           chatMessages,
+          emojis: this.listPartyEmojis(s.id, userId),
         };
       });
 
