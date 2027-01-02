@@ -954,14 +954,22 @@ export class OpenCodeSessions {
     };
     this.runs.set(chatId, run);
     const signal = run.controller.signal;
-    const status = (state: AgentStatus) =>
-      emit({ type: 'status', state, id: crypto.randomUUID(), ts: Date.now() });
+    const status = (state: AgentStatus, error?: string) =>
+      emit({
+        type: 'status',
+        state,
+        ...(error ? { error } : {}),
+        id: crypto.randomUUID(),
+        ts: Date.now(),
+      });
     const request = () => {
       signal.throwIfAborted();
       return { signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) };
     };
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     let executing = false;
+    let failed = false;
+    let failureError: string | undefined;
     try {
       status('thinking');
       const client = await waitFor(this.connect(), request().signal);
@@ -1366,9 +1374,16 @@ export class OpenCodeSessions {
             });
             break;
           }
-          case 'session.execution.failed':
+          case 'session.execution.failed': {
             executing = false;
-            throw new Error(event.data.error.message);
+            const err = event.data.error;
+            const message = err.message?.trim();
+            const withStatus =
+              err.status && (!message || !message.includes(String(err.status)))
+                ? `HTTP ${err.status}${message ? `: ${message}` : ''}`
+                : message;
+            throw new Error(withStatus || 'OpenCode execution failed');
+          }
           case 'session.execution.interrupted':
             return;
           case 'session.execution.succeeded': {
@@ -1391,8 +1406,10 @@ export class OpenCodeSessions {
       throw new Error('Связь с OpenCode прервана');
     } catch (error) {
       // The HTTP client can wrap a local abort in a transport error.
-      if (signal.aborted && signal.reason.name === 'AbortError') return;
+      if (signal.aborted && signal.reason?.name === 'AbortError') return;
       const failure = signal.aborted ? signal.reason : error;
+      failed = true;
+      failureError = failure instanceof Error ? failure.message : String(failure);
       if (executing) this.stop(chatId);
       throw failure;
     } finally {
@@ -1402,7 +1419,11 @@ export class OpenCodeSessions {
       if (run.interrupting) await run.interrupting;
       if (this.runs.get(chatId) === run) {
         this.runs.delete(chatId);
-        status('idle');
+        if (failed) {
+          status('error', failureError || undefined);
+        } else {
+          status('idle');
+        }
       }
     }
   }
