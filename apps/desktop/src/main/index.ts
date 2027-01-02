@@ -133,6 +133,7 @@ import {
   HelperBridge,
   buildParentHelpersInstruction,
 } from '../daemon/helper-bridge';
+import { ReviewService } from '../daemon/review-service';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
@@ -174,6 +175,7 @@ let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
 let helperBridge: HelperBridge | null = null;
+let reviewService: ReviewService | null = null;
 let githubWatcher: GitHubIssueWatcher | null = null;
 const activeChatTurnEmitters = new Map<string, (event: AgentEvent) => void>();
 const nativeRuns = new Map<string, { worktreeId: string; chatId: string; done: Promise<void> }>();
@@ -1399,6 +1401,7 @@ function registerIpcHandlers(): void {
           void getDiffSummary(worktreePath).then((diff) => {
             partyClient?.emitLocalDiffUpdate(wtId, diff);
           });
+          void reviewService?.markStaleIfDiffChanged(wtId, worktreePath);
         }
       });
       return { ok: true };
@@ -3372,7 +3375,7 @@ app.whenReady().then(() => {
         onEvent: (ev) => {
           helperBridge?.onHelperActivity(helperSession.id);
           if (ev.type === 'assistant_text' && ev.delta) {
-            lastText = (lastText + ev.delta).slice(-2000);
+            lastText = (lastText + ev.delta).slice(-128_000);
           }
           if (ev.type === 'status' && (ev.state === 'idle' || ev.state === 'error')) {
             void helperBridge?.onHelperTurnFinished(helperSession.id, ev.state, lastText);
@@ -3486,6 +3489,74 @@ app.whenReady().then(() => {
   void helperBridge.start(app.getPath('userData')).catch((err) => {
     console.error('[helper-bridge] failed to start:', err);
   });
+
+  reviewService = new ReviewService({
+    sessionStore,
+    helperBridge,
+    resolveWorktreePath: resolveLocalWorktreePathById,
+    getWorktreeVisibility: (wtPath) => stateStore.getWorktreeVisibility(wtPath),
+    emitReviewState: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('review:state', state);
+      }
+    },
+    emitEventToSession: (worktreeId, sessionId, agentType, event) => {
+      sessionStore?.appendEvent(sessionId, event);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('agents:event', {
+          worktreeId,
+          chatId: sessionId,
+          source: agentType,
+          event,
+        });
+      }
+    },
+    syncReviewToParty: (payload) => {
+      partyClient?.syncReviewComments(payload);
+    },
+  });
+
+  handleIpc('review:getState', (_e, worktreeId: string) => {
+    if (!reviewService) {
+      return {
+        worktreeId,
+        status: 'idle' as const,
+        activeRunId: null,
+        helperSessionId: null,
+        result: null,
+        error: null,
+        stale: false,
+      };
+    }
+    return reviewService.getState(worktreeId);
+  });
+  handleIpc(
+    'review:start',
+    (
+      _e,
+      opts: {
+        worktreeId: string;
+        parentSessionId: string;
+        agentType?: AgentType;
+        model?: string;
+        effort?: string;
+      },
+    ) => {
+      if (!reviewService) throw new Error('Сервис ревью не инициализирован');
+      return reviewService.startReview(opts);
+    },
+  );
+  handleIpc('review:cancel', (_e, worktreeId: string) => {
+    if (!reviewService) throw new Error('Сервис ревью не инициализирован');
+    return reviewService.cancelReview(worktreeId);
+  });
+  handleIpc(
+    'review:toggleResolved',
+    (_e, opts: { worktreeId: string; findingId: string }) => {
+      if (!reviewService) throw new Error('Сервис ревью не инициализирован');
+      return reviewService.toggleFindingResolved(opts.worktreeId, opts.findingId);
+    },
+  );
 
   const decodeGitHubToken = (): string | null => {
     const encoded = stateStore.getGitHubWatcherTokenEncoded();

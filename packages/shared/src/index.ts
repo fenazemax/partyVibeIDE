@@ -3,6 +3,8 @@ import { redactAssignments, sensitivePrompt, StreamRedactor } from './stream-red
 export { sensitivePrompt };
 export * from './user-facing-error.js';
 export * from './github-watcher.js';
+export * from './review.js';
+import type { ReviewCommentMeta } from './review.js';
 
 export const AgentTypeSchema = z.enum([
   'claude',
@@ -900,6 +902,7 @@ export interface SideComment {
   text: string;
   emoji?: string;
   createdAt: number;
+  reviewMeta?: ReviewCommentMeta;
 }
 
 export const SpaceRoleSchema = z.enum(['owner', 'admin', 'moderator', 'member']);
@@ -1216,6 +1219,19 @@ export type PartyWsClientMsg =
       text: string;
       emoji?: string;
     }
+  | {
+      type: 'review.sync';
+      spaceId: string;
+      localWorktreeId: string;
+      reviewId: string;
+      stale?: boolean;
+      comments: Array<{
+        id: string;
+        anchorId: string;
+        text: string;
+        reviewMeta: ReviewCommentMeta;
+      }>;
+    }
   | { type: 'canvas.stroke'; stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'> }
   | { type: 'canvas.cursor'; worktreeId: string; x: number; y: number }
   | { type: 'canvas.clear'; worktreeId: string }
@@ -1424,6 +1440,7 @@ export type PartyWsServerMsg =
   | { type: 'pty.clear'; worktreeId: string; channel?: TerminalChannel }
   | { type: 'party.chat'; message: PartyChatMessage }
   | { type: 'side.comment'; comment: SideComment }
+  | { type: 'review.comments'; worktreeId: string; comments: SideComment[] }
   | { type: 'canvas.stroke'; stroke: CanvasStroke }
   | { type: 'canvas.cursor'; cursor: CanvasCursor }
   | { type: 'canvas.clear'; worktreeId: string }

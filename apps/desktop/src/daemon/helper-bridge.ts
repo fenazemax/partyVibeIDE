@@ -68,6 +68,8 @@ interface ActiveHelperMeta {
   startedAt: number;
   lastActivityAt: number;
   reported: boolean;
+  wakeParent: boolean;
+  onTurnFinished?: (finalState: 'idle' | 'error', fullAssistantText: string) => Promise<void> | void;
 }
 
 const VALID_AGENTS = new Set<AgentType>(['claude', 'codex', 'agy', 'opencode', 'kimi', 'grok']);
@@ -342,6 +344,12 @@ export class HelperBridge {
   ): Promise<void> {
     const meta = this.activeHelpers.get(helperSessionId);
     if (!meta || meta.reported) return;
+    if (meta.onTurnFinished) {
+      meta.reported = true;
+      meta.lastActivityAt = Date.now();
+      await meta.onTurnFinished(finalState, lastAssistantText ?? '');
+      return;
+    }
     const status: 'done' | 'failed' = finalState === 'error' ? 'failed' : 'done';
     const summary =
       (lastAssistantText ?? '').trim().slice(0, 600) ||
@@ -351,13 +359,36 @@ export class HelperBridge {
     await this.reportHelper({ helperSessionId, status, summary });
   }
 
+  async stopHelper(helperSessionId: string, status: HelperStatus = 'closed', summary?: string): Promise<void> {
+    const helper = this.sessionStore.getSession(helperSessionId);
+    if (!helper || helper.sessionKind !== 'helper') return;
+    const meta = this.activeHelpers.get(helper.id);
+    if (meta) {
+      meta.reported = true;
+      meta.lastActivityAt = Date.now();
+    }
+    await this.callbacks.stopHelperTurn(helper.worktreeId, helper.id).catch(() => {});
+    this.activeHelpers.delete(helper.id);
+    this.sessionStore.updateSession(helper.id, {
+      helperStatus: status,
+      ...(summary !== undefined ? { helperSummary: summary.trim().slice(0, 2000) } : {}),
+      updatedAt: Date.now(),
+    });
+    this.callbacks.notifySessionsChanged(helper.worktreeId);
+  }
+
   async spawnHelper(opts: {
     parentSessionId: string;
     title: string;
     prompt: string;
     agentType?: AgentType;
     model?: string;
+    effort?: string;
     isolated?: boolean;
+    privateChat?: boolean;
+    wakeParent?: boolean;
+    rawPrompt?: boolean;
+    onTurnFinished?: (finalState: 'idle' | 'error', fullAssistantText: string) => Promise<void> | void;
   }): Promise<HelperStatusInfo> {
     const parent = this.sessionStore.getSession(opts.parentSessionId);
     if (!parent) {
@@ -391,6 +422,10 @@ export class HelperBridge {
     const helperId = `helper_${randomUUID().slice(0, 12)}`;
     const cleanTitle = opts.title.trim().slice(0, 80) || 'Напарник';
 
+    const isPrivate = opts.privateChat !== undefined ? opts.privateChat : Boolean(parent.privateChat);
+    const wakeParent = opts.wakeParent !== undefined ? opts.wakeParent : true;
+    const resolvedEffort = opts.effort !== undefined ? opts.effort : parent.effort;
+
     const helperSession: UnifiedSessionRecord = {
       id: helperId,
       worktreeId: target.worktreeId,
@@ -398,9 +433,9 @@ export class HelperBridge {
       title: cleanTitle,
       agentType: requestedAgent,
       ...(opts.model ? { model: opts.model } : requestedAgent === parent.agentType && parent.model ? { model: parent.model } : {}),
-      ...(parent.effort ? { effort: parent.effort } : {}),
+      ...(resolvedEffort ? { effort: resolvedEffort } : {}),
       threadId: randomUUID(),
-      ...(parent.privateChat ? { privateChat: true } : {}),
+      ...(isPrivate ? { privateChat: true } : {}),
       sessionKind: 'helper',
       helperStatus: 'running',
       helperSummary: null,
@@ -418,31 +453,45 @@ export class HelperBridge {
       startedAt: now,
       lastActivityAt: now,
       reported: false,
+      wakeParent,
+      onTurnFinished: opts.onTurnFinished,
     });
 
-    const helperEvent: AgentEvent = {
-      id: `hlp-${randomUUID().slice(0, 10)}`,
-      ts: now,
-      type: 'helper_update',
-      helperSessionId: helperId,
-      title: cleanTitle,
-      agentType: requestedAgent,
-      ...(helperSession.model ? { model: helperSession.model } : {}),
-      status: 'running',
-    };
-    this.callbacks.emitEventToSession(parent.worktreeId, parent.id, parent.agentType, helperEvent);
+    if (wakeParent) {
+      const helperEvent: AgentEvent = {
+        id: `hlp-${randomUUID().slice(0, 10)}`,
+        ts: now,
+        type: 'helper_update',
+        helperSessionId: helperId,
+        title: cleanTitle,
+        agentType: requestedAgent,
+        ...(helperSession.model ? { model: helperSession.model } : {}),
+        status: 'running',
+      };
+      this.callbacks.emitEventToSession(parent.worktreeId, parent.id, parent.agentType, helperEvent);
+    }
     this.callbacks.notifySessionsChanged(target.worktreeId);
     if (target.worktreeId !== parent.worktreeId) {
       this.callbacks.notifySessionsChanged(parent.worktreeId);
     }
 
-    const fullPrompt = `${buildHelperRoleInstruction(parent.title, helperId)}\n\n${opts.prompt.trim()}`;
+    const fullPrompt = opts.rawPrompt
+      ? opts.prompt.trim()
+      : `${buildHelperRoleInstruction(parent.title, helperId)}\n\n${opts.prompt.trim()}`;
     void this.callbacks.startHelperTurn({
       helperSession,
       cwd: target.cwd,
       prompt: fullPrompt,
     }).catch(async (err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
+      if (opts.onTurnFinished) {
+        const meta = this.activeHelpers.get(helperId);
+        if (meta && !meta.reported) {
+          meta.reported = true;
+          await opts.onTurnFinished('error', msg);
+        }
+        return;
+      }
       await this.reportHelper({ helperSessionId: helperId, status: 'failed', summary: msg }).catch(() => {});
     });
 
@@ -488,6 +537,7 @@ export class HelperBridge {
       startedAt: prevMeta?.startedAt ?? now,
       lastActivityAt: now,
       reported: false,
+      wakeParent: prevMeta?.wakeParent ?? true,
     });
 
     const parent = this.sessionStore.getSession(opts.parentSessionId);
@@ -548,7 +598,8 @@ export class HelperBridge {
       ? this.sessionStore.getSession(helper.parentSessionId)
       : null;
 
-    if (parent) {
+    const shouldWakeParent = meta ? meta.wakeParent : true;
+    if (parent && shouldWakeParent) {
       this.callbacks.emitEventToSession(parent.worktreeId, parent.id, parent.agentType, {
         id: `hlp-${randomUUID().slice(0, 10)}`,
         ts: now,
@@ -564,7 +615,7 @@ export class HelperBridge {
     }
     this.callbacks.notifySessionsChanged(helper.worktreeId);
 
-    if (parent) {
+    if (parent && shouldWakeParent) {
       void this.callbacks.wakeParentSession({
         parentSession: parent,
         helperSession: updated,

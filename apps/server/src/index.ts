@@ -712,7 +712,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       socket.send(JSON.stringify({ type: 'error', message: 'Relay restarting' }));
       return;
     }
-    if (msg.type === 'party.chat' || msg.type === 'side.comment' || msg.type === 'agent.event' ||
+    if (msg.type === 'party.chat' || msg.type === 'side.comment' || msg.type === 'review.sync' || msg.type === 'agent.event' ||
         (msg.type === 'agent.draft' && msg.text) || msg.type === 'exec.request' ||
         msg.type === 'rpc.request' || msg.type === 'tunnel.http.req' || msg.type === 'voice.join' ||
         msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add' ||
@@ -1351,6 +1351,33 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!space) return;
       for (const memberId of space.memberIds) {
         sendToUser(memberId, { type: 'side.comment', comment });
+      }
+      return;
+    }
+
+    if (msg.type === 'review.sync') {
+      const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!source || source.visibility === 'private' || store.publisher(source.id) !== socket) {
+        return;
+      }
+      const space = store.getSpaceById(source.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const created = store.replaceReviewComments(userId, source.id, msg.comments);
+      if (!created) return;
+      const author = store.getUserById(userId);
+      for (const memberId of space.memberIds) {
+        const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+        const commentsForViewer = created.map((c) => ({
+          ...c,
+          authorHandle: author
+            ? store.getPublicHandle(author, viewerAnon)
+            : formatDisplayHandle(c.authorHandle, viewerAnon),
+        }));
+        sendToUser(memberId, {
+          type: 'review.comments',
+          worktreeId: source.id,
+          comments: commentsForViewer,
+        });
       }
       return;
     }
