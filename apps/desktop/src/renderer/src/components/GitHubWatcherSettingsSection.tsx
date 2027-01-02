@@ -16,12 +16,14 @@ import {
   GITHUB_WATCHER_VALID_AGENTS,
   GITHUB_WATCHER_VALID_DIFFICULTIES,
   GITHUB_WATCHER_VALID_EFFORTS,
+  GITHUB_WATCHER_VALID_MERGE_METHODS,
   parseGitHubRepoFromRemoteUrl,
   type GitHubIssueDifficulty,
   type GitHubTokenCheckResult,
   type GitHubWatchedRepoConfig,
   type GitHubWatcherCliAgent,
   type GitHubWatcherEffort,
+  type GitHubWatcherMergeMethod,
   type GitHubWatcherSettingsUpdate,
   type GitHubWatcherSnapshot,
   type GitHubWatcherTaskRecord,
@@ -42,6 +44,12 @@ const AGENT_LABELS: Record<GitHubWatcherCliAgent, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
   kimi: 'Kimi',
+};
+
+const MERGE_METHOD_LABELS: Record<GitHubWatcherMergeMethod, string> = {
+  squash: 'Squash and merge',
+  merge: 'Merge commit',
+  rebase: 'Rebase and merge',
 };
 
 function formatTimeShort(ts: number | null): string {
@@ -256,6 +264,19 @@ export function GitHubWatcherSettingsSection() {
     }
   };
 
+  const handleRemoveWorktree = async (taskId: string) => {
+    setBusyTaskId(taskId);
+    setError(null);
+    try {
+      const next = await window.partyvibe.githubWatcherRemoveWorktree(taskId);
+      setSnapshot(next);
+    } catch (err) {
+      setError(formatUiError(err, { fallback: 'Не удалось удалить worktree' }));
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
   const renderTaskStatus = (task: GitHubWatcherTaskRecord) => {
     if (task.status === 'running') {
       return (
@@ -406,6 +427,15 @@ export function GitHubWatcherSettingsSection() {
               : tokenCheckResult.error || 'Не удалось проверить токен'}
           </div>
         )}
+        <div className="text-[11px] text-[var(--text-muted)]">
+          Fine-grained PAT: для работы с issue и PR нужны{' '}
+          <code className="font-mono-code text-[11px] text-[var(--text-secondary)]">Issues: write</code>,{' '}
+          <code className="font-mono-code text-[11px] text-[var(--text-secondary)]">Pull requests: write</code>;
+          для автомерджа дополнительно нужны{' '}
+          <code className="font-mono-code text-[11px] text-[var(--text-secondary)]">Actions: read</code> и{' '}
+          <code className="font-mono-code text-[11px] text-[var(--text-secondary)]">Contents: write</code>{' '}
+          (мердж и удаление ветки).
+        </div>
       </div>
 
       {/* Polling & Limits */}
@@ -483,6 +513,66 @@ export function GitHubWatcherSettingsSection() {
           />
           <span>Открывать Pull Request как Draft</span>
         </label>
+
+        <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+          <input
+            type="checkbox"
+            checked={settings.runGitHooksOnPush}
+            onChange={(e) => void applyPatch({ runGitHooksOnPush: e.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          <span>Запускать git-хуки при пуше</span>
+        </label>
+
+        <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+          <input
+            type="checkbox"
+            checked={settings.cleanupMergedWorktrees}
+            onChange={(e) => void applyPatch({ cleanupMergedWorktrees: e.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          <span>Удалять worktree после мерджа PR</span>
+        </label>
+
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                checked={settings.autoMergePrs}
+                onChange={(e) => void applyPatch({ autoMergePrs: e.target.checked })}
+                className="accent-[var(--accent)]"
+              />
+              <span>Автомердж PR после зелёного CI</span>
+            </label>
+            <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <span>Способ:</span>
+              <select
+                value={settings.autoMergeMethod}
+                disabled={!settings.autoMergePrs || saving}
+                onChange={(e) =>
+                  void applyPatch({
+                    autoMergeMethod: e.target.value as GitHubWatcherMergeMethod,
+                  })
+                }
+                className="h-7 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] disabled:opacity-40"
+              >
+                {GITHUB_WATCHER_VALID_MERGE_METHODS.map((method) => (
+                  <option key={method} value={method}>
+                    {MERGE_METHOD_LABELS[method]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            Проверяет GitHub Actions (требуются права токена{' '}
+            <code className="font-mono-code text-[11px] text-[var(--text-secondary)]">Actions: read</code> и{' '}
+            <code className="font-mono-code text-[11px] text-[var(--text-secondary)]">Contents: write</code>),
+            мерджит PR агента, удаляет ветку и обновляет главный клон через{' '}
+            <code className="font-mono-code text-[11px] text-[var(--text-secondary)]">merge --ff-only</code>.
+          </div>
+        </div>
 
         <div className="space-y-1">
           <label className="block text-[11px] font-medium text-[var(--text-muted)]">
@@ -833,15 +923,65 @@ export function GitHubWatcherSettingsSection() {
           <div className="divide-y divide-[var(--border-hairline)] border-y border-[var(--border-hairline)]">
             {snapshot.tasks.slice(0, 15).map((task) => {
               const busy = busyTaskId === task.id;
+              const isPublishRetry =
+                task.status === 'failed' &&
+                (task.failedStage === 'commit' ||
+                  task.failedStage === 'push' ||
+                  task.failedStage === 'pr');
+              const canRemoveWorktree =
+                task.status !== 'running' &&
+                Boolean(task.worktreePath) &&
+                task.worktreeCleanupState !== 'removed';
               return (
                 <div key={task.id} className="space-y-1.5 py-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {renderTaskStatus(task)}
                         <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
                           #{task.issueNumber} {task.issueTitle}
                         </span>
+                        {task.prState === 'merged' && (
+                          <span className="inline-flex items-center rounded bg-[var(--sem-add)]/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--sem-add)]">
+                            PR смерджен
+                          </span>
+                        )}
+                        {task.prState !== 'merged' && task.autoMergeState === 'waiting_ci' && (
+                          <span className="inline-flex items-center rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                            Ждёт CI
+                          </span>
+                        )}
+                        {task.prState !== 'merged' && task.autoMergeState === 'ci_failed' && (
+                          <span className="inline-flex items-center rounded bg-[var(--sem-del)]/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--sem-del)]">
+                            CI упал
+                          </span>
+                        )}
+                        {task.prState !== 'merged' && task.autoMergeState === 'resolving_conflicts' && (
+                          <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                            <Loader2 className="size-3 animate-spin" />
+                            Решает конфликты
+                          </span>
+                        )}
+                        {task.prState !== 'merged' && task.autoMergeState === 'conflict_failed' && (
+                          <span className="inline-flex items-center rounded bg-[var(--sem-warn)]/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--sem-warn)]">
+                            Конфликты
+                          </span>
+                        )}
+                        {task.prState !== 'merged' && task.autoMergeState === 'error' && (
+                          <span className="inline-flex items-center rounded bg-[var(--sem-del)]/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--sem-del)]">
+                            Ошибка автомерджа
+                          </span>
+                        )}
+                        {task.worktreeCleanupState === 'removed' && (
+                          <span className="inline-flex items-center rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                            worktree удалён
+                          </span>
+                        )}
+                        {task.prState === 'closed' && (
+                          <span className="inline-flex items-center rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                            PR закрыт
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 font-mono-code text-[11px] text-[var(--text-muted)]">
                         {task.repoFullName} · {task.provider}
@@ -860,6 +1000,17 @@ export function GitHubWatcherSettingsSection() {
                           <ExternalLink className="size-3" />
                         </a>
                       )}
+                      {canRemoveWorktree && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRemoveWorktree(task.id)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors duration-150 hover:border-[var(--sem-del)] hover:text-[var(--sem-del)] disabled:opacity-40"
+                        >
+                          <Trash2 className="size-3" />
+                          <span>Удалить worktree</span>
+                        </button>
+                      )}
                       {(task.status === 'interrupted' || task.status === 'failed') && (
                         <button
                           type="button"
@@ -868,7 +1019,7 @@ export function GitHubWatcherSettingsSection() {
                           className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                         >
                           <RotateCcw className="size-3" />
-                          <span>Перезапустить</span>
+                          <span>{isPublishRetry ? 'Повторить пуш' : 'Перезапустить'}</span>
                         </button>
                       )}
                       {task.status === 'interrupted' && (
@@ -883,6 +1034,39 @@ export function GitHubWatcherSettingsSection() {
                       )}
                     </div>
                   </div>
+                  {task.autoMergeMessage && (
+                    <div
+                      className={`font-mono-code text-[11px] ${
+                        task.autoMergeState === 'ci_failed' || task.autoMergeState === 'error'
+                          ? 'text-[var(--sem-del)]'
+                          : task.autoMergeState === 'conflict_failed'
+                            ? 'text-[var(--sem-warn)]'
+                            : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {task.autoMergeMessage}
+                    </div>
+                  )}
+                  {task.mainRepoSyncMessage && (
+                    <div
+                      className={`font-mono-code text-[11px] ${
+                        task.mainRepoSyncState === 'warning'
+                          ? 'text-[var(--sem-warn)]'
+                          : task.mainRepoSyncState === 'error'
+                            ? 'text-[var(--sem-del)]'
+                            : task.mainRepoSyncState === 'updated'
+                              ? 'text-[var(--sem-add)]'
+                              : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {task.mainRepoSyncMessage}
+                    </div>
+                  )}
+                  {task.worktreeCleanupState === 'skipped' && task.worktreeCleanupReason && (
+                    <div className="font-mono-code text-[11px] text-[var(--sem-warn)]">
+                      {task.worktreeCleanupReason}
+                    </div>
+                  )}
                   {task.error && (
                     <div className="line-clamp-2 font-mono-code text-[11px] text-[var(--sem-del)]">
                       {task.error}

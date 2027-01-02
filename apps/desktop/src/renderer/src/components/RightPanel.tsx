@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -21,7 +21,12 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { formatDisplayHandle, type BrowserState, type FileTreeEntry } from '@partyvibe/shared';
+import {
+  formatDisplayHandle,
+  normalizeReviewFilePath,
+  type BrowserState,
+  type FileTreeEntry,
+} from '@partyvibe/shared';
 import { streamManager } from '../services/streamManager';
 import { streamPopout } from '../services/streamPopout';
 import { useAdeStore, type RightTab } from '../store/adeStore';
@@ -32,8 +37,14 @@ import { BranchHealth } from './BranchHealth';
 import { DiffChangesTree } from './DiffChangesTree';
 import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
+import {
+  ReviewLaunchButton,
+  ReviewStatusBanner,
+  type DisplayReviewFinding,
+} from './ReviewControls';
 import { WorktreeTerminals } from './TerminalView';
 import { linkedPeers, overlappingFiles } from '../store/threads';
+import { FLAT_FOCUS_RING, flatIconButton, flatListRow } from '../utils/flatControls';
 
 const LazyCodeEditor = lazy(() => import('./CodeEditor'));
 
@@ -85,14 +96,14 @@ function FileTreeNode({
       type="button"
       onClick={() => onSelect(entry.path)}
       style={{ paddingLeft: `${depth * 14 + 24}px` }}
-      className={`flex w-full items-center justify-between gap-2 rounded py-1.5 pr-2 text-left text-[13px] transition-colors duration-150 ${
-        selectedPath === entry.path
-          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-      }`}
+      className={`flex w-full items-center justify-between gap-2 py-1.5 pr-2 text-left text-[13px] ${flatListRow(selectedPath === entry.path)}`}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+        <FileCode2
+          className={`h-3.5 w-3.5 shrink-0 ${
+            selectedPath === entry.path ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+          }`}
+        />
         <span className="truncate">{entry.name}</span>
       </span>
       {entry.isSecret && (
@@ -108,6 +119,18 @@ export function RightPanel({ visible }: { visible: boolean }) {
   const {
     activeWorktree,
     activeRemoteWorktree,
+    agents,
+    defaultAgent,
+    sessionsByWorktree,
+    activeSessionIdByWorktree,
+    sideCommentsByWorktree,
+    reviewByWorktree,
+    setReviewState,
+    startWorktreeReview,
+    cancelWorktreeReview,
+    toggleReviewFindingResolved,
+    fixReviewFinding,
+    selectWorktree,
     party,
     projectLinks,
     rightTab,
@@ -242,6 +265,69 @@ export function RightPanel({ visible }: { visible: boolean }) {
   const isSpectator = Boolean(activeRemoteWorktree);
   const hasAnyWorktree = Boolean(activeWorktree || activeRemoteWorktree);
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
+
+  const activeWorktreeId = activeWorktree?.id ?? null;
+
+  useEffect(() => {
+    if (!activeWorktreeId || isSpectator) return;
+    void window.partyvibe
+      .reviewGetState?.(activeWorktreeId)
+      .then((st) => {
+        if (st) setReviewState(st);
+      })
+      .catch(() => {});
+  }, [activeWorktreeId, isSpectator, setReviewState]);
+
+  const activeWorktreeReview =
+    activeWorktree && !isSpectator ? (reviewByWorktree[activeWorktree.id] ?? null) : null;
+
+  const activeMainSession = useMemo(() => {
+    if (!activeWorktreeId) return null;
+    const activeSessions = sessionsByWorktree[activeWorktreeId] ?? [];
+    const activeSessionId = activeSessionIdByWorktree[activeWorktreeId];
+    const cur = activeSessions.find((s) => s.id === activeSessionId) ?? activeSessions[0];
+    if (cur?.sessionKind === 'helper' && cur.parentSessionId) {
+      return activeSessions.find((s) => s.id === cur.parentSessionId) ?? cur;
+    }
+    return cur ?? null;
+  }, [activeWorktreeId, sessionsByWorktree, activeSessionIdByWorktree]);
+
+  const displayReviewFindings: DisplayReviewFinding[] = useMemo(() => {
+    if (activeRemoteWorktree) {
+      const comments = sideCommentsByWorktree[activeRemoteWorktree.id] ?? [];
+      return comments
+        .filter((c) => c.anchorType === 'diff_line' && Boolean(c.reviewMeta))
+        .map((c) => ({
+          id: c.id,
+          file: c.reviewMeta!.file,
+          line: c.reviewMeta!.line,
+          severity: c.reviewMeta!.severity,
+          message: c.text,
+          suggestion: c.reviewMeta!.suggestion,
+          stale: c.reviewMeta!.stale,
+          resolved: c.reviewMeta!.resolved,
+          authorHandle: formatDisplayHandle(
+            c.authorHandle,
+            Boolean(party?.user?.anonymousMode),
+          ),
+        }));
+    }
+    if (!activeWorktreeReview?.result) return [];
+    const stale = Boolean(activeWorktreeReview.stale);
+    return activeWorktreeReview.result.findings.map((f) => ({
+      ...f,
+      stale,
+    }));
+  }, [activeRemoteWorktree, sideCommentsByWorktree, activeWorktreeReview, party?.user?.anonymousMode]);
+
+  const findingCountsByFile = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const f of displayReviewFindings) {
+      const key = normalizeReviewFilePath(f.file);
+      map.set(key, (map.get(key) ?? 0) + 1);
+    }
+    return map;
+  }, [displayReviewFindings]);
 
   useEffect(() => {
     if (rightTab === 'stream' && !streamPiPMode && streamVideoRef.current) {
@@ -386,10 +472,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
                       }
                     : undefined
                 }
-                className={`relative py-2 text-[13px] font-medium transition-colors duration-150 ${
+                className={`relative rounded-md px-1.5 py-2 text-[13px] font-medium transition-colors duration-150 ${FLAT_FOCUS_RING} ${
                   active
-                    ? 'text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'text-[var(--accent)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 <span className="inline-flex items-center gap-1.5">
@@ -409,12 +495,29 @@ export function RightPanel({ visible }: { visible: boolean }) {
 
         {(rightTab === 'diff' || rightTab === 'files') && hasAnyWorktree && (
           <div className="flex shrink-0 items-center gap-1">
+            {rightTab === 'diff' && activeWorktree && !isSpectator && (
+              <ReviewLaunchButton
+                worktreePath={activeWorktree.path}
+                agents={agents}
+                defaultAgent={activeMainSession?.agentType ?? defaultAgent}
+                defaultModel={activeMainSession?.model ?? ''}
+                defaultEffort={(activeMainSession?.effort as '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max') ?? ''}
+                disabled={diffSummary.length === 0}
+                reviewState={activeWorktreeReview}
+                onStart={async (opts) => {
+                  await startWorktreeReview(opts);
+                }}
+                onCancel={async () => {
+                  await cancelWorktreeReview();
+                }}
+              />
+            )}
             {rightTab === 'files' && activeWorktree && !isSpectator && (
               <>
                 <button
                   type="button"
                   onClick={() => void window.partyvibe.openInEditor(activeWorktree.path, 'code')}
-                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className={flatIconButton(false)}
                   title="Открыть в VS Code"
                   aria-label="Открыть в VS Code"
                 >
@@ -423,7 +526,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 <button
                   type="button"
                   onClick={() => void window.partyvibe.openPath(activeWorktree.path)}
-                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className={flatIconButton(false)}
                   title="Открыть папку в проводнике"
                   aria-label="Открыть папку в проводнике"
                 >
@@ -434,7 +537,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
             <button
               type="button"
               onClick={() => void refreshDiffAndFiles()}
-              className="rounded p-1.5 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={flatIconButton(false)}
               title="Обновить"
               aria-label="Обновить"
             >
@@ -450,6 +553,24 @@ export function RightPanel({ visible }: { visible: boolean }) {
           {activeWorktree && !activeRemoteWorktree && (
             <BranchHealth key={activeWorktree.id} worktree={activeWorktree} />
           )}
+          <ReviewStatusBanner
+            reviewState={activeWorktreeReview}
+            remoteFindings={isSpectator ? displayReviewFindings : undefined}
+            onRetry={
+              activeWorktree && !isSpectator
+                ? () => {
+                    void startWorktreeReview();
+                  }
+                : undefined
+            }
+            onOpenHelper={
+              activeWorktree && !isSpectator
+                ? (helperSessionId) => {
+                    void selectWorktree(activeWorktree, { id: helperSessionId });
+                  }
+                : undefined
+            }
+          />
           {!hasAnyWorktree ? (
             <div className="p-5 text-[13px] text-[var(--text-secondary)]">
               Выбери worktree слева для просмотра изменений.
@@ -498,6 +619,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 diffOnly={diffOnly}
                 mode={diffMode}
                 onModeChange={setDiffMode}
+                findings={displayReviewFindings}
+                canFixFindings={!isSpectator}
+                onFixFinding={(finding) => void fixReviewFinding(finding)}
+                onToggleFindingResolved={(findingId) => void toggleReviewFindingResolved(findingId)}
               />
             </div>
           ) : diffSummary.length === 0 ? (
@@ -529,11 +654,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                     key={f.path}
                     type="button"
                     onClick={() => void selectDiffFile(f)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150 ${
-                      selectedDiffFile?.path === f.path
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
+                    className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[13px] ${flatListRow(selectedDiffFile?.path === f.path)}`}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <span
@@ -556,7 +677,15 @@ export function RightPanel({ visible }: { visible: boolean }) {
                       )}
                       {f.isSecret && <Lock className="h-3 w-3 shrink-0 text-[var(--sem-warn)]" />}
                     </span>
-                    <span className="shrink-0 font-mono-code tabular text-[12px]">
+                    <span className="flex shrink-0 items-center gap-1.5 font-mono-code tabular text-[12px]">
+                      {(findingCountsByFile.get(normalizeReviewFilePath(f.path)) ?? 0) > 0 && (
+                        <span
+                          className="rounded bg-[var(--accent-soft)] px-1 text-[11px] font-medium text-[var(--accent)]"
+                          title="Замечаний ревью"
+                        >
+                          {findingCountsByFile.get(normalizeReviewFilePath(f.path))}
+                        </span>
+                      )}
                       <span className="text-[var(--sem-add)]">+{f.additions}</span>{' '}
                       <span className="text-[var(--sem-del)]">-{f.deletions}</span>
                     </span>
@@ -587,6 +716,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 diffOnly={diffOnly}
                 mode={diffMode}
                 onModeChange={setDiffMode}
+                findings={displayReviewFindings}
+                canFixFindings={!isSpectator}
+                onFixFinding={(finding) => void fixReviewFinding(finding)}
+                onToggleFindingResolved={(findingId) => void toggleReviewFindingResolved(findingId)}
               />
             </div>
           )}

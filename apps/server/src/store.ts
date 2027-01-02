@@ -6,23 +6,32 @@ import {
 import { dirname, join } from 'node:path';
 import {
   canAssignSpaceRole,
+  canDeletePartyEmoji,
   canKickFromSpace,
   canModerateVoice,
   formatDisplayHandle,
   getSpaceRole,
+  isSecretFile,
+  isValidPartyEmojiName,
+  PARTY_EMOJI_MAX_PER_SPACE,
+  redactSecrets,
+  sanitizeReviewText,
   type AgentEvent,
   type AgentStatus,
   type AgentType,
   type AssignableSpaceRole,
   type DiffFileSummary,
   type FriendRequestItem,
+  type PartyChatAttachment,
   type PartyChatMessage,
+  type PartyEmoji,
   type PartyVoiceNote,
   type PartySpace,
   type PartyThread,
   type PartyUser,
   type PublishedWorktreePayload,
   type RemoteWorktree,
+  type ReviewCommentMeta,
   type SessionMode,
   type SharedPort,
   type SideComment,
@@ -94,6 +103,7 @@ interface DbSchema {
   worktrees: StoredWorktree[];
   chatMessages: PartyChatMessage[];
   sideComments: SideComment[];
+  partyEmojis: PartyEmoji[];
 }
 
 export const CACHED_EVENT_LIMIT = 500;
@@ -330,6 +340,7 @@ export class PartyServerStore {
       worktrees: [],
       chatMessages: [],
       sideComments: [],
+      partyEmojis: [],
     };
     const file = lstatSync(this.filePath, { throwIfNoEntry: false });
     if (!file) return defaults;
@@ -706,6 +717,7 @@ export class PartyServerStore {
     this.db.spaces.splice(idx, 1);
     this.db.chatMessages = this.db.chatMessages.filter((m) => m.spaceId !== spaceId);
     this.db.sideComments = this.db.sideComments.filter((c) => !removedWtIds.has(c.worktreeId));
+    this.db.partyEmojis = this.db.partyEmojis.filter((e) => e.spaceId !== spaceId);
     this.save();
     return { ok: true, affectedUserIds };
   }
@@ -885,9 +897,12 @@ export class PartyServerStore {
     }
 
     // Remove worktrees that owner switched to private or deleted
-    this.removeWorktrees(
+    const removedIds = this.removeWorktrees(
       (w) => w.ownerId === ownerId && w.spaceId === spaceId && !keptIds.has(w.id),
     );
+    if (removedIds.size > 0) {
+      this.db.sideComments = this.db.sideComments.filter((c) => !removedIds.has(c.worktreeId));
+    }
     this.save();
     return space;
   }
@@ -1069,11 +1084,13 @@ export class PartyServerStore {
     text: string,
     voiceNote?: PartyVoiceNote,
     onEvict?: (evicted: PartyChatMessage) => void,
+    attachments?: PartyChatAttachment[],
   ): PartyChatMessage | null {
     const space = this.db.spaces.find((s) => s.id === spaceId && s.memberIds.includes(authorId));
     const user = this.getUserById(authorId);
     const trimmed = text.trim();
-    if (!space || !user || (!trimmed && !voiceNote)) return null;
+    const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined;
+    if (!space || !user || (!trimmed && !voiceNote && !cleanAttachments)) return null;
 
     const msg: PartyChatMessage = {
       id: makeId('msg'),
@@ -1083,6 +1100,7 @@ export class PartyServerStore {
       authorColor: user.avatarColor,
       text: trimmed.slice(0, 2000),
       ...(voiceNote ? { voiceNote } : {}),
+      ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
       createdAt: Date.now(),
     };
     this.db.chatMessages.push(msg);
@@ -1112,6 +1130,173 @@ export class PartyServerStore {
     return ids;
   }
 
+  listPartyEmojis(spaceId: string, viewerId?: string): PartyEmoji[] {
+    const viewerAnonymous = Boolean(viewerId && this.getUserById(viewerId)?.anonymousMode);
+    return this.db.partyEmojis
+      .filter((e) => e.spaceId === spaceId)
+      .map((e) => {
+        const creator = this.getUserById(e.createdById);
+        return {
+          ...e,
+          createdByHandle: creator
+            ? this.getPublicHandle(creator, viewerAnonymous)
+            : formatDisplayHandle(e.createdByHandle, viewerAnonymous),
+        };
+      });
+  }
+
+  getPartyEmoji(spaceId: string, emojiId: string): PartyEmoji | null {
+    return this.db.partyEmojis.find((e) => e.spaceId === spaceId && e.id === emojiId) ?? null;
+  }
+
+  validateNewPartyEmoji(
+    spaceId: string,
+    userId: string,
+    rawName: string,
+  ): { ok: true; cleanName: string } | { ok: false; status: number; error: string } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return { ok: false, status: 403, error: 'Нет доступа к этому пространству' };
+    }
+    const cleanName = rawName.trim();
+    if (!isValidPartyEmojiName(cleanName)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Имя смайлика должно содержать 2–32 символа: латиница, цифры и _',
+      };
+    }
+    const existing = this.db.partyEmojis.filter((e) => e.spaceId === spaceId);
+    if (existing.length >= PARTY_EMOJI_MAX_PER_SPACE) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Достигнут лимит: максимум ${PARTY_EMOJI_MAX_PER_SPACE} смайликов на пати`,
+      };
+    }
+    const lower = cleanName.toLowerCase();
+    if (existing.some((e) => e.name.toLowerCase() === lower)) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Смайлик :${cleanName}: уже существует в этой пати`,
+      };
+    }
+    return { ok: true, cleanName };
+  }
+
+  addPartyEmoji(
+    spaceId: string,
+    creatorId: string,
+    input: {
+      id: string;
+      name: string;
+      animated: boolean;
+      width: number;
+      height: number;
+      sizeBytes: number;
+    },
+  ): { ok: true; emoji: PartyEmoji } | { ok: false; status: number; error: string } {
+    const check = this.validateNewPartyEmoji(spaceId, creatorId, input.name);
+    if (!check.ok) return check;
+    const user = this.getUserById(creatorId);
+    if (!user) return { ok: false, status: 404, error: 'Пользователь не найден' };
+
+    const emoji: PartyEmoji = {
+      id: input.id,
+      spaceId,
+      name: check.cleanName,
+      mimeType: 'image/webp',
+      animated: input.animated,
+      width: input.width,
+      height: input.height,
+      sizeBytes: input.sizeBytes,
+      createdById: creatorId,
+      createdByHandle: this.getPublicHandle(user),
+      createdAt: Date.now(),
+    };
+    this.db.partyEmojis.push(emoji);
+    this.save();
+    return { ok: true, emoji };
+  }
+
+  deletePartyEmoji(
+    spaceId: string,
+    emojiId: string,
+    actorId: string,
+  ): { ok: true; emoji: PartyEmoji; memberIds: string[] } | { ok: false; status: number; error: string } {
+    const space = this.getSpaceById(spaceId);
+    if (!space || !space.memberIds.includes(actorId)) {
+      return { ok: false, status: 403, error: 'Нет доступа к этому пространству' };
+    }
+    const idx = this.db.partyEmojis.findIndex((e) => e.spaceId === spaceId && e.id === emojiId);
+    if (idx === -1) {
+      return { ok: false, status: 404, error: 'Смайлик не найден' };
+    }
+    const emoji = this.db.partyEmojis[idx]!;
+    if (!canDeletePartyEmoji(space.ownerId, emoji.createdById, actorId)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Удалить смайлик может только его автор или хост пати',
+      };
+    }
+    this.db.partyEmojis.splice(idx, 1);
+    this.save();
+    return { ok: true, emoji, memberIds: [...space.memberIds] };
+  }
+
+  findChatAttachment(
+    spaceId: string,
+    fileId: string,
+  ): { message: PartyChatMessage; attachment: PartyChatAttachment } | null {
+    for (const m of this.db.chatMessages) {
+      if (m.spaceId !== spaceId || !m.attachments) continue;
+      const att = m.attachments.find((a) => a.id === fileId);
+      if (att) return { message: m, attachment: att };
+    }
+    return null;
+  }
+
+  getActiveChatFileIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const m of this.db.chatMessages) {
+      for (const att of m.attachments ?? []) {
+        if (!att.expired) ids.add(att.id);
+      }
+    }
+    return ids;
+  }
+
+  markChatAttachmentExpired(spaceId: string, fileId: string): boolean {
+    const found = this.findChatAttachment(spaceId, fileId);
+    if (!found || found.attachment.expired) return false;
+    found.attachment.expired = true;
+    delete found.attachment.textPreview;
+    this.save();
+    return true;
+  }
+
+  markExpiredChatAttachments(
+    now = Date.now(),
+    isMissingOnDisk?: (spaceId: string, fileId: string) => boolean,
+  ): number {
+    let changed = 0;
+    for (const m of this.db.chatMessages) {
+      if (!m.attachments?.length) continue;
+      for (const att of m.attachments) {
+        if (att.expired) continue;
+        if (now >= att.expiresAt || isMissingOnDisk?.(m.spaceId, att.id)) {
+          att.expired = true;
+          delete att.textPreview;
+          changed++;
+        }
+      }
+    }
+    if (changed > 0) this.save();
+    return changed;
+  }
+
   addSideComment(
     authorId: string,
     worktreeId: string,
@@ -1122,7 +1307,8 @@ export class PartyServerStore {
   ): SideComment | null {
     const wt = this.getWorktreeById(worktreeId);
     const user = this.getUserById(authorId);
-    if (!wt || !user) return null;
+    if (!wt || !user || wt.visibility === 'private') return null;
+    if (wt.visibility === 'diff_only' && anchorType === 'message') return null;
     const space = this.getSpaceById(wt.spaceId);
     if (!space || !space.memberIds.includes(authorId)) return null;
 
@@ -1134,7 +1320,7 @@ export class PartyServerStore {
       authorId,
       authorHandle: this.getPublicHandle(user),
       authorColor: user.avatarColor,
-      text: text.trim().slice(0, 1000),
+      text: sanitizeReviewText(text.trim(), redactSecrets).slice(0, 1000),
       emoji,
       createdAt: Date.now(),
     };
@@ -1143,10 +1329,70 @@ export class PartyServerStore {
     return comment;
   }
 
+  replaceReviewComments(
+    ownerId: string,
+    worktreeId: string,
+    incoming: Array<{
+      id: string;
+      anchorId: string;
+      text: string;
+      reviewMeta: ReviewCommentMeta;
+    }>,
+  ): SideComment[] | null {
+    const wt = this.getWorktreeById(worktreeId);
+    const user = this.getUserById(ownerId);
+    if (!wt || !user || wt.ownerId !== ownerId || wt.visibility === 'private') return null;
+    const space = this.getSpaceById(wt.spaceId);
+    if (!space || !space.memberIds.includes(ownerId)) return null;
+
+    // Preserve manual side comments; replace previous review findings for this worktree.
+    this.db.sideComments = this.db.sideComments.filter(
+      (c) => !(c.worktreeId === worktreeId && Boolean(c.reviewMeta)),
+    );
+
+    const now = Date.now();
+    const created: SideComment[] = [];
+    for (const item of incoming) {
+      if (isSecretFile(item.reviewMeta.file)) continue;
+      const cleanText = sanitizeReviewText(item.text.trim(), redactSecrets).slice(0, 1000);
+      if (!cleanText) continue;
+      const cleanSuggestion = item.reviewMeta.suggestion
+        ? sanitizeReviewText(item.reviewMeta.suggestion.trim(), redactSecrets).slice(0, 1000)
+        : undefined;
+      const comment: SideComment = {
+        id: item.id,
+        worktreeId,
+        anchorType: 'diff_line',
+        anchorId: item.anchorId,
+        authorId: ownerId,
+        authorHandle: this.getPublicHandle(user),
+        authorColor: user.avatarColor,
+        text: cleanText,
+        createdAt: now,
+        reviewMeta: {
+          ...item.reviewMeta,
+          ...(cleanSuggestion !== undefined ? { suggestion: cleanSuggestion } : {}),
+        },
+      };
+      this.db.sideComments.push(comment);
+      created.push(comment);
+    }
+
+    this.save();
+    return created;
+  }
+
   getSideComments(worktreeId: string, viewerId?: string): SideComment[] {
+    const wt = this.getWorktreeById(worktreeId);
+    if (!wt || wt.visibility === 'private') return [];
     const viewerAnonymous = Boolean(viewerId && this.getUserById(viewerId)?.anonymousMode);
     return this.db.sideComments
-      .filter((c) => c.worktreeId === worktreeId)
+      .filter((c) => {
+        if (c.worktreeId !== worktreeId) return false;
+        if (wt.visibility === 'diff_only' && c.anchorType === 'message') return false;
+        if (c.reviewMeta && isSecretFile(c.reviewMeta.file)) return false;
+        return true;
+      })
       .map((c) => {
         const author = this.getUserById(c.authorId);
         return {
@@ -1179,6 +1425,8 @@ export class PartyServerStore {
     watchersByWorktree: Map<string, Set<string>>,
     watcherActivityByUser?: Map<string, WatcherActivity>,
     streamByWorktree?: Map<string, StreamInfo>,
+    isChatFileAlive?: (spaceId: string, fileId: string, now: number) => boolean,
+    now = Date.now(),
   ) {
     const me = this.getUserById(userId);
     if (!me) return null;
@@ -1278,8 +1526,21 @@ export class PartyServerStore {
           .filter((m) => m.spaceId === s.id)
           .map((m) => {
             const author = this.getUserById(m.authorId);
+            const attachments = m.attachments?.map((att) => {
+              const expired = Boolean(
+                att.expired ||
+                  now >= att.expiresAt ||
+                  (isChatFileAlive && !isChatFileAlive(s.id, att.id, now)),
+              );
+              if (expired) {
+                const { textPreview: _dropPreview, ...rest } = att;
+                return { ...rest, expired: true };
+              }
+              return { ...att };
+            });
             return {
               ...m,
+              ...(attachments ? { attachments } : {}),
               authorHandle: author
                 ? this.getPublicHandle(author, viewerAnonymous)
                 : formatDisplayHandle(m.authorHandle, viewerAnonymous),
@@ -1295,6 +1556,7 @@ export class PartyServerStore {
           members,
           worktrees,
           chatMessages,
+          emojis: this.listPartyEmojis(s.id, userId),
         };
       });
 

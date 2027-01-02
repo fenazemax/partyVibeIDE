@@ -51,7 +51,11 @@ export function computeContextRingMetrics(opts: {
     return null;
   }
 
-  const usedTokens = usage?.usedTokens ?? 0;
+  const rawUsedTokens = Math.max(0, usage?.usedTokens ?? 0);
+  const usedTokens =
+    contextWindow && contextWindow > 0
+      ? Math.min(rawUsedTokens, contextWindow)
+      : rawUsedTokens;
   const percent =
     contextWindow && contextWindow > 0
       ? Math.min(100, Math.round((usedTokens / contextWindow) * 100))
@@ -225,6 +229,7 @@ export function ContextUsageRing({
 
         {breakdownParts.length > 0 && (
           <div className="mt-1.5 text-[11px] tabular text-[var(--text-muted)]">
+            {agentType === 'agy' ? 'За последний ход: ' : ''}
             {breakdownParts.join(' · ')}
           </div>
         )}

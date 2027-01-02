@@ -12,6 +12,7 @@ import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { FloatingReader } from './components/FloatingReader';
 import { UiSetupModal } from './components/UiSetupModal';
+import { WorkflowsModal } from './components/WorkflowsModal';
 import { SoundboardFloatingPill, SoundboardPopover } from './components/SoundboardPopover';
 import { UserAvatar } from './components/UserAvatar';
 import { WorkspaceHeaderControls } from './components/WorkspaceHeaderControls';
@@ -20,6 +21,7 @@ import { unlockNotificationSounds } from './services/notificationSounds';
 import { useAdeStore } from './store/adeStore';
 import { useReaderStore } from './store/readerStore';
 import { applyThemeToDocument } from './themes';
+import { FLAT_FOCUS_RING, flatIconButton, flatToolbarButton } from './utils/flatControls';
 
 const SPLITTER_WIDTH = 4;
 const MIN_WORKSPACE_WIDTH = 400;
@@ -47,16 +49,12 @@ function ReaderHeaderButton() {
       aria-label="Плавающий ридер документов"
       aria-pressed={active}
       title="Плавающий ридер (Ctrl+Shift+R)"
-      className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[12px] font-medium transition-colors duration-150 ${
-        active
-          ? 'border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--text-primary)]'
-          : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-      }`}
+      className={flatToolbarButton(active)}
     >
       <BookOpen className="size-3.5 shrink-0" />
       <span className="hidden lg:inline">Ридер</span>
       {tabCount > 0 && (
-        <span className="rounded bg-[var(--bg-hover)] px-1 font-mono-code text-[11px] tabular text-[var(--text-secondary)]">
+        <span className="font-mono-code text-[11px] tabular text-[var(--text-muted)]">
           {tabCount}
         </span>
       )}
@@ -230,6 +228,9 @@ export function App() {
     const offPartyEv = window.partyvibe.onPartyEvent((msg) => {
       handlePartyEvent(msg);
     });
+    const offReviewState = window.partyvibe.onReviewState?.((reviewState) => {
+      useAdeStore.getState().setReviewState(reviewState);
+    });
     const offPartyChatWin = window.partyvibe.onPartyChatWindowState?.((st) => {
       setPartyChatPoppedOut(Boolean(st.open));
     });
@@ -295,6 +296,7 @@ export function App() {
       offCodeGraph();
       offPartySnap();
       offPartyEv();
+      offReviewState?.();
       offPartyChatWin?.();
       offSpeaking();
       offNotification?.();
@@ -340,7 +342,7 @@ export function App() {
         <div className="flex min-w-0 flex-1 items-center gap-2.5 pr-1">
           <button type="button" aria-label="Панель проектов и пати" aria-expanded={sidebar}
             title="Панель проектов и пати" onClick={() => setSidebar(!sidebar)}
-            className="app-no-drag shrink-0 rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+            className={`app-no-drag shrink-0 ${flatIconButton(false)}`}>
             <PanelLeft size={17} />
           </button>
           <svg
@@ -380,7 +382,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setProfileOpen(true)}
-              className="flex items-center gap-2 border-l border-[var(--border-hairline)] pl-4 font-mono-code text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
+              className={`flex h-7 items-center gap-2 rounded-md px-2 font-mono-code text-[13px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${FLAT_FOCUS_RING}`}
               title="Открыть профиль и настройки аватарки"
             >
               <UserAvatar
@@ -411,11 +413,7 @@ export function App() {
             <button
               type="button"
               onClick={openPartyChat}
-              className={`relative inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] font-medium transition-colors duration-150 ${
-                partyChatPoppedOut || (sidebar && sidebarSection === 'chat')
-                  ? 'border-[var(--accent)]/50 bg-[var(--accent)]/12 text-[var(--text-primary)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
+              className={`relative ${flatToolbarButton(partyChatPoppedOut || (sidebar && sidebarSection === 'chat'))}`}
               title={
                 partyChatPoppedOut
                   ? 'Перейти к отдельному окну Пати-чата'
@@ -448,7 +446,7 @@ export function App() {
           )}
           <button type="button" aria-label="Панель инструментов" aria-expanded={panel}
             title="Панель инструментов" onClick={() => setPanel(!panel)}
-            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+            className={flatIconButton(false)}>
             <PanelRight size={17} />
           </button>
         </div>
@@ -519,6 +517,7 @@ export function App() {
         />
       )}
       <UiSetupModal />
+      <WorkflowsModal />
       <ConfirmDialog />
       <SoundboardPopover open={soundboardOpen} onClose={() => setSoundboardOpen(false)} />
       <SoundboardFloatingPill />

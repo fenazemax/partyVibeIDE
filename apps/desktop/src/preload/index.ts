@@ -41,6 +41,10 @@ import type {
   GitHubWatcherSnapshot,
   IceServerConfig,
   MediaReadRpcResult,
+  PartyEmoji,
+  PartyChatAttachment,
+  PartyChatMessage,
+  PartyFileUploadProgressEvent,
   PartySessionSnapshot,
   PartyWsServerMsg,
   PredictionOutcomeKey,
@@ -68,8 +72,14 @@ import type {
   VoiceDictationSettings,
   VoiceDictationSettingsUpdate,
   WatcherActivity,
+  WorkflowRunRecord,
+  WorkflowRunRequest,
+  WorkflowSettingsUpdate,
+  WorkflowSnapshot,
+  WorkflowValidationResult,
   WorktreeInfo,
   WorktreeMention,
+  WorktreeReviewState,
   WorktreeVisibility,
 } from '@partyvibe/shared';
 
@@ -124,7 +134,19 @@ export interface PartyVibeAPI {
   githubWatcherPollNow: () => Promise<GitHubWatcherSnapshot>;
   githubWatcherMarkFailed: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   githubWatcherRetryTask: (taskId: string) => Promise<GitHubWatcherSnapshot>;
+  githubWatcherRemoveWorktree: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   onGitHubWatcherState: (cb: (snapshot: GitHubWatcherSnapshot) => void) => () => void;
+  workflowsGetSnapshot: (projectId?: string) => Promise<WorkflowSnapshot>;
+  workflowsRefresh: (projectId?: string) => Promise<WorkflowSnapshot>;
+  workflowsSetEnabled: (workflowId: string, enabled: boolean) => Promise<WorkflowSnapshot>;
+  workflowsUpdateSettings: (patch: WorkflowSettingsUpdate) => Promise<WorkflowSnapshot>;
+  workflowsRun: (req: WorkflowRunRequest) => Promise<WorkflowRunRecord>;
+  workflowsStop: (runId: string) => Promise<{ ok: boolean }>;
+  workflowsResume: (runId: string) => Promise<WorkflowRunRecord>;
+  workflowsGetRun: (runId: string) => Promise<WorkflowRunRecord | null>;
+  workflowsOpenFile: (filePath: string) => Promise<{ ok: boolean }>;
+  workflowsValidateFile: (filePath: string) => Promise<WorkflowValidationResult>;
+  onWorkflowsState: (cb: (snapshot: WorkflowSnapshot) => void) => () => void;
   onAutocompleteDownloadProgress: (
     cb: (event: AutocompleteDownloadProgressEvent) => void,
   ) => () => void;
@@ -157,6 +179,7 @@ export interface PartyVibeAPI {
   writeClipboardText: (text: string) => Promise<{ ok: boolean }>;
   showNotification: (payload: AgentNotificationPayload) => Promise<boolean>;
   closeNotification: (id: string) => Promise<{ ok: boolean }>;
+  setAttentionIndicator: (active: boolean) => Promise<{ ok: boolean }>;
   onNotificationClick: (cb: (target: AgentNotificationTarget) => void) => () => void;
   takePendingNotificationClick: () => Promise<AgentNotificationTarget | null>;
 
@@ -511,6 +534,49 @@ export interface PartyVibeAPI {
     spaceId: string,
     noteId: string,
   ) => Promise<{ audioBase64: string; mimeType: string }>;
+  partyUploadEmoji: (opts: {
+    spaceId: string;
+    name: string;
+    imageBase64: string;
+  }) => Promise<PartyEmoji>;
+  partyDeleteEmoji: (spaceId: string, emojiId: string) => Promise<{ ok: boolean }>;
+  partyFetchEmoji: (
+    spaceId: string,
+    emojiId: string,
+  ) => Promise<{ imageBase64: string; mimeType: string }>;
+  partyUploadChatFile: (opts: {
+    uploadId: string;
+    spaceId: string;
+    fileName: string;
+    mimeType: string;
+    filePath?: string;
+    bytes?: Uint8Array;
+  }) => Promise<PartyChatAttachment>;
+  partyCancelChatFileUpload: (uploadId: string) => Promise<{ ok: boolean }>;
+  partyDeletePendingChatFile: (spaceId: string, fileId: string) => Promise<{ ok: boolean }>;
+  partySendChatWithAttachments: (opts: {
+    spaceId: string;
+    text: string;
+    attachmentIds: string[];
+  }) => Promise<{ ok: boolean; message: PartyChatMessage }>;
+  partyFetchChatFile: (
+    spaceId: string,
+    fileId: string,
+  ) => Promise<
+    | { ok: true; bytes: Uint8Array; mimeType: string }
+    | { ok: false; expired: boolean; error: string }
+  >;
+  partySaveChatFile: (opts: {
+    spaceId: string;
+    fileId: string;
+    fileName: string;
+  }) => Promise<
+    | { ok: true; filePath: string; bytesWritten: number }
+    | { ok: false; canceled?: boolean; expired?: boolean; error?: string }
+  >;
+  onPartyFileUploadProgress: (
+    cb: (event: PartyFileUploadProgressEvent) => void,
+  ) => () => void;
   partyPredictionCreate: (opts: {
     spaceId: string;
     preset: PredictionPresetId;
@@ -643,6 +709,22 @@ export interface PartyVibeAPI {
   }) => void;
   onPartySnapshot: (cb: (snapshot: PartySessionSnapshot) => void) => () => void;
   onPartyEvent: (cb: (msg: PartyWsServerMsg) => void) => () => void;
+
+  // Code Review (REVIEW.md)
+  reviewGetState: (worktreeId: string) => Promise<WorktreeReviewState>;
+  reviewStart: (opts: {
+    worktreeId: string;
+    parentSessionId: string;
+    agentType?: AgentType;
+    model?: string;
+    effort?: string;
+  }) => Promise<WorktreeReviewState>;
+  reviewCancel: (worktreeId: string) => Promise<WorktreeReviewState>;
+  reviewToggleResolved: (opts: {
+    worktreeId: string;
+    findingId: string;
+  }) => Promise<WorktreeReviewState>;
+  onReviewState: (cb: (state: WorktreeReviewState) => void) => () => void;
 }
 
 const api: PartyVibeAPI = {
@@ -686,11 +768,29 @@ const api: PartyVibeAPI = {
   githubWatcherPollNow: () => ipcRenderer.invoke('githubWatcher:pollNow'),
   githubWatcherMarkFailed: (taskId) => ipcRenderer.invoke('githubWatcher:markFailed', taskId),
   githubWatcherRetryTask: (taskId) => ipcRenderer.invoke('githubWatcher:retryTask', taskId),
+  githubWatcherRemoveWorktree: (taskId) =>
+    ipcRenderer.invoke('githubWatcher:removeWorktree', taskId),
   onGitHubWatcherState: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snapshot: GitHubWatcherSnapshot) =>
       cb(snapshot);
     ipcRenderer.on('githubWatcher:state', listener);
     return () => ipcRenderer.removeListener('githubWatcher:state', listener);
+  },
+  workflowsGetSnapshot: (projectId) => ipcRenderer.invoke('workflows:getSnapshot', projectId),
+  workflowsRefresh: (projectId) => ipcRenderer.invoke('workflows:refresh', projectId),
+  workflowsSetEnabled: (workflowId, enabled) =>
+    ipcRenderer.invoke('workflows:setEnabled', { workflowId, enabled }),
+  workflowsUpdateSettings: (patch) => ipcRenderer.invoke('workflows:updateSettings', patch),
+  workflowsRun: (req) => ipcRenderer.invoke('workflows:run', req),
+  workflowsStop: (runId) => ipcRenderer.invoke('workflows:stop', runId),
+  workflowsResume: (runId) => ipcRenderer.invoke('workflows:resume', runId),
+  workflowsGetRun: (runId) => ipcRenderer.invoke('workflows:getRun', runId),
+  workflowsOpenFile: (filePath) => ipcRenderer.invoke('workflows:openFile', filePath),
+  workflowsValidateFile: (filePath) => ipcRenderer.invoke('workflows:validateFile', filePath),
+  onWorkflowsState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, snapshot: WorkflowSnapshot) => cb(snapshot);
+    ipcRenderer.on('workflows:state', listener);
+    return () => ipcRenderer.removeListener('workflows:state', listener);
   },
   onAutocompleteDownloadProgress: (cb) => {
     const listener = (
@@ -755,6 +855,7 @@ const api: PartyVibeAPI = {
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
   showNotification: (payload) => ipcRenderer.invoke('notifications:show', payload),
   closeNotification: (id) => ipcRenderer.invoke('notifications:close', id),
+  setAttentionIndicator: (active) => ipcRenderer.invoke('notifications:setAttention', active === true),
   onNotificationClick: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, target: AgentNotificationTarget) => cb(target);
     ipcRenderer.on('notifications:clicked', listener);
@@ -1022,6 +1123,29 @@ const api: PartyVibeAPI = {
   partySendVoiceNote: (opts) => ipcRenderer.invoke('party:sendVoiceNote', opts),
   partyFetchVoiceNote: (spaceId, noteId) =>
     ipcRenderer.invoke('party:fetchVoiceNote', { spaceId, noteId }),
+  partyUploadEmoji: (opts) => ipcRenderer.invoke('party:uploadEmoji', opts),
+  partyDeleteEmoji: (spaceId, emojiId) =>
+    ipcRenderer.invoke('party:deleteEmoji', { spaceId, emojiId }),
+  partyFetchEmoji: (spaceId, emojiId) =>
+    ipcRenderer.invoke('party:fetchEmoji', { spaceId, emojiId }),
+  partyUploadChatFile: (opts) => ipcRenderer.invoke('party:uploadChatFile', opts),
+  partyCancelChatFileUpload: (uploadId) =>
+    ipcRenderer.invoke('party:cancelChatFileUpload', uploadId),
+  partyDeletePendingChatFile: (spaceId, fileId) =>
+    ipcRenderer.invoke('party:deletePendingChatFile', { spaceId, fileId }),
+  partySendChatWithAttachments: (opts) =>
+    ipcRenderer.invoke('party:sendChatWithAttachments', opts),
+  partyFetchChatFile: (spaceId, fileId) =>
+    ipcRenderer.invoke('party:fetchChatFile', { spaceId, fileId }),
+  partySaveChatFile: (opts) => ipcRenderer.invoke('party:saveChatFile', opts),
+  onPartyFileUploadProgress: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      event: PartyFileUploadProgressEvent,
+    ) => cb(event);
+    ipcRenderer.on('party:fileUploadProgress', listener);
+    return () => ipcRenderer.removeListener('party:fileUploadProgress', listener);
+  },
   partyPredictionCreate: (opts) => ipcRenderer.invoke('party:predictionCreate', opts),
   partyPredictionBet: (opts) => ipcRenderer.invoke('party:predictionBet', opts),
   partyPredictionLock: (spaceId, predictionId) =>
@@ -1114,6 +1238,16 @@ const api: PartyVibeAPI = {
     const listener = (_e: Electron.IpcRendererEvent, msg: PartyWsServerMsg) => cb(msg);
     ipcRenderer.on('party:event', listener);
     return () => ipcRenderer.removeListener('party:event', listener);
+  },
+
+  reviewGetState: (worktreeId) => ipcRenderer.invoke('review:getState', worktreeId),
+  reviewStart: (opts) => ipcRenderer.invoke('review:start', opts),
+  reviewCancel: (worktreeId) => ipcRenderer.invoke('review:cancel', worktreeId),
+  reviewToggleResolved: (opts) => ipcRenderer.invoke('review:toggleResolved', opts),
+  onReviewState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: WorktreeReviewState) => cb(state);
+    ipcRenderer.on('review:state', listener);
+    return () => ipcRenderer.removeListener('review:state', listener);
   },
 };
 

@@ -60,7 +60,11 @@ export function PartyChatPopout() {
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
 
   return (
-    <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div
+      className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => e.preventDefault()}
+    >
       <header
         className={`app-drag flex shrink-0 items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] ${
           platform === 'darwin' ? 'pl-20 pr-3' : 'pl-3'

@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 import type { EffortLevel } from '../store/adeStore';
+import { flatIconButton } from '../utils/flatControls';
+import { shortModelLabel } from '../utils/modelLabel';
 import { ProviderIcon } from './ProviderIcon';
 
 export interface PopoverModelOption {
@@ -152,6 +154,53 @@ function providerLabel(agent: DetectedAgent): string {
   return PROVIDER_LABELS[agent.type] ?? agent.label;
 }
 
+export type ModelErrorsByAgent = Partial<Record<AgentType, string>>;
+export type ModelLoadingByAgent = Partial<Record<AgentType, boolean>>;
+
+export function getAgentModelError(
+  errorsByAgent: ModelErrorsByAgent,
+  agent: AgentType,
+): string {
+  return errorsByAgent[agent] ?? '';
+}
+
+export function setAgentModelError(
+  errorsByAgent: ModelErrorsByAgent,
+  agent: AgentType,
+  error: string,
+): ModelErrorsByAgent {
+  if (!error) {
+    if (!(agent in errorsByAgent)) return errorsByAgent;
+    const next = { ...errorsByAgent };
+    delete next[agent];
+    return next;
+  }
+  if (errorsByAgent[agent] === error) return errorsByAgent;
+  return { ...errorsByAgent, [agent]: error };
+}
+
+export function getAgentLoadingModels(
+  loadingByAgent: ModelLoadingByAgent,
+  agent: AgentType,
+): boolean {
+  return Boolean(loadingByAgent[agent]);
+}
+
+export function setAgentLoadingModels(
+  loadingByAgent: ModelLoadingByAgent,
+  agent: AgentType,
+  loading: boolean,
+): ModelLoadingByAgent {
+  if (!loading) {
+    if (!loadingByAgent[agent]) return loadingByAgent;
+    const next = { ...loadingByAgent };
+    delete next[agent];
+    return next;
+  }
+  if (loadingByAgent[agent]) return loadingByAgent;
+  return { ...loadingByAgent, [agent]: true };
+}
+
 interface ProviderModelPopoverProps {
   agents: DetectedAgent[];
   selectedAgent: AgentType;
@@ -159,8 +208,8 @@ interface ProviderModelPopoverProps {
   selectedEffort: EffortLevel;
   isRunning: boolean;
   modelsByAgent: Partial<Record<AgentType, PopoverModelOption[]>>;
-  loadingModels: boolean;
-  modelError: string;
+  loadingModelsByAgent: ModelLoadingByAgent;
+  modelErrorByAgent: ModelErrorsByAgent;
   onLoadModels: (agent: AgentType, forceRefresh?: boolean) => void;
   onCommitSelection: (agent: AgentType, model: string, effort?: EffortLevel) => void;
   onChangeEffort: (effort: EffortLevel, resolvedModel?: string) => void;
@@ -173,8 +222,8 @@ export function ProviderModelPopover({
   selectedEffort,
   isRunning,
   modelsByAgent,
-  loadingModels,
-  modelError,
+  loadingModelsByAgent,
+  modelErrorByAgent,
   onLoadModels,
   onCommitSelection,
   onChangeEffort,
@@ -262,6 +311,8 @@ export function ProviderModelPopover({
   );
 
   const previewModels = modelsByAgent[previewAgent] ?? DEFAULT_MODELS;
+  const loadingModels = getAgentLoadingModels(loadingModelsByAgent, previewAgent);
+  const modelError = getAgentModelError(modelErrorByAgent, previewAgent);
   const previewFamilies = useMemo(
     () => groupModelsIntoFamilies(previewModels),
     [previewModels],
@@ -329,7 +380,7 @@ export function ProviderModelPopover({
       : PROVIDER_LABELS[selectedAgent] ?? selectedAgent;
 
   const triggerModelLabel = selectedModel
-    ? activeFamily?.label ?? selectedModel
+    ? shortModelLabel(activeFamily?.label ?? selectedModel)
     : 'По умолчанию';
 
   const activeValidEffort = useMemo(() => {
@@ -355,7 +406,7 @@ export function ProviderModelPopover({
         aria-haspopup="dialog"
         aria-label={`Провайдер ${triggerProviderLabel}, модель ${triggerModelLabel}${activeEffortShort ? `, усилие ${activeEffortShort}` : ''}`}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
+        className={`inline-flex min-w-0 max-w-[260px] items-center gap-1.5 overflow-hidden rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
           open
             ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
             : isSelectedModelMissing
@@ -370,7 +421,7 @@ export function ProviderModelPopover({
       >
         <ProviderIcon provider={selectedAgent} className="h-4 w-4 shrink-0 text-[var(--accent)]" />
         <span
-          className={`min-w-0 truncate ${
+          className={`min-w-0 truncate text-ellipsis ${
             isSelectedModelMissing ? 'text-[var(--sem-warn)]' : ''
           }`}
         >
@@ -420,12 +471,8 @@ export function ProviderModelPopover({
                       aria-label={`${label}${agent.available ? '' : ' (не найден в PATH)'}`}
                       onClick={() => handleSelectProviderTab(agent.type)}
                       title={`${label}${agent.available ? '' : ' (не найден в PATH)'}`}
-                      className={`relative inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] ${
-                        isPreview
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/60'
-                          : isCurrent
-                            ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      className={`relative ${flatIconButton(isPreview)} h-8 w-8 rounded-lg ${
+                        !isPreview && isCurrent ? 'text-[var(--text-primary)]' : ''
                       } ${!agent.available ? 'opacity-45' : ''}`}
                     >
                       <ProviderIcon provider={agent.type} className="h-[18px] w-[18px] shrink-0" />

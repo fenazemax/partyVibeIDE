@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -16,9 +17,46 @@ import {
   type WorktreeInfo,
   type WorktreeSnapshot,
   type WorktreeVisibility,
+  type WorkflowChangeSummary,
 } from '@partyvibe/shared';
 
 const execFileAsync = promisify(execFile);
+
+export const MAX_GIT_ERROR_OUTPUT_CHARS = 1800;
+
+export interface PushWorktreeBranchOptions {
+  noVerify?: boolean;
+}
+
+export function formatGitErrorOutput(
+  stdout: string | null | undefined,
+  stderr: string | null | undefined,
+  fallback: string,
+  opts?: {
+    githubToken?: string | null;
+    maxChars?: number;
+  },
+): string {
+  const maxChars = Math.max(100, opts?.maxChars ?? MAX_GIT_ERROR_OUTPUT_CHARS);
+  const cleanStdout = sanitizeGitHubTokenFromText((stdout ?? '').trim(), opts?.githubToken);
+  const cleanStderr = sanitizeGitHubTokenFromText((stderr ?? '').trim(), opts?.githubToken);
+
+  const parts: string[] = [];
+  if (cleanStdout) parts.push(cleanStdout);
+  if (cleanStderr && cleanStderr !== cleanStdout) parts.push(cleanStderr);
+
+  const combined = parts.join('\n').trim();
+  if (!combined) {
+    return sanitizeGitHubTokenFromText(fallback, opts?.githubToken);
+  }
+  if (combined.length <= maxChars) {
+    return combined;
+  }
+
+  const prefix = '…(обрезано начало вывода)\n';
+  const tailBudget = Math.max(1, maxChars - prefix.length);
+  return `${prefix}${combined.slice(-tailBudget).trimStart()}`;
+}
 
 const DEFAULT_GITIGNORE = `# Added automatically by PartyVibeIDE
 node_modules/
@@ -59,7 +97,13 @@ async function runGit(
         code: typeof e.code === 'number' ? e.code : 1,
       };
     }
-    throw new Error(e.stderr?.trim() || e.message || `git ${args.join(' ')} failed`);
+    throw new Error(
+      formatGitErrorOutput(
+        e.stdout,
+        e.stderr,
+        e.message || `git ${args.join(' ')} failed`,
+      ),
+    );
   }
 }
 
@@ -242,6 +286,64 @@ async function runGitWithOptionalTokenFallback(
   };
 }
 
+export const GIT_LOCK_RETRY_DELAYS_MS = [150, 300, 600, 1200] as const;
+
+const repoGitLocks = new Map<string, Promise<unknown>>();
+
+function normalizeRepoLockKey(repoPath: string): string {
+  const resolved = resolve(repoPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+async function withRepoGitLock<T>(repoPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = normalizeRepoLockKey(repoPath);
+  const prev = repoGitLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => next);
+  repoGitLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoGitLocks.get(key) === chained) {
+      repoGitLocks.delete(key);
+    }
+  }
+}
+
+export function normalizeGitBranchName(branch: string): string {
+  return branch
+    .trim()
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^origin\/refs\/heads\//, '')
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '');
+}
+
+export function isGitLockError(text: string): boolean {
+  return /could not lock|cannot lock|unable to create[^\n]*\.lock|(?:\b|[/\\])(?:config|index|packed-refs|HEAD)\.lock\b|another git process seems to be running/i.test(
+    text,
+  );
+}
+
+async function runWithGitLockRetry<T extends { code: number; stdout: string; stderr: string }>(
+  fn: () => Promise<T>,
+  retryDelaysMs: readonly number[] = GIT_LOCK_RETRY_DELAYS_MS,
+): Promise<T> {
+  let res = await fn();
+  for (let attempt = 0; attempt < retryDelaysMs.length && res.code !== 0; attempt++) {
+    const combined = `${res.stderr}\n${res.stdout}`;
+    if (!isGitLockError(combined)) break;
+    await sleep(retryDelaysMs[attempt]!);
+    res = await fn();
+  }
+  return res;
+}
+
 export async function createIssueWorktree(
   repoPath: string,
   opts: {
@@ -249,51 +351,110 @@ export async function createIssueWorktree(
     baseBranch: string;
     reuseExisting?: boolean;
     githubToken?: string | null;
+    retryDelaysMs?: readonly number[];
   },
 ): Promise<{ path: string; branch: string; reused: boolean }> {
-  const repoSlug = slugify(basename(repoPath));
-  const baseDir = join(homedir(), '.partyvibe', 'worktrees', repoSlug);
-  mkdirSync(baseDir, { recursive: true });
+  return withRepoGitLock(repoPath, async () => {
+    const retryDelaysMs = opts.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+    const baseBranch = normalizeGitBranchName(opts.baseBranch) || opts.baseBranch.trim();
+    const repoSlug = slugify(basename(repoPath));
+    const baseDir = join(homedir(), '.partyvibe', 'worktrees', repoSlug);
+    mkdirSync(baseDir, { recursive: true });
 
-  await runGit(repoPath, ['worktree', 'prune'], true);
+    await runWithGitLockRetry(() => runGit(repoPath, ['worktree', 'prune'], true), retryDelaysMs);
 
-  if (opts.reuseExisting) {
-    const existingList = await listWorktrees(repoPath, 'tmp', () => 'private');
-    const existingWt = existingList.find((wt) => wt.branch === opts.branchName);
-    if (existingWt && existsSync(existingWt.path)) {
-      return { path: resolve(existingWt.path), branch: existingWt.branch, reused: true };
+    if (opts.reuseExisting) {
+      const existingList = await listWorktrees(repoPath, 'tmp', () => 'private');
+      const existingWt = existingList.find((wt) => wt.branch === opts.branchName);
+      if (existingWt && existsSync(existingWt.path) && existsSync(join(existingWt.path, '.git'))) {
+        return { path: resolve(existingWt.path), branch: existingWt.branch, reused: true };
+      }
     }
-  }
 
-  const fetchRes = await runGitWithOptionalTokenFallback(
-    repoPath,
-    ['fetch', 'origin', opts.baseBranch],
-    opts.githubToken,
-  );
-  if (fetchRes.code !== 0) {
-    throw new Error(
-      fetchRes.stderr.trim() || `Не удалось выполнить git fetch origin ${opts.baseBranch}`,
+    const fetchRes = await runWithGitLockRetry(
+      () =>
+        runGitWithOptionalTokenFallback(repoPath, ['fetch', 'origin', baseBranch], opts.githubToken),
+      retryDelaysMs,
     );
-  }
-
-  let branch = opts.branchName;
-  let suffix = 2;
-  while (true) {
-    const check = await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`], true);
-    if (check.code !== 0) break;
-    branch = `${opts.branchName}-${suffix}`;
-    suffix += 1;
-    if (suffix > 20) {
-      throw new Error(`Не удалось подобрать свободное имя ветки на основе ${opts.branchName}`);
+    if (fetchRes.code !== 0) {
+      throw new Error(
+        formatGitErrorOutput(
+          fetchRes.stdout,
+          fetchRes.stderr,
+          `Не удалось выполнить git fetch origin ${baseBranch}`,
+          { githubToken: opts.githubToken },
+        ),
+      );
     }
-  }
 
-  const wtDirSlug = slugify(branch.replace(/\//g, '-'));
-  const targetPath = join(baseDir, `${wtDirSlug}-${Date.now().toString(36).slice(-4)}`);
-  const startPoint = `origin/${opts.baseBranch}`;
-  await runGit(repoPath, ['worktree', 'add', '-b', branch, targetPath, startPoint]);
+    const pickFreeBranch = async (): Promise<string> => {
+      let candidate = opts.branchName;
+      let suffix = 2;
+      while (true) {
+        const check = await runGit(
+          repoPath,
+          ['rev-parse', '--verify', `refs/heads/${candidate}`],
+          true,
+        );
+        if (check.code !== 0) return candidate;
+        candidate = `${opts.branchName}-${suffix}`;
+        suffix += 1;
+        if (suffix > 20) {
+          throw new Error(`Не удалось подобрать свободное имя ветки на основе ${opts.branchName}`);
+        }
+      }
+    };
 
-  return { path: resolve(targetPath), branch, reused: false };
+    const makeUniqueWorktreePath = (branchName: string): string => {
+      const wtDirSlug = slugify(branchName.replace(/\//g, '-'));
+      for (let i = 0; i < 20; i++) {
+        const rand = Math.random().toString(36).slice(2, 6);
+        const suffix = i === 0 ? Date.now().toString(36).slice(-4) : `${Date.now().toString(36).slice(-4)}-${rand}`;
+        const candidate = join(baseDir, `${wtDirSlug}-${suffix}`);
+        if (!existsSync(candidate)) return candidate;
+      }
+      return join(
+        baseDir,
+        `${wtDirSlug}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      );
+    };
+
+    const startPoint = `origin/${baseBranch}`;
+    let branch = await pickFreeBranch();
+    let targetPath = makeUniqueWorktreePath(branch);
+    let addRes = await runGit(
+      repoPath,
+      ['worktree', 'add', '--no-track', '-b', branch, targetPath, startPoint],
+      true,
+    );
+
+    for (let attempt = 0; attempt < retryDelaysMs.length && addRes.code !== 0; attempt++) {
+      const combined = `${addRes.stderr}\n${addRes.stdout}`;
+      if (!isGitLockError(combined)) break;
+      await sleep(retryDelaysMs[attempt]!);
+      await runGit(repoPath, ['worktree', 'prune'], true);
+      if (existsSync(targetPath)) {
+        rmSync(targetPath, { recursive: true, force: true });
+      }
+      branch = await pickFreeBranch();
+      targetPath = makeUniqueWorktreePath(branch);
+      addRes = await runGit(
+        repoPath,
+        ['worktree', 'add', '--no-track', '-b', branch, targetPath, startPoint],
+        true,
+      );
+    }
+
+    if (addRes.code !== 0) {
+      throw new Error(
+        addRes.stderr.trim() ||
+          addRes.stdout.trim() ||
+          `git worktree add --no-track -b ${branch} ${targetPath} ${startPoint} failed`,
+      );
+    }
+
+    return { path: resolve(targetPath), branch, reused: false };
+  });
 }
 
 export async function getWorktreeChangeState(
@@ -337,6 +498,744 @@ export async function getWorktreeChangeState(
   return { aheadCommits, uncommittedSafeFiles, skippedSecretFiles };
 }
 
+export type WorktreeCleanupSafetyReason =
+  | 'uncommitted_changes'
+  | 'unmerged_commits'
+  | 'missing_worktree';
+
+export interface WorktreeCleanupSafetyResult {
+  safe: boolean;
+  reason?: WorktreeCleanupSafetyReason;
+  headSha?: string;
+}
+
+export async function getWorktreeCleanupSafety(
+  worktreePath: string,
+  opts: {
+    prHeadSha?: string | null;
+    branchName?: string;
+    baseBranch?: string;
+  } = {},
+): Promise<WorktreeCleanupSafetyResult> {
+  if (!existsSync(worktreePath)) {
+    return { safe: true, reason: 'missing_worktree' };
+  }
+
+  const baseBranch = opts.baseBranch ? normalizeGitBranchName(opts.baseBranch) : '';
+  const changeState = await getWorktreeChangeState(worktreePath, baseBranch || 'HEAD');
+  if (changeState.uncommittedSafeFiles.length > 0 || changeState.skippedSecretFiles.length > 0) {
+    return { safe: false, reason: 'uncommitted_changes' };
+  }
+
+  const headRes = await runGit(worktreePath, ['rev-parse', 'HEAD'], true);
+  if (headRes.code !== 0 || !headRes.stdout.trim()) {
+    return { safe: false, reason: 'unmerged_commits' };
+  }
+  const headSha = headRes.stdout.trim();
+
+  const prHeadSha = opts.prHeadSha?.trim() || '';
+  if (prHeadSha) {
+    if (headSha === prHeadSha) {
+      return { safe: true, headSha };
+    }
+
+    const hasPrHead = await runGit(worktreePath, ['cat-file', '-e', `${prHeadSha}^{commit}`], true);
+    if (hasPrHead.code === 0) {
+      const isAncestor = await runGit(
+        worktreePath,
+        ['merge-base', '--is-ancestor', 'HEAD', prHeadSha],
+        true,
+      );
+      return isAncestor.code === 0
+        ? { safe: true, headSha }
+        : { safe: false, reason: 'unmerged_commits', headSha };
+    }
+
+    // PR head commit is not present locally (e.g. "Update branch" on GitHub).
+    // Check whether local HEAD was already pushed to origin/<branchName> or is in origin/<baseBranch>.
+    const branch = opts.branchName ? normalizeGitBranchName(opts.branchName) : '';
+    if (branch) {
+      const remoteRef = `refs/remotes/origin/${branch}`;
+      const hasRemote = await runGit(worktreePath, ['rev-parse', '--verify', remoteRef], true);
+      if (hasRemote.code === 0) {
+        const isAncRemote = await runGit(
+          worktreePath,
+          ['merge-base', '--is-ancestor', 'HEAD', remoteRef],
+          true,
+        );
+        if (isAncRemote.code === 0) {
+          return { safe: true, headSha };
+        }
+      }
+    }
+  }
+
+  if (baseBranch) {
+    const isAncBase = await runGit(
+      worktreePath,
+      ['merge-base', '--is-ancestor', 'HEAD', `origin/${baseBranch}`],
+      true,
+    );
+    if (isAncBase.code === 0) {
+      return { safe: true, headSha };
+    }
+  }
+
+  return { safe: false, reason: 'unmerged_commits', headSha };
+}
+
+export async function deleteLocalBranch(
+  repoPath: string,
+  branchName: string,
+  opts?: {
+    force?: boolean;
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<boolean> {
+  const branch = normalizeGitBranchName(branchName);
+  if (!branch) return false;
+  const retryDelaysMs = opts?.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+
+  return withRepoGitLock(repoPath, async () => {
+    const existsRes = await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`], true);
+    if (existsRes.code !== 0) return false;
+
+    const flag = opts?.force ? '-D' : '-d';
+    const delRes = await runWithGitLockRetry(
+      () => runGit(repoPath, ['branch', flag, branch], true),
+      retryDelaysMs,
+    );
+    if (delRes.code !== 0) {
+      const combined = `${delRes.stderr}\n${delRes.stdout}`;
+      if (/not found/i.test(combined)) return false;
+      throw new Error(
+        formatGitErrorOutput(
+          delRes.stdout,
+          delRes.stderr,
+          `git branch ${flag} ${branch} failed`,
+        ),
+      );
+    }
+    return true;
+  });
+}
+
+export type MainCloneSyncStatus =
+  | 'updated'
+  | 'up_to_date'
+  | 'skipped_wrong_branch'
+  | 'skipped_dirty'
+  | 'failed';
+
+export interface MainCloneSyncResult {
+  status: MainCloneSyncStatus;
+  targetBranch: string;
+  currentBranch: string | null;
+  message: string;
+  gitOutput: string;
+}
+
+export async function syncMainCloneFastForward(
+  repoPath: string,
+  baseBranch: string,
+  githubToken?: string | null,
+  opts?: {
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<MainCloneSyncResult> {
+  const targetBranch = normalizeGitBranchName(baseBranch) || 'dev';
+  const retryDelaysMs = opts?.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+
+  return withRepoGitLock(repoPath, async () => {
+    const logChunks: string[] = [];
+    const appendOutput = (label: string, res: { stdout: string; stderr: string }) => {
+      const out = formatGitErrorOutput(res.stdout, res.stderr, '', {
+        githubToken,
+        maxChars: MAX_GIT_ERROR_OUTPUT_CHARS * 2,
+      }).trim();
+      if (out) {
+        logChunks.push(`$ ${label}\n${out}`);
+      } else {
+        logChunks.push(`$ ${label}`);
+      }
+    };
+
+    const fetchRes = await runWithGitLockRetry(
+      () => runGitWithOptionalTokenFallback(repoPath, ['fetch', 'origin'], githubToken),
+      retryDelaysMs,
+    );
+    appendOutput('git fetch origin', fetchRes);
+    if (fetchRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        fetchRes.stdout,
+        fetchRes.stderr,
+        'git fetch origin failed',
+        { githubToken },
+      );
+      return {
+        status: 'failed',
+        targetBranch,
+        currentBranch: null,
+        message: `Не удалось выполнить git fetch origin в главном клоне: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const branchRes = await runGit(repoPath, ['symbolic-ref', '--short', 'HEAD'], true);
+    const currentBranch = branchRes.code === 0 ? branchRes.stdout.trim() || null : null;
+    if (currentBranch !== targetBranch) {
+      const message = currentBranch
+        ? `Главный клон на ветке ${currentBranch} вместо ${targetBranch} — выполнен только git fetch`
+        : `Главный клон в состоянии detached HEAD вместо ${targetBranch} — выполнен только git fetch`;
+      return {
+        status: 'skipped_wrong_branch',
+        targetBranch,
+        currentBranch,
+        message,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const statusRes = await runGit(repoPath, ['status', '--porcelain=v1', '-uall'], true);
+    if (statusRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        statusRes.stdout,
+        statusRes.stderr,
+        'git status failed',
+        { githubToken },
+      );
+      return {
+        status: 'failed',
+        targetBranch,
+        currentBranch,
+        message: `Не удалось проверить состояние главного клона: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+    if (statusRes.stdout.trim().length > 0) {
+      return {
+        status: 'skipped_dirty',
+        targetBranch,
+        currentBranch,
+        message: `В главном клоне есть незакоммиченные изменения — выполнен только git fetch`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const beforeRes = await runGit(repoPath, ['rev-parse', 'HEAD'], true);
+    const beforeSha = beforeRes.code === 0 ? beforeRes.stdout.trim() : '';
+
+    const mergeRes = await runWithGitLockRetry(
+      () => runGit(repoPath, ['merge', '--ff-only', `origin/${targetBranch}`], true),
+      retryDelaysMs,
+    );
+    appendOutput(`git merge --ff-only origin/${targetBranch}`, mergeRes);
+    if (mergeRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        mergeRes.stdout,
+        mergeRes.stderr,
+        `git merge --ff-only origin/${targetBranch} failed`,
+        { githubToken },
+      );
+      return {
+        status: 'failed',
+        targetBranch,
+        currentBranch,
+        message: `Не удалось обновить ${targetBranch} через --ff-only: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const afterRes = await runGit(repoPath, ['rev-parse', 'HEAD'], true);
+    const afterSha = afterRes.code === 0 ? afterRes.stdout.trim() : '';
+
+    if (beforeSha && afterSha && beforeSha === afterSha) {
+      return {
+        status: 'up_to_date',
+        targetBranch,
+        currentBranch,
+        message: `Главный клон (${targetBranch}) уже актуален`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const range =
+      beforeSha && afterSha ? ` (${beforeSha.slice(0, 7)} → ${afterSha.slice(0, 7)})` : '';
+    return {
+      status: 'updated',
+      targetBranch,
+      currentBranch,
+      message: `Главный клон обновлён: ${targetBranch}${range}`,
+      gitOutput: logChunks.join('\n'),
+    };
+  });
+}
+
+export type ConflictWorktreePrepareStatus =
+  | 'merged_cleanly'
+  | 'conflicts'
+  | 'dirty'
+  | 'failed';
+
+export interface ConflictWorktreePrepareResult {
+  status: ConflictWorktreePrepareStatus;
+  worktreePath?: string;
+  branchName: string;
+  reusedWorktree: boolean;
+  conflictedFiles: string[];
+  message: string;
+  gitOutput: string;
+}
+
+export async function prepareWorktreeForConflictResolution(
+  repoPath: string,
+  opts: {
+    worktreePath?: string;
+    branchName: string;
+    baseBranch: string;
+    githubToken?: string | null;
+    managedRoot?: string;
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<ConflictWorktreePrepareResult> {
+  const branchName = normalizeGitBranchName(opts.branchName) || opts.branchName.trim();
+  const baseBranch = normalizeGitBranchName(opts.baseBranch) || opts.baseBranch.trim();
+  const retryDelaysMs = opts.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+
+  return withRepoGitLock(repoPath, async () => {
+    const logChunks: string[] = [];
+    const appendOutput = (label: string, res: { stdout: string; stderr: string }) => {
+      const out = formatGitErrorOutput(res.stdout, res.stderr, '', {
+        githubToken: opts.githubToken,
+        maxChars: MAX_GIT_ERROR_OUTPUT_CHARS * 2,
+      }).trim();
+      logChunks.push(out ? `$ ${label}\n${out}` : `$ ${label}`);
+    };
+
+    await runWithGitLockRetry(() => runGit(repoPath, ['worktree', 'prune'], true), retryDelaysMs);
+
+    const fetchRes = await runWithGitLockRetry(
+      () =>
+        runGitWithOptionalTokenFallback(
+          repoPath,
+          ['fetch', 'origin', baseBranch, branchName],
+          opts.githubToken,
+        ),
+      retryDelaysMs,
+    );
+    appendOutput(`git fetch origin ${baseBranch} ${branchName}`, fetchRes);
+    if (fetchRes.code !== 0) {
+      const detail = formatGitErrorOutput(
+        fetchRes.stdout,
+        fetchRes.stderr,
+        `git fetch origin ${baseBranch} ${branchName} failed`,
+        { githubToken: opts.githubToken },
+      );
+      return {
+        status: 'failed',
+        branchName,
+        reusedWorktree: false,
+        conflictedFiles: [],
+        message: `Не удалось загрузить ветки с origin: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    let wtPath = '';
+    let reusedWorktree = false;
+
+    const existingCandidate = opts.worktreePath?.trim();
+    if (
+      existingCandidate &&
+      existsSync(existingCandidate) &&
+      existsSync(join(existingCandidate, '.git'))
+    ) {
+      wtPath = resolve(existingCandidate);
+      reusedWorktree = true;
+    } else {
+      const existingList = await listWorktrees(repoPath, 'tmp', () => 'private');
+      const existingWt = existingList.find((wt) => !wt.isMain && wt.branch === branchName);
+      if (existingWt && existsSync(existingWt.path) && existsSync(join(existingWt.path, '.git'))) {
+        wtPath = resolve(existingWt.path);
+        reusedWorktree = true;
+      }
+    }
+
+    if (reusedWorktree) {
+      const statusRes = await runGit(wtPath, ['status', '--porcelain=v1', '-uall'], true);
+      if (statusRes.code !== 0 || statusRes.stdout.trim().length > 0) {
+        return {
+          status: 'dirty',
+          worktreePath: wtPath,
+          branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message:
+            'В worktree задачи есть незакоммиченные изменения — авторазрешение конфликтов пропущено',
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+
+      const isAncRemote = await runGit(
+        wtPath,
+        ['merge-base', '--is-ancestor', 'HEAD', `origin/${branchName}`],
+        true,
+      );
+      if (isAncRemote.code !== 0) {
+        return {
+          status: 'dirty',
+          worktreePath: wtPath,
+          branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message:
+            'В worktree задачи есть локальные незапушенные коммиты — авторазрешение конфликтов пропущено',
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+
+      const ffBranchRes = await runWithGitLockRetry(
+        () => runGit(wtPath, ['merge', '--ff-only', `origin/${branchName}`], true),
+        retryDelaysMs,
+      );
+      appendOutput(`git merge --ff-only origin/${branchName}`, ffBranchRes);
+      if (ffBranchRes.code !== 0) {
+        const detail = formatGitErrorOutput(
+          ffBranchRes.stdout,
+          ffBranchRes.stderr,
+          `git merge --ff-only origin/${branchName} failed`,
+          { githubToken: opts.githubToken },
+        );
+        return {
+          status: 'failed',
+          worktreePath: wtPath,
+          branchName,
+          reusedWorktree: true,
+          conflictedFiles: [],
+          message: `Не удалось синхронизировать ветку ${branchName} с origin: ${detail}`,
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+    } else {
+      const repoSlug = slugify(basename(repoPath));
+      const baseDir = join(
+        opts.managedRoot ?? join(homedir(), '.partyvibe', 'worktrees'),
+        repoSlug,
+      );
+      mkdirSync(baseDir, { recursive: true });
+      const wtDirSlug = slugify(branchName.replace(/\//g, '-'));
+      const suffix = `${Date.now().toString(36).slice(-4)}-${Math.random().toString(36).slice(2, 6)}`;
+      const targetPath = join(baseDir, `${wtDirSlug}-${suffix}`);
+
+      const addRes = await runWithGitLockRetry(
+        () =>
+          runGit(
+            repoPath,
+            ['worktree', 'add', '--no-track', '-B', branchName, targetPath, `origin/${branchName}`],
+            true,
+          ),
+        retryDelaysMs,
+      );
+      appendOutput(
+        `git worktree add --no-track -B ${branchName} ${targetPath} origin/${branchName}`,
+        addRes,
+      );
+      if (addRes.code !== 0) {
+        const detail = formatGitErrorOutput(
+          addRes.stdout,
+          addRes.stderr,
+          `git worktree add for ${branchName} failed`,
+          { githubToken: opts.githubToken },
+        );
+        return {
+          status: 'failed',
+          branchName,
+          reusedWorktree: false,
+          conflictedFiles: [],
+          message: `Не удалось создать worktree для разрешения конфликтов: ${detail}`,
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+      wtPath = resolve(targetPath);
+    }
+
+    const mergeRes = await runWithGitLockRetry(
+      () =>
+        runGit(wtPath, ['merge', '--no-edit', `origin/${baseBranch}`], true, {
+          GIT_EDITOR: 'true',
+        }),
+      retryDelaysMs,
+    );
+    appendOutput(`git merge --no-edit origin/${baseBranch}`, mergeRes);
+
+    if (mergeRes.code === 0) {
+      return {
+        status: 'merged_cleanly',
+        worktreePath: wtPath,
+        branchName,
+        reusedWorktree,
+        conflictedFiles: [],
+        message: `Ветка origin/${baseBranch} вмерджена в ${branchName} без конфликтов`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    const unmergedRes = await runGit(wtPath, ['diff', '--name-only', '--diff-filter=U'], true);
+    const conflictedFiles =
+      unmergedRes.code === 0
+        ? unmergedRes.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : [];
+
+    if (conflictedFiles.length > 0) {
+      return {
+        status: 'conflicts',
+        worktreePath: wtPath,
+        branchName,
+        reusedWorktree,
+        conflictedFiles,
+        message: `Обнаружены конфликты мерджа с origin/${baseBranch}: ${conflictedFiles.join(', ')}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+
+    await runGit(wtPath, ['merge', '--abort'], true);
+    const detail = formatGitErrorOutput(
+      mergeRes.stdout,
+      mergeRes.stderr,
+      `git merge origin/${baseBranch} failed`,
+      { githubToken: opts.githubToken },
+    );
+    return {
+      status: 'failed',
+      worktreePath: wtPath,
+      branchName,
+      reusedWorktree,
+      conflictedFiles: [],
+      message: `Не удалось выполнить git merge origin/${baseBranch}: ${detail}`,
+      gitOutput: logChunks.join('\n'),
+    };
+  });
+}
+
+export interface ConflictMergeFinalizeResult {
+  ok: boolean;
+  reason?: 'unmerged_files' | 'merge_incomplete' | 'commit_failed';
+  unmergedFiles?: string[];
+  message: string;
+  gitOutput: string;
+}
+
+export async function finalizeConflictResolutionMerge(
+  worktreePath: string,
+  baseBranch: string,
+): Promise<ConflictMergeFinalizeResult> {
+  const cleanBase = normalizeGitBranchName(baseBranch) || baseBranch.trim();
+  const logChunks: string[] = [];
+  const appendOutput = (label: string, res: { stdout: string; stderr: string }) => {
+    const out = formatGitErrorOutput(res.stdout, res.stderr, '', {
+      maxChars: MAX_GIT_ERROR_OUTPUT_CHARS * 2,
+    }).trim();
+    logChunks.push(out ? `$ ${label}\n${out}` : `$ ${label}`);
+  };
+
+  const unmergedRes = await runGit(worktreePath, ['diff', '--name-only', '--diff-filter=U'], true);
+  const unmergedFiles =
+    unmergedRes.code === 0
+      ? unmergedRes.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+  if (unmergedFiles.length > 0) {
+    return {
+      ok: false,
+      reason: 'unmerged_files',
+      unmergedFiles,
+      message: `Остались неразрешённые конфликтные файлы: ${unmergedFiles.join(', ')}`,
+      gitOutput: logChunks.join('\n'),
+    };
+  }
+
+  const mergeHeadRes = await runGit(worktreePath, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], true);
+  const mergeInProgress = mergeHeadRes.code === 0;
+
+  const changeState = await getWorktreeChangeState(worktreePath, cleanBase);
+  if (changeState.uncommittedSafeFiles.length > 0) {
+    const addRes = await runGit(
+      worktreePath,
+      ['add', '--', ...changeState.uncommittedSafeFiles],
+      true,
+    );
+    appendOutput('git add (resolved files)', addRes);
+    if (addRes.code !== 0) {
+      const detail = formatGitErrorOutput(addRes.stdout, addRes.stderr, 'git add failed');
+      return {
+        ok: false,
+        reason: 'commit_failed',
+        message: `Не удалось проиндексировать разрешённые файлы: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+  }
+
+  if (mergeInProgress) {
+    const commitRes = await runGit(worktreePath, ['commit', '--no-edit'], true, {
+      GIT_EDITOR: 'true',
+    });
+    appendOutput('git commit --no-edit', commitRes);
+    if (commitRes.code !== 0) {
+      const detail = formatGitErrorOutput(commitRes.stdout, commitRes.stderr, 'git commit failed');
+      return {
+        ok: false,
+        reason: 'commit_failed',
+        message: `Не удалось завершить merge-коммит: ${detail}`,
+        gitOutput: logChunks.join('\n'),
+      };
+    }
+  } else {
+    const staged = await runGit(worktreePath, ['diff', '--cached', '--quiet'], true);
+    if (staged.code !== 0) {
+      const commitRes = await runGit(
+        worktreePath,
+        ['commit', '-m', `chore: resolve merge conflicts with ${cleanBase}`],
+        true,
+      );
+      appendOutput('git commit (post-conflict fixes)', commitRes);
+      if (commitRes.code !== 0) {
+        const detail = formatGitErrorOutput(commitRes.stdout, commitRes.stderr, 'git commit failed');
+        return {
+          ok: false,
+          reason: 'commit_failed',
+          message: `Не удалось закоммитить исправления после мерджа: ${detail}`,
+          gitOutput: logChunks.join('\n'),
+        };
+      }
+    }
+  }
+
+  const isMergedBase = await runGit(
+    worktreePath,
+    ['merge-base', '--is-ancestor', `origin/${cleanBase}`, 'HEAD'],
+    true,
+  );
+  if (isMergedBase.code !== 0) {
+    return {
+      ok: false,
+      reason: 'merge_incomplete',
+      message: `Ветка origin/${cleanBase} не вошла в HEAD после работы агента`,
+      gitOutput: logChunks.join('\n'),
+    };
+  }
+
+  return {
+    ok: true,
+    message: `Конфликты с origin/${cleanBase} разрешены и закоммичены`,
+    gitOutput: logChunks.join('\n'),
+  };
+}
+
+export async function abortWorktreeMerge(worktreePath: string): Promise<void> {
+  if (!existsSync(worktreePath)) return;
+  const mergeHeadRes = await runGit(worktreePath, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], true);
+  if (mergeHeadRes.code === 0) {
+    await runGit(worktreePath, ['merge', '--abort'], true);
+  }
+}
+
+/**
+ * Captures a compact fingerprint of the current worktree state (HEAD + tracked/untracked
+ * status + content hashes of dirty/untracked files) so turn_finished triggers reliably detect
+ * whether an agent turn actually modified anything, including new untracked files or extra
+ * edits to already-dirty files.
+ */
+export async function captureWorktreeFingerprint(worktreePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  const headRes = await runGit(worktreePath, ['rev-parse', 'HEAD'], true);
+  hash.update(`HEAD:${headRes.code === 0 ? headRes.stdout.trim() : ''}\n`);
+
+  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall'], true);
+  if (statusRes.code !== 0) {
+    return hash.digest('hex');
+  }
+  hash.update(`STATUS:${statusRes.stdout}\n`);
+
+  const tokens = statusRes.stdout.split('\0');
+  let inspected = 0;
+  for (let i = 0; i < tokens.length && inspected < 200; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (xy.includes('R') || xy.includes('C')) i++;
+    if (!filePath) continue;
+    inspected++;
+    try {
+      const abs = worktreeFilePath(worktreePath, filePath);
+      const st = lstatSync(abs);
+      if (st.isFile()) {
+        hash.update(`F:${filePath}:${st.size}:${Math.trunc(st.mtimeMs)}\n`);
+        if (st.size <= 128 * 1024) {
+          hash.update(readFileSync(abs));
+        }
+      }
+    } catch {
+      hash.update(`D:${filePath}\n`);
+    }
+  }
+  return hash.digest('hex');
+}
+
+export async function getWorkflowChangeSummary(
+  worktreePath: string,
+  maxDiffBytes = 64 * 1024,
+): Promise<WorkflowChangeSummary> {
+  const summary = await getDiffSummary(worktreePath);
+  const safeFiles = summary.filter((f) => !f.isSecret);
+  const files = safeFiles.map((f) => ({
+    path: f.path,
+    status: f.status,
+    additions: f.additions,
+    deletions: f.deletions,
+  }));
+
+  const diffChunks: string[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  for (const file of safeFiles) {
+    if (truncated) break;
+    try {
+      const detail = await getFileDiff(worktreePath, file.path, file.status);
+      if (detail.isBinary || !detail.unifiedDiff) continue;
+      const safeDiff = redactSecrets(detail.unifiedDiff);
+      const chunk = `${safeDiff}\n`;
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      if (totalBytes + chunkBytes > maxDiffBytes) {
+        const remaining = Math.max(0, maxDiffBytes - totalBytes);
+        if (remaining > 0) {
+          diffChunks.push(chunk.slice(0, remaining));
+        }
+        truncated = true;
+        break;
+      }
+      diffChunks.push(chunk);
+      totalBytes += chunkBytes;
+    } catch {
+      // skip unreadable file
+    }
+  }
+
+  return {
+    files,
+    diff: diffChunks.join(''),
+    truncated,
+    totalFiles: files.length,
+  };
+}
+
 export async function commitSafeWorktreeChanges(
   worktreePath: string,
   message: string,
@@ -345,7 +1244,9 @@ export async function commitSafeWorktreeChanges(
   if (files.length === 0) return null;
   const addRes = await runGit(worktreePath, ['add', '--', ...files], true);
   if (addRes.code !== 0) {
-    throw new Error(addRes.stderr.trim() || 'Не удалось проиндексировать изменения');
+    throw new Error(
+      formatGitErrorOutput(addRes.stdout, addRes.stderr, 'Не удалось проиндексировать изменения'),
+    );
   }
   const staged = await runGit(worktreePath, ['diff', '--cached', '--quiet'], true);
   if (staged.code === 0) return null;
@@ -356,14 +1257,21 @@ export async function pushWorktreeBranch(
   worktreePath: string,
   branchName: string,
   githubToken?: string | null,
+  opts?: PushWorktreeBranchOptions,
 ): Promise<void> {
-  const res = await runGitWithOptionalTokenFallback(
-    worktreePath,
-    ['push', '-u', 'origin', branchName],
-    githubToken,
-  );
+  const args = ['push'];
+  if (opts?.noVerify) args.push('--no-verify');
+  args.push('-u', 'origin', branchName);
+  const res = await runGitWithOptionalTokenFallback(worktreePath, args, githubToken);
   if (res.code !== 0) {
-    throw new Error(res.stderr.trim() || res.stdout.trim() || `git push origin ${branchName} failed`);
+    throw new Error(
+      formatGitErrorOutput(
+        res.stdout,
+        res.stderr,
+        `git push origin ${branchName} failed`,
+        { githubToken },
+      ),
+    );
   }
 }
 
@@ -634,7 +1542,9 @@ export async function commitWorktreeChanges(
   if (stageAll) {
     const addRes = await runGit(worktreePath, ['add', '-A'], true);
     if (addRes.code !== 0) {
-      throw new Error(addRes.stderr.trim() || 'Не удалось проиндексировать изменения');
+      throw new Error(
+        formatGitErrorOutput(addRes.stdout, addRes.stderr, 'Не удалось проиндексировать изменения'),
+      );
     }
   }
 
@@ -643,13 +1553,19 @@ export async function commitWorktreeChanges(
     throw new Error(stageAll ? 'Нет изменений для коммита' : 'Нет проиндексированных изменений');
   }
   if (staged.code !== 1) {
-    throw new Error(staged.stderr.trim() || 'Не удалось проверить проиндексированные изменения');
+    throw new Error(
+      formatGitErrorOutput(
+        staged.stdout,
+        staged.stderr,
+        'Не удалось проверить проиндексированные изменения',
+      ),
+    );
   }
 
   const commitRes = await runGit(worktreePath, ['commit', '-m', trimmed], true);
   if (commitRes.code !== 0) {
     throw new Error(
-      commitRes.stderr.trim() || commitRes.stdout.trim() || 'Не удалось создать коммит',
+      formatGitErrorOutput(commitRes.stdout, commitRes.stderr, 'Не удалось создать коммит'),
     );
   }
   const hashRes = await runGit(worktreePath, ['rev-parse', '--short', 'HEAD'], true);

@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { evictPartyEmojiMedia } from '../services/partyEmojiCache';
 import {
   applyThemeToDocument,
   loadSavedThemeId,
@@ -56,7 +57,9 @@ import {
   type VoiceParticipant,
   type WatcherActivity,
   type WorktreeInfo,
+  type WorktreeReviewState,
   type WorktreeVisibility,
+  buildFixPromptForFinding,
 } from '@partyvibe/shared';
 import {
   enqueuePromptItem,
@@ -88,9 +91,14 @@ import {
 } from '../services/soundboard';
 import { emitRemoteTerminalStreamEvent } from '../utils/remoteTerminal';
 import {
+  addAttentionChat,
+  attentionChatKey,
   buildAgentDoneNotification,
   buildAgentQuestionNotification,
+  clearAttentionChatsForWorktree,
+  pruneAttentionChatsForWorktree,
   questionNotificationId,
+  removeAttentionChat,
   shouldShowSystemNotification,
   type NotificationContext,
   type NotificationVisibility,
@@ -130,6 +138,8 @@ export interface AgentChatSession {
   sessionKind?: SessionKind;
   helperStatus?: HelperStatus | null;
   helperSummary?: string | null;
+  workflowRunId?: string | null;
+  workflowStepId?: string | null;
   worktreeId: string;
   title: string;
   agentType: AgentType;
@@ -159,6 +169,8 @@ function toUnifiedSessionRecord(session: AgentChatSession): UnifiedSessionRecord
     ...(session.sessionKind ? { sessionKind: session.sessionKind } : {}),
     ...(session.helperStatus !== undefined ? { helperStatus: session.helperStatus } : {}),
     ...(session.helperSummary !== undefined ? { helperSummary: session.helperSummary } : {}),
+    ...(session.workflowRunId !== undefined ? { workflowRunId: session.workflowRunId } : {}),
+    ...(session.workflowStepId !== undefined ? { workflowStepId: session.workflowStepId } : {}),
     handoffGroupId: session.handoffGroupId ?? session.id,
     parentSessionId: session.parentSessionId ?? null,
     handoffSourceMode: session.handoffSourceMode ?? null,
@@ -177,6 +189,8 @@ function fromUnifiedSessionRecord(rec: UnifiedSessionRecord): AgentChatSession {
     ...(rec.sessionKind ? { sessionKind: rec.sessionKind } : {}),
     ...(rec.helperStatus !== undefined ? { helperStatus: rec.helperStatus } : {}),
     ...(rec.helperSummary !== undefined ? { helperSummary: rec.helperSummary } : {}),
+    ...(rec.workflowRunId !== undefined ? { workflowRunId: rec.workflowRunId } : {}),
+    ...(rec.workflowStepId !== undefined ? { workflowStepId: rec.workflowStepId } : {}),
     worktreeId: rec.worktreeId,
     title: rec.title,
     agentType: rec.agentType,
@@ -507,6 +521,7 @@ interface AdeState {
   pinThread: (target: ThreadRef | null) => void;
   sessionsByWorktree: Record<string, AgentChatSession[]>;
   activeSessionIdByWorktree: Record<string, string>;
+  attentionChatKeys: string[];
   chatEventsBySession: Record<string, AgentEvent[]>;
   agentStatusByWorktree: Record<string, AgentStatus>;
   agentStatusBySession: Record<string, AgentStatus>;
@@ -521,6 +536,7 @@ interface AdeState {
   todosByChat: Record<string, AgentTodoItem[]>;
   backgroundTasksByChat: Record<string, AgentBackgroundTask[]>;
   sideCommentsByWorktree: Record<string, SideComment[]>;
+  reviewByWorktree: Record<string, WorktreeReviewState>;
   canvasStrokesByWorktree: Record<string, CanvasStroke[]>;
   canvasCursorsByWorktree: Record<string, CanvasCursor[]>;
   canvasPinsByWorktree: Record<string, CanvasPin[]>;
@@ -689,6 +705,10 @@ interface AdeState {
   pendingComposerInsert: { id: number; text: string } | null;
   insertIntoComposer: (text: string) => void;
   clearComposerInsert: () => void;
+  workflowsModalOpen: boolean;
+  workflowsModalInitialRunId: string | null;
+  openWorkflowsModal: (runId?: string) => void;
+  closeWorkflowsModal: () => void;
   soundboardSettings: SoundboardSettings;
   soundboardLastEvent: SoundboardPlayEvent | null;
   soundboardCooldownUntil: number;
@@ -726,6 +746,21 @@ interface AdeState {
     text: string,
     emoji?: string,
   ) => Promise<boolean>;
+  setReviewState: (state: WorktreeReviewState) => void;
+  startWorktreeReview: (opts?: {
+    agentType?: AgentType;
+    model?: string;
+    effort?: EffortLevel;
+  }) => Promise<void>;
+  cancelWorktreeReview: () => Promise<void>;
+  toggleReviewFindingResolved: (findingId: string) => Promise<void>;
+  fixReviewFinding: (finding: {
+    file: string;
+    line?: number;
+    severity: 'error' | 'warning' | 'info';
+    message: string;
+    suggestion?: string;
+  }) => Promise<void>;
   commitCanvasStroke: (stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'>) => void;
   clearCanvas: (worktreeId: string) => void;
   addCanvasPin: (worktreeId: string, x: number, y: number, text: string) => void;
@@ -961,6 +996,12 @@ function closeSystemNotification(id: string): void {
   void Promise.resolve(api.closeNotification(id)).catch(() => {});
 }
 
+function setAttentionIndicatorInMain(active: boolean): void {
+  const api = typeof window !== 'undefined' ? window.partyvibe : undefined;
+  if (!api || typeof api.setAttentionIndicator !== 'function') return;
+  void Promise.resolve(api.setAttentionIndicator(active)).catch(() => {});
+}
+
 function cancelDraftExpiry(id: string) {
   clearTimeout(draftExpiry.get(id));
   draftExpiry.delete(id);
@@ -1020,6 +1061,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   },
   sessionsByWorktree: initialPersistedSessions.sessionsByWorktree,
   activeSessionIdByWorktree: initialPersistedSessions.activeSessionIdByWorktree,
+  attentionChatKeys: [],
   chatEventsBySession: initialPersistedSessions.chatEventsBySession,
   agentStatusByWorktree: {},
   agentStatusBySession: {},
@@ -1034,6 +1076,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   todosByChat: {},
   backgroundTasksByChat: {},
   sideCommentsByWorktree: {},
+  reviewByWorktree: {},
   canvasStrokesByWorktree: {},
   canvasCursorsByWorktree: {},
   canvasPinsByWorktree: {},
@@ -1096,6 +1139,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   applySessionsChanged: ({ worktreeId, sessions, activeSessionId }) => {
     if (!worktreeId) return;
     const mapped = sessions.map(fromUnifiedSessionRecord);
+    let attentionCleared = false;
     set((s) => {
       const existing = s.sessionsByWorktree[worktreeId] ?? [];
       const mappedIds = new Set(mapped.map((item) => item.id));
@@ -1122,11 +1166,21 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         activeSessionIdByWorktree: nextActiveByWorktree,
         chatEventsBySession: s.chatEventsBySession,
       });
+      const nextAttentionChatKeys = pruneAttentionChatsForWorktree(
+        s.attentionChatKeys,
+        worktreeId,
+        mergedList.map((item) => item.id),
+      );
+      if (s.attentionChatKeys.length > 0 && nextAttentionChatKeys.length === 0) {
+        attentionCleared = true;
+      }
       return {
         sessionsByWorktree: nextSessionsByWorktree,
         activeSessionIdByWorktree: nextActiveByWorktree,
+        attentionChatKeys: nextAttentionChatKeys,
       };
     });
+    if (attentionCleared) setAttentionIndicatorInMain(false);
   },
 
   applySessionHandoff: (result) => {
@@ -2158,6 +2212,42 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return;
     }
 
+    if (msg.type === 'party.emoji.added') {
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) => {
+              if (sp.id !== msg.spaceId) return sp;
+              const prev = sp.emojis ?? [];
+              if (prev.some((e) => e.id === msg.emoji.id)) return sp;
+              return { ...sp, emojis: [...prev, msg.emoji] };
+            }),
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'party.emoji.deleted') {
+      evictPartyEmojiMedia(msg.spaceId, msg.emojiId);
+      set((s) => {
+        if (!s.party) return s;
+        return {
+          party: {
+            ...s.party,
+            spaces: s.party.spaces.map((sp) =>
+              sp.id === msg.spaceId
+                ? { ...sp, emojis: (sp.emojis ?? []).filter((e) => e.id !== msg.emojiId) }
+                : sp,
+            ),
+          },
+        };
+      });
+      return;
+    }
+
     if (msg.type === 'prediction.state') {
       set((s) => {
         if (!s.party) return s;
@@ -2390,6 +2480,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           sideCommentsByWorktree: {
             ...s.sideCommentsByWorktree,
             [msg.comment.worktreeId]: [...prev, msg.comment],
+          },
+        };
+      });
+      return;
+    }
+
+    if (msg.type === 'review.comments') {
+      set((s) => {
+        const prev = s.sideCommentsByWorktree[msg.worktreeId] ?? [];
+        const manualOnly = prev.filter((c) => !c.reviewMeta);
+        return {
+          sideCommentsByWorktree: {
+            ...s.sideCommentsByWorktree,
+            [msg.worktreeId]: mergeSideComments(manualOnly, msg.comments),
           },
         };
       });
@@ -2753,6 +2857,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const state = get();
     const { worktreeId, chatId, mode, state: doneState, eventId, detail } = payload;
     if (shouldShowSystemNotification(notificationVisibility(state), worktreeId, chatId, mode)) {
+      const nextAttention = addAttentionChat(
+        state.attentionChatKeys,
+        attentionChatKey(worktreeId, chatId),
+      );
+      if (nextAttention !== state.attentionChatKeys) {
+        set({ attentionChatKeys: nextAttention });
+        if (state.attentionChatKeys.length === 0) setAttentionIndicatorInMain(true);
+      }
       const notification = buildAgentDoneNotification({
         worktreeId,
         chatId,
@@ -2848,10 +2960,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
         lastOpenCodeModel: get().defaultOpenCodeModel,
       });
     }
+    const hadAttention = get().attentionChatKeys.length > 0;
     set((s) => ({
       worktreesByProject: { ...s.worktreesByProject, [projectId]: wts },
       worktreePrefsById: nextPrefs,
+      attentionChatKeys: tree
+        ? clearAttentionChatsForWorktree(s.attentionChatKeys, tree.id)
+        : s.attentionChatKeys,
     }));
+    if (hadAttention && get().attentionChatKeys.length === 0) {
+      setAttentionIndicatorInMain(false);
+    }
     void window.partyvibe.partyPublishWorktrees();
     if (get().activeWorktree?.path === worktreePath) {
       await get().selectWorktree(wts[0] ?? null);
@@ -2888,6 +3007,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
 
     let sessionsByWorktree = state.sessionsByWorktree;
     let activeSessionIdByWorktree = state.activeSessionIdByWorktree;
+    let attentionChatKeys = state.attentionChatKeys;
     let worktreePrefsById = state.worktreePrefsById;
     let activePrefs: WorktreePrefs | undefined;
 
@@ -2947,6 +3067,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       }
 
       const sessionMode: SessionMode = session.mode ?? 'chat';
+      attentionChatKeys = removeAttentionChat(
+        attentionChatKeys,
+        attentionChatKey(wt.id, session.id),
+      );
 
       if (existingPrefs !== prefs) {
         worktreePrefsById = { ...worktreePrefsById, [wt.id]: prefs };
@@ -2992,14 +3116,17 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     const selection = {
       sessionsByWorktree,
       activeSessionIdByWorktree,
+      attentionChatKeys,
       worktreePrefsById,
       ...(activePrefs
         ? deriveActiveWorktreeView(activePrefs, state.defaultOpenCodeModel, activeSelectedSession)
         : {}),
     };
+    const attentionCleared = state.attentionChatKeys.length > 0 && attentionChatKeys.length === 0;
     if (sameWorktree) {
       // Changing chats must not close the editor, restart file watches or discard edits.
       set(selection);
+      if (attentionCleared) setAttentionIndicatorInMain(false);
       return;
     }
     fileRequest++;
@@ -3020,6 +3147,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       openFileDirty: false,
       remoteFileError: null,
     });
+    if (attentionCleared) setAttentionIndicatorInMain(false);
     void window.partyvibe.partyWatchWorktree(null);
     await window.partyvibe.watchWorktree(
       wt ? { worktreePath: wt.path, worktreeId: wt.id } : null,
@@ -3088,6 +3216,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     void window.partyvibe.newOpenCodeSession(sessionId).catch((err) => get().setToast(formatUiError(err, { action: 'удалить сессию OpenCode', subject: 'OpenCode' })));
     void window.partyvibe.clearAgentSession?.(sessionId)?.catch?.(() => {});
     void window.partyvibe.deleteSession?.(sessionId)?.catch?.(() => {});
+    const hadAttention = get().attentionChatKeys.length > 0;
     set((s) => {
       // Promote direct children to root sessions so deleting a parent never loses child handoffs.
       const remaining = (s.sessionsByWorktree[worktreeId] ?? [])
@@ -3124,6 +3253,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       return {
         sessionsByWorktree: nextSessions,
         activeSessionIdByWorktree: nextActive,
+        attentionChatKeys: removeAttentionChat(
+          s.attentionChatKeys,
+          attentionChatKey(worktreeId, sessionId),
+        ),
         chatEventsBySession: nextBySession,
         agentStatusBySession: nextStatusBySession,
         agentStatusByWorktree: { ...s.agentStatusByWorktree, [worktreeId]: nextWorktreeStatus },
@@ -3133,6 +3266,9 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           : {}),
       };
     });
+    if (hadAttention && get().attentionChatKeys.length === 0) {
+      setAttentionIndicatorInMain(false);
+    }
   },
 
   selectRemoteWorktree: async (rwt, threadId) => {
@@ -3371,6 +3507,12 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     set({ pendingComposerInsert: { id: Date.now() + Math.random(), text: trimmed } });
   },
   clearComposerInsert: () => set({ pendingComposerInsert: null }),
+  workflowsModalOpen: false,
+  workflowsModalInitialRunId: null,
+  openWorkflowsModal: (runId) =>
+    set({ workflowsModalOpen: true, workflowsModalInitialRunId: runId ?? null }),
+  closeWorkflowsModal: () =>
+    set({ workflowsModalOpen: false, workflowsModalInitialRunId: null }),
   soundboardSettings: loadSoundboardSettings(),
   soundboardLastEvent: null,
   soundboardCooldownUntil: 0,
@@ -3558,6 +3700,92 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       get().setToast(formatUiError(err, { action: 'отправить комментарий' }));
       return false;
     }
+  },
+
+  setReviewState: (reviewState) => {
+    set((s) => ({
+      reviewByWorktree: {
+        ...s.reviewByWorktree,
+        [reviewState.worktreeId]: reviewState,
+      },
+    }));
+  },
+
+  startWorktreeReview: async (opts) => {
+    const state = get();
+    const wt = state.activeWorktree;
+    if (!wt || state.activeRemoteWorktree) return;
+    const sessions = state.sessionsByWorktree[wt.id] ?? [];
+    const activeId = state.activeSessionIdByWorktree[wt.id];
+    const activeSession = sessions.find((s) => s.id === activeId) ?? sessions[0];
+    const parentSession =
+      activeSession?.sessionKind === 'helper' && activeSession.parentSessionId
+        ? sessions.find((s) => s.id === activeSession.parentSessionId) ?? activeSession
+        : activeSession;
+    if (!parentSession) {
+      get().setToast('Нет активной сессии для запуска ревью.');
+      return;
+    }
+    try {
+      const next = await window.partyvibe.reviewStart({
+        worktreeId: wt.id,
+        parentSessionId: parentSession.id,
+        ...(opts?.agentType ? { agentType: opts.agentType } : {}),
+        ...(opts?.model !== undefined ? { model: opts.model } : {}),
+        ...(opts?.effort !== undefined ? { effort: opts.effort } : {}),
+      });
+      get().setReviewState(next);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'запустить ревью' }));
+    }
+  },
+
+  cancelWorktreeReview: async () => {
+    const wt = get().activeWorktree;
+    if (!wt) return;
+    try {
+      const next = await window.partyvibe.reviewCancel(wt.id);
+      get().setReviewState(next);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'отменить ревью' }));
+    }
+  },
+
+  toggleReviewFindingResolved: async (findingId) => {
+    const wt = get().activeWorktree;
+    if (!wt) return;
+    try {
+      const next = await window.partyvibe.reviewToggleResolved({
+        worktreeId: wt.id,
+        findingId,
+      });
+      get().setReviewState(next);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'обновить статус замечания' }));
+    }
+  },
+
+  fixReviewFinding: async (finding) => {
+    const state = get();
+    const wt = state.activeWorktree;
+    if (!wt || state.activeRemoteWorktree) return;
+    const sessions = state.sessionsByWorktree[wt.id] ?? [];
+    const activeId = state.activeSessionIdByWorktree[wt.id];
+    const activeSession = sessions.find((s) => s.id === activeId);
+    const reviewParentId = state.reviewByWorktree[wt.id]?.result?.parentSessionId;
+    const targetParent =
+      (reviewParentId ? sessions.find((s) => s.id === reviewParentId) : undefined) ??
+      (activeSession?.sessionKind === 'helper' && activeSession.parentSessionId
+        ? sessions.find((s) => s.id === activeSession.parentSessionId)
+        : activeSession) ??
+      sessions.find((s) => s.sessionKind !== 'helper') ??
+      sessions[0];
+
+    if (targetParent && targetParent.id !== activeId) {
+      await get().selectWorktree(wt, { id: targetParent.id });
+    }
+    const prompt = buildFixPromptForFinding(finding);
+    await get().sendPrompt(prompt);
   },
 
   commitCanvasStroke: (stroke) => {
@@ -4101,8 +4329,10 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     let shouldDrainChatId: string | null = null;
     let notificationToShow: AgentNotificationPayload | null = null;
     let soundToPlay: 'done' | 'error' | 'question' | null = null;
+    let attentionActivated = false;
     const notificationsToClose: string[] = [];
     set((state) => {
+      let nextAttentionChatKeys = state.attentionChatKeys;
       // Local replies stay with the chat that sent the prompt, even if the user
       // switched cards mid-turn. Spectator events stay outside local persisted sessions.
       if (chatId && !state.sessionsByWorktree[worktreeId]?.some((s) => s.id === chatId)) return state;
@@ -4137,6 +4367,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
                 chatId,
               )
             ) {
+              const nextAttention = addAttentionChat(
+                state.attentionChatKeys,
+                attentionChatKey(worktreeId, chatId),
+              );
+              if (nextAttention !== state.attentionChatKeys) {
+                nextAttentionChatKeys = nextAttention;
+                if (state.attentionChatKeys.length === 0) attentionActivated = true;
+              }
               notificationToShow = buildAgentDoneNotification({
                 worktreeId,
                 chatId,
@@ -4184,6 +4422,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
             : undefined;
         return {
           agentStatusBySession: nextStatusBySession,
+          attentionChatKeys: nextAttentionChatKeys,
           ...(nextBackgroundTasksByChat ? { backgroundTasksByChat: nextBackgroundTasksByChat } : {}),
           ...(chatId
             ? {
@@ -4228,6 +4467,14 @@ export const useAdeStore = create<AdeState>((set, get) => ({
                 chatId,
               )
             ) {
+              const nextAttention = addAttentionChat(
+                state.attentionChatKeys,
+                attentionChatKey(worktreeId, chatId),
+              );
+              if (nextAttention !== state.attentionChatKeys) {
+                nextAttentionChatKeys = nextAttention;
+                if (state.attentionChatKeys.length === 0) attentionActivated = true;
+              }
               notificationToShow = buildAgentQuestionNotification({
                 worktreeId,
                 chatId,
@@ -4241,6 +4488,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           }
         }
         return {
+          attentionChatKeys: nextAttentionChatKeys,
           pendingQuestionsByChat: {
             ...state.pendingQuestionsByChat,
             [key]: [...existing, event],
@@ -4367,6 +4615,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
     });
 
     for (const id of notificationsToClose) closeSystemNotification(id);
+    if (attentionActivated) setAttentionIndicatorInMain(true);
     if (notificationToShow) showSystemNotification(notificationToShow);
     if (soundToPlay) {
       const sbSettings = get().soundboardSettings;

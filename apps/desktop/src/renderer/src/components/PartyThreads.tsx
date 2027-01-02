@@ -4,6 +4,7 @@ import type { AgentEvent, RemoteWorktree } from '@partyvibe/shared';
 import type { ThreadTarget } from '../../../preload/collaboration';
 import { useAdeStore } from '../store/adeStore';
 import { threadEvents, threadList, type LiveDraft } from '../store/threads';
+import { FLAT_TOOLBAR_SELECT, flatToolbarButton } from '../utils/flatControls';
 
 // Clear the old audience on navigation, privacy changes or submission. Never queue drafts offline.
 export function useLiveDraft(target: ThreadTarget | undefined, text: string) {
@@ -78,7 +79,7 @@ export function ThreadPicker({ wt, rows, current }: {
     <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-hairline)] px-4 py-1.5 text-[12px]">
       <select aria-label="Сессия друга" value={remoteThreadId ?? ''}
         onChange={(e) => void selectRemoteWorktree(wt, e.target.value || undefined)}
-        className="min-w-0 flex-1 truncate rounded bg-[var(--bg-elevated)] px-2 py-1">
+        className={`min-w-0 flex-1 truncate ${FLAT_TOOLBAR_SELECT}`}>
         <option value="">Следить за активной{rows.length ? ` · ${rows[0]?.agent} ${rows[0]?.title}` : ''}</option>
         {remoteThreadId && !rows.some((row) => row.id === remoteThreadId) &&
           <option value={remoteThreadId}>Ожидание событий выбранного чата</option>}
@@ -86,7 +87,7 @@ export function ThreadPicker({ wt, rows, current }: {
       </select>
       <button type="button" aria-pressed={pinned}
         onClick={() => pinThread(pinned ? null : { worktreeId: wt.id, threadId: current })}
-        className="flex shrink-0 items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--accent)]">
+        className={`shrink-0 ${flatToolbarButton(pinned)}`}>
         {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
         {pinned ? 'Открепить' : 'Закрепить в Пати'}
       </button>

@@ -7,11 +7,16 @@ import type {
 } from '@partyvibe/shared';
 import { NOTIFICATION_SOUND_PATTERNS } from '../src/renderer/src/services/notificationSounds.ts';
 import {
+  addAttentionChat,
+  attentionChatKey,
   buildAgentDoneNotification,
   buildAgentQuestionNotification,
+  clearAttentionChatsForWorktree,
   doneNotificationId,
   isViewingNotificationTarget,
+  pruneAttentionChatsForWorktree,
   questionNotificationId,
+  removeAttentionChat,
   shouldShowSystemNotification,
   type NotificationContext,
 } from '../src/renderer/src/utils/agentNotifications.ts';
@@ -101,6 +106,26 @@ test('system notifications are skipped only when the exact chat is visible in a 
   assert.equal(shouldShowSystemNotification({ ...base, centerMode: 'tui' }, 'wt', 'chat'), true);
 });
 
+test('attention chat set adds unique chats, removes opened ones and prunes stale entries', () => {
+  const first = attentionChatKey('wt:1', 'chat:2');
+  const second = attentionChatKey('wt', 'chat-2');
+  assert.notEqual(first, second);
+
+  let keys: string[] = [];
+  keys = addAttentionChat(keys, first);
+  assert.deepEqual(keys, [first]);
+  assert.equal(addAttentionChat(keys, first), keys);
+  keys = addAttentionChat(keys, second);
+  assert.deepEqual(keys, [first, second]);
+
+  assert.equal(removeAttentionChat(keys, attentionChatKey('other', 'chat')), keys);
+  assert.deepEqual(removeAttentionChat(keys, first), [second]);
+  assert.deepEqual(pruneAttentionChatsForWorktree(keys, 'wt:1', ['chat:2']), keys);
+  assert.deepEqual(pruneAttentionChatsForWorktree(keys, 'wt:1', ['other']), [second]);
+  assert.deepEqual(clearAttentionChatsForWorktree(keys, 'wt'), [first]);
+  assert.deepEqual(clearAttentionChatsForWorktree([second], 'wt'), []);
+});
+
 test('voice roster diff ignores initial snapshot, mute updates and the local user', () => {
   const participants = (items: Array<[string, boolean?]>): VoiceParticipant[] =>
     items.map(([userId, muted]) => ({ userId, handle: `${userId}#0001`, avatarColor: '#888', muted: !!muted }));
@@ -126,6 +151,7 @@ async function storeFixture(t: TestContext) {
   const shown: AgentNotificationPayload[] = [];
   const closed: string[] = [];
   const calls: string[] = [];
+  const attentionCalls: boolean[] = [];
   let focused = false;
   const storage = new Map<string, string>();
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -155,6 +181,11 @@ async function storeFixture(t: TestContext) {
           closed.push(id);
           return { ok: true };
         },
+        setAttentionIndicator: async (active: boolean) => {
+          attentionCalls.push(active);
+          return { ok: true };
+        },
+        newOpenCodeSession: async () => {},
         stopAgent: async (id: string) => {
           calls.push(`stop:${id}`);
           return { ok: true };
@@ -200,6 +231,7 @@ async function storeFixture(t: TestContext) {
       }],
     },
     activeSessionIdByWorktree: { wt: 'chat' },
+    attentionChatKeys: [],
     runningChatByWorktree: {},
     agentStatusByWorktree: {},
     pendingQuestionsByChat: {},
@@ -210,6 +242,7 @@ async function storeFixture(t: TestContext) {
     shown,
     closed,
     calls,
+    attentionCalls,
     setFocused: (value: boolean) => { focused = value; },
     setState: (partial: Partial<ReturnType<typeof state>>) => useAdeStore.setState(partial),
   };
@@ -268,9 +301,9 @@ test('store notifies once per completed turn and per question, and closes resolv
   assert.deepEqual(closed, [questionNotificationId('wt', 'chat', 'req-1')]);
 });
 
-test('store skips system notifications when the exact chat is already focused', async (t) => {
+test('store skips system notifications and attention when the exact chat is already focused', async (t) => {
   const fixture = await storeFixture(t);
-  const { state, shown, setFocused, setState } = fixture;
+  const { state, shown, attentionCalls, setFocused, setState } = fixture;
   setFocused(true);
   setState({
     activeWorktree: {
@@ -283,12 +316,101 @@ test('store skips system notifications when the exact chat is already focused', 
   state().pushAgentEvent('wt', { id: 'w', ts: 1, type: 'status', state: 'thinking' }, 'chat', 'claude');
   state().pushAgentEvent('wt', { id: 'd', ts: 2, type: 'status', state: 'idle' }, 'chat', 'claude');
   assert.equal(shown.length, 0);
+  assert.deepEqual(state().attentionChatKeys, []);
+  assert.deepEqual(attentionCalls, []);
 
-  // Switching to another worktree makes the next completion notify.
+  // Switching to another worktree makes the next completion notify and light the indicator.
   setState({ activeWorktree: null });
   state().pushAgentEvent('wt', { id: 'w2', ts: 3, type: 'status', state: 'thinking' }, 'chat', 'claude');
   state().pushAgentEvent('wt', { id: 'd2', ts: 4, type: 'status', state: 'idle' }, 'chat', 'claude');
   assert.equal(shown.length, 1);
+  assert.deepEqual(state().attentionChatKeys, [attentionChatKey('wt', 'chat')]);
+  assert.deepEqual(attentionCalls, [true]);
+});
+
+test('store tracks multiple attention chats and clears the indicator only after all are opened', async (t) => {
+  const fixture = await storeFixture(t);
+  const { state, shown, attentionCalls, setFocused, setState } = fixture;
+  const secondChat = {
+    id: 'chat-2', threadId: 'thread-2', worktreeId: 'wt', title: 'Second chat',
+    agentType: 'claude' as const, createdAt: 2, updatedAt: 2,
+  };
+  setState({
+    sessionsByWorktree: {
+      wt: [
+        {
+          id: 'chat', threadId: 'thread', worktreeId: 'wt', title: 'Fix login',
+          agentType: 'claude', createdAt: 1, updatedAt: 1,
+        },
+        secondChat,
+      ],
+    },
+    activeSessionIdByWorktree: { wt: 'chat' },
+    activeWorktree: null,
+    attentionChatKeys: [],
+  });
+  const push = (event: AgentEvent, chatId: string) =>
+    state().pushAgentEvent('wt', event, chatId, 'claude');
+
+  push({ id: 'w1', ts: 1, type: 'status', state: 'thinking' }, 'chat');
+  push({ id: 'd1', ts: 2, type: 'status', state: 'idle' }, 'chat');
+  assert.deepEqual(state().attentionChatKeys, [attentionChatKey('wt', 'chat')]);
+  assert.deepEqual(attentionCalls, [true]);
+
+  push({ id: 'q-work', ts: 3, type: 'status', state: 'thinking' }, 'chat-2');
+  push({
+    id: 'q1', ts: 4, type: 'question', requestId: 'req-1',
+    kind: 'question', question: 'Proceed?',
+  }, 'chat-2');
+  assert.equal(shown.length, 2);
+  assert.deepEqual(state().attentionChatKeys, [
+    attentionChatKey('wt', 'chat'),
+    attentionChatKey('wt', 'chat-2'),
+  ]);
+  assert.deepEqual(attentionCalls, [true]);
+
+  // Focusing the window without opening a chat must not clear the dot.
+  setFocused(true);
+  assert.equal(state().attentionChatKeys.length, 2);
+  assert.deepEqual(attentionCalls, [true]);
+
+  const worktree = state().worktreesByProject.proj[0]!;
+  await state().selectWorktree(worktree, { id: 'chat' });
+  assert.deepEqual(state().attentionChatKeys, [attentionChatKey('wt', 'chat-2')]);
+  assert.deepEqual(attentionCalls, [true]);
+
+  await state().selectWorktree(worktree, { id: 'chat-2' });
+  assert.deepEqual(state().attentionChatKeys, []);
+  assert.deepEqual(attentionCalls, [true, false]);
+});
+
+test('store removes attention for a deleted chat', async (t) => {
+  const fixture = await storeFixture(t);
+  const { state, attentionCalls, setState } = fixture;
+  setState({
+    sessionsByWorktree: {
+      wt: [
+        {
+          id: 'chat', threadId: 'thread', worktreeId: 'wt', title: 'Fix login',
+          agentType: 'claude', createdAt: 1, updatedAt: 1,
+        },
+        {
+          id: 'chat-2', threadId: 'thread-2', worktreeId: 'wt', title: 'Second chat',
+          agentType: 'claude', createdAt: 2, updatedAt: 2,
+        },
+      ],
+    },
+    activeSessionIdByWorktree: { wt: 'chat-2' },
+    activeWorktree: null,
+    attentionChatKeys: [],
+  });
+  state().pushAgentEvent('wt', { id: 'w', ts: 1, type: 'status', state: 'thinking' }, 'chat', 'claude');
+  state().pushAgentEvent('wt', { id: 'd', ts: 2, type: 'status', state: 'idle' }, 'chat', 'claude');
+  assert.deepEqual(state().attentionChatKeys, [attentionChatKey('wt', 'chat')]);
+
+  state().deleteChatSession('wt', 'chat');
+  assert.deepEqual(state().attentionChatKeys, []);
+  assert.deepEqual(attentionCalls, [true, false]);
 });
 
 test('store opens the target worktree/chat from a notification click and suppresses user-stop notifications', async (t) => {

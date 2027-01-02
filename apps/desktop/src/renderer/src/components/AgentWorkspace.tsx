@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { FLAT_TOOLBAR_SELECT, flatToolbarButton } from '../utils/flatControls';
 import {
   ArrowDown,
   Check,
@@ -30,6 +31,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Workflow,
   X,
   Zap,
 } from 'lucide-react';
@@ -76,8 +78,13 @@ import { OwnerChallengeBanner } from './ChallengeWheelWidget';
 import { CanvasToolPopover } from './CanvasToolPopover';
 import {
   ProviderModelPopover,
+  getAgentModelError,
   groupModelsIntoFamilies,
   resolveEffortForFamily,
+  setAgentLoadingModels,
+  setAgentModelError,
+  type ModelErrorsByAgent,
+  type ModelLoadingByAgent,
   type PopoverModelOption,
 } from './ProviderModelPopover';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
@@ -156,6 +163,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     respondRemoteExec,
     watchRemoteStream,
     updateWatcherActivity,
+    openWorkflowsModal,
   } = state;
 
   const isSpectator = Boolean(activeRemoteWorktree);
@@ -315,9 +323,10 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const [modelsByAgent, setModelsByAgent] = useState<
     Partial<Record<AgentType, PopoverModelOption[]>>
   >({});
-  const [loadingModels, setLoadingModels] = useState(false);
-  const modelsRequest = useRef(0);
-  const [modelError, setModelError] = useState('');
+  const [loadingModelsByAgent, setLoadingModelsByAgent] = useState<ModelLoadingByAgent>({});
+  const modelsRequestByAgent = useRef<Partial<Record<AgentType, number>>>({});
+  const [modelErrorByAgent, setModelErrorByAgent] = useState<ModelErrorsByAgent>({});
+  const activeModelError = getAgentModelError(modelErrorByAgent, selectedAgent);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef<HTMLElement | null>(null);
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
@@ -399,32 +408,43 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const loadModels = useCallback(
     (agent: AgentType, forceRefresh = false) => {
       if (agent === 'pty') return;
-      const request = ++modelsRequest.current;
-      setModelError('');
-      setLoadingModels(true);
+      const request = (modelsRequestByAgent.current[agent] ?? 0) + 1;
+      modelsRequestByAgent.current[agent] = request;
+      setModelErrorByAgent((prev) => setAgentModelError(prev, agent, ''));
+      setLoadingModelsByAgent((prev) => setAgentLoadingModels(prev, agent, true));
       void window.partyvibe
         .fetchAgentModels(agent, forceRefresh, activeWorktreePath)
         .then((list) => {
-          if (request === modelsRequest.current && list.length > 0) {
+          if (modelsRequestByAgent.current[agent] === request && list.length > 0) {
             setModelsByAgent((prev) => ({ ...prev, [agent]: list }));
           }
         })
         .catch((err) => {
-          if (request === modelsRequest.current) {
-            setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
+          if (modelsRequestByAgent.current[agent] === request) {
+            setModelErrorByAgent((prev) =>
+              setAgentModelError(
+                prev,
+                agent,
+                formatUiError(err, { action: 'загрузить список моделей' }),
+              ),
+            );
           }
         })
         .finally(() => {
-          if (request === modelsRequest.current) setLoadingModels(false);
+          if (modelsRequestByAgent.current[agent] === request) {
+            setLoadingModelsByAgent((prev) => setAgentLoadingModels(prev, agent, false));
+          }
         });
     },
     [activeWorktreePath],
   );
 
   useEffect(() => {
-    ++modelsRequest.current;
-    setModelError('');
-    setLoadingModels(false);
+    for (const key of Object.keys(modelsRequestByAgent.current) as AgentType[]) {
+      modelsRequestByAgent.current[key] = (modelsRequestByAgent.current[key] ?? 0) + 1;
+    }
+    setModelErrorByAgent({});
+    setLoadingModelsByAgent({});
     if (isTui || !agents.length || selectedAgent === 'pty' || !activeWorktreeId) return;
     if (selectedAgent === 'opencode') setModelsByAgent((prev) => ({ ...prev, opencode: undefined }));
     if (selectedAgent === 'opencode' || !modelsByAgentRef.current[selectedAgent]) {
@@ -1133,7 +1153,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             <span className="text-[var(--text-secondary)]">
               {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн, показан кеш чата'}
             </span>
-            <button type="button" className="rounded-md border border-[var(--border-strong)] px-2 py-1 hover:bg-[var(--bg-hover)]"
+            <button type="button" className={flatToolbarButton(false)}
               onClick={() => {
                 const store = useAdeStore.getState();
                 const last = localStorage.getItem('partyvibe:lastWorktree');
@@ -1143,7 +1163,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             {party && activeRemoteWorktree.projectKey && state.projects.length > 0 && (
               <select aria-label="Связать с локальным проектом"
                 title="Показывать ветки друга в своём проекте и отмечать общие файлы в Diff. Связь видна только тебе."
-                className="max-w-48 truncate rounded bg-[var(--bg-elevated)] px-2 py-1 text-[12px]"
+                className={`max-w-48 truncate ${FLAT_TOOLBAR_SELECT}`}
                 value={state.projectLinks[remoteProjectKey(party, activeRemoteWorktree)] ?? ''}
                 onChange={(e) => state.linkProject(activeRemoteWorktree, e.target.value)}>
                 <option value="">Связать с проектом…</option>
@@ -1219,7 +1239,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                     value={selectedScript || activeRemoteWorktree.whitelistedScripts[0] || ''}
                     onChange={(e) => setSelectedScript(e.target.value)}
                     aria-label="Скрипт для запуска"
-                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className={`font-mono-code ${FLAT_TOOLBAR_SELECT}`}
                   >
                     {activeRemoteWorktree.whitelistedScripts.map((sc) => (
                       <option key={sc} value={sc}>
@@ -1447,6 +1467,18 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                             void window.partyvibe
                               .closeHelper?.({ parentSessionId: chatId, helperId: helperSessionId })
                               ?.catch(() => {});
+                          }
+                        : undefined
+                    }
+                    onOpenWorkflowRun={
+                      !isSpectator
+                        ? (workflowRunId) => openWorkflowsModal(workflowRunId)
+                        : undefined
+                    }
+                    onStopWorkflowRun={
+                      !isSpectator
+                        ? (workflowRunId) => {
+                            void window.partyvibe.workflowsStop?.(workflowRunId).catch(() => {});
                           }
                         : undefined
                     }
@@ -1770,9 +1802,9 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             }
             className="flex min-h-0 shrink-0 flex-col px-4 py-2.5"
           >
-            {modelError && !isSpectator && (
+            {activeModelError && !isSpectator && (
               <div role="alert" className="mb-2 shrink-0 text-xs break-words text-[var(--sem-warn)]">
-                {modelError}
+                {activeModelError}
               </div>
             )}
             <div
@@ -1991,9 +2023,9 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                   />
                 </div>
               )}
-              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="mt-2 flex min-w-0 shrink-0 flex-nowrap items-center justify-between gap-2 pt-1">
                 {!isSpectator && selectedAgent !== 'pty' ? (
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5">
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -2009,7 +2041,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
                       disabled={!agents.length || attachments.length >= MAX_PROMPT_ATTACHMENTS}
-                      className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      className="shrink-0 rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                       title="Прикрепить файл или изображение (или перетащите / вставьте через Ctrl+V)"
                       aria-label="Прикрепить файл или изображение"
                     >
@@ -2023,8 +2055,8 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                       selectedEffort={selectedEffort}
                       isRunning={isRunning}
                       modelsByAgent={modelsByAgent}
-                      loadingModels={loadingModels}
-                      modelError={modelError}
+                      loadingModelsByAgent={loadingModelsByAgent}
+                      modelErrorByAgent={modelErrorByAgent}
                       onLoadModels={loadModels}
                       onCommitSelection={(agent, model, effort) => {
                         if (agent !== selectedAgent) {
@@ -2048,7 +2080,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                         type="button"
                         disabled={isRunning}
                         title="Начать отдельную сессию в этом worktree. Старая останется в OpenCode."
-                        className="rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                         onClick={() => void createChatSession(activeWorktree)}
                       >
                         + Новый чат
@@ -2115,7 +2147,19 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                   </span>
                 )}
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+                  {!isSpectator && (
+                    <button
+                      type="button"
+                      onClick={() => openWorkflowsModal()}
+                      disabled={!activeWorktree}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      title="Запустить или открыть Workflows"
+                      aria-label="Workflows"
+                    >
+                      <Workflow className="size-4" />
+                    </button>
+                  )}
                   {!isSpectator && (
                     <ContextUsageRing
                       events={events}

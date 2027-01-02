@@ -14,10 +14,15 @@ import {
   resolveValidEffort,
 } from '@partyvibe/agent-adapters';
 import { PROVIDER_BRAND_ASSETS } from '../src/renderer/src/components/ProviderIcon.tsx';
+import { shortModelLabel } from '../src/renderer/src/utils/modelLabel.ts';
 import {
+  getAgentLoadingModels,
+  getAgentModelError,
   groupModelsIntoFamilies,
   resolveEffortForFamily,
   resolveModelForFamily,
+  setAgentLoadingModels,
+  setAgentModelError,
 } from '../src/renderer/src/components/ProviderModelPopover.tsx';
 import { listCliModels } from '../src/daemon/tui/cli-runner.ts';
 import { TuiRuntime } from '../src/daemon/tui/runtime.ts';
@@ -238,6 +243,39 @@ test('#185: ProviderModelPopover groups OpenCode #variant and Agy -effort strict
   assert.equal(resolveValidEffort('high', []), '');
 });
 
+test('#224: shortModelLabel strips the provider prefix for display across providers', () => {
+  assert.equal(shortModelLabel('opencode-go/deepseek-v4.1-flash'), 'deepseek-v4.1-flash');
+  assert.equal(shortModelLabel('opencode-go/deepseek-v4.1-flash-fast'), 'deepseek-v4.1-flash-fast');
+  assert.equal(shortModelLabel('openai/gpt-5.2'), 'gpt-5.2');
+  assert.equal(shortModelLabel('org/team/model-x'), 'model-x');
+  assert.equal(shortModelLabel('gemini-neon'), 'gemini-neon');
+  assert.equal(shortModelLabel('provider/'), 'provider/');
+  assert.equal(shortModelLabel(''), '');
+});
+
+test('#224: composer model pill shows the short label, keeps the full id in title/dropdown, and never wraps the button row', () => {
+  const componentsDir = join(process.cwd(), '..', 'desktop', 'src', 'renderer', 'src', 'components');
+  const workspaceSource = readFileSync(join(componentsDir, 'AgentWorkspace.tsx'), 'utf8');
+  const popoverSource = readFileSync(join(componentsDir, 'ProviderModelPopover.tsx'), 'utf8');
+
+  assert.match(
+    popoverSource,
+    /shortModelLabel\(activeFamily\?\.label \?\? selectedModel\)/,
+    'trigger pill must render shortModelLabel without mutating selectedModel',
+  );
+  assert.match(
+    popoverSource,
+    /title=\{[\s\S]*?\$\{selectedModel \|\| 'По умолчанию'\}/,
+    'trigger title/tooltip must keep the full model id',
+  );
+  assert.match(popoverSource, /\{fam\.label\}/, 'dropdown must keep full model labels');
+  assert.match(popoverSource, /min-w-0 max-w-\[260px\]/, 'model pill must shrink and cap its width');
+  assert.match(popoverSource, /min-w-0 truncate text-ellipsis/, 'model pill label must ellipsize');
+  assert.match(workspaceSource, /flex min-w-0 shrink-0 flex-nowrap items-center justify-between/);
+  assert.match(workspaceSource, /flex min-w-0 flex-1 flex-nowrap items-center/);
+  assert.match(workspaceSource, /flex shrink-0 flex-nowrap items-center gap-1\.5/);
+});
+
 test('#185: listCliModels for opencode uses openCodeModels callback and collapses #variant into per-model efforts', async () => {
   const catalog = await listCliModels('opencode', {
     openCodeModels: async () => [
@@ -320,4 +358,43 @@ test('#185: TuiRuntime validates effort strictly against per-model supportedEffo
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('#198: previewing another provider scopes model errors and loading per agent without leaking to the active composer', () => {
+  // Active provider is claude (healthy); user previews codex (CLI missing in PATH) and presses Esc.
+  let errors = {};
+  let loading = {};
+
+  loading = setAgentLoadingModels(loading, 'codex', true);
+  assert.equal(getAgentLoadingModels(loading, 'codex'), true);
+  assert.equal(getAgentLoadingModels(loading, 'claude'), false);
+
+  errors = setAgentModelError(errors, 'codex', 'Codex CLI не найден в PATH.');
+  loading = setAgentLoadingModels(loading, 'codex', false);
+
+  // Inside popover while previewing codex: codex warning is visible.
+  assert.equal(getAgentModelError(errors, 'codex'), 'Codex CLI не найден в PATH.');
+  // Above composer for active agent claude (during preview and after Esc): no stale codex warning.
+  assert.equal(getAgentModelError(errors, 'claude'), '');
+  assert.equal(getAgentLoadingModels(loading, 'codex'), false);
+
+  // Previewing a healthy provider must not wipe an existing error for the active provider.
+  errors = setAgentModelError(errors, 'claude', 'Claude CLI не найден в PATH.');
+  errors = setAgentModelError(errors, 'opencode', '');
+  assert.equal(getAgentModelError(errors, 'claude'), 'Claude CLI не найден в PATH.');
+  assert.equal(getAgentModelError(errors, 'opencode'), '');
+
+  // Clearing an agent error removes only that agent's error.
+  errors = setAgentModelError(errors, 'codex', '');
+  assert.equal(getAgentModelError(errors, 'codex'), '');
+  assert.equal(getAgentModelError(errors, 'claude'), 'Claude CLI не найден в PATH.');
+
+  // Verify AgentWorkspace and ProviderModelPopover wire per-agent error state instead of a flat shared modelError.
+  const componentsDir = join(process.cwd(), '..', 'desktop', 'src', 'renderer', 'src', 'components');
+  const workspaceSource = readFileSync(join(componentsDir, 'AgentWorkspace.tsx'), 'utf8');
+  const popoverSource = readFileSync(join(componentsDir, 'ProviderModelPopover.tsx'), 'utf8');
+
+  assert.match(workspaceSource, /getAgentModelError\(modelErrorByAgent,\s*selectedAgent\)/);
+  assert.match(workspaceSource, /modelErrorByAgent=\{modelErrorByAgent\}/);
+  assert.match(popoverSource, /getAgentModelError\(modelErrorByAgent,\s*previewAgent\)/);
 });

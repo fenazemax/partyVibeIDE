@@ -278,6 +278,19 @@ async function activeSessions(client: OpenCodeClient, signal: AbortSignal) {
   return active;
 }
 
+export function formatOpenCodeModelSelection(
+  model?: string,
+  effort?: string,
+): string | undefined {
+  const trimmedModel = model?.trim();
+  if (!trimmedModel || trimmedModel === 'default') return undefined;
+  const trimmedEffort = effort?.trim();
+  if (trimmedEffort && !trimmedModel.includes('#')) {
+    return `${trimmedModel}#${trimmedEffort}`;
+  }
+  return trimmedModel;
+}
+
 export function modelRef(value: string): ModelRef {
   const [name, variant, extra] = value.trim().split('#');
   const slash = name.indexOf('/');
@@ -287,20 +300,47 @@ export function modelRef(value: string): ModelRef {
   return { providerID: name.slice(0, slash), id: name.slice(slash + 1), ...(variant && { variant }) };
 }
 
-function tokenUsageTotal(tokens?: {
+type TokenUsageLike = {
   input?: number;
   output?: number;
   reasoning?: number;
   cache?: { read?: number; write?: number };
-}): number | undefined {
+};
+
+function contextTokensFromUsage(tokens?: TokenUsageLike): number | undefined {
   if (!tokens) return undefined;
+  // Context fill is the prompt of the latest request: input + cache read/write.
+  // Output and reasoning are generated tokens, not part of the prompt snapshot.
   const total =
     (tokens.input ?? 0) +
     (tokens.cache?.read ?? 0) +
-    (tokens.cache?.write ?? 0) +
-    (tokens.output ?? 0) +
-    (tokens.reasoning ?? 0);
+    (tokens.cache?.write ?? 0);
   return Number.isFinite(total) && total > 0 ? Math.round(total) : undefined;
+}
+
+function compactionContextTokens(tokens?: TokenUsageLike): number | undefined {
+  if (!tokens) return undefined;
+  // Compaction's `tokens` are the compaction request's usage: its output is
+  // the summary that becomes the next context window.
+  const total = tokens.output ?? 0;
+  return Number.isFinite(total) && total > 0 ? Math.round(total) : undefined;
+}
+
+function usageBreakdownFields(tokens?: TokenUsageLike): {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+} {
+  if (!tokens) return {};
+  return {
+    ...(tokens.input !== undefined ? { inputTokens: Math.round(tokens.input) } : {}),
+    ...(tokens.output !== undefined ? { outputTokens: Math.round(tokens.output) } : {}),
+    ...(tokens.cache?.read !== undefined ? { cacheReadTokens: Math.round(tokens.cache.read) } : {}),
+    ...(tokens.cache?.write !== undefined ? { cacheWriteTokens: Math.round(tokens.cache.write) } : {}),
+    ...(tokens.reasoning !== undefined ? { reasoningTokens: Math.round(tokens.reasoning) } : {}),
+  };
 }
 
 export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
@@ -327,7 +367,7 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
       continue;
     }
     if (msg.type === 'compaction' && msg.status === 'completed') {
-      const postTokens = tokenUsageTotal(msg.tokens);
+      const postTokens = compactionContextTokens(msg.tokens);
       const preTokens = lastUsageEvent?.usedTokens;
       events.push({
         type: 'context_compaction',
@@ -344,11 +384,6 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
           id: `${msg.id}:usage`,
           ts,
           usedTokens: postTokens,
-          ...(msg.tokens?.input !== undefined ? { inputTokens: Math.round(msg.tokens.input) } : {}),
-          ...(msg.tokens?.output !== undefined ? { outputTokens: Math.round(msg.tokens.output) } : {}),
-          ...(msg.tokens?.cache?.read !== undefined ? { cacheReadTokens: Math.round(msg.tokens.cache.read) } : {}),
-          ...(msg.tokens?.cache?.write !== undefined ? { cacheWriteTokens: Math.round(msg.tokens.cache.write) } : {}),
-          ...(msg.tokens?.reasoning !== undefined ? { reasoningTokens: Math.round(msg.tokens.reasoning) } : {}),
         };
       }
       continue;
@@ -363,18 +398,14 @@ export function historyEvents(messages: SessionMessageInfo[]): AgentEvent[] {
           status: part.state.status === 'completed' ? 'done' : part.state.status === 'error' ? 'error' : 'running' });
       }
     });
-    const total = tokenUsageTotal(msg.tokens);
+    const total = contextTokensFromUsage(msg.tokens);
     if (total !== undefined) {
       lastUsageEvent = {
         type: 'context_usage',
         id: `${msg.id}:usage`,
         ts,
         usedTokens: total,
-        ...(msg.tokens?.input !== undefined ? { inputTokens: Math.round(msg.tokens.input) } : {}),
-        ...(msg.tokens?.output !== undefined ? { outputTokens: Math.round(msg.tokens.output) } : {}),
-        ...(msg.tokens?.cache?.read !== undefined ? { cacheReadTokens: Math.round(msg.tokens.cache.read) } : {}),
-        ...(msg.tokens?.cache?.write !== undefined ? { cacheWriteTokens: Math.round(msg.tokens.cache.write) } : {}),
-        ...(msg.tokens?.reasoning !== undefined ? { reasoningTokens: Math.round(msg.tokens.reasoning) } : {}),
+        ...usageBreakdownFields(msg.tokens),
       };
     }
   }
@@ -941,14 +972,22 @@ export class OpenCodeSessions {
     };
     this.runs.set(chatId, run);
     const signal = run.controller.signal;
-    const status = (state: AgentStatus) =>
-      emit({ type: 'status', state, id: crypto.randomUUID(), ts: Date.now() });
+    const status = (state: AgentStatus, error?: string) =>
+      emit({
+        type: 'status',
+        state,
+        ...(error ? { error } : {}),
+        id: crypto.randomUUID(),
+        ts: Date.now(),
+      });
     const request = () => {
       signal.throwIfAborted();
       return { signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) };
     };
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     let executing = false;
+    let failed = false;
+    let failureError: string | undefined;
     try {
       status('thinking');
       const client = await waitFor(this.connect(), request().signal);
@@ -1011,7 +1050,7 @@ export class OpenCodeSessions {
         onActivity: () => { if (run.sessionID) watch(STREAM_IDLE_TIMEOUT); },
         types: [
           'session.text.delta', 'session.text.ended', 'session.reasoning.delta',
-          'session.usage.updated', 'session.compaction.ended',
+          'session.step.ended', 'session.compaction.ended',
           'session.tool.input.started',
           'session.tool.called', 'session.tool.success', 'session.tool.failed',
           'permission.asked', 'permission.replied',
@@ -1076,9 +1115,9 @@ export class OpenCodeSessions {
           });
           continue;
         }
-        if (event.type === 'session.usage.updated') {
+        if (event.type === 'session.step.ended') {
           if (event.data.sessionID !== sessionID || !run.sessionID) continue;
-          const total = tokenUsageTotal(event.data.tokens);
+          const total = contextTokensFromUsage(event.data.tokens);
           if (total !== undefined) {
             lastKnownContextTokens = total;
             emit({
@@ -1086,11 +1125,7 @@ export class OpenCodeSessions {
               ts: event.created,
               type: 'context_usage',
               usedTokens: total,
-              inputTokens: Math.round(event.data.tokens.input),
-              outputTokens: Math.round(event.data.tokens.output),
-              cacheReadTokens: Math.round(event.data.tokens.cache.read),
-              cacheWriteTokens: Math.round(event.data.tokens.cache.write),
-              reasoningTokens: Math.round(event.data.tokens.reasoning),
+              ...usageBreakdownFields(event.data.tokens),
               model: modelIdStr,
             });
           }
@@ -1098,7 +1133,7 @@ export class OpenCodeSessions {
         }
         if (event.type === 'session.compaction.ended') {
           if (event.data.sessionID !== sessionID || !run.sessionID) continue;
-          const postTokens = tokenUsageTotal(event.data.tokens);
+          const postTokens = compactionContextTokens(event.data.tokens);
           const preTokens = lastKnownContextTokens;
           if (postTokens !== undefined) lastKnownContextTokens = postTokens;
           emit({
@@ -1116,13 +1151,6 @@ export class OpenCodeSessions {
               ts: event.created,
               type: 'context_usage',
               usedTokens: postTokens,
-              ...(event.data.tokens ? {
-                inputTokens: Math.round(event.data.tokens.input),
-                outputTokens: Math.round(event.data.tokens.output),
-                cacheReadTokens: Math.round(event.data.tokens.cache.read),
-                cacheWriteTokens: Math.round(event.data.tokens.cache.write),
-                reasoningTokens: Math.round(event.data.tokens.reasoning),
-              } : {}),
               model: modelIdStr,
             });
           }
@@ -1353,9 +1381,16 @@ export class OpenCodeSessions {
             });
             break;
           }
-          case 'session.execution.failed':
+          case 'session.execution.failed': {
             executing = false;
-            throw new Error(event.data.error.message);
+            const err = event.data.error;
+            const message = err.message?.trim();
+            const withStatus =
+              err.status && (!message || !message.includes(String(err.status)))
+                ? `HTTP ${err.status}${message ? `: ${message}` : ''}`
+                : message;
+            throw new Error(withStatus || 'OpenCode execution failed');
+          }
           case 'session.execution.interrupted':
             return;
           case 'session.execution.succeeded': {
@@ -1378,8 +1413,10 @@ export class OpenCodeSessions {
       throw new Error('Связь с OpenCode прервана');
     } catch (error) {
       // The HTTP client can wrap a local abort in a transport error.
-      if (signal.aborted && signal.reason.name === 'AbortError') return;
+      if (signal.aborted && signal.reason?.name === 'AbortError') return;
       const failure = signal.aborted ? signal.reason : error;
+      failed = true;
+      failureError = failure instanceof Error ? failure.message : String(failure);
       if (executing) this.stop(chatId);
       throw failure;
     } finally {
@@ -1389,7 +1426,11 @@ export class OpenCodeSessions {
       if (run.interrupting) await run.interrupting;
       if (this.runs.get(chatId) === run) {
         this.runs.delete(chatId);
-        status('idle');
+        if (failed) {
+          status('error', failureError || undefined);
+        } else {
+          status('idle');
+        }
       }
     }
   }

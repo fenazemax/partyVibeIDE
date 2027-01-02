@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { PartyChallengeItem, PartySpace } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { flatToolbarButton } from '../utils/flatControls';
 
 const SLICE_COLORS = [
   '#e85d2a',
@@ -157,16 +158,12 @@ export function ChallengeWheelToggleButton({ space }: { space: PartySpace }) {
       type="button"
       disabled={!party?.connected}
       onClick={() => setChallengeWheelOpen(!challengeWheelOpen)}
-      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 disabled:opacity-40 ${
-        challengeWheelOpen
-          ? 'border-[var(--accent)]/70 bg-[var(--accent)]/15 text-[var(--text-primary)]'
-          : hasPendingForMe
-            ? 'border-amber-500/60 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20'
-            : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)]'
+      className={`${flatToolbarButton(challengeWheelOpen)} px-1.5 text-[11.5px] ${
+        !challengeWheelOpen && hasPendingForMe ? 'text-[var(--sem-warn)] hover:text-[var(--sem-warn)]' : ''
       }`}
       title="Колесо челленджей (opt-in фан-режим)"
     >
-      <Disc3 className={`h-3 w-3 ${hasPendingForMe ? 'animate-spin text-amber-400' : 'text-[var(--accent)]'}`} />
+      <Disc3 className={`h-3 w-3 ${hasPendingForMe ? 'animate-spin' : ''}`} />
       <span>Колесо</span>
       {activeCount > 0 && (
         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />

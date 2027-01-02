@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type { FileTreeEntry } from '@partyvibe/shared';
+import { FLAT_TABLIST, flatTabButton, flatToolbarButton } from '../utils/flatControls';
 import { useAdeStore } from '../store/adeStore';
 import { useReaderStore, type ReaderTab } from '../store/readerStore';
 import {
@@ -627,7 +628,7 @@ export function FloatingReader() {
               <div
                 role="tablist"
                 aria-label="Режим просмотра"
-                className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12px]"
+                className={FLAT_TABLIST}
               >
                 {activeTab.isMarkdown && (
                   <button
@@ -635,11 +636,7 @@ export function FloatingReader() {
                     role="tab"
                     aria-selected={activeTab.mode === 'preview'}
                     onClick={() => setTabMode(activeTab.id, 'preview')}
-                    className={`inline-flex h-6 items-center gap-1 rounded px-2 font-medium transition-colors duration-150 ${
-                      activeTab.mode === 'preview'
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    }`}
+                    className={`${flatTabButton(activeTab.mode === 'preview')} h-6 gap-1 px-2 py-0 text-[12px]`}
                   >
                     <Eye className="size-3" />
                     <span>Preview</span>
@@ -650,11 +647,7 @@ export function FloatingReader() {
                   role="tab"
                   aria-selected={activeTab.mode === 'raw'}
                   onClick={() => setTabMode(activeTab.id, 'raw')}
-                  className={`inline-flex h-6 items-center gap-1 rounded px-2 font-medium transition-colors duration-150 ${
-                    activeTab.mode === 'raw'
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
+                  className={`${flatTabButton(activeTab.mode === 'raw')} h-6 gap-1 px-2 py-0 text-[12px]`}
                 >
                   <Code2 className="size-3" />
                   <span>Raw</span>
@@ -665,11 +658,7 @@ export function FloatingReader() {
                     role="tab"
                     aria-selected={activeTab.mode === 'edit'}
                     onClick={() => setTabMode(activeTab.id, 'edit')}
-                    className={`inline-flex h-6 items-center gap-1 rounded px-2 font-medium transition-colors duration-150 ${
-                      activeTab.mode === 'edit'
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    }`}
+                    className={`${flatTabButton(activeTab.mode === 'edit')} h-6 gap-1 px-2 py-0 text-[12px]`}
                   >
                     <Pencil className="size-3" />
                     <span>Edit</span>
@@ -683,11 +672,7 @@ export function FloatingReader() {
                   onClick={toggleToc}
                   aria-pressed={tocOpen}
                   title="Оглавление (ToC)"
-                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[12px] transition-colors duration-150 ${
-                    tocOpen
-                      ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                      : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
+                  className={flatToolbarButton(tocOpen)}
                 >
                   <ListTree className="size-3.5" />
                   <span className="hidden sm:inline">Оглавление</span>

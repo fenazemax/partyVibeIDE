@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { cpus } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   redactSecrets,
@@ -86,6 +86,84 @@ const LOCALHOST_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$
 const MAX_HISTORY_MESSAGES = 6;
 const MAX_HISTORY_MSG_CHARS = 420;
 const MAX_SUGGESTION_CHARS = 180;
+
+const LLAMA_REPO = 'ggml-org/llama.cpp';
+const LLAMA_RELEASES_LATEST_URL = `https://github.com/${LLAMA_REPO}/releases/latest`;
+const LLAMA_RELEASES_API_URL = `https://api.github.com/repos/${LLAMA_REPO}/releases?per_page=20`;
+const LLAMA_BUILD_TAG_RE = /^b\d+$/;
+const LLAMA_SAFE_TAG_RE = /^[A-Za-z0-9._-]+$/;
+
+export interface LlamaRuntimeAssetCandidate {
+  tag: string;
+  assetName: string;
+  url: string;
+}
+
+export function getLlamaRuntimeAssetNames(
+  tag: string,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string[] {
+  if (platform === 'win32') {
+    return [`llama-${tag}-bin-win-cpu-x64.zip`];
+  }
+  if (platform === 'darwin') {
+    const macArch = arch === 'arm64' ? 'arm64' : 'x64';
+    return [
+      `llama-${tag}-bin-macos-${macArch}.tar.gz`,
+      `llama-${tag}-bin-macos-${macArch}.zip`,
+    ];
+  }
+  return [`llama-${tag}-bin-ubuntu-x64.tar.gz`, `llama-${tag}-bin-ubuntu-x64.zip`];
+}
+
+export function parseLlamaNightlyTag(rawText: string): string | null {
+  const firstLine = rawText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine || !LLAMA_SAFE_TAG_RE.test(firstLine)) return null;
+  return firstLine;
+}
+
+export function selectLlamaReleaseCandidates(
+  releases: unknown,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): LlamaRuntimeAssetCandidate[] {
+  if (!Array.isArray(releases)) return [];
+  const out: LlamaRuntimeAssetCandidate[] = [];
+  const seen = new Set<string>();
+  for (const release of releases) {
+    if (!release || typeof release !== 'object') continue;
+    const record = release as Record<string, unknown>;
+    if (record.draft === true) continue;
+    const tag = typeof record.tag_name === 'string' ? record.tag_name.trim() : '';
+    if (!tag || !LLAMA_SAFE_TAG_RE.test(tag)) continue;
+    const assets = Array.isArray(record.assets) ? record.assets : [];
+    const assetNames = new Set(
+      assets
+        .map((item) =>
+          item && typeof item === 'object' && typeof (item as Record<string, unknown>).name === 'string'
+            ? String((item as Record<string, unknown>).name)
+            : '',
+        )
+        .filter(Boolean),
+    );
+    for (const assetName of getLlamaRuntimeAssetNames(tag, platform, arch)) {
+      if (!assetNames.has(assetName)) continue;
+      const key = `${tag}/${assetName}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        tag,
+        assetName,
+        url: `https://github.com/${LLAMA_REPO}/releases/download/${tag}/${assetName}`,
+      });
+    }
+  }
+  return out;
+}
 
 export function isLocalhostUrl(rawUrl: string): boolean {
   return LOCALHOST_URL_RE.test(rawUrl.trim());
@@ -288,6 +366,8 @@ export interface LocalAutocompleteManagerOptions {
   fetchImpl?: typeof fetch;
   spawnImpl?: typeof spawn;
   idleMsOverride?: number;
+  platform?: NodeJS.Platform;
+  arch?: string;
   onStatusChange?: (status: AutocompleteRuntimeStatus) => void;
 }
 
@@ -298,6 +378,8 @@ export class LocalAutocompleteManager {
   private readonly fetchImpl: typeof fetch;
   private readonly spawnImpl: typeof spawn;
   private readonly idleMsOverride?: number;
+  private readonly platform: NodeJS.Platform;
+  private readonly arch: string;
   private readonly onStatusChange?: (status: AutocompleteRuntimeStatus) => void;
 
   private readonly activeDownloads = new Map<'runtime' | AutocompleteModelId, Promise<void>>();
@@ -321,6 +403,8 @@ export class LocalAutocompleteManager {
     this.fetchImpl = opts?.fetchImpl ?? fetch;
     this.spawnImpl = opts?.spawnImpl ?? spawn;
     this.idleMsOverride = opts?.idleMsOverride;
+    this.platform = opts?.platform ?? process.platform;
+    this.arch = opts?.arch ?? process.arch;
     this.onStatusChange = opts?.onStatusChange;
   }
 
@@ -331,7 +415,7 @@ export class LocalAutocompleteManager {
   }
 
   getRuntimeBinaryPath(): string | null {
-    const targetName = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
+    const targetName = this.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
     return findFileRecursive(this.runtimeDir, targetName);
   }
 
@@ -437,10 +521,15 @@ export class LocalAutocompleteManager {
     url: string,
     destPath: string,
     onProgress?: (progress: number) => void,
+    errorLabel?: string,
   ): Promise<void> {
     const res = await this.fetchImpl(url, { redirect: 'follow' });
     if (!res.ok) {
-      throw new Error(`Ошибка загрузки (HTTP ${res.status})`);
+      throw new Error(
+        errorLabel
+          ? `Не удалось скачать ${errorLabel} (HTTP ${res.status})`
+          : `Ошибка загрузки (HTTP ${res.status})`,
+      );
     }
     const total = Number(res.headers.get('content-length') || 0);
     const chunks: Uint8Array[] = [];
@@ -491,9 +580,14 @@ export class LocalAutocompleteManager {
 
     const promise = (async () => {
       mkdirSync(this.modelsDir, { recursive: true });
-      await this.streamToFile(spec.url, destPath, (progress) => {
-        onProgress?.({ target: id, progress });
-      });
+      await this.streamToFile(
+        spec.url,
+        destPath,
+        (progress) => {
+          onProgress?.({ target: id, progress });
+        },
+        `модель ${spec.label}: ${spec.fileName}`,
+      );
     })();
 
     this.activeDownloads.set(id, promise);
@@ -505,27 +599,58 @@ export class LocalAutocompleteManager {
     return this.listModels();
   }
 
-  private async resolveLatestLlamaReleaseTag(): Promise<string> {
-    const res = await this.fetchImpl('https://github.com/ggml-org/llama.cpp/releases/latest', {
-      redirect: 'follow',
-    });
-    const match = /\/releases\/tag\/([^/?#]+)/.exec(res.url || '');
-    if (match?.[1]) return match[1];
-    throw new Error('Не удалось определить последнюю версию llama.cpp');
+  private async resolvePrimaryLlamaBuildTag(): Promise<string | null> {
+    try {
+      const res = await this.fetchImpl(LLAMA_RELEASES_LATEST_URL, {
+        redirect: 'follow',
+      });
+      const match = /\/releases\/tag\/([^/?#]+)/.exec(res.url || '');
+      const latestTag = match?.[1]?.trim();
+      if (!latestTag || !LLAMA_SAFE_TAG_RE.test(latestTag)) return null;
+      if (LLAMA_BUILD_TAG_RE.test(latestTag)) return latestTag;
+
+      // Versioned releases (e.g. v1.3.0) contain nightly-tag.txt pointing to the actual bNNNNN build release.
+      const nightlyUrl = `https://github.com/${LLAMA_REPO}/releases/download/${latestTag}/nightly-tag.txt`;
+      const nightlyRes = await this.fetchImpl(nightlyUrl, { redirect: 'follow' });
+      if (nightlyRes.ok) {
+        const nightlyTag = parseLlamaNightlyTag(await nightlyRes.text());
+        if (nightlyTag) return nightlyTag;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
-  private getRuntimeAssetCandidates(tag: string): string[] {
-    if (process.platform === 'win32') {
-      return [`llama-${tag}-bin-win-cpu-x64.zip`];
+  private async fetchLlamaReleaseApiCandidates(): Promise<{
+    candidates: LlamaRuntimeAssetCandidate[];
+    error: Error | null;
+  }> {
+    try {
+      const res = await this.fetchImpl(LLAMA_RELEASES_API_URL, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'PartyVibeIDE',
+        },
+        redirect: 'follow',
+      });
+      if (!res.ok) {
+        return {
+          candidates: [],
+          error: new Error(`Не удалось получить список релизов llama.cpp (HTTP ${res.status})`),
+        };
+      }
+      const data: unknown = await res.json();
+      return {
+        candidates: selectLlamaReleaseCandidates(data, this.platform, this.arch),
+        error: null,
+      };
+    } catch (err) {
+      return {
+        candidates: [],
+        error: err instanceof Error ? err : new Error('Не удалось получить список релизов llama.cpp'),
+      };
     }
-    if (process.platform === 'darwin') {
-      const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-      return [
-        `llama-${tag}-bin-macos-${arch}.tar.gz`,
-        `llama-${tag}-bin-macos-${arch}.zip`,
-      ];
-    }
-    return [`llama-${tag}-bin-ubuntu-x64.tar.gz`, `llama-${tag}-bin-ubuntu-x64.zip`];
   }
 
   async ensureRuntimeDownloaded(
@@ -546,45 +671,98 @@ export class LocalAutocompleteManager {
     }
 
     const promise = (async () => {
-      const tag = await this.resolveLatestLlamaReleaseTag();
-      const candidates = this.getRuntimeAssetCandidates(tag);
       mkdirSync(this.runtimeDir, { recursive: true });
 
+      const triedKeys = new Set<string>();
       let downloadedArchive: string | null = null;
       let lastErr: unknown = null;
 
-      for (const assetName of candidates) {
-        const url = `https://github.com/ggml-org/llama.cpp/releases/download/${tag}/${assetName}`;
-        const archivePath = join(this.baseDir, assetName);
-        try {
-          await this.streamToFile(url, archivePath, (progress) => {
-            onProgress?.({ target: 'runtime', progress: Math.min(0.9, progress * 0.9) });
-          });
-          downloadedArchive = archivePath;
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (existsSync(archivePath)) {
-            try {
-              unlinkSync(archivePath);
-            } catch {
-              // ignore
+      const tryCandidates = async (
+        candidates: LlamaRuntimeAssetCandidate[],
+      ): Promise<string | null> => {
+        for (const candidate of candidates) {
+          const key = `${candidate.tag}/${candidate.assetName}`;
+          if (triedKeys.has(key)) continue;
+          triedKeys.add(key);
+          const archivePath = join(this.baseDir, candidate.assetName);
+          try {
+            await this.streamToFile(
+              candidate.url,
+              archivePath,
+              (progress) => {
+                onProgress?.({ target: 'runtime', progress: Math.min(0.9, progress * 0.9) });
+              },
+              `движок llama.cpp: ${candidate.assetName}`,
+            );
+            return archivePath;
+          } catch (err) {
+            lastErr = err;
+            if (existsSync(archivePath)) {
+              try {
+                unlinkSync(archivePath);
+              } catch {
+                // ignore
+              }
             }
           }
+        }
+        return null;
+      };
+
+      const primaryTag = await this.resolvePrimaryLlamaBuildTag();
+      if (primaryTag) {
+        const primaryCandidates: LlamaRuntimeAssetCandidate[] = getLlamaRuntimeAssetNames(
+          primaryTag,
+          this.platform,
+          this.arch,
+        ).map((assetName) => ({
+          tag: primaryTag,
+          assetName,
+          url: `https://github.com/${LLAMA_REPO}/releases/download/${primaryTag}/${assetName}`,
+        }));
+        downloadedArchive = await tryCandidates(primaryCandidates);
+      }
+
+      if (!downloadedArchive) {
+        const { candidates: apiCandidates, error: apiErr } =
+          await this.fetchLlamaReleaseApiCandidates();
+        if (apiCandidates.length > 0) {
+          downloadedArchive = await tryCandidates(apiCandidates);
+        } else if (!lastErr && apiErr) {
+          lastErr = apiErr;
         }
       }
 
       if (!downloadedArchive) {
+        const isIntelMac = this.platform === 'darwin' && this.arch !== 'arm64';
+        if (isIntelMac) {
+          const prefix =
+            lastErr instanceof Error
+              ? `${lastErr.message}. `
+              : 'Не удалось скачать движок llama.cpp: ';
+          throw new Error(
+            `${prefix}Готовые сборки llama.cpp для macOS Intel (x64) недоступны в последних релизах — используй внешний localhost-сервер (Ollama / LM Studio).`,
+          );
+        }
         throw lastErr instanceof Error
           ? lastErr
-          : new Error('Не удалось скачать движок llama.cpp');
+          : new Error(
+              'Не удалось скачать движок llama.cpp: подходящий архив для текущей платформы не найден в последних релизах',
+            );
       }
 
       const stageDir = join(this.baseDir, `runtime-stage-${Date.now()}`);
       mkdirSync(stageDir, { recursive: true });
       try {
         try {
-          await execFileAsync('tar', ['-xf', downloadedArchive, '-C', stageDir]);
+          // Run tar from the archive directory with relative paths so GNU tar on Windows
+          // does not treat the drive letter as a remote host.
+          const archiveDir = dirname(downloadedArchive);
+          await execFileAsync(
+            'tar',
+            ['-xf', basename(downloadedArchive), '-C', basename(stageDir)],
+            { cwd: archiveDir },
+          );
         } catch (tarErr) {
           if (process.platform === 'win32' && downloadedArchive.endsWith('.zip')) {
             await execFileAsync('powershell.exe', [

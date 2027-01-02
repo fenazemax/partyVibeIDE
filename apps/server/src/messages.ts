@@ -5,6 +5,7 @@ import {
   AgentTypeSchema,
   CollaborationIdSchema,
   PartyThreadSchema,
+  ReviewCommentMetaSchema,
   SessionModeSchema,
   SoundboardSoundIdSchema,
   TerminalChannelSchema,
@@ -140,6 +141,21 @@ const clientMessage = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('side.comment'), worktreeId, anchorType: z.enum(['message', 'diff_line']),
     anchorId: z.string().min(1).max(8192), text: z.string().max(1000), emoji: z.string().max(64).optional(),
+  }),
+  z.object({
+    type: z.literal('review.sync'),
+    ...local,
+    reviewId: id,
+    stale: z.boolean().optional(),
+    comments: list(
+      z.object({
+        id,
+        anchorId: z.string().min(1).max(8192),
+        text: z.string().min(1).max(1000),
+        reviewMeta: ReviewCommentMetaSchema,
+      }),
+      200,
+    ),
   }),
   z.object({ type: z.literal('canvas.stroke'), stroke }),
   z.object({ type: z.literal('canvas.cursor'), worktreeId, ...point }),

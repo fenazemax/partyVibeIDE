@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, Grid3x3, Pencil, Shuffle, Sparkles, X } from 'lucide-react';
 import type { PartySpace } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { flatToolbarButton } from '../utils/flatControls';
 
 export function BingoToggleButton({ space }: { space: PartySpace }) {
   const party = useAdeStore((s) => s.party);
@@ -27,12 +28,8 @@ export function BingoToggleButton({ space }: { space: PartySpace }) {
       type="button"
       disabled={!party?.connected}
       onClick={handleClick}
-      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 disabled:opacity-40 ${
-        bingoOpen
-          ? 'border-[var(--accent)]/70 bg-[var(--accent)]/15 text-[var(--text-primary)]'
-          : hasLine
-            ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/20'
-            : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)]'
+      className={`${flatToolbarButton(bingoOpen)} px-1.5 text-[11.5px] ${
+        !bingoOpen && hasLine ? 'text-[var(--sem-add)] hover:text-[var(--sem-add)]' : ''
       }`}
       title="Бинго вайбкодера 3×3"
     >
@@ -45,7 +42,7 @@ export function BingoToggleButton({ space }: { space: PartySpace }) {
           🎉
         </span>
       ) : (
-        <Grid3x3 className="h-3 w-3 text-[var(--accent)]" />
+        <Grid3x3 className="h-3 w-3" />
       )}
       <span>Бинго</span>
       {card && (

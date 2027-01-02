@@ -3,6 +3,9 @@ import { redactAssignments, sensitivePrompt, StreamRedactor } from './stream-red
 export { sensitivePrompt };
 export * from './user-facing-error.js';
 export * from './github-watcher.js';
+export * from './review.js';
+import type { ReviewCommentMeta } from './review.js';
+export * from './workflows.js';
 
 export const AgentTypeSchema = z.enum([
   'claude',
@@ -34,6 +37,8 @@ export interface UnifiedSessionRecord {
   sessionKind?: SessionKind;
   helperStatus?: HelperStatus | null;
   helperSummary?: string | null;
+  workflowRunId?: string | null;
+  workflowStepId?: string | null;
   handoffGroupId: string;
   parentSessionId?: string | null;
   handoffSourceMode?: SessionMode | null;
@@ -438,6 +443,22 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     ...agentEventFields,
+    type: z.literal('workflow_update'),
+    workflowRunId: z.string(),
+    workflowName: z.string(),
+    workflowScope: z.enum(['project', 'global']),
+    trigger: z.enum(['manual', 'turn_finished']),
+    status: z.enum(['queued', 'running', 'done', 'failed', 'stopped', 'interrupted']),
+    phase: z.string().optional(),
+    stepsTotal: z.number().int().nonnegative(),
+    stepsDone: z.number().int().nonnegative(),
+    stepsRunning: z.number().int().nonnegative(),
+    summary: z.string().optional(),
+    error: z.string().optional(),
+    durationMs: z.number().optional(),
+  }),
+  z.object({
+    ...agentEventFields,
     type: z.literal('agent_media'),
     mediaId: CollaborationIdSchema,
     kind: z.enum(['image', 'video']),
@@ -765,12 +786,75 @@ export interface RemoteWorktree {
 export const MAX_VOICE_NOTE_DURATION_MS = 60_000;
 export const MAX_VOICE_NOTE_BYTES = 1_200_000;
 
+export const PARTY_EMOJI_MAX_PER_SPACE = 50;
+export const PARTY_EMOJI_MAX_SOURCE_BYTES = 1024 * 1024;
+export const PARTY_EMOJI_MAX_OUTPUT_BYTES = 256 * 1024;
+export const PARTY_EMOJI_MAX_DIMENSION = 128;
+export const PARTY_EMOJI_NAME_RE = /^[a-zA-Z0-9_]{2,32}$/;
+
+export interface PartyEmoji {
+  id: string;
+  spaceId: string;
+  name: string;
+  mimeType: 'image/webp';
+  animated: boolean;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  createdById: string;
+  createdByHandle: string;
+  createdAt: number;
+}
+
+export function isValidPartyEmojiName(name: string): boolean {
+  return PARTY_EMOJI_NAME_RE.test(name);
+}
+
+export function canDeletePartyEmoji(
+  spaceOwnerId: string,
+  emojiCreatorId: string,
+  actorUserId: string,
+): boolean {
+  return actorUserId === spaceOwnerId || actorUserId === emojiCreatorId;
+}
+
+export const MAX_PARTY_CHAT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_PARTY_CHAT_ATTACHMENTS = 5;
+export const DEFAULT_PARTY_FILE_TTL_MS = 5 * 24 * 60 * 60 * 1000; // 5 days
+export const DEFAULT_PARTY_SPACE_FILES_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MiB
+export const PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE =
+  'Файл удалён (срок хранения 5 дней истёк)';
+
 export interface PartyVoiceNote {
   id: string;
   durationMs: number;
   mimeType: string;
   sizeBytes: number;
   waveform: number[];
+}
+
+export interface PartyChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+  expiresAt: number;
+  expired?: boolean;
+  textPreview?: string;
+}
+
+export interface PartyFileUploadProgressEvent {
+  uploadId: string;
+  spaceId: string;
+  fileName: string;
+  loadedBytes: number;
+  totalBytes: number;
+}
+
+export function isPartyChatImageMime(mimeType: string): boolean {
+  const clean = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(clean);
 }
 
 export interface PartyChatMessage {
@@ -781,6 +865,7 @@ export interface PartyChatMessage {
   authorColor: string;
   text: string;
   voiceNote?: PartyVoiceNote;
+  attachments?: PartyChatAttachment[];
   createdAt: number;
 }
 
@@ -900,6 +985,7 @@ export interface SideComment {
   text: string;
   emoji?: string;
   createdAt: number;
+  reviewMeta?: ReviewCommentMeta;
 }
 
 export const SpaceRoleSchema = z.enum(['owner', 'admin', 'moderator', 'member']);
@@ -1124,6 +1210,7 @@ export interface PartySpace {
   members: PartyUser[];
   worktrees: RemoteWorktree[];
   chatMessages: PartyChatMessage[];
+  emojis?: PartyEmoji[];
   voiceParticipants?: VoiceParticipant[];
   predictionState?: SpacePredictionState;
   bingoCard?: PartyBingoCard | null;
@@ -1215,6 +1302,19 @@ export type PartyWsClientMsg =
       anchorId: string;
       text: string;
       emoji?: string;
+    }
+  | {
+      type: 'review.sync';
+      spaceId: string;
+      localWorktreeId: string;
+      reviewId: string;
+      stale?: boolean;
+      comments: Array<{
+        id: string;
+        anchorId: string;
+        text: string;
+        reviewMeta: ReviewCommentMeta;
+      }>;
     }
   | { type: 'canvas.stroke'; stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'> }
   | { type: 'canvas.cursor'; worktreeId: string; x: number; y: number }
@@ -1423,7 +1523,10 @@ export type PartyWsServerMsg =
     }
   | { type: 'pty.clear'; worktreeId: string; channel?: TerminalChannel }
   | { type: 'party.chat'; message: PartyChatMessage }
+  | { type: 'party.emoji.added'; spaceId: string; emoji: PartyEmoji }
+  | { type: 'party.emoji.deleted'; spaceId: string; emojiId: string }
   | { type: 'side.comment'; comment: SideComment }
+  | { type: 'review.comments'; worktreeId: string; comments: SideComment[] }
   | { type: 'canvas.stroke'; stroke: CanvasStroke }
   | { type: 'canvas.cursor'; cursor: CanvasCursor }
   | { type: 'canvas.clear'; worktreeId: string }
@@ -1720,6 +1823,23 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
         ...(preview ? { previewDataUrl: preview } : {}),
       };
     }
+    case 'helper_update':
+      return {
+        ...event,
+        ...(event.summary !== undefined
+          ? { summary: redactAssignments(redactSecrets(event.summary)) }
+          : {}),
+      };
+    case 'workflow_update':
+      return {
+        ...event,
+        ...(event.summary !== undefined
+          ? { summary: redactAssignments(redactSecrets(event.summary)) }
+          : {}),
+        ...(event.error !== undefined
+          ? { error: redactAssignments(redactSecrets(event.error)) }
+          : {}),
+      };
     case 'context_compaction':
       return {
         ...event,

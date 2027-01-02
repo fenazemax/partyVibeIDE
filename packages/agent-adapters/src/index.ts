@@ -1850,13 +1850,25 @@ function extractContextUsageEvent(
   if (!usage) return null;
   const inputTokens = asNonNegInt(usage.input_tokens ?? usage.inputTokens ?? usage.input);
   const outputTokens = asNonNegInt(usage.output_tokens ?? usage.outputTokens ?? usage.output);
-  const cacheReadTokens = asNonNegInt(
-    usage.cache_read_input_tokens ??
-      usage.cacheReadInputTokens ??
-      usage.cacheReadTokens ??
-      usage.cached_input_tokens ??
-      usage.cacheRead,
+  const inputDetails =
+    usage.input_tokens_details && typeof usage.input_tokens_details === 'object'
+      ? (usage.input_tokens_details as Record<string, unknown>)
+      : undefined;
+  const anthropicCacheRead = asNonNegInt(
+    usage.cache_read_input_tokens ?? usage.cacheReadInputTokens,
   );
+  const genericCacheRead = asNonNegInt(
+    usage.cacheReadTokens ?? usage.cachedReadTokens ?? usage.cacheRead,
+  );
+  // OpenAI/Codex `input_tokens` already includes cached prompt tokens, whereas
+  // Anthropic reports cache read/write separately from `input_tokens`.
+  const openAiCachedInput = asNonNegInt(
+    usage.cached_input_tokens ??
+      usage.cachedInputTokens ??
+      inputDetails?.cached_tokens ??
+      inputDetails?.cachedTokens,
+  );
+  const cacheReadTokens = anthropicCacheRead ?? genericCacheRead ?? openAiCachedInput;
   const cacheWriteTokens = asNonNegInt(
     usage.cache_creation_input_tokens ??
       usage.cacheCreationInputTokens ??
@@ -1865,13 +1877,14 @@ function extractContextUsageEvent(
   );
   const reasoningTokens = asNonNegInt(usage.reasoning_tokens ?? usage.reasoningTokens ?? usage.reasoning);
   const explicitTotal = asNonNegInt(usage.total_tokens ?? usage.totalTokens ?? usage.used);
-  const sum =
+  // Context fill is the prompt of the latest model request: input + cache.
+  // Generated output/reasoning and an OpenAI cached-token subset (already
+  // included in `input_tokens`) must not inflate it.
+  const promptTokens =
     (inputTokens ?? 0) +
-    (cacheReadTokens ?? 0) +
-    (cacheWriteTokens ?? 0) +
-    (outputTokens ?? 0) +
-    (reasoningTokens ?? 0);
-  const usedTokens = sum > 0 ? sum : explicitTotal;
+    (anthropicCacheRead ?? genericCacheRead ?? 0) +
+    (cacheWriteTokens ?? 0);
+  const usedTokens = promptTokens > 0 ? promptTokens : explicitTotal;
   if (usedTokens === undefined) return null;
 
   const rawWindow =
@@ -1897,6 +1910,7 @@ function extractContextUsageEvent(
 export interface AgentOutputParserState {
   jsonStream?: boolean;
   streamedAssistantText?: string;
+  lastContextUsage?: Extract<AgentEvent, { type: 'context_usage' }>;
 }
 
 export function parseAgentOutputLine(
@@ -2311,7 +2325,10 @@ export function parseAgentOutputLine(
           ts,
           model: typeof msg.model === 'string' ? msg.model : undefined,
         });
-        if (usageEv) events.push(usageEv);
+        if (usageEv) {
+          if (state) state.lastContextUsage = usageEv;
+          events.push(usageEv);
+        }
         return events;
       }
 
@@ -2454,12 +2471,33 @@ export function parseAgentOutputLine(
             }
           }
         }
-        const usageEv = extractContextUsageEvent(
+        const rawUsageEv = extractContextUsageEvent(
           (obj.usage && typeof obj.usage === 'object'
             ? (obj.usage as Record<string, unknown>)
             : modelUsageObj) ?? undefined,
           { id: makeId(), ts, model: modelName, contextWindow: modelWindow },
         );
+        let usageEv = rawUsageEv;
+        if (
+          state?.lastContextUsage &&
+          (rawUsageEv || modelWindow !== undefined || modelName !== undefined)
+        ) {
+          // Claude/Codex `result` usage is accumulated over the whole query.
+          // Keep the last request's context fill and only merge result metadata.
+          const last = state.lastContextUsage;
+          const contextWindow = modelWindow ?? rawUsageEv?.contextWindow ?? last.contextWindow;
+          const model = modelName ?? last.model;
+          usageEv = {
+            ...last,
+            id: makeId(),
+            ts,
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(model ? { model } : {}),
+          };
+          state.lastContextUsage = usageEv;
+        } else if (usageEv && state) {
+          state.lastContextUsage = usageEv;
+        }
         if (usageEv) events.push(usageEv);
         if (typeof obj.result === 'string') {
           events.push({

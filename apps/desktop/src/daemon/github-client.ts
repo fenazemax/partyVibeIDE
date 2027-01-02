@@ -3,7 +3,30 @@ import {
   type GitHubIssueComment,
   type GitHubIssueSummary,
   type GitHubTokenCheckResult,
+  type GitHubWatcherMergeMethod,
 } from '@partyvibe/shared';
+
+export class GitHubApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string, message: string) {
+    super(message);
+    this.name = 'GitHubApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export function isGitHubPermissionError(err: unknown): boolean {
+  if (err instanceof GitHubApiError) {
+    return err.status === 401 || err.status === 403;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /GitHub API (?:401|403)\b|Resource not accessible by personal access token|Must have (?:push|write|admin) access/i.test(
+    msg,
+  );
+}
 
 export interface GitHubClientOptions {
   getToken: () => string | null;
@@ -15,6 +38,35 @@ export interface GitHubClientOptions {
 export interface GitHubPullRequestResult {
   number: number;
   htmlUrl: string;
+}
+
+export interface GitHubPullRequestState {
+  number: number;
+  htmlUrl: string;
+  state: 'open' | 'closed' | string;
+  merged: boolean;
+  mergedAt: string | null;
+  headSha: string | null;
+  headRef: string | null;
+  draft?: boolean;
+  baseRef?: string | null;
+  mergeable?: boolean | null;
+  mergeableState?: string | null;
+}
+
+export interface GitHubWorkflowRunSummary {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  htmlUrl: string;
+  headSha: string;
+}
+
+export interface GitHubMergePullRequestResult {
+  merged: boolean;
+  sha?: string;
+  message?: string;
 }
 
 interface RawGitHubIssue {
@@ -43,6 +95,47 @@ interface RawGitHubComment {
 interface RawGitHubPullRequest {
   number: number;
   html_url?: string;
+  state?: string;
+  merged?: boolean;
+  merged_at?: string | null;
+  draft?: boolean;
+  mergeable?: boolean | null;
+  mergeable_state?: string | null;
+  head?: {
+    sha?: string;
+    ref?: string;
+  } | null;
+  base?: {
+    ref?: string;
+  } | null;
+}
+
+interface RawGitHubWorkflowRun {
+  id: number;
+  name?: string;
+  display_title?: string;
+  status?: string;
+  conclusion?: string | null;
+  html_url?: string;
+  head_sha?: string;
+}
+
+interface RawGitHubWorkflowRunsResponse {
+  total_count?: number;
+  workflow_runs?: RawGitHubWorkflowRun[];
+}
+
+interface RawGitHubMergeResponse {
+  merged?: boolean;
+  sha?: string;
+  message?: string;
+}
+
+function encodeGitRefPath(refName: string): string {
+  return refName
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
 }
 
 function splitRepoFullName(repoFullName: string): { owner: string; repo: string } {
@@ -116,7 +209,10 @@ export class GitHubClient {
       } catch {
         // use raw snippet
       }
-      throw new Error(
+      const safeDetail = sanitizeGitHubTokenFromText(detail || response.statusText, token);
+      throw new GitHubApiError(
+        response.status,
+        safeDetail,
         sanitizeGitHubTokenFromText(
           `GitHub API ${response.status}: ${detail || response.statusText}`,
           token,
@@ -236,6 +332,104 @@ export class GitHubClient {
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments`,
       { method: 'POST', body: { body } },
     );
+  }
+
+  async getPullRequest(
+    repoFullName: string,
+    pullNumber: number,
+  ): Promise<GitHubPullRequestState | null> {
+    const { owner, repo } = splitRepoFullName(repoFullName);
+    const res = await this.request<RawGitHubPullRequest>(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${pullNumber}`,
+      { allow404: true },
+    );
+    if (res.status === 404 || !res.data || typeof res.data.number !== 'number') {
+      return null;
+    }
+    return {
+      number: res.data.number,
+      htmlUrl: res.data.html_url ?? '',
+      state: res.data.state ?? 'open',
+      merged: Boolean(res.data.merged || res.data.merged_at),
+      mergedAt: res.data.merged_at ?? null,
+      headSha: res.data.head?.sha?.trim() || null,
+      headRef: res.data.head?.ref?.trim() || null,
+      ...(res.data.draft ? { draft: true } : {}),
+      ...(res.data.base?.ref?.trim() ? { baseRef: res.data.base.ref.trim() } : {}),
+      ...(res.data.mergeable !== undefined ? { mergeable: res.data.mergeable } : {}),
+      ...(res.data.mergeable_state !== undefined
+        ? {
+            mergeableState: res.data.mergeable_state
+              ? res.data.mergeable_state.trim().toLowerCase()
+              : null,
+          }
+        : {}),
+    };
+  }
+
+  async listWorkflowRunsForCommit(
+    repoFullName: string,
+    headSha: string,
+  ): Promise<GitHubWorkflowRunSummary[]> {
+    const sha = headSha.trim();
+    if (!sha) return [];
+    const { owner, repo } = splitRepoFullName(repoFullName);
+    const res = await this.request<RawGitHubWorkflowRunsResponse>(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`,
+    );
+    const runs = Array.isArray(res.data?.workflow_runs) ? res.data.workflow_runs : [];
+    return runs.map((run) => ({
+      id: run.id,
+      name: run.name?.trim() || run.display_title?.trim() || `Workflow #${run.id}`,
+      status: (run.status ?? '').trim().toLowerCase(),
+      conclusion: run.conclusion ? run.conclusion.trim().toLowerCase() : null,
+      htmlUrl: run.html_url ?? '',
+      headSha: run.head_sha?.trim() || sha,
+    }));
+  }
+
+  async mergePullRequest(
+    repoFullName: string,
+    pullNumber: number,
+    params: {
+      sha: string;
+      mergeMethod: GitHubWatcherMergeMethod;
+    },
+  ): Promise<GitHubMergePullRequestResult> {
+    const { owner, repo } = splitRepoFullName(repoFullName);
+    const res = await this.request<RawGitHubMergeResponse>(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${pullNumber}/merge`,
+      {
+        method: 'PUT',
+        body: {
+          sha: params.sha,
+          merge_method: params.mergeMethod,
+        },
+      },
+    );
+    return {
+      merged: Boolean(res.data?.merged ?? true),
+      ...(res.data?.sha ? { sha: res.data.sha } : {}),
+      ...(res.data?.message ? { message: res.data.message } : {}),
+    };
+  }
+
+  async deleteBranch(repoFullName: string, branchName: string): Promise<boolean> {
+    const cleanBranch = branchName.trim().replace(/^refs\/heads\//, '');
+    if (!cleanBranch) return false;
+    const { owner, repo } = splitRepoFullName(repoFullName);
+    try {
+      const res = await this.request(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeGitRefPath(cleanBranch)}`,
+        { method: 'DELETE', allow404: true },
+      );
+      return res.status !== 404;
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.status === 422 && /reference does not exist/i.test(err.detail)) {
+        return false;
+      }
+      throw err;
+    }
   }
 
   async findOpenPullRequestByHead(

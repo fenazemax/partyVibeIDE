@@ -24,8 +24,26 @@ export type RuntimeRequest =
       client: string;
       id: string;
       title?: string;
-      binding?: { account: string; model: string; modelName: string; effort: Effort };
+      binding?: {
+        account: string;
+        model: string;
+        modelName: string;
+        effort: Effort;
+        supportedEfforts?: string[];
+      };
       messages?: Array<{ role: 'user' | 'assistant'; text: string; created?: number }>;
+    }
+  | {
+      type: 'hydrate-efforts';
+      client: string;
+      session: string;
+      account: string;
+      model: string;
+      nextModel?: string;
+      modelName?: string;
+      effort?: Effort;
+      supportedEfforts: string[];
+      defaultEffort?: string;
     }
   | { type: 'command'; client: string; input: Record<string, unknown> };
 export type RuntimeResponse =
@@ -159,6 +177,18 @@ port.on('message', ({ data }: { data: RuntimeRequest }) => {
         title: data.title,
         binding: data.binding,
         messages: data.messages,
+      });
+      break;
+    case 'hydrate-efforts':
+      runtime.hydrateBindingEfforts(data.client, {
+        session: data.session,
+        account: data.account,
+        model: data.model,
+        nextModel: data.nextModel,
+        modelName: data.modelName,
+        effort: data.effort,
+        supportedEfforts: data.supportedEfforts,
+        defaultEffort: data.defaultEffort,
       });
       break;
     case 'command':

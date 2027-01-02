@@ -4,6 +4,24 @@ export type GitHubWatcherCliAgent = Exclude<AgentType, 'pty'>;
 export type GitHubIssueDifficulty = 'easy' | 'medium' | 'hard';
 export type GitHubWatcherEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export type GitHubWatcherTaskStatus = 'running' | 'done' | 'failed' | 'interrupted';
+export type GitHubWatcherTaskFailedStage = 'prepare' | 'agent' | 'commit' | 'push' | 'pr';
+export type GitHubWatcherPrState = 'open' | 'merged' | 'closed';
+export type GitHubWatcherWorktreeCleanupState = 'removed' | 'skipped';
+export type GitHubWatcherMergeMethod = 'squash' | 'merge' | 'rebase';
+export type GitHubWatcherAutoMergeState =
+  | 'waiting_ci'
+  | 'ci_failed'
+  | 'resolving_conflicts'
+  | 'conflict_failed'
+  | 'merged'
+  | 'error';
+export type GitHubWatcherMainRepoSyncState = 'updated' | 'up_to_date' | 'warning' | 'error';
+
+export const GITHUB_WATCHER_VALID_MERGE_METHODS: readonly GitHubWatcherMergeMethod[] = [
+  'squash',
+  'merge',
+  'rebase',
+] as const;
 
 export const GITHUB_WATCHER_VALID_AGENTS: readonly GitHubWatcherCliAgent[] = [
   'claude',
@@ -31,6 +49,8 @@ export const GITHUB_WATCHER_LABELS = {
   IN_PROGRESS: 'agent:in-progress',
   DONE: 'agent:done',
   FAILED: 'agent:failed',
+  CI_FAILED: 'agent:ci-failed',
+  CONFLICTS: 'agent:conflicts',
   REJECTED: 'agent:rejected',
   HOLD: 'agent:hold',
 } as const;
@@ -39,6 +59,8 @@ export const GITHUB_WATCHER_STATUS_LABELS: readonly string[] = [
   GITHUB_WATCHER_LABELS.IN_PROGRESS,
   GITHUB_WATCHER_LABELS.DONE,
   GITHUB_WATCHER_LABELS.FAILED,
+  GITHUB_WATCHER_LABELS.CI_FAILED,
+  GITHUB_WATCHER_LABELS.CONFLICTS,
   GITHUB_WATCHER_LABELS.REJECTED,
   GITHUB_WATCHER_LABELS.HOLD,
 ] as const;
@@ -78,6 +100,10 @@ export interface GitHubWatcherSettings {
   taskTimeoutMinutes: number;
   pickupDelaySeconds: number;
   openPrAsDraft: boolean;
+  runGitHooksOnPush: boolean;
+  cleanupMergedWorktrees: boolean;
+  autoMergePrs: boolean;
+  autoMergeMethod: GitHubWatcherMergeMethod;
   trustedCommentLogins: string[];
   repos: GitHubWatchedRepoConfig[];
   difficultyRoutes: Record<GitHubIssueDifficulty, GitHubDifficultyRoute>;
@@ -109,7 +135,19 @@ export interface GitHubWatcherTaskRecord {
   status: GitHubWatcherTaskStatus;
   prUrl?: string;
   prNumber?: number;
+  prState?: GitHubWatcherPrState;
+  autoMergeState?: GitHubWatcherAutoMergeState;
+  autoMergeMessage?: string;
+  autoMergeCheckedSha?: string;
+  autoMergedAt?: number;
+  conflictResolveAttempts?: number;
+  mainRepoSyncState?: GitHubWatcherMainRepoSyncState;
+  mainRepoSyncMessage?: string;
+  worktreeCleanupState?: GitHubWatcherWorktreeCleanupState;
+  worktreeCleanupReason?: string;
+  worktreeCleanedAt?: number;
   error?: string;
+  failedStage?: GitHubWatcherTaskFailedStage;
   startedAt: number;
   updatedAt: number;
   finishedAt?: number;
@@ -174,6 +212,10 @@ export const DEFAULT_GITHUB_WATCHER_SETTINGS: GitHubWatcherSettings = {
   taskTimeoutMinutes: 30,
   pickupDelaySeconds: 0,
   openPrAsDraft: false,
+  runGitHooksOnPush: false,
+  cleanupMergedWorktrees: true,
+  autoMergePrs: false,
+  autoMergeMethod: 'squash',
   trustedCommentLogins: [],
   repos: [],
   difficultyRoutes: {
@@ -493,7 +535,7 @@ export function resolveIssueRouting(
 }
 
 export function formatWatcherMarker(meta: {
-  kind: 'started' | 'handoff' | 'done' | 'failed' | 'pr';
+  kind: 'started' | 'handoff' | 'done' | 'failed' | 'pr' | 'ci-failed' | 'conflicts';
   issueNumber: number;
   provider?: string;
   model?: string;
@@ -578,6 +620,49 @@ export function buildIssueAgentPrompt(params: {
   return lines.join('\n');
 }
 
+export function buildConflictResolutionPrompt(params: {
+  repoFullName: string;
+  issueNumber: number;
+  issueTitle: string;
+  prNumber: number;
+  prUrl?: string;
+  baseBranch: string;
+  branchName: string;
+  conflictedFiles: readonly string[];
+  hasAgentsMd: boolean;
+}): string {
+  const lines: string[] = [
+    `Ты работаешь автономно над разрешением merge-конфликтов в Pull Request #${params.prNumber} (issue #${params.issueNumber}: ${params.issueTitle}) в репозитории ${params.repoFullName}.`,
+  ];
+  if (params.prUrl) {
+    lines.push(`Ссылка на PR: ${params.prUrl}`);
+  }
+  lines.push(
+    `Ветка PR: \`${params.branchName}\`, целевая ветка: \`origin/${params.baseBranch}\`.`,
+    '',
+    'Наблюдатель PartyVibeIDE уже выполнил `git fetch origin` и запустил `git merge origin/' +
+      params.baseBranch +
+      '`, который остановился на конфликтах в следующих файлах:',
+    ...params.conflictedFiles.map((file) => `- \`${file}\``),
+    '',
+    '## Правила выполнения',
+  );
+  if (params.hasAgentsMd) {
+    lines.push(
+      '- Обязательно соблюдай правила и проверки из `AGENTS.md` в корне репозитория.',
+    );
+  }
+  lines.push(
+    '- Разреши все конфликты мерджа аккуратно, сохранив как функциональность этого PR, так и актуальные изменения из `' +
+      params.baseBranch +
+      '`.',
+    '- Убедись, что не осталось конфликтных маркеров (`<<<<<<<`, `=======`, `>>>>>>>`) и неразрешённых файлов (`git status` / `git diff --name-only --diff-filter=U`).',
+    '- Не выполняй `git merge --abort`, `git reset --hard`, `git rebase` или `git push` — после твоего завершения наблюдатель сам завершит merge-коммит (если ты ещё не закоммитил его) и запушит ветку.',
+    '- Прогони релевантные тесты, линт и typecheck, чтобы убедиться, что мердж ничего не сломал.',
+  );
+  return lines.join('\n');
+}
+
 const GITHUB_TOKEN_PATTERNS = [
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
@@ -612,6 +697,17 @@ export function normalizeGitHubWatcherSettings(
   base.taskTimeoutMinutes = clampInt(input.taskTimeoutMinutes, base.taskTimeoutMinutes, 5, 240);
   base.pickupDelaySeconds = clampInt(input.pickupDelaySeconds, base.pickupDelaySeconds, 0, 3600);
   base.openPrAsDraft = Boolean(input.openPrAsDraft);
+  base.runGitHooksOnPush = Boolean(input.runGitHooksOnPush);
+  base.cleanupMergedWorktrees =
+    typeof input.cleanupMergedWorktrees === 'boolean'
+      ? input.cleanupMergedWorktrees
+      : base.cleanupMergedWorktrees;
+  base.autoMergePrs = Boolean(input.autoMergePrs);
+  base.autoMergeMethod =
+    input.autoMergeMethod &&
+    GITHUB_WATCHER_VALID_MERGE_METHODS.includes(input.autoMergeMethod)
+      ? input.autoMergeMethod
+      : base.autoMergeMethod;
 
   if (Array.isArray(input.trustedCommentLogins)) {
     base.trustedCommentLogins = Array.from(

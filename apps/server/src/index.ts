@@ -1,15 +1,20 @@
 import Fastify, { LogController } from 'fastify';
 import websocket from '@fastify/websocket';
 import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import type { WebSocket } from 'ws';
 import {
   AgentEventRedactor,
   canModerateVoice,
   formatDisplayHandle,
+  MAX_PARTY_CHAT_ATTACHMENTS,
+  PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE,
   REMOTE_TERMINAL_BUFFER_LIMIT,
   redactDraft,
   type CanvasPin,
   type CanvasStroke,
+  type PartyChatAttachment,
+  type PartyChatMessage,
   type PartyWsClientMsg,
   type PartyWsServerMsg,
   type StreamInfo,
@@ -25,6 +30,12 @@ import { BingoManager } from './bingo.js';
 import { BackseatManager } from './backseat.js';
 import { SoundboardRateLimiter } from './soundboard.js';
 import { VOICE_NOTE_TTL_MS, VoiceNoteStore } from './voice-notes.js';
+import { convertEmojiToWebp, makePartyEmojiId, PartyEmojiStore } from './emojis.js';
+import {
+  isValidPartyFileId,
+  PartyFileStore,
+  resolvePartyFileConfig,
+} from './party-files.js';
 
 const PORT = Number(process.env.PORT ?? 4780);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -33,11 +44,37 @@ const SHUTDOWN_GRACE_MS = 3_000;
 
 const store = new PartyServerStore(DATA_DIR);
 const voiceNoteStore = new VoiceNoteStore(DATA_DIR);
+const emojiStore = new PartyEmojiStore(DATA_DIR);
+const partyFileConfig = resolvePartyFileConfig(process.env);
+const partyFileStore = new PartyFileStore(DATA_DIR, partyFileConfig);
+
+function cleanupEvictedChatMessage(evicted: PartyChatMessage): void {
+  if (evicted.voiceNote) {
+    voiceNoteStore.deleteNote(evicted.spaceId, evicted.voiceNote.id);
+  }
+  for (const att of evicted.attachments ?? []) {
+    partyFileStore.deleteFile(evicted.spaceId, att.id);
+  }
+}
+
+function runPartyFileCleanup(now = Date.now()): void {
+  partyFileStore.cleanupExpired(store.getActiveChatFileIds(), now);
+  store.markExpiredChatAttachments(now, (spaceId, fileId) => !partyFileStore.hasLiveFile(spaceId, fileId, now));
+}
+
+const isChatFileAlive = (spaceId: string, fileId: string, now: number): boolean =>
+  partyFileStore.hasLiveFile(spaceId, fileId, now);
+
 voiceNoteStore.cleanupExpired(store.getActiveVoiceNoteIds());
+runPartyFileCleanup();
 const voiceNoteCleanupTimer = setInterval(() => {
   voiceNoteStore.cleanupExpired(store.getActiveVoiceNoteIds());
 }, 30 * 60 * 1000);
 voiceNoteCleanupTimer.unref();
+const partyFileCleanupTimer = setInterval(() => {
+  runPartyFileCleanup();
+}, partyFileConfig.cleanupIntervalMs);
+partyFileCleanupTimer.unref();
 let shuttingDown = false;
 
 // Live presence & routing maps (bounded in-memory caches)
@@ -312,6 +349,7 @@ function broadcastStateToUsers(userIds: Iterable<string>): void {
       watchersByWorktree,
       watcherActivityByUser,
       streamByWorktree,
+      isChatFileAlive,
     );
     if (snapshot) {
       for (const sp of snapshot.spaces) {
@@ -438,6 +476,7 @@ app.post<{ Body: { username?: string; password?: string } }>('/auth/login', asyn
     watchersByWorktree,
     watcherActivityByUser,
     streamByWorktree,
+    isChatFileAlive,
   );
   return { token: result.token, snapshot };
 });
@@ -452,6 +491,7 @@ app.get('/me', async (req, reply) => {
     watchersByWorktree,
     watcherActivityByUser,
     streamByWorktree,
+    isChatFileAlive,
   );
   if (!snapshot) return reply.code(404).send({ error: 'User not found' });
   return { snapshot };
@@ -476,11 +516,13 @@ app.post<{
   if (!saved.ok) {
     return reply.code(saved.status).send({ error: saved.error });
   }
-  const chatMsg = store.addPartyChatMessage(space.id, userId, '', saved.voiceNote, (evicted) => {
-    if (evicted.voiceNote) {
-      voiceNoteStore.deleteNote(evicted.spaceId, evicted.voiceNote.id);
-    }
-  });
+  const chatMsg = store.addPartyChatMessage(
+    space.id,
+    userId,
+    '',
+    saved.voiceNote,
+    cleanupEvictedChatMessage,
+  );
   if (!chatMsg) {
     voiceNoteStore.deleteNote(space.id, saved.voiceNote.id);
     return reply.code(400).send({ error: 'Could not save voice message' });
@@ -528,6 +570,346 @@ app.get<{ Params: { spaceId: string; noteId: string } }>(
   },
 );
 
+// Encapsulated plugin for streaming raw binary uploads without Fastify buffering the body.
+await app.register(async (filesApp) => {
+  filesApp.removeAllContentTypeParsers();
+  filesApp.addContentTypeParser('*', (_req, payload, done) => {
+    done(null, payload);
+  });
+  filesApp.setErrorHandler((err, _req, reply) => {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode === 413) {
+      const maxMb = Math.round(partyFileConfig.maxFileBytes / (1024 * 1024));
+      return reply.code(413).send({
+        error: `Файл превышает максимальный размер (${maxMb} МБ)`,
+      });
+    }
+    return reply.code(statusCode && statusCode >= 400 ? statusCode : 500).send({
+      error: (err as Error).message || 'Ошибка загрузки файла',
+    });
+  });
+
+  filesApp.post<{ Params: { spaceId: string } }>(
+    '/spaces/:spaceId/files',
+    {
+      bodyLimit: partyFileConfig.maxFileBytes,
+      preParsing: async (req, reply, payload) => {
+        const userId = extractAuthUserId(req.headers.authorization);
+        if (!userId) {
+          return reply.code(401).send({ error: 'Unauthorized' });
+        }
+        const space = store.getSpaceById(req.params.spaceId);
+        if (!space || !space.memberIds.includes(userId)) {
+          return reply.code(403).send({ error: 'Forbidden' });
+        }
+        return payload;
+      },
+    },
+    async (req, reply) => {
+      const userId = extractAuthUserId(req.headers.authorization);
+      if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+      const space = store.getSpaceById(req.params.spaceId);
+      if (!space || !space.memberIds.includes(userId)) {
+        return reply.code(403).send({ error: 'Forbidden' });
+      }
+
+      const rawLength = req.headers['content-length'];
+      const declaredLength =
+        typeof rawLength === 'string' && rawLength.trim() !== '' ? Number(rawLength) : undefined;
+      const rawName = Array.isArray(req.headers['x-file-name'])
+        ? req.headers['x-file-name'][0]
+        : req.headers['x-file-name'];
+      const rawMime = Array.isArray(req.headers['x-file-mime'])
+        ? req.headers['x-file-mime'][0]
+        : (req.headers['x-file-mime'] ?? req.headers['content-type']);
+
+      const saved = await partyFileStore.saveStream(space.id, userId, req.body as Readable, {
+        fileName: rawName ?? 'file',
+        mimeType: rawMime,
+        declaredLength,
+      });
+      if (!saved.ok) {
+        return reply.code(saved.status).send({ error: saved.error });
+      }
+      return reply.code(201).send({ ok: true, attachment: saved.attachment });
+    },
+  );
+});
+
+app.delete<{ Params: { spaceId: string; fileId: string } }>(
+  '/spaces/:spaceId/files/:fileId',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const space = store.getSpaceById(req.params.spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    const meta = partyFileStore.getMetadata(space.id, req.params.fileId);
+    if (!meta || meta.spaceId !== space.id) {
+      return reply.code(404).send({ error: 'Файл не найден' });
+    }
+    if (meta.uploaderId !== userId || store.findChatAttachment(space.id, req.params.fileId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    partyFileStore.deleteFile(space.id, req.params.fileId);
+    return { ok: true };
+  },
+);
+
+app.post<{
+  Params: { spaceId: string };
+  Body: { text?: string; attachmentIds?: string[] };
+}>('/spaces/:spaceId/messages', async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+  const space = store.getSpaceById(req.params.spaceId);
+  if (!space || !space.memberIds.includes(userId)) {
+    return reply.code(403).send({ error: 'Forbidden' });
+  }
+
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (text.length > 2000) {
+    return reply.code(400).send({ error: 'Сообщение ограничено 2000 символами' });
+  }
+
+  const rawIds = req.body?.attachmentIds;
+  const attachmentIds: string[] = [];
+  if (rawIds !== undefined) {
+    if (!Array.isArray(rawIds) || rawIds.length > MAX_PARTY_CHAT_ATTACHMENTS) {
+      return reply
+        .code(400)
+        .send({ error: `Максимум ${MAX_PARTY_CHAT_ATTACHMENTS} файлов в одном сообщении` });
+    }
+    const seen = new Set<string>();
+    for (const rawId of rawIds) {
+      if (typeof rawId !== 'string' || !isValidPartyFileId(rawId) || seen.has(rawId)) {
+        return reply.code(400).send({ error: 'Некорректный идентификатор вложения' });
+      }
+      seen.add(rawId);
+      attachmentIds.push(rawId);
+    }
+  }
+
+  if (!text.trim() && attachmentIds.length === 0) {
+    return reply.code(400).send({ error: 'Сообщение пустое' });
+  }
+
+  const now = Date.now();
+  const attachments: PartyChatAttachment[] = [];
+  for (const fileId of attachmentIds) {
+    const meta = partyFileStore.getMetadata(space.id, fileId);
+    if (!meta || meta.spaceId !== space.id || !partyFileStore.hasLiveFile(space.id, fileId, now)) {
+      return reply.code(404).send({ error: 'Вложение не найдено или уже удалено' });
+    }
+    if (meta.uploaderId !== userId) {
+      return reply.code(403).send({ error: 'Нельзя прикрепить чужой файл' });
+    }
+    if (store.findChatAttachment(space.id, fileId)) {
+      return reply.code(400).send({ error: 'Файл уже прикреплён к другому сообщению' });
+    }
+    attachments.push({
+      id: meta.id,
+      name: meta.name,
+      mimeType: meta.mimeType,
+      sizeBytes: meta.sizeBytes,
+      createdAt: meta.createdAt,
+      expiresAt: meta.expiresAt,
+      ...(meta.textPreview ? { textPreview: meta.textPreview } : {}),
+    });
+  }
+
+  const chatMsg = store.addPartyChatMessage(
+    space.id,
+    userId,
+    text,
+    undefined,
+    cleanupEvictedChatMessage,
+    attachments,
+  );
+  if (!chatMsg) {
+    return reply.code(400).send({ error: 'Не удалось сохранить сообщение' });
+  }
+  const author = store.getUserById(userId);
+  for (const memberId of space.memberIds) {
+    const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+    sendToUser(memberId, {
+      type: 'party.chat',
+      message: {
+        ...chatMsg,
+        authorHandle: author
+          ? store.getPublicHandle(author, viewerAnon)
+          : formatDisplayHandle(chatMsg.authorHandle, viewerAnon),
+      },
+    });
+  }
+  return reply.code(201).send({ ok: true, message: chatMsg });
+});
+
+app.get<{ Params: { spaceId: string; fileId: string } }>(
+  '/spaces/:spaceId/files/:fileId',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const space = store.getSpaceById(req.params.spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+
+    const now = Date.now();
+    const record = store.findChatAttachment(space.id, req.params.fileId);
+    if (record && (record.attachment.expired || now >= record.attachment.expiresAt)) {
+      partyFileStore.deleteFile(space.id, req.params.fileId);
+      store.markChatAttachmentExpired(space.id, req.params.fileId);
+      return reply
+        .code(410)
+        .send({ error: PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE, expired: true });
+    }
+
+    const opened = partyFileStore.openDownload(space.id, req.params.fileId, now);
+    if (!opened.ok) {
+      if (opened.status === 410) {
+        store.markChatAttachmentExpired(space.id, req.params.fileId);
+      } else if (record) {
+        store.markChatAttachmentExpired(space.id, req.params.fileId);
+        return reply
+          .code(410)
+          .send({ error: PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE, expired: true });
+      }
+      return reply
+        .code(opened.status)
+        .send({ error: opened.error, ...(opened.expired ? { expired: true } : {}) });
+    }
+
+    reply.header('Content-Type', opened.safeContentType);
+    reply.header('Content-Disposition', opened.contentDisposition);
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
+    reply.header('Content-Length', String(opened.meta.sizeBytes));
+    reply.header('Cache-Control', 'private, max-age=3600');
+    return reply.send(opened.stream);
+  },
+);
+
+app.get<{ Params: { spaceId: string } }>(
+  '/spaces/:spaceId/emojis',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const space = store.getSpaceById(req.params.spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    return { emojis: store.listPartyEmojis(space.id, userId) };
+  },
+);
+
+app.post<{
+  Params: { spaceId: string };
+  Body: { name?: string; imageBase64?: string };
+}>('/spaces/:spaceId/emojis', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
+  const userId = extractAuthUserId(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+  const space = store.getSpaceById(req.params.spaceId);
+  if (!space || !space.memberIds.includes(userId)) {
+    return reply.code(403).send({ error: 'Forbidden' });
+  }
+  const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
+  const validation = store.validateNewPartyEmoji(space.id, userId, rawName);
+  if (!validation.ok) {
+    return reply.code(validation.status).send({ error: validation.error });
+  }
+  if (typeof req.body?.imageBase64 !== 'string' || req.body.imageBase64.length === 0) {
+    return reply.code(400).send({ error: 'Отсутствует файл изображения' });
+  }
+  const cleanBase64 = req.body.imageBase64.includes(',')
+    ? req.body.imageBase64.slice(req.body.imageBase64.indexOf(',') + 1)
+    : req.body.imageBase64;
+  const sourceBuf = Buffer.from(cleanBase64, 'base64');
+  const converted = await convertEmojiToWebp(sourceBuf);
+  if (!converted.ok) {
+    return reply.code(converted.status).send({ error: converted.error });
+  }
+
+  const emojiId = makePartyEmojiId();
+  if (!emojiStore.saveEmojiFile(space.id, emojiId, converted.buffer)) {
+    return reply.code(500).send({ error: 'Не удалось сохранить файл смайлика' });
+  }
+  const added = store.addPartyEmoji(space.id, userId, {
+    id: emojiId,
+    name: validation.cleanName,
+    animated: converted.animated,
+    width: converted.width,
+    height: converted.height,
+    sizeBytes: converted.sizeBytes,
+  });
+  if (!added.ok) {
+    emojiStore.deleteEmojiFile(space.id, emojiId);
+    return reply.code(added.status).send({ error: added.error });
+  }
+
+  const creator = store.getUserById(userId);
+  for (const memberId of space.memberIds) {
+    const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+    sendToUser(memberId, {
+      type: 'party.emoji.added',
+      spaceId: space.id,
+      emoji: {
+        ...added.emoji,
+        createdByHandle: creator
+          ? store.getPublicHandle(creator, viewerAnon)
+          : formatDisplayHandle(added.emoji.createdByHandle, viewerAnon),
+      },
+    });
+  }
+  return { ok: true, emoji: added.emoji };
+});
+
+app.get<{ Params: { spaceId: string; emojiId: string } }>(
+  '/spaces/:spaceId/emojis/:emojiId',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const space = store.getSpaceById(req.params.spaceId);
+    if (!space || !space.memberIds.includes(userId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    const meta = store.getPartyEmoji(space.id, req.params.emojiId);
+    if (!meta) {
+      return reply.code(404).send({ error: 'Смайлик не найден' });
+    }
+    const data = emojiStore.readEmojiFile(space.id, meta.id);
+    if (!data) {
+      return reply.code(404).send({ error: 'Файл смайлика не найден' });
+    }
+    reply.header('Content-Type', 'image/webp');
+    reply.header('Cache-Control', 'private, max-age=31536000, immutable');
+    return reply.send(data);
+  },
+);
+
+app.delete<{ Params: { spaceId: string; emojiId: string } }>(
+  '/spaces/:spaceId/emojis/:emojiId',
+  async (req, reply) => {
+    const userId = extractAuthUserId(req.headers.authorization);
+    if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
+    const res = store.deletePartyEmoji(req.params.spaceId, req.params.emojiId, userId);
+    if (!res.ok) {
+      return reply.code(res.status).send({ error: res.error });
+    }
+    emojiStore.deleteEmojiFile(req.params.spaceId, req.params.emojiId);
+    for (const memberId of res.memberIds) {
+      sendToUser(memberId, {
+        type: 'party.emoji.deleted',
+        spaceId: req.params.spaceId,
+        emojiId: req.params.emojiId,
+      });
+    }
+    return { ok: true };
+  },
+);
+
+
 app.patch<{
   Body: {
     username?: string;
@@ -562,6 +944,7 @@ app.patch<{
     watchersByWorktree,
     watcherActivityByUser,
     streamByWorktree,
+    isChatFileAlive,
   );
   return { snapshot };
 });
@@ -647,6 +1030,8 @@ app.delete<{ Params: { spaceId: string } }>('/spaces/:spaceId', async (req, repl
   if (!userId) return reply.code(401).send({ error: 'Unauthorized' });
   const res = store.deleteSpace(userId, req.params.spaceId);
   if (!res.ok) return reply.code(400).send({ error: res.error });
+  partyFileStore.deleteSpaceFiles(req.params.spaceId);
+  emojiStore.deleteSpaceEmojis(req.params.spaceId);
   voiceBySpace.delete(req.params.spaceId);
   pruneLiveState();
   broadcastStateToUsers(res.affectedUserIds ?? [userId]);
@@ -712,7 +1097,7 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       socket.send(JSON.stringify({ type: 'error', message: 'Relay restarting' }));
       return;
     }
-    if (msg.type === 'party.chat' || msg.type === 'side.comment' || msg.type === 'agent.event' ||
+    if (msg.type === 'party.chat' || msg.type === 'side.comment' || msg.type === 'review.sync' || msg.type === 'agent.event' ||
         (msg.type === 'agent.draft' && msg.text) || msg.type === 'exec.request' ||
         msg.type === 'rpc.request' || msg.type === 'tunnel.http.req' || msg.type === 'voice.join' ||
         msg.type === 'stream.status' || msg.type === 'canvas.stroke' || msg.type === 'canvas.pin.add' ||
@@ -956,11 +1341,13 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
     }
 
     if (msg.type === 'party.chat') {
-      const chatMsg = store.addPartyChatMessage(msg.spaceId, userId, msg.text, undefined, (evicted) => {
-        if (evicted.voiceNote) {
-          voiceNoteStore.deleteNote(evicted.spaceId, evicted.voiceNote.id);
-        }
-      });
+      const chatMsg = store.addPartyChatMessage(
+        msg.spaceId,
+        userId,
+        msg.text,
+        undefined,
+        cleanupEvictedChatMessage,
+      );
       if (!chatMsg) return;
       const space = store.getSpaceById(msg.spaceId);
       if (!space) return;
@@ -1351,6 +1738,33 @@ app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, (socket
       if (!space) return;
       for (const memberId of space.memberIds) {
         sendToUser(memberId, { type: 'side.comment', comment });
+      }
+      return;
+    }
+
+    if (msg.type === 'review.sync') {
+      const source = store.findPublication(userId, msg.spaceId, msg.localWorktreeId);
+      if (!source || source.visibility === 'private' || store.publisher(source.id) !== socket) {
+        return;
+      }
+      const space = store.getSpaceById(source.spaceId);
+      if (!space || !space.memberIds.includes(userId)) return;
+      const created = store.replaceReviewComments(userId, source.id, msg.comments);
+      if (!created) return;
+      const author = store.getUserById(userId);
+      for (const memberId of space.memberIds) {
+        const viewerAnon = Boolean(store.getUserById(memberId)?.anonymousMode);
+        const commentsForViewer = created.map((c) => ({
+          ...c,
+          authorHandle: author
+            ? store.getPublicHandle(author, viewerAnon)
+            : formatDisplayHandle(c.authorHandle, viewerAnon),
+        }));
+        sendToUser(memberId, {
+          type: 'review.comments',
+          worktreeId: source.id,
+          comments: commentsForViewer,
+        });
       }
       return;
     }
@@ -1941,6 +2355,8 @@ function startDesktopReleaseWatcher(): void {
 function shutdown(signal: NodeJS.Signals | 'approved-update'): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(voiceNoteCleanupTimer);
+  clearInterval(partyFileCleanupTimer);
   if (releaseWatchTimer) clearInterval(releaseWatchTimer);
   predictions.dispose();
   restart.cancel();
