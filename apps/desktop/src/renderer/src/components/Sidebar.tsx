@@ -79,6 +79,18 @@ import {
   flatTabButton,
   flatToolbarButton,
 } from '../utils/flatControls';
+import {
+  spaceBodyClass,
+  spaceContainerClass,
+  spaceHeaderButtonClass,
+  spaceHeaderClass,
+  spaceListClass,
+  worktreeContainerClass,
+  worktreeHeaderClass,
+  worktreeListClass,
+  worktreeSessionCreatorClass,
+  worktreeSessionsTreeClass,
+} from '../utils/sidebarCards';
 
 const SPACE_ROLE_BADGE: Partial<Record<SpaceRole, { label: string; className: string }>> = {
   owner: { label: 'Овнер', className: 'bg-[var(--accent)]/15 text-[var(--accent)]' },
@@ -240,6 +252,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
     setToast,
     sidebarSection,
     setSidebarSection,
+    sidebarCards,
     partyChatPoppedOut,
     partyChatUnread,
   } = useAdeStore();
@@ -667,7 +680,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                             </form>
                           )}
 
-                          <div className="space-y-1.5">
+                          <div className={worktreeListClass(sidebarCards)}>
                         {linkedPeers(party, projectLinks, proj.id).map((peer) => (
                           <div key={peer.id} className="px-1 py-0.5">
                             <button type="button" onClick={() => void selectRemoteWorktree(peer)}
@@ -688,7 +701,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                           const activeSid = activeSessionIdByWorktree[wt.id];
 
                           return (
-                            <div key={wt.id} className="space-y-0.5">
+                            <div key={wt.id} className={worktreeContainerClass(sidebarCards, isActive)}>
                               {/* Worktree row header */}
                               <div
                                 onClick={() => void selectWorktree(wt)}
@@ -704,7 +717,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                     y: Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8)),
                                   });
                                 }}
-                                className={`group flex cursor-pointer items-start justify-between gap-1.5 px-2 py-1.5 ${flatListRow(isActive)}`}
+                                className={worktreeHeaderClass(sidebarCards, isActive)}
                               >
                                 <div className="flex min-w-0 flex-1 items-start gap-2">
                                   <span
@@ -790,7 +803,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                               {creatingSessionForWt === wt.id && (
                                 <div
                                   onClick={(e) => e.stopPropagation()}
-                                  className="flex items-center gap-1 pl-4 pr-1 py-1"
+                                  className={worktreeSessionCreatorClass(sidebarCards)}
                                 >
                                   {(
                                     [
@@ -817,7 +830,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
 
                               {/* Agent chat sessions tree */}
                               {sessions.length > 0 && (
-                                <div className="space-y-0.5 pl-3">
+                                <div className={worktreeSessionsTreeClass(sidebarCards)}>
                                   {buildSessionTree(sessions).map(({ session: sess, depth }) => {
                                     const isSessActive = isActive && activeSid === sess.id;
                                     const mode = sess.mode ?? 'chat';
@@ -1127,7 +1140,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                     Создай пространство или войди по коду друга.
                   </div>
                 ) : (
-                  <div className="space-y-3">
+                  <div className={spaceListClass(sidebarCards)}>
                     {party.spaces.map((sp) => {
                       const isActiveSpace = sp.id === party.activeSpaceId;
                       const isCollapsed = collapsedSpaces[sp.id] ?? !isActiveSpace;
@@ -1135,9 +1148,9 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                       const menuOpen = openSpaceMenuId === sp.id;
 
                       return (
-                        <div key={sp.id} className="space-y-1.5">
-                          {/* Flat Space Header */}
-                          <div className="relative flex items-center justify-between gap-1">
+                        <div key={sp.id} className={spaceContainerClass(sidebarCards, isActiveSpace)}>
+                          {/* Space Header */}
+                          <div className={spaceHeaderClass(sidebarCards)}>
                             <button
                               type="button"
                               onClick={() => {
@@ -1151,7 +1164,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                   }));
                                 }
                               }}
-                              className={`flex min-w-0 flex-1 items-center gap-2 px-1.5 py-1 text-left ${flatListRow(isActiveSpace)}`}
+                              className={spaceHeaderButtonClass(sidebarCards, isActiveSpace)}
                             >
                               <span
                                 className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold ${
@@ -1280,9 +1293,9 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                             )}
                           </div>
 
-                          {/* Space Body (flat, no nested cards) */}
+                          {/* Space Body (flat inner rows; optional card wrapper on space container) */}
                           {!isCollapsed && (
-                            <div className="space-y-2.5 pl-1 pt-1">
+                            <div className={spaceBodyClass(sidebarCards)}>
                               <button
                                 type="button"
                                 onClick={() =>
