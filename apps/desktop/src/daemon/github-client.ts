@@ -50,6 +50,8 @@ export interface GitHubPullRequestState {
   headRef: string | null;
   draft?: boolean;
   baseRef?: string | null;
+  mergeable?: boolean | null;
+  mergeableState?: string | null;
 }
 
 export interface GitHubWorkflowRunSummary {
@@ -97,6 +99,8 @@ interface RawGitHubPullRequest {
   merged?: boolean;
   merged_at?: string | null;
   draft?: boolean;
+  mergeable?: boolean | null;
+  mergeable_state?: string | null;
   head?: {
     sha?: string;
     ref?: string;
@@ -352,6 +356,14 @@ export class GitHubClient {
       headRef: res.data.head?.ref?.trim() || null,
       ...(res.data.draft ? { draft: true } : {}),
       ...(res.data.base?.ref?.trim() ? { baseRef: res.data.base.ref.trim() } : {}),
+      ...(res.data.mergeable !== undefined ? { mergeable: res.data.mergeable } : {}),
+      ...(res.data.mergeable_state !== undefined
+        ? {
+            mergeableState: res.data.mergeable_state
+              ? res.data.mergeable_state.trim().toLowerCase()
+              : null,
+          }
+        : {}),
     };
   }
 

@@ -956,6 +956,17 @@ export function GitHubWatcherSettingsSection() {
                             CI упал
                           </span>
                         )}
+                        {task.prState !== 'merged' && task.autoMergeState === 'resolving_conflicts' && (
+                          <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                            <Loader2 className="size-3 animate-spin" />
+                            Решает конфликты
+                          </span>
+                        )}
+                        {task.prState !== 'merged' && task.autoMergeState === 'conflict_failed' && (
+                          <span className="inline-flex items-center rounded bg-[var(--sem-warn)]/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--sem-warn)]">
+                            Конфликты
+                          </span>
+                        )}
                         {task.prState !== 'merged' && task.autoMergeState === 'error' && (
                           <span className="inline-flex items-center rounded bg-[var(--sem-del)]/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--sem-del)]">
                             Ошибка автомерджа
@@ -1028,7 +1039,9 @@ export function GitHubWatcherSettingsSection() {
                       className={`font-mono-code text-[11px] ${
                         task.autoMergeState === 'ci_failed' || task.autoMergeState === 'error'
                           ? 'text-[var(--sem-del)]'
-                          : 'text-[var(--text-muted)]'
+                          : task.autoMergeState === 'conflict_failed'
+                            ? 'text-[var(--sem-warn)]'
+                            : 'text-[var(--text-muted)]'
                       }`}
                     >
                       {task.autoMergeMessage}

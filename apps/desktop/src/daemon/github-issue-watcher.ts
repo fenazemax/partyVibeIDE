@@ -1,4 +1,5 @@
 import {
+  buildConflictResolutionPrompt,
   buildIssueAgentPrompt,
   filterTrustedIssueComments,
   formatWatcherMarker,
@@ -24,12 +25,17 @@ import {
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
 import {
+  abortWorktreeMerge,
   deleteLocalBranch,
+  finalizeConflictResolutionMerge,
   getWorktreeCleanupSafety,
   isManagedWorktreePath,
   normalizeGitBranchName,
+  prepareWorktreeForConflictResolution,
   removeWorktree,
   syncMainCloneFastForward,
+  type ConflictMergeFinalizeResult,
+  type ConflictWorktreePrepareResult,
   type MainCloneSyncResult,
   type WorktreeCleanupSafetyResult,
 } from './git-service';
@@ -46,6 +52,15 @@ import {
 const MAX_STORED_TASKS = 50;
 const MAX_ERROR_LOG_CHARS = 1800;
 const MAX_LISTED_MODELS = 25;
+const MAX_CONFLICT_RESOLVE_ATTEMPTS = 2;
+
+function isPullRequestConflicted(pr: GitHubPullRequestState): boolean {
+  if (pr.mergeableState === 'dirty') return true;
+  if (pr.mergeable === false && (!pr.mergeableState || pr.mergeableState === 'dirty')) {
+    return true;
+  }
+  return false;
+}
 
 interface ActiveRoute {
   provider: GitHubWatcherCliAgent;
@@ -176,6 +191,20 @@ export interface GitHubIssueWatcherDeps {
     baseBranch: string,
     githubToken?: string | null,
   ) => Promise<MainCloneSyncResult>;
+  prepareWorktreeForConflictResolution?: (
+    repoPath: string,
+    opts: {
+      worktreePath?: string;
+      branchName: string;
+      baseBranch: string;
+      githubToken?: string | null;
+    },
+  ) => Promise<ConflictWorktreePrepareResult>;
+  finalizeConflictResolutionMerge?: (
+    worktreePath: string,
+    baseBranch: string,
+  ) => Promise<ConflictMergeFinalizeResult>;
+  abortWorktreeMerge?: (worktreePath: string) => Promise<void>;
   hasAgentsMd: (worktreePath: string) => boolean;
   createSession: (opts: {
     worktreeId: string;
@@ -551,6 +580,7 @@ export class GitHubIssueWatcher {
         task.branchName.startsWith('agent/') &&
         task.prState !== 'merged' &&
         task.prState !== 'closed' &&
+        task.autoMergeState !== 'resolving_conflicts' &&
         !this.activeRuns.has(task.id),
     );
 
@@ -607,6 +637,17 @@ export class GitHubIssueWatcher {
 
       const headSha = pr.headSha?.trim();
       if (!headSha) continue;
+
+      if (isPullRequestConflicted(pr)) {
+        await this.scheduleConflictResolution({
+          task,
+          project,
+          pr,
+          headSha,
+          settings,
+        });
+        continue;
+      }
 
       if (task.autoMergeState === 'ci_failed' && task.autoMergeCheckedSha === headSha) {
         continue;
@@ -754,6 +795,20 @@ export class GitHubIssueWatcher {
           this.updateTaskInPlace(updated);
           continue;
         }
+        if (err instanceof GitHubApiError && err.status === 405) {
+          this.log(
+            'warn',
+            `Auto-merge: PR #${pr.number} for ${task.id} returned 405 (not mergeable); triggering conflict resolution`,
+          );
+          await this.scheduleConflictResolution({
+            task,
+            project,
+            pr,
+            headSha,
+            settings,
+          });
+          continue;
+        }
         const message = isGitHubPermissionError(err)
           ? `Недостаточно прав токена для мерджа PR: требуются права Contents: write и Pull requests: write (${detail})`
           : `Не удалось смерджить PR #${pr.number}: ${detail}`;
@@ -874,6 +929,451 @@ export class GitHubIssueWatcher {
       delete updated.autoMergeMessage;
       this.updateTaskInPlace(updated);
     }
+  }
+
+  private async scheduleConflictResolution(opts: {
+    task: GitHubWatcherTaskRecord;
+    project: ProjectRecord;
+    pr: GitHubPullRequestState;
+    headSha: string;
+    settings: GitHubWatcherSettings;
+  }): Promise<void> {
+    const { task, project, pr, headSha, settings } = opts;
+
+    if (
+      (task.autoMergeState === 'conflict_failed' || task.autoMergeState === 'waiting_ci') &&
+      task.autoMergeCheckedSha === headSha
+    ) {
+      return;
+    }
+    if (this.activeRuns.has(task.id)) return;
+
+    const attempts = task.conflictResolveAttempts ?? 0;
+    if (attempts >= MAX_CONFLICT_RESOLVE_ATTEMPTS) {
+      const message = `Исчерпан лимит авторазрешения конфликтов (${MAX_CONFLICT_RESOLVE_ATTEMPTS} попытки) — требуется ручное вмешательство`;
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        reason: message,
+        commentBody: `В PR обнаружены конфликты с \`${task.baseBranch}\`, но исчерпан лимит автоматических попыток (${MAX_CONFLICT_RESOLVE_ATTEMPTS}). Пожалуйста, разрешите конфликты вручную.`,
+      });
+      return;
+    }
+
+    if (this.activeRuns.size >= settings.maxConcurrent) {
+      this.log(
+        'info',
+        `Auto-merge: conflict detected on PR #${pr.number} for ${task.id}, waiting for free concurrent slot`,
+      );
+      return;
+    }
+
+    const attemptNumber = attempts + 1;
+    const runPromise = this.resolvePullRequestConflicts({
+      task,
+      project,
+      pr,
+      headSha,
+      settings,
+      attemptNumber,
+    })
+      .catch((err) => {
+        this.log(
+          'error',
+          `Unhandled conflict resolution error for ${task.id}: ${this.safeError(err)}`,
+        );
+      })
+      .finally(() => {
+        this.activeRuns.delete(task.id);
+        this.emitState();
+      });
+
+    this.activeRuns.set(task.id, runPromise);
+  }
+
+  private async failConflictResolution(opts: {
+    task: GitHubWatcherTaskRecord;
+    prNumber: number;
+    headSha: string;
+    reason: string;
+    commentBody?: string;
+    worktreePathToAbort?: string;
+  }): Promise<void> {
+    const abortFn = this.deps.abortWorktreeMerge ?? abortWorktreeMerge;
+    if (opts.worktreePathToAbort) {
+      await abortFn(opts.worktreePathToAbort).catch(() => {});
+    }
+
+    const safeReason = truncateErrorTail(
+      sanitizeGitHubTokenFromText(opts.reason, this.deps.getToken()),
+      MAX_ERROR_LOG_CHARS,
+    );
+    const marker = formatWatcherMarker({
+      kind: 'conflicts',
+      issueNumber: opts.task.issueNumber,
+      provider: opts.task.provider,
+      model: opts.task.model,
+    });
+    const body = sanitizeGitHubTokenFromText(
+      `${opts.commentBody ?? safeReason}\n\n${marker}`,
+      this.deps.getToken(),
+    );
+
+    try {
+      await this.deps.github.addLabels(opts.task.repoFullName, opts.prNumber, [
+        GITHUB_WATCHER_LABELS.CONFLICTS,
+      ]);
+    } catch (err) {
+      this.log(
+        'warn',
+        `Conflicts: failed to add ${GITHUB_WATCHER_LABELS.CONFLICTS} label on PR #${opts.prNumber} for ${opts.task.id}: ${this.safeError(err)}`,
+      );
+    }
+    try {
+      await this.deps.github.createIssueComment(opts.task.repoFullName, opts.prNumber, body);
+    } catch (err) {
+      this.log(
+        'warn',
+        `Conflicts: failed to post failure comment on PR #${opts.prNumber} for ${opts.task.id}: ${this.safeError(err)}`,
+      );
+    }
+
+    this.log('warn', `Conflicts: ${opts.task.id} PR #${opts.prNumber}: ${safeReason}`);
+    const latest = this.tasks.find((t) => t.id === opts.task.id) ?? opts.task;
+    this.updateTaskInPlace({
+      ...latest,
+      autoMergeState: 'conflict_failed',
+      autoMergeCheckedSha: opts.headSha,
+      autoMergeMessage: safeReason,
+      updatedAt: this.now(),
+    });
+  }
+
+  private async resolvePullRequestConflicts(opts: {
+    task: GitHubWatcherTaskRecord;
+    project: ProjectRecord;
+    pr: GitHubPullRequestState;
+    headSha: string;
+    settings: GitHubWatcherSettings;
+    attemptNumber: number;
+  }): Promise<void> {
+    const { project, pr, headSha, settings, attemptNumber } = opts;
+    let task: GitHubWatcherTaskRecord = {
+      ...opts.task,
+      autoMergeState: 'resolving_conflicts',
+      autoMergeCheckedSha: headSha,
+      conflictResolveAttempts: attemptNumber,
+      autoMergeMessage: `Разрешение конфликтов (попытка ${attemptNumber}/${MAX_CONFLICT_RESOLVE_ATTEMPTS})…`,
+      updatedAt: this.now(),
+    };
+    this.updateTaskInPlace(task);
+
+    try {
+      await this.deps.github.addLabels(task.repoFullName, pr.number, [
+        GITHUB_WATCHER_LABELS.CONFLICTS,
+      ]);
+    } catch (err) {
+      this.log(
+        'warn',
+        `Conflicts: failed to add ${GITHUB_WATCHER_LABELS.CONFLICTS} label on PR #${pr.number} for ${task.id}: ${this.safeError(err)}`,
+      );
+    }
+
+    const prepareFn =
+      this.deps.prepareWorktreeForConflictResolution ?? prepareWorktreeForConflictResolution;
+    const finalizeFn =
+      this.deps.finalizeConflictResolutionMerge ?? finalizeConflictResolutionMerge;
+
+    let prep: ConflictWorktreePrepareResult;
+    try {
+      prep = await prepareFn(project.rootPath, {
+        worktreePath: task.worktreePath,
+        branchName: task.branchName,
+        baseBranch: task.baseBranch,
+        githubToken: this.deps.getToken(),
+      });
+    } catch (err) {
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        reason: `Ошибка подготовки worktree для разрешения конфликтов: ${this.safeError(err)}`,
+      });
+      return;
+    }
+
+    const prepGitLog = prep.gitOutput ? `\n${prep.gitOutput}` : '';
+    this.log(
+      prep.status === 'failed' || prep.status === 'dirty' ? 'warn' : 'info',
+      `Conflicts: prepare for ${task.id} PR #${pr.number} -> ${prep.status}: ${prep.message}${prepGitLog}`,
+    );
+
+    if (prep.worktreePath && prep.worktreePath !== task.worktreePath) {
+      task = {
+        ...task,
+        worktreePath: prep.worktreePath,
+        worktreeId: `${project.id}:${prep.worktreePath.toLowerCase()}`,
+        updatedAt: this.now(),
+      };
+      delete task.worktreeCleanupState;
+      delete task.worktreeCleanupReason;
+      delete task.worktreeCleanedAt;
+      this.updateTaskInPlace(task);
+      this.deps.onWorktreesChanged?.(project.id);
+    }
+
+    if (prep.status === 'dirty' || prep.status === 'failed' || !prep.worktreePath) {
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        reason: prep.message,
+        commentBody: `Не удалось автоматически подготовить разрешение конфликтов для \`${task.branchName}\`:\n\n${prep.message}`,
+      });
+      return;
+    }
+
+    const wtPath = prep.worktreePath;
+    const wtId = task.worktreeId ?? `${project.id}:${wtPath.toLowerCase()}`;
+
+    if (prep.status === 'merged_cleanly') {
+      try {
+        await this.deps.pushWorktreeBranch(wtPath, task.branchName, this.deps.getToken(), {
+          noVerify: !settings.runGitHooksOnPush,
+        });
+      } catch (err) {
+        const detail = truncateErrorTail(this.safeError(err), MAX_ERROR_LOG_CHARS);
+        await this.failConflictResolution({
+          task,
+          prNumber: pr.number,
+          headSha,
+          reason: `Не удалось запушить ветку ${task.branchName} после мерджа ${task.baseBranch}: ${detail}`,
+          commentBody: `Ветка \`origin/${task.baseBranch}\` вмерджена без конфликтов, но не удалось запушить \`${task.branchName}\`:\n\n${formatCodeBlock(detail)}`,
+        });
+        return;
+      }
+
+      await this.deps.github
+        .removeLabel(task.repoFullName, pr.number, GITHUB_WATCHER_LABELS.CONFLICTS)
+        .catch(() => {});
+      const marker = formatWatcherMarker({
+        kind: 'conflicts',
+        issueNumber: task.issueNumber,
+        provider: task.provider,
+        model: task.model,
+      });
+      await this.deps.github
+        .createIssueComment(
+          task.repoFullName,
+          pr.number,
+          `Ветка \`origin/${task.baseBranch}\` вмерджена в \`${task.branchName}\` без конфликтов и запушена. Ждём CI для автомерджа.\n\n${marker}`,
+        )
+        .catch(() => {});
+
+      const updated: GitHubWatcherTaskRecord = {
+        ...task,
+        autoMergeState: 'waiting_ci',
+        autoMergeCheckedSha: headSha,
+        updatedAt: this.now(),
+      };
+      delete updated.autoMergeMessage;
+      this.updateTaskInPlace(updated);
+      return;
+    }
+
+    // prep.status === 'conflicts': launch agent to resolve conflicts.
+    let activeRoute: ActiveRoute = {
+      provider: task.provider,
+      ...(task.model ? { model: task.model } : {}),
+      ...(task.effort ? { effort: task.effort } : {}),
+    };
+
+    const readinessError = await this.checkRouteReadiness(activeRoute);
+    if (readinessError) {
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        worktreePathToAbort: wtPath,
+        reason: `Не удалось запустить агента для разрешения конфликтов: ${readinessError}`,
+      });
+      return;
+    }
+
+    const startMarker = formatWatcherMarker({
+      kind: 'conflicts',
+      issueNumber: task.issueNumber,
+      provider: activeRoute.provider,
+      model: activeRoute.model,
+    });
+    const modelNote = activeRoute.model ? ` (модель \`${activeRoute.model}\`)` : '';
+    await this.deps.github
+      .createIssueComment(
+        task.repoFullName,
+        pr.number,
+        [
+          `Обнаружены конфликты мерджа с \`origin/${task.baseBranch}\` (попытка ${attemptNumber}/${MAX_CONFLICT_RESOLVE_ATTEMPTS}). Передано агенту \`${activeRoute.provider}\`${modelNote}.`,
+          '',
+          'Конфликтные файлы:',
+          ...prep.conflictedFiles.map((f) => `- \`${f}\``),
+          '',
+          startMarker,
+        ].join('\n'),
+      )
+      .catch(() => {});
+
+    const prompt = buildConflictResolutionPrompt({
+      repoFullName: task.repoFullName,
+      issueNumber: task.issueNumber,
+      issueTitle: task.issueTitle,
+      prNumber: pr.number,
+      prUrl: task.prUrl ?? pr.htmlUrl,
+      baseBranch: task.baseBranch,
+      branchName: task.branchName,
+      conflictedFiles: prep.conflictedFiles,
+      hasAgentsMd: this.deps.hasAgentsMd(wtPath),
+    });
+
+    let session = this.deps.createSession({
+      worktreeId: wtId,
+      title: `Конфликты PR #${pr.number}: ${task.issueTitle}`.slice(0, 72),
+      agentType: activeRoute.provider,
+      model: activeRoute.model,
+      effort: activeRoute.effort,
+    });
+    task = { ...task, sessionId: session.id, updatedAt: this.now() };
+    this.updateTaskInPlace(task);
+
+    let outcome = await this.executeAgentWithTimeout({
+      session,
+      cwd: wtPath,
+      prompt,
+      timeoutMs: Math.max(1, settings.taskTimeoutMinutes) * 60_000,
+    });
+
+    if (
+      outcome.status === 'error' &&
+      this.canFallback(settings, activeRoute) &&
+      isGitHubWatcherLimitError(`${outcome.reason ?? ''}\n${outcome.logSnippet}`)
+    ) {
+      const fallback = settings.fallbackRoute;
+      const fallbackRoute: ActiveRoute = {
+        provider: fallback.provider,
+        ...(fallback.model.trim() ? { model: fallback.model.trim() } : {}),
+        ...(fallback.effort ? { effort: fallback.effort } : {}),
+      };
+      const fallbackReadinessError = await this.checkRouteReadiness(fallbackRoute);
+      if (!fallbackReadinessError) {
+        activeRoute = fallbackRoute;
+        session = this.deps.createSession({
+          worktreeId: wtId,
+          title: `Конфликты PR #${pr.number}: ${task.issueTitle}`.slice(0, 72),
+          agentType: activeRoute.provider,
+          model: activeRoute.model,
+          effort: activeRoute.effort,
+        });
+        task = { ...task, sessionId: session.id, updatedAt: this.now() };
+        this.updateTaskInPlace(task);
+
+        outcome = await this.executeAgentWithTimeout({
+          session,
+          cwd: wtPath,
+          prompt,
+          timeoutMs: Math.max(1, settings.taskTimeoutMinutes) * 60_000,
+        });
+      }
+    }
+
+    if (outcome.status !== 'idle') {
+      const snippet = outcome.logSnippet
+        ? `\n\nПоследний вывод:\n${formatCodeBlock(outcome.logSnippet)}`
+        : '';
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        worktreePathToAbort: wtPath,
+        reason: `Агент не смог разрешить конфликты: ${outcome.reason || 'ошибка выполнения'}`,
+        commentBody: `Агент \`${activeRoute.provider}\` не смог разрешить конфликты в \`${task.branchName}\`: ${outcome.reason || 'ошибка выполнения'}${snippet}`,
+      });
+      return;
+    }
+
+    let finalize: ConflictMergeFinalizeResult;
+    try {
+      finalize = await finalizeFn(wtPath, task.baseBranch);
+    } catch (err) {
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        worktreePathToAbort: wtPath,
+        reason: `Ошибка завершения merge-коммита: ${this.safeError(err)}`,
+      });
+      return;
+    }
+
+    const finGitLog = finalize.gitOutput ? `\n${finalize.gitOutput}` : '';
+    this.log(
+      finalize.ok ? 'info' : 'warn',
+      `Conflicts: finalize for ${task.id} PR #${pr.number} -> ok=${finalize.ok}: ${finalize.message}${finGitLog}`,
+    );
+
+    if (!finalize.ok) {
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        worktreePathToAbort: wtPath,
+        reason: finalize.message,
+        commentBody: `После работы агента \`${activeRoute.provider}\` не удалось завершить мердж с \`origin/${task.baseBranch}\`:\n\n${finalize.message}`,
+      });
+      return;
+    }
+
+    try {
+      await this.deps.pushWorktreeBranch(wtPath, task.branchName, this.deps.getToken(), {
+        noVerify: !settings.runGitHooksOnPush,
+      });
+    } catch (err) {
+      const detail = truncateErrorTail(this.safeError(err), MAX_ERROR_LOG_CHARS);
+      await this.failConflictResolution({
+        task,
+        prNumber: pr.number,
+        headSha,
+        reason: `Конфликты разрешены, но не удалось запушить ${task.branchName}: ${detail}`,
+        commentBody: `Конфликты разрешены агентом \`${activeRoute.provider}\`, но не удалось запушить ветку \`${task.branchName}\`:\n\n${formatCodeBlock(detail)}`,
+      });
+      return;
+    }
+
+    await this.deps.github
+      .removeLabel(task.repoFullName, pr.number, GITHUB_WATCHER_LABELS.CONFLICTS)
+      .catch(() => {});
+
+    const doneMarker = formatWatcherMarker({
+      kind: 'conflicts',
+      issueNumber: task.issueNumber,
+      provider: activeRoute.provider,
+      model: activeRoute.model,
+    });
+    await this.deps.github
+      .createIssueComment(
+        task.repoFullName,
+        pr.number,
+        `Конфликты с \`origin/${task.baseBranch}\` разрешены агентом \`${activeRoute.provider}\` и запушены в \`${task.branchName}\`. Ждём CI для автомерджа.\n\n${doneMarker}`,
+      )
+      .catch(() => {});
+
+    const updated: GitHubWatcherTaskRecord = {
+      ...task,
+      autoMergeState: 'waiting_ci',
+      autoMergeCheckedSha: headSha,
+      updatedAt: this.now(),
+    };
+    delete updated.autoMergeMessage;
+    this.updateTaskInPlace(updated);
   }
 
   private async cleanupMergedTaskWorktrees(
@@ -1284,6 +1784,7 @@ export class GitHubIssueWatcher {
     delete task.autoMergeMessage;
     delete task.autoMergeCheckedSha;
     delete task.autoMergedAt;
+    delete task.conflictResolveAttempts;
     delete task.mainRepoSyncState;
     delete task.mainRepoSyncMessage;
     delete task.worktreeCleanupState;
@@ -1760,6 +2261,7 @@ export class GitHubIssueWatcher {
     delete task.autoMergeMessage;
     delete task.autoMergeCheckedSha;
     delete task.autoMergedAt;
+    delete task.conflictResolveAttempts;
     delete task.mainRepoSyncState;
     delete task.mainRepoSyncMessage;
     delete task.worktreeCleanupState;
