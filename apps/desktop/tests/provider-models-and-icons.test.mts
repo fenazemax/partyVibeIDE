@@ -14,6 +14,7 @@ import {
   resolveValidEffort,
 } from '@partyvibe/agent-adapters';
 import { PROVIDER_BRAND_ASSETS } from '../src/renderer/src/components/ProviderIcon.tsx';
+import { shortModelLabel } from '../src/renderer/src/utils/modelLabel.ts';
 import {
   getAgentLoadingModels,
   getAgentModelError,
@@ -240,6 +241,39 @@ test('#185: ProviderModelPopover groups OpenCode #variant and Agy -effort strict
 
   assert.equal(resolveValidEffort('medium', ['high', 'max'], 'high'), 'high');
   assert.equal(resolveValidEffort('high', []), '');
+});
+
+test('#224: shortModelLabel strips the provider prefix for display across providers', () => {
+  assert.equal(shortModelLabel('opencode-go/deepseek-v4.1-flash'), 'deepseek-v4.1-flash');
+  assert.equal(shortModelLabel('opencode-go/deepseek-v4.1-flash-fast'), 'deepseek-v4.1-flash-fast');
+  assert.equal(shortModelLabel('openai/gpt-5.2'), 'gpt-5.2');
+  assert.equal(shortModelLabel('org/team/model-x'), 'model-x');
+  assert.equal(shortModelLabel('gemini-neon'), 'gemini-neon');
+  assert.equal(shortModelLabel('provider/'), 'provider/');
+  assert.equal(shortModelLabel(''), '');
+});
+
+test('#224: composer model pill shows the short label, keeps the full id in title/dropdown, and never wraps the button row', () => {
+  const componentsDir = join(process.cwd(), '..', 'desktop', 'src', 'renderer', 'src', 'components');
+  const workspaceSource = readFileSync(join(componentsDir, 'AgentWorkspace.tsx'), 'utf8');
+  const popoverSource = readFileSync(join(componentsDir, 'ProviderModelPopover.tsx'), 'utf8');
+
+  assert.match(
+    popoverSource,
+    /shortModelLabel\(activeFamily\?\.label \?\? selectedModel\)/,
+    'trigger pill must render shortModelLabel without mutating selectedModel',
+  );
+  assert.match(
+    popoverSource,
+    /title=\{[\s\S]*?\$\{selectedModel \|\| 'По умолчанию'\}/,
+    'trigger title/tooltip must keep the full model id',
+  );
+  assert.match(popoverSource, /\{fam\.label\}/, 'dropdown must keep full model labels');
+  assert.match(popoverSource, /min-w-0 max-w-\[260px\]/, 'model pill must shrink and cap its width');
+  assert.match(popoverSource, /min-w-0 truncate text-ellipsis/, 'model pill label must ellipsize');
+  assert.match(workspaceSource, /flex min-w-0 shrink-0 flex-nowrap items-center justify-between/);
+  assert.match(workspaceSource, /flex min-w-0 flex-1 flex-nowrap items-center/);
+  assert.match(workspaceSource, /flex shrink-0 flex-nowrap items-center gap-1\.5/);
 });
 
 test('#185: listCliModels for opencode uses openCodeModels callback and collapses #variant into per-model efforts', async () => {

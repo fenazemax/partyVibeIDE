@@ -106,6 +106,54 @@ test('switching chats keeps the editor and routes late native, CLI and spectator
   assert.equal(state().activeSessionIdByWorktree.other, other.id);
 });
 
+test('#224: composer keeps the full provider-prefixed model id when sending to OpenCode', async (t) => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const calls: Array<{ model?: string; agentType?: string }> = [];
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      confirm: () => false,
+      partyvibe: {
+        runAgentPrompt: async (payload: { model?: string; agentType?: string }) => {
+          calls.push(payload);
+          return { ok: true };
+        },
+      },
+    },
+  });
+  t.after(() => {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+  });
+
+  const { useAdeStore } = await import('../src/renderer/src/store/adeStore.ts');
+  const issueWt = { ...wt, id: 'project:/work/issue-224', path: '/work/issue-224' };
+  useAdeStore.setState({
+    activeWorktree: issueWt,
+    activeSessionIdByWorktree: { [issueWt.id]: 'chat-224' },
+    chatEventsBySession: {},
+    sessionsByWorktree: {},
+    worktreePrefsById: {},
+    agentStatusBySession: {},
+    agentStatusByWorktree: {},
+    runningChatByWorktree: {},
+    selectedAgent: 'opencode',
+    selectedModel: 'opencode-go/deepseek-v4.1-flash',
+    selectedEffort: '',
+    busySendMode: 'queue',
+    promptQueueByChat: {},
+    party: null,
+    relayRestart: null,
+    audienceVersion: 0,
+    setToast: () => {},
+  });
+
+  await useAdeStore.getState().sendPrompt('ping');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.agentType, 'opencode');
+  assert.equal(calls[0]?.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(useAdeStore.getState().selectedModel, 'opencode-go/deepseek-v4.1-flash');
+});
+
 test('a stopped CLI prompt cannot launch after its local prepare hook finishes', {
   skip: process.platform === 'win32',
 }, async (t) => {

@@ -13,6 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AgentBackgroundTask, AgentTodoItem } from '@partyvibe/shared';
+import { shortModelLabel } from '../utils/modelLabel';
 
 function loadCollapsed(key: string, fallback = false): boolean {
   try {
@@ -52,8 +53,7 @@ export function formatSubagentModel(model?: string): string | null {
   if (!model) return null;
   const trimmed = model.trim();
   if (!trimmed || trimmed.toLowerCase() === 'inherit') return null;
-  const slashIdx = trimmed.lastIndexOf('/');
-  const short = slashIdx >= 0 && slashIdx < trimmed.length - 1 ? trimmed.slice(slashIdx + 1) : trimmed;
+  const short = shortModelLabel(trimmed);
   return short.length > 26 ? `${short.slice(0, 25)}…` : short;
 }
 
