@@ -8,6 +8,7 @@ import {
   type AgentEvent,
 } from '@partyvibe/shared';
 import {
+  buildAcpPromptUsageEvent,
   createAcpTurnState,
   parseAcpSessionUpdate,
 } from '../src/daemon/agy-acp-sessions.ts';
@@ -50,7 +51,8 @@ test('parseAgentOutputLine extracts Claude usage, contextWindow, compact_boundar
   const evs1 = parseAgentOutputLine(claudeAssistant, 'm1');
   const usage1 = evs1.find((e): e is Extract<AgentEvent, { type: 'context_usage' }> => e.type === 'context_usage');
   assert.ok(usage1);
-  assert.equal(usage1.usedTokens, 97500);
+  // Context fill is prompt tokens only (input + cache), not generated output.
+  assert.equal(usage1.usedTokens, 96000);
   assert.equal(usage1.inputTokens, 12000);
   assert.equal(usage1.cacheReadTokens, 80000);
   assert.equal(usage1.cacheWriteTokens, 4000);
@@ -72,7 +74,7 @@ test('parseAgentOutputLine extracts Claude usage, contextWindow, compact_boundar
   const evs2 = parseAgentOutputLine(claudeResult, 'm2');
   const usage2 = evs2.find((e): e is Extract<AgentEvent, { type: 'context_usage' }> => e.type === 'context_usage');
   assert.ok(usage2);
-  assert.equal(usage2.usedTokens, 155000);
+  assert.equal(usage2.usedTokens, 150000);
   assert.equal(usage2.contextWindow, 200000);
   assert.equal(usage2.model, 'claude-opus-4-6');
 
@@ -113,7 +115,8 @@ test('parseAgentOutputLine extracts Claude usage, contextWindow, compact_boundar
     (e): e is Extract<AgentEvent, { type: 'context_usage' }> => e.type === 'context_usage',
   );
   assert.ok(codexUsage);
-  assert.equal(codexUsage.usedTokens, 77200);
+  // Codex/OpenAI input_tokens already includes cached_input_tokens.
+  assert.equal(codexUsage.usedTokens, 45000);
   assert.equal(codexUsage.cacheReadTokens, 30000);
 });
 
@@ -150,20 +153,121 @@ test('OpenCode historyEvents restores context_compaction markers and latest cont
   );
   assert.ok(comp);
   assert.equal(comp.trigger, 'manual');
-  assert.equal(comp.preTokens, 142000);
-  assert.equal(comp.postTokens, 28000);
+  // Context only counts prompt tokens (input + cache), not generated output.
+  assert.equal(comp.preTokens, 140000);
+  // Compaction output becomes the new compacted context.
+  assert.equal(comp.postTokens, 1000);
   assert.equal(comp.summary, 'Compacted earlier discussion');
 
   const latestUsage = deriveLatestContextUsage(events);
   assert.ok(latestUsage);
-  assert.equal(latestUsage.usedTokens, 37000);
+  assert.equal(latestUsage.usedTokens, 35000);
   assert.equal(latestUsage.reasoningTokens, 500);
+});
+
+test('Claude result aggregate usage does not overwrite latest request context (#208)', () => {
+  const state = {};
+  const assistantEvents = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        id: 'msg-1',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'text', text: 'step' }],
+        usage: {
+          input_tokens: 50000,
+          cache_read_input_tokens: 40000,
+          output_tokens: 1000,
+        },
+      },
+    }),
+    'm1',
+    state,
+  );
+  const assistantUsage = assistantEvents.find(
+    (e): e is Extract<AgentEvent, { type: 'context_usage' }> => e.type === 'context_usage',
+  );
+  assert.equal(assistantUsage?.usedTokens, 90000);
+
+  const resultEvents = parseAgentOutputLine(
+    JSON.stringify({
+      type: 'result',
+      result: 'ok',
+      usage: {
+        input_tokens: 500000,
+        cache_read_input_tokens: 500000,
+        output_tokens: 21000,
+      },
+      modelUsage: {
+        'claude-sonnet-4-6': { contextWindow: 200000 },
+      },
+    }),
+    'm1',
+    state,
+  );
+  const resultUsage = resultEvents.find(
+    (e): e is Extract<AgentEvent, { type: 'context_usage' }> => e.type === 'context_usage',
+  );
+  assert.ok(resultUsage);
+  assert.equal(resultUsage.usedTokens, 90000);
+  assert.equal(resultUsage.contextWindow, 200000);
+});
+
+test('agy prompt usage keeps context fill from usage_update (#208)', () => {
+  const state = createAcpTurnState('gemini-4-neon');
+  const events: AgentEvent[] = [
+    ...parseAcpSessionUpdate(
+      { sessionUpdate: 'usage_update', used: 100_000, size: 1_000_000 },
+      'msg-1',
+      state,
+    ),
+  ];
+
+  const promptUsage = buildAcpPromptUsageEvent(
+    {
+      usage: {
+        inputTokens: 97_700,
+        cachedReadTokens: 1_000_000,
+        outputTokens: 21_900,
+        totalTokens: 1_119_600,
+      },
+    },
+    state,
+    { model: 'gemini-4-neon', ts: 2000 },
+  );
+  assert.ok(promptUsage);
+  events.push(promptUsage);
+
+  const latest = deriveLatestContextUsage(events);
+  assert.ok(latest);
+  assert.equal(latest.usedTokens, 100_000);
+  assert.equal(latest.contextWindow, 1_000_000);
+  assert.equal(latest.cacheReadTokens, 1_000_000);
+
+  const metrics = computeContextRingMetrics({
+    usage: latest,
+    agentType: 'agy',
+    model: 'gemini-4-neon',
+  });
+  assert.equal(metrics?.usedTokens, 100_000);
+  assert.equal(metrics?.percent, 10);
+  assert.equal(metrics?.level, 'normal');
+});
+
+test('agy prompt usage without usage_update never invents context fill (#208)', () => {
+  const state = createAcpTurnState('gemini-4-neon');
+  const promptUsage = buildAcpPromptUsageEvent(
+    { usage: { inputTokens: 1000, cachedReadTokens: 1_000_000, outputTokens: 200 } },
+    state,
+  );
+  assert.equal(promptUsage, null);
 });
 
 test('parseAcpSessionUpdate handles usage_update and compaction notifications (#144)', () => {
   const state = createAcpTurnState('m-acp');
   const uEvents = parseAcpSessionUpdate(
     { sessionUpdate: 'usage_update', used: 210000, size: 1000000 },
+    'm-acp',
     state,
   );
   assert.equal(uEvents.length, 1);
@@ -181,6 +285,7 @@ test('parseAcpSessionUpdate handles usage_update and compaction notifications (#
       postTokens: 120000,
       summary: 'Trimmed old tool logs',
     },
+    'm-acp',
     state,
   );
   assert.equal(cEvents[0]!.type, 'context_compaction');
@@ -232,6 +337,13 @@ test('ContextUsageRing metrics and groupEventsIntoTurns handle thresholds, Kimi 
   });
   assert.equal(crit?.percent, 92);
   assert.equal(crit?.level, 'critical');
+
+  const overflow = computeContextRingMetrics({
+    usage: { id: 'u3', ts: 3, type: 'context_usage', usedTokens: 1_100_000, contextWindow: 1_000_000 },
+    agentType: 'agy',
+  });
+  assert.equal(overflow?.usedTokens, 1_000_000);
+  assert.equal(overflow?.percent, 100);
 
   // groupEventsIntoTurns skips context_usage and creates standalone turn for context_compaction
   const timeline: AgentEvent[] = [

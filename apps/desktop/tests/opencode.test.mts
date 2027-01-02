@@ -108,6 +108,33 @@ test('waits for server.connected, submits once and drains fast events after the 
   assert.equal(f.events.find((e) => e.type === 'tool_call')?.name, 'read');
 });
 
+test('context usage follows the latest step request, not cumulative session usage (#208)', async (t) => {
+  const f = fixture(t);
+  const run = f.run();
+  await flush();
+  f.send('server.connected');
+  f.send('session.step.ended', {
+    assistantMessageID: 'm1',
+    tokens: { input: 60_000, output: 2000, reasoning: 0, cache: { read: 40_000, write: 0 } },
+  });
+  f.send('session.usage.updated', {
+    cost: 1,
+    tokens: { input: 600_000, output: 20_000, reasoning: 0, cache: { read: 1_000_000, write: 0 } },
+  });
+  f.send('session.step.ended', {
+    assistantMessageID: 'm2',
+    tokens: { input: 20_000, output: 1000, reasoning: 500, cache: { read: 80_000, write: 0 } },
+  });
+  f.send('session.execution.succeeded');
+  await run;
+  const usageEvents = f.events.filter(
+    (e): e is Extract<AgentEvent, { type: 'context_usage' }> => e.type === 'context_usage',
+  );
+  assert.deepEqual(usageEvents.map((e) => e.usedTokens), [100_000, 100_000]);
+  assert.equal(usageEvents[1]?.cacheReadTokens, 80_000);
+  assert.equal(usageEvents[1]?.outputTokens, 1000);
+});
+
 test('only lists enabled chat models, preserves nested IDs and switches variants in the saved session', async (t) => {
   const f = fixture(t);
   const chat = { ...model, type: 'chat', enabled: true, variants: [{ id: 'high' }] };
