@@ -12,6 +12,7 @@ import { RelayRestart } from './components/RelayRestart';
 import { FloatingStreamPiP } from './components/FloatingStreamPiP';
 import { FloatingReader } from './components/FloatingReader';
 import { UiSetupModal } from './components/UiSetupModal';
+import { WorkflowsModal } from './components/WorkflowsModal';
 import { SoundboardFloatingPill, SoundboardPopover } from './components/SoundboardPopover';
 import { UserAvatar } from './components/UserAvatar';
 import { WorkspaceHeaderControls } from './components/WorkspaceHeaderControls';
@@ -519,6 +520,7 @@ export function App() {
         />
       )}
       <UiSetupModal />
+      <WorkflowsModal />
       <ConfirmDialog />
       <SoundboardPopover open={soundboardOpen} onClose={() => setSoundboardOpen(false)} />
       <SoundboardFloatingPill />
