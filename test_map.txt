@@ -83,6 +83,7 @@ apps/desktop/src/renderer/src/utils/partyChatFiles.ts -> apps/desktop/tests/part
 apps/desktop/src/renderer/src/utils/partyEmojiParser.ts -> apps/desktop/tests/party-emoji-parser.test.mts
 apps/desktop/src/renderer/src/utils/readerGeometry.ts -> apps/desktop/tests/floating-reader.test.mts
 apps/desktop/src/renderer/src/utils/remoteTerminal.ts -> apps/desktop/tests/chat-enhancements.test.mts, apps/desktop/tests/chat-sessions.test.mts, apps/desktop/tests/notifications.test.mts, apps/desktop/tests/party-spectator-history-tui.test.mts, apps/desktop/tests/party-threads.test.mts, apps/desktop/tests/provider-models-and-icons.test.mts, apps/desktop/tests/question-reply.test.mts, apps/desktop/tests/remote-terminal.test.mts, apps/desktop/tests/tui-opencode-effort.test.mts, apps/desktop/tests/worktree-prefs.test.mts
+apps/desktop/src/renderer/src/utils/rightPanelHeader.ts -> apps/desktop/tests/right-panel-header.test.mts
 apps/desktop/src/renderer/src/utils/selectionQuote.ts -> apps/desktop/tests/selection-quote.test.mts
 apps/desktop/src/renderer/src/utils/sidebarCollapse.ts -> apps/desktop/tests/sidebar-collapse.test.mts
 apps/desktop/src/renderer/src/utils/streamPipGeometry.ts -> apps/desktop/tests/stream-pip-window.test.mts
