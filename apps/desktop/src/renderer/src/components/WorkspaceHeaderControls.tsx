@@ -4,6 +4,13 @@ import { Globe, Radio, X } from 'lucide-react';
 import type { AgentType } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { StreamPickerModal } from './StreamPickerModal';
+import {
+  FLAT_TABLIST,
+  FLAT_TOOLBAR_SELECT,
+  flatIconButton,
+  flatTabButton,
+  flatToolbarButton,
+} from '../utils/flatControls';
 
 export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean }) {
   const {
@@ -123,23 +130,19 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
     : {};
 
   return (
-    <div className="app-no-drag flex shrink-0 items-center gap-1.5">
+    <div className="app-no-drag flex shrink-0 items-center gap-3">
       {isSpectator && activeRemoteWorktree ? (
         <div
           role="tablist"
           aria-label="Режим просмотра worktree"
-          className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-0.5 text-[12.5px]"
+          className={FLAT_TABLIST}
         >
           <button
             type="button"
             role="tab"
             aria-selected={remoteMode === 'chat'}
             onClick={() => setRemoteCenterMode('chat')}
-            className={`relative rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
-              remoteMode === 'chat'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
+            className={`relative ${flatTabButton(remoteMode === 'chat')}`}
           >
             Чат
             {unreadRemoteModes.chat && remoteMode !== 'chat' && (
@@ -159,11 +162,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
                   ? 'TUI недоступен в режиме «Только Diff»'
                   : 'Владелец worktree сейчас офлайн'
             }
-            className={`relative rounded px-2.5 py-0.5 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
-              remoteMode === 'tui'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
+            className={`relative ${flatTabButton(remoteMode === 'tui')}`}
           >
             TUI
             {unreadRemoteModes.tui && remoteMode !== 'tui' && (
@@ -183,11 +182,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
                   ? 'Терминал недоступен в режиме «Только Diff»'
                   : 'Владелец worktree сейчас офлайн'
             }
-            className={`relative rounded px-2.5 py-0.5 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
-              remoteMode === 'pty'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
+            className={`relative ${flatTabButton(remoteMode === 'pty')}`}
           >
             Терминал
             {unreadRemoteModes.pty && remoteMode !== 'pty' && (
@@ -200,7 +195,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
           <div
             role="tablist"
             aria-label="Режим рабочей области"
-            className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-rail)] p-0.5 text-[12.5px]"
+            className={FLAT_TABLIST}
           >
             <button
               type="button"
@@ -208,11 +203,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
               aria-selected={centerMode === 'chat'}
               onClick={() => void handoffActiveSession('chat')}
               title={centerMode === 'chat' ? 'ChatUI' : 'Перейти / продолжить эту сессию в ChatUI'}
-              className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
-                centerMode === 'chat'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
+              className={flatTabButton(centerMode === 'chat')}
             >
               Чат
             </button>
@@ -223,11 +214,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
                 aria-selected={isTui}
                 onClick={() => void handoffActiveSession('tui')}
                 title={isTui ? 'PartyVibe TUI · /agents, /models, /handoff' : 'Перейти / продолжить эту сессию в TUI'}
-                className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 ${
-                  isTui
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
+                className={flatTabButton(isTui)}
               >
                 TUI
               </button>
@@ -239,11 +226,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
               disabled={!agents.length}
               onClick={() => void handoffActiveSession('pty')}
               title={centerMode === 'pty' ? 'Терминал агента' : 'Перейти / продолжить эту сессию в Терминале'}
-              className={`rounded px-2.5 py-0.5 font-medium transition-colors duration-150 disabled:opacity-40 ${
-                centerMode === 'pty'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
+              className={flatTabButton(centerMode === 'pty')}
             >
               Терминал
             </button>
@@ -255,7 +238,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
               disabled={isRunning || !agents.length}
               onChange={(e) => setSelectedAgent(e.target.value as AgentType)}
               aria-label="Выбор агента для терминала"
-              className="max-w-[136px] truncate rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+              className={`max-w-[136px] truncate ${FLAT_TOOLBAR_SELECT}`}
             >
               {!agents.length && <option>Поиск агентов…</option>}
               {agents.map((a) => (
@@ -266,12 +249,12 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
             </select>
           )}
 
-          <div className="flex items-center gap-1 border-l border-[var(--border-hairline)] pl-1.5">
+          <div className="flex items-center gap-1">
             {isBroadcastingThisWt ? (
               <button
                 type="button"
                 onClick={stopWindowStream}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)]/20 px-2 py-1 text-[12px] font-medium text-[var(--accent)] transition-colors duration-150 hover:bg-[var(--accent)]/30"
+                className={flatToolbarButton(true)}
                 title={`Остановить стрим (${broadcastingInfo?.title})`}
               >
                 <Radio className="h-3.5 w-3.5 animate-pulse" />
@@ -283,7 +266,7 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
                 onClick={() => setShowStreamPicker(true)}
                 disabled={!canShare}
                 aria-label="Запустить стрим окна"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                className={flatIconButton(false)}
                 title={
                   canShare
                     ? 'Запустить WebRTC стрим окна'
@@ -302,10 +285,8 @@ export function WorkspaceHeaderControls({ tuiEnabled }: { tuiEnabled: boolean })
               aria-expanded={portPopoverOpen}
               aria-haspopup="dialog"
               aria-label="Расшарить локальный порт"
-              className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] transition-colors duration-150 disabled:opacity-35 ${
-                mySharedPorts.length > 0
-                  ? 'bg-[var(--sem-add)]/12 text-[var(--sem-add)] hover:bg-[var(--sem-add)]/20'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              className={`${flatToolbarButton(false)} px-1.5 ${
+                mySharedPorts.length > 0 ? 'text-[var(--sem-add)] hover:text-[var(--sem-add)]' : ''
               }`}
               title={
                 canShare

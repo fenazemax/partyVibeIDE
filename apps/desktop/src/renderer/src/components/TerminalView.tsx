@@ -8,6 +8,7 @@ import { parseTuiAccountAgent } from '../store/worktreePrefs';
 import { getThemeById } from '../themes';
 import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
 import { classifyTerminalKeyEvent } from '../utils/terminalInput';
+import { FLAT_TOOLBAR_SELECT, flatIconButton, flatToolbarButton } from '../utils/flatControls';
 import type { TuiAppearance } from '../../../preload/tui';
 import {
   RemoteTerminalPlayer,
@@ -624,7 +625,7 @@ function TerminalView({
             <button
               type="button"
               onClick={onBackToChat}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              className={`shrink-0 ${flatToolbarButton(false)}`}
               title="Вернуться в ChatUI"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
@@ -638,13 +639,13 @@ function TerminalView({
 
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {shells.length > 0 && (
-            <div className="inline-flex items-center gap-1.5">
+            <div className="inline-flex items-center gap-1">
               <TerminalIcon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               <select
                 value={selectedShell}
                 onChange={(e) => handleShellChange(e.target.value)}
                 aria-label="Выбор оболочки терминала"
-                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono-code text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                className={`font-mono-code ${FLAT_TOOLBAR_SELECT}`}
               >
                 {shells.map((sh) => (
                   <option key={sh.id} value={sh.id}>
@@ -658,7 +659,7 @@ function TerminalView({
           <button
             type="button"
             onClick={() => setRestartTick((t) => t + 1)}
-            className="rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className={flatIconButton(false)}
             title="Перезапустить терминал"
           >
             <RotateCw className="h-3.5 w-3.5" />
@@ -666,7 +667,7 @@ function TerminalView({
 
           <span role="status" className={`min-w-0 truncate tabular text-[12px] ${status.startsWith('Ошибка') ? 'text-[var(--sem-del)]' : 'text-[var(--text-secondary)]'}`} title={status}>{status}</span>
           <button type="button" onClick={onClose} title="Завершить терминал" aria-label="Завершить терминал"
-            className="rounded p-1 hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)]">
+            className={`${flatIconButton(false)} hover:text-[var(--sem-del)]`}>
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -1001,7 +1002,7 @@ export function RemoteTerminalView({
           <button
             type="button"
             onClick={() => setRemoteCenterMode('chat')}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            className={`shrink-0 ${flatToolbarButton(false)}`}
             title="Вернуться в ChatUI"
           >
             <ArrowLeft className="h-3.5 w-3.5" />

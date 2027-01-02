@@ -34,6 +34,7 @@ import { DiffSourceControlPanel } from './DiffSourceControlPanel';
 import { DiffViewer } from './DiffViewer';
 import { WorktreeTerminals } from './TerminalView';
 import { linkedPeers, overlappingFiles } from '../store/threads';
+import { FLAT_FOCUS_RING, flatIconButton, flatListRow } from '../utils/flatControls';
 
 const LazyCodeEditor = lazy(() => import('./CodeEditor'));
 
@@ -85,14 +86,14 @@ function FileTreeNode({
       type="button"
       onClick={() => onSelect(entry.path)}
       style={{ paddingLeft: `${depth * 14 + 24}px` }}
-      className={`flex w-full items-center justify-between gap-2 rounded py-1.5 pr-2 text-left text-[13px] transition-colors duration-150 ${
-        selectedPath === entry.path
-          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-      }`}
+      className={`flex w-full items-center justify-between gap-2 py-1.5 pr-2 text-left text-[13px] ${flatListRow(selectedPath === entry.path)}`}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+        <FileCode2
+          className={`h-3.5 w-3.5 shrink-0 ${
+            selectedPath === entry.path ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+          }`}
+        />
         <span className="truncate">{entry.name}</span>
       </span>
       {entry.isSecret && (
@@ -386,10 +387,10 @@ export function RightPanel({ visible }: { visible: boolean }) {
                       }
                     : undefined
                 }
-                className={`relative py-2 text-[13px] font-medium transition-colors duration-150 ${
+                className={`relative rounded-md px-1.5 py-2 text-[13px] font-medium transition-colors duration-150 ${FLAT_FOCUS_RING} ${
                   active
-                    ? 'text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'text-[var(--accent)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 <span className="inline-flex items-center gap-1.5">
@@ -414,7 +415,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 <button
                   type="button"
                   onClick={() => void window.partyvibe.openInEditor(activeWorktree.path, 'code')}
-                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className={flatIconButton(false)}
                   title="Открыть в VS Code"
                   aria-label="Открыть в VS Code"
                 >
@@ -423,7 +424,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                 <button
                   type="button"
                   onClick={() => void window.partyvibe.openPath(activeWorktree.path)}
-                  className="rounded p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className={flatIconButton(false)}
                   title="Открыть папку в проводнике"
                   aria-label="Открыть папку в проводнике"
                 >
@@ -434,7 +435,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
             <button
               type="button"
               onClick={() => void refreshDiffAndFiles()}
-              className="rounded p-1.5 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={flatIconButton(false)}
               title="Обновить"
               aria-label="Обновить"
             >
@@ -529,11 +530,7 @@ export function RightPanel({ visible }: { visible: boolean }) {
                     key={f.path}
                     type="button"
                     onClick={() => void selectDiffFile(f)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150 ${
-                      selectedDiffFile?.path === f.path
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
+                    className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[13px] ${flatListRow(selectedDiffFile?.path === f.path)}`}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <span

@@ -9,6 +9,7 @@ import type {
 } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { formatUiError } from '../utils/errors';
+import { FLAT_TABLIST, flatTabButton } from '../utils/flatControls';
 
 const PRESET_OPTIONS: Array<{
   id: UiSetupPreset;
@@ -227,18 +228,14 @@ export function UiSetupModal() {
             <div
               role="radiogroup"
               aria-label="Тип проекта"
-              className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5"
+              className={FLAT_TABLIST}
             >
               <button
                 type="button"
                 role="radio"
                 aria-checked={projectKind === 'ui'}
                 onClick={() => handleSelectProjectKind('ui')}
-                className={`h-6 rounded px-2.5 text-[12px] font-medium transition-colors duration-150 ${
-                  projectKind === 'ui'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                }`}
+                className={`${flatTabButton(projectKind === 'ui')} h-7 px-2.5 text-[12px]`}
               >
                 Веб / Desktop UI
               </button>
@@ -247,11 +244,7 @@ export function UiSetupModal() {
                 role="radio"
                 aria-checked={projectKind === 'non_ui'}
                 onClick={() => handleSelectProjectKind('non_ui')}
-                className={`h-6 rounded px-2.5 text-[12px] font-medium transition-colors duration-150 ${
-                  projectKind === 'non_ui'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                }`}
+                className={`${flatTabButton(projectKind === 'non_ui')} h-7 px-2.5 text-[12px]`}
               >
                 Без UI (CLI / Backend)
               </button>

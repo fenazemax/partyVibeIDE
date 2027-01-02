@@ -21,6 +21,7 @@ import type { BusySendMode } from '../store/chatQueue';
 import type { UiSetupPreference } from '@partyvibe/shared';
 import { APP_THEMES } from '../themes';
 import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
+import { flatListRow } from '../utils/flatControls';
 import { AutocompleteSettingsSection } from './AutocompleteSettingsSection';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { FriendsSection } from './FriendsSection';
@@ -390,11 +391,7 @@ export function ProfileModal({
                     type="button"
                     onClick={() => setActivePage(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium transition-colors duration-150 ${
-                      active
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/70 hover:text-[var(--text-primary)]'
-                    }`}
+                    className={`flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[13px] font-medium ${flatListRow(active)}`}
                   >
                     <span className="flex min-w-0 items-center gap-2.5">
                       <Icon

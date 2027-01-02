@@ -68,6 +68,15 @@ import {
   type CollapsedProjectsState,
   type ProjectCollapseGroup,
 } from '../utils/sidebarCollapse';
+import {
+  FLAT_FOCUS_RING,
+  FLAT_TABLIST,
+  FLAT_TOOLBAR_SELECT,
+  flatIconButton,
+  flatListRow,
+  flatTabButton,
+  flatToolbarButton,
+} from '../utils/flatControls';
 
 const SPACE_ROLE_BADGE: Partial<Record<SpaceRole, { label: string; className: string }>> = {
   owner: { label: 'Овнер', className: 'bg-[var(--accent)]/15 text-[var(--accent)]' },
@@ -421,21 +430,17 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
   return (
     <aside className="flex h-full min-h-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-rail)]">
       {/* Top segmented switch: Local vs Party */}
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-2">
         <div
           role="tablist"
-          className="inline-flex flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[13px]"
+          className={`${FLAT_TABLIST} flex-1`}
         >
           <button
             type="button"
             role="tab"
             aria-selected={section === 'local'}
             onClick={() => setSection('local')}
-            className={`flex-1 rounded py-1 font-medium transition-colors duration-150 ${
-              section === 'local'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
+            className={`flex-1 ${flatTabButton(section === 'local')}`}
           >
             Мои
           </button>
@@ -444,11 +449,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
             role="tab"
             aria-selected={section === 'party'}
             onClick={() => setSection('party')}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded py-1 font-medium transition-colors duration-150 ${
-              section === 'party'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
+            className={`flex-1 ${flatTabButton(section === 'party')}`}
           >
             <span>Пати</span>
             {incomingCount > 0 && (
@@ -461,11 +462,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
               role="tab"
               aria-selected={section === 'chat'}
               onClick={() => setSection('chat')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded py-1 font-medium transition-colors duration-150 ${
-                section === 'chat'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
+              className={`flex-1 ${flatTabButton(section === 'chat')}`}
             >
               {(() => {
                 const pred = activeSpace?.predictionState?.prediction;
@@ -490,11 +487,11 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
         </div>
 
         {section === 'local' && (
-          <div className="ml-2 flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => setShowNewProjInput((v) => !v)}
-              className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={flatIconButton(showNewProjInput)}
               title="Создать новый проект (git init + CodeGraph)"
             >
               <Plus className="h-4 w-4" />
@@ -502,7 +499,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
             <button
               type="button"
               onClick={() => void addProject()}
-              className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={flatIconButton(false)}
               title="Открыть существующую папку"
             >
               <FolderPlus className="h-4 w-4" />
@@ -656,11 +653,11 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                             </form>
                           )}
 
-                          <div className="space-y-2">
+                          <div className="space-y-1.5">
                         {linkedPeers(party, projectLinks, proj.id).map((peer) => (
-                          <div key={peer.id} className="rounded-md bg-[var(--bg-rail)] px-1 py-1">
+                          <div key={peer.id} className="px-1 py-0.5">
                             <button type="button" onClick={() => void selectRemoteWorktree(peer)}
-                              className="flex w-full items-center gap-1.5 px-1 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--accent)]">
+                              className={`flex w-full items-center gap-1.5 px-1.5 py-1 text-[12px] ${flatListRow(activeRemoteWorktree?.id === peer.id)}`}>
                               <Eye className="size-3 shrink-0" />
                               <span className="truncate">{peer.ownerHandle.split('#')[0]} · {peer.branch}</span>
                               {!peer.isOnline && <span className="text-[var(--text-muted)]">офлайн</span>}
@@ -677,15 +674,8 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                           const activeSid = activeSessionIdByWorktree[wt.id];
 
                           return (
-                            <div
-                              key={wt.id}
-                              className={`rounded-lg border transition-colors duration-150 ${
-                                isActive
-                                  ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)]/70'
-                                  : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 hover:border-[var(--border-strong)]'
-                              }`}
-                            >
-                              {/* Worktree card header */}
+                            <div key={wt.id} className="space-y-0.5">
+                              {/* Worktree row header */}
                               <div
                                 onClick={() => void selectWorktree(wt)}
                                 onContextMenu={(e) => {
@@ -700,7 +690,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                     y: Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8)),
                                   });
                                 }}
-                                className="group flex cursor-pointer items-start justify-between gap-1.5 px-2.5 py-2"
+                                className={`group flex cursor-pointer items-start justify-between gap-1.5 px-2 py-1.5 ${flatListRow(isActive)}`}
                               >
                                 <div className="flex min-w-0 flex-1 items-start gap-2">
                                   <span
@@ -716,11 +706,15 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                   />
                                   <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-1.5">
-                                      <span className="truncate text-[13px] font-semibold leading-tight text-[var(--text-primary)]">
+                                      <span
+                                        className={`truncate text-[13px] font-semibold leading-tight ${
+                                          isActive ? 'text-[var(--accent)]' : 'text-[var(--text-primary)]'
+                                        }`}
+                                      >
                                         {wt.name.replace(/\s*\(main\)$/, '')}
                                       </span>
                                       {wt.isMain && (
-                                        <span className="shrink-0 rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] font-medium tracking-wide text-[var(--text-secondary)]">
+                                        <span className="shrink-0 text-[10px] font-medium tracking-wide text-[var(--text-muted)]">
                                           ОСНОВНОЕ
                                         </span>
                                       )}
@@ -739,10 +733,10 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                       e.stopPropagation();
                                       setCreatingSessionForWt((prev) => (prev === wt.id ? null : wt.id));
                                     }}
-                                    className={`rounded p-1 transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--accent)] ${
+                                    className={`rounded-md p-1 transition-colors duration-150 ${FLAT_FOCUS_RING} ${
                                       creatingSessionForWt === wt.id
-                                        ? 'bg-[var(--bg-canvas)] text-[var(--accent)]'
-                                        : 'text-[var(--text-muted)]'
+                                        ? 'text-[var(--accent)] hover:bg-[var(--bg-hover)]'
+                                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                                     }`}
                                     title="Новая сессия (выбрать ChatUI / TUI / Терминал)"
                                   >
@@ -757,7 +751,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                         VISIBILITY_CYCLE.length;
                                       void setWorktreeVisibility(wt, VISIBILITY_CYCLE[nextIdx]!);
                                     }}
-                                    className={`rounded p-1 transition-colors duration-150 hover:bg-[var(--bg-canvas)] ${visMeta.color}`}
+                                    className={`rounded-md p-1 transition-colors duration-150 hover:bg-[var(--bg-hover)] ${FLAT_FOCUS_RING} ${visMeta.color}`}
                                     title={visMeta.label}
                                   >
                                     <VisIcon className="h-3.5 w-3.5" />
@@ -769,7 +763,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                         e.stopPropagation();
                                         void removeWorktree(proj.id, wt.path);
                                       }}
-                                      className="hidden rounded p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-canvas)] hover:text-[var(--sem-del)] group-hover:block"
+                                      className={`hidden rounded-md p-1 text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--sem-del)] group-hover:block ${FLAT_FOCUS_RING}`}
                                       title="Удалить worktree"
                                     >
                                       <Trash2 className="h-3.5 w-3.5" />
@@ -778,11 +772,11 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                 </div>
                               </div>
 
-                              {/* Typed session creator popover */}
+                              {/* Typed session creator strip */}
                               {creatingSessionForWt === wt.id && (
                                 <div
                                   onClick={(e) => e.stopPropagation()}
-                                  className="flex items-center gap-1 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-2 py-1.5"
+                                  className="flex items-center gap-1 pl-4 pr-1 py-1"
                                 >
                                   {(
                                     [
@@ -798,7 +792,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                         setCreatingSessionForWt(null);
                                         void createChatSession(wt, mode);
                                       }}
-                                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                                      className={`flex-1 ${flatToolbarButton(false)} px-1.5 text-[11.5px]`}
                                     >
                                       <Icon className="h-3 w-3 shrink-0" />
                                       <span>{label}</span>
@@ -807,9 +801,9 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                 </div>
                               )}
 
-                              {/* Agent chat sessions tree inside worktree card */}
+                              {/* Agent chat sessions tree */}
                               {sessions.length > 0 && (
-                                <div className="space-y-0.5 border-t border-[var(--border-hairline)] px-1.5 py-1.5">
+                                <div className="space-y-0.5 pl-3">
                                   {buildSessionTree(sessions).map(({ session: sess, depth }) => {
                                     const isSessActive = isActive && activeSid === sess.id;
                                     const mode = sess.mode ?? 'chat';
@@ -846,16 +840,16 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                         onClick={() => void selectChatSession(wt, sess.id)}
                                         title={tooltip}
                                         style={indentPx > 0 ? { marginLeft: `${indentPx}px` } : undefined}
-                                        className={`group/sess flex cursor-pointer items-center justify-between gap-1.5 rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${
-                                          depth > 0 ? 'border-l border-[var(--border-strong)] pl-2' : ''
-                                        } ${
-                                          isSessActive
-                                            ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)]'
-                                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                                        }`}
+                                        className={`group/sess flex cursor-pointer items-center justify-between gap-1.5 px-2 py-1 text-[13px] ${
+                                          depth > 0 ? 'border-l border-[var(--border-hairline)] pl-2' : ''
+                                        } ${flatListRow(isSessActive)}`}
                                       >
                                         <span className="flex min-w-0 items-center gap-1.5">
-                                          <ModeIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                          <ModeIcon
+                                            className={`h-3.5 w-3.5 shrink-0 ${
+                                              isSessActive ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+                                            }`}
+                                          />
                                           <span className="truncate">{sess.title}</span>
                                         </span>
                                         <div className="flex shrink-0 items-center gap-1.5">
@@ -1108,11 +1102,11 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                 )}
 
                 {party.spaces.length === 0 ? (
-                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 p-3 text-[13px] text-[var(--text-muted)]">
+                  <div className="px-1 py-2 text-[13px] text-[var(--text-muted)]">
                     Создай пространство или войди по коду друга.
                   </div>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="space-y-3">
                     {party.spaces.map((sp) => {
                       const isActiveSpace = sp.id === party.activeSpaceId;
                       const isCollapsed = collapsedSpaces[sp.id] ?? !isActiveSpace;
@@ -1120,16 +1114,9 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                       const menuOpen = openSpaceMenuId === sp.id;
 
                       return (
-                        <div
-                          key={sp.id}
-                          className={`rounded-lg border transition-colors duration-150 ${
-                            isActiveSpace
-                              ? 'border-[var(--accent)]/40 bg-[var(--bg-canvas)]/80'
-                              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/40'
-                          }`}
-                        >
-                          {/* Card Header (Orca-style: Icon + Title | Chevron + ... + Plus) */}
-                          <div className="relative flex items-center justify-between gap-1 px-2.5 py-2">
+                        <div key={sp.id} className="space-y-1.5">
+                          {/* Flat Space Header */}
+                          <div className="relative flex items-center justify-between gap-1">
                             <button
                               type="button"
                               onClick={() => {
@@ -1143,7 +1130,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                   }));
                                 }
                               }}
-                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                              className={`flex min-w-0 flex-1 items-center gap-2 px-1.5 py-1 text-left ${flatListRow(isActiveSpace)}`}
                             >
                               <span
                                 className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold ${
@@ -1154,7 +1141,11 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                               >
                                 {sp.name.slice(0, 1).toUpperCase()}
                               </span>
-                              <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                              <span
+                                className={`truncate text-[13px] font-semibold ${
+                                  isActiveSpace ? 'text-[var(--accent)]' : 'text-[var(--text-primary)]'
+                                }`}
+                              >
                                 {sp.name}
                               </span>
                               <span className="shrink-0 tabular text-[11px] text-[var(--text-muted)]">
@@ -1268,9 +1259,9 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                             )}
                           </div>
 
-                          {/* Card Body */}
+                          {/* Space Body (flat, no nested cards) */}
                           {!isCollapsed && (
-                            <div className="space-y-2.5 border-t border-[var(--border-hairline)] px-2.5 py-2.5">
+                            <div className="space-y-2.5 pl-1 pt-1">
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1279,7 +1270,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                     party?.user?.anonymousMode ? 'код комнаты' : sp.inviteCode,
                                   )
                                 }
-                                className="flex w-full items-center justify-between rounded-md bg-[var(--bg-elevated)]/70 px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors duration-150 hover:text-[var(--text-primary)]"
+                                className={`flex w-full items-center justify-between px-2 py-1 text-[12px] ${flatListRow(false)}`}
                                 title="Скопировать инвайт-код пространства"
                               >
                                 <span>Код комнаты</span>
@@ -1299,7 +1290,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                 <button
                                   type="button"
                                   onClick={() => void partySetActiveSpace(sp.id)}
-                                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                  className={`w-full ${flatToolbarButton(false)}`}
                                 >
                                   Переключиться сюда
                                 </button>
@@ -1319,7 +1310,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                     </div>
 
                                     {projects.length === 0 ? (
-                                      <div className="rounded-md bg-[var(--bg-elevated)]/40 px-2 py-1.5 text-[12px] text-[var(--text-muted)]">
+                                      <div className="px-2 py-1 text-[12px] text-[var(--text-muted)]">
                                         Добавь папку — друзья сразу увидят твои открытые ворктри.
                                       </div>
                                     ) : (
@@ -1357,11 +1348,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                                     <div
                                                       key={wt.id}
                                                       onClick={() => void selectWorktree(wt)}
-                                                      className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-md px-2 py-1.5 transition-colors duration-150 ${
-                                                        isActiveWt
-                                                          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                                                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                                                      }`}
+                                                      className={`group flex cursor-pointer items-center justify-between gap-1.5 px-2 py-1.5 ${flatListRow(isActiveWt)}`}
                                                     >
                                                       <div className="min-w-0 flex-1">
                                                         <div className="flex items-center gap-1.5">
@@ -1459,11 +1446,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                                                   <button
                                                     type="button"
                                                     onClick={() => void selectRemoteWorktree(rwt)}
-                                                    className={`flex w-full items-start justify-between rounded-md px-2 py-1.5 text-left transition-colors duration-150 ${
-                                                      active
-                                                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                                                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                                                    }`}
+                                                    className={`flex w-full items-start justify-between px-2 py-1.5 text-left ${flatListRow(active)}`}
                                                   >
                                                     <div className="min-w-0 flex-1">
                                                       <div className="flex items-center gap-1.5">
@@ -1680,7 +1663,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                   </div>
 
                   {showAudioSettings && (
-                    <div className="space-y-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 text-[12px]">
+                    <div className="space-y-2 py-1 text-[12px]">
                       <div className="space-y-1">
                         <label className="text-[var(--text-muted)]">Микрофон</label>
                         <select
@@ -1689,7 +1672,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                             setSelectedMicId(e.target.value);
                             void voiceManager.switchInputDevice(e.target.value);
                           }}
-                          className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[12px] text-[var(--text-primary)] focus:outline-none"
+                          className={`w-full ${FLAT_TOOLBAR_SELECT}`}
                         >
                           <option value="">По умолчанию</option>
                           {audioInputs.map((d, idx) => (
@@ -1708,7 +1691,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                               setSelectedSpeakerId(e.target.value);
                               void voiceManager.switchOutputDevice(e.target.value);
                             }}
-                            className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[12px] text-[var(--text-primary)] focus:outline-none"
+                            className={`w-full ${FLAT_TOOLBAR_SELECT}`}
                           >
                             <option value="">По умолчанию</option>
                             {audioOutputs.map((d, idx) => (
@@ -1881,7 +1864,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                   )}
 
                   {voiceSpaceId === activeSpace.id ? (
-                    <div className="flex items-center justify-between rounded-md bg-[var(--bg-elevated)] px-2.5 py-1.5">
+                    <div className="flex items-center justify-between px-1 py-1">
                       <span className="text-[13px] font-medium text-[var(--sem-add)]">
                         В голосе
                       </span>
@@ -1890,12 +1873,8 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                           type="button"
                           data-soundboard-trigger="true"
                           onClick={() => setSoundboardOpen(!soundboardOpen)}
-                          className={`rounded p-1.5 transition-colors duration-150 ${
-                            soundboardOpen
-                              ? 'bg-[var(--accent)]/20 text-[var(--accent)]'
-                              : soundboardSettings.muted
-                                ? 'text-[var(--text-muted)] opacity-60 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          className={`${flatIconButton(soundboardOpen)} ${
+                            !soundboardOpen && soundboardSettings.muted ? 'opacity-60' : ''
                           }`}
                           title={
                             soundboardSettings.muted
@@ -1910,12 +1889,12 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                           type="button"
                           onClick={toggleVoiceMute}
                           aria-disabled={voiceServerMuted}
-                          className={`rounded p-1.5 transition-colors duration-150 ${
+                          className={`${flatIconButton(false)} ${
                             voiceServerMuted
-                              ? 'cursor-not-allowed bg-[var(--sem-del)]/25 text-[var(--sem-del)] opacity-75'
+                              ? 'cursor-not-allowed text-[var(--sem-del)] opacity-75 hover:text-[var(--sem-del)]'
                               : voiceMuted
-                                ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
-                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                ? 'text-[var(--sem-del)] hover:text-[var(--sem-del)]'
+                                : ''
                           }`}
                           title={
                             voiceServerMuted
@@ -1934,10 +1913,8 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                         <button
                           type="button"
                           onClick={toggleVoiceDeafen}
-                          className={`rounded p-1.5 transition-colors duration-150 ${
-                            voiceDeafened
-                              ? 'bg-[var(--sem-del)]/20 text-[var(--sem-del)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          className={`${flatIconButton(false)} ${
+                            voiceDeafened ? 'text-[var(--sem-del)] hover:text-[var(--sem-del)]' : ''
                           }`}
                           title={voiceDeafened ? 'Включить звук' : 'Отключить звук'}
                         >
@@ -1950,7 +1927,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                         <button
                           type="button"
                           onClick={() => leaveVoice()}
-                          className="rounded p-1.5 text-[var(--sem-del)] hover:bg-[var(--sem-del)]/15"
+                          className={`${flatIconButton(false)} text-[var(--sem-del)] hover:text-[var(--sem-del)]`}
                           title="Выйти из голоса"
                         >
                           <PhoneOff className="h-3.5 w-3.5" />
@@ -1961,7 +1938,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
                     <button
                       type="button"
                       onClick={() => void joinVoice()}
-                      className="w-full rounded-md border border-[var(--border-strong)] py-1.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--bg-elevated)]"
+                      className={`h-8 w-full justify-start px-2 text-[13px] ${flatToolbarButton(false)}`}
                     >
                       Подключиться к голосу
                     </button>
@@ -2009,21 +1986,17 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
           </button>
         )}
 
-      {/* Global bottom sticky bar (Friends + Usage popovers, Discord-style) */}
+      {/* Global bottom sticky bar (Friends + Usage popovers) */}
       <div
         ref={stickyBarRef}
-        className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] px-2.5 py-2"
+        className="flex shrink-0 items-center gap-1 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] px-2.5 py-2"
       >
         <button
           type="button"
           onClick={() => setActivePopover((prev) => (prev === 'friends' ? null : 'friends'))}
           aria-expanded={activePopover === 'friends'}
           aria-haspopup="dialog"
-          className={`flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12.5px] font-medium transition-colors duration-150 ${
-            activePopover === 'friends'
-              ? 'border-[var(--accent)] bg-[var(--accent)]/12 text-[var(--text-primary)]'
-              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
-          }`}
+          className={`min-w-0 flex-1 ${flatToolbarButton(activePopover === 'friends')} text-[12.5px]`}
           title="Друзья (добавление, заявки, приглашения)"
         >
           <Users className="h-3.5 w-3.5 shrink-0" />
@@ -2040,11 +2013,7 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
           onClick={() => setActivePopover((prev) => (prev === 'usage' ? null : 'usage'))}
           aria-expanded={activePopover === 'usage'}
           aria-haspopup="dialog"
-          className={`flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12.5px] font-medium transition-colors duration-150 ${
-            activePopover === 'usage'
-              ? 'border-[var(--accent)] bg-[var(--accent)]/12 text-[var(--text-primary)]'
-              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
-          }`}
+          className={`min-w-0 flex-1 ${flatToolbarButton(activePopover === 'usage')} text-[12.5px]`}
           title="Usage и квоты локальных агентов"
         >
           <Gauge className="h-3.5 w-3.5 shrink-0" />
@@ -2054,12 +2023,12 @@ export function Sidebar({ onOpenGitHubSettings }: { onOpenGitHubSettings?: () =>
             if (maxPct === null) return null;
             return (
               <span
-                className={`shrink-0 rounded px-1 py-0.2 font-mono-code text-[10.5px] tabular ${
+                className={`shrink-0 font-mono-code text-[11px] tabular ${
                   maxPct >= 80
-                    ? 'bg-[var(--sem-del)]/15 text-[var(--sem-del)]'
+                    ? 'text-[var(--sem-del)]'
                     : maxPct >= 50
-                      ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
-                      : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                      ? 'text-[var(--accent)]'
+                      : 'text-[var(--text-muted)]'
                 }`}
               >
                 {maxPct}%
