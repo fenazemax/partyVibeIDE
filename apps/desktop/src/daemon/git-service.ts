@@ -284,6 +284,64 @@ async function runGitWithOptionalTokenFallback(
   };
 }
 
+export const GIT_LOCK_RETRY_DELAYS_MS = [150, 300, 600, 1200] as const;
+
+const repoGitLocks = new Map<string, Promise<unknown>>();
+
+function normalizeRepoLockKey(repoPath: string): string {
+  const resolved = resolve(repoPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+async function withRepoGitLock<T>(repoPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = normalizeRepoLockKey(repoPath);
+  const prev = repoGitLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => next);
+  repoGitLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoGitLocks.get(key) === chained) {
+      repoGitLocks.delete(key);
+    }
+  }
+}
+
+export function normalizeGitBranchName(branch: string): string {
+  return branch
+    .trim()
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^origin\/refs\/heads\//, '')
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '');
+}
+
+export function isGitLockError(text: string): boolean {
+  return /could not lock|cannot lock|unable to create[^\n]*\.lock|(?:\b|[/\\])(?:config|index|packed-refs|HEAD)\.lock\b|another git process seems to be running/i.test(
+    text,
+  );
+}
+
+async function runWithGitLockRetry<T extends { code: number; stdout: string; stderr: string }>(
+  fn: () => Promise<T>,
+  retryDelaysMs: readonly number[] = GIT_LOCK_RETRY_DELAYS_MS,
+): Promise<T> {
+  let res = await fn();
+  for (let attempt = 0; attempt < retryDelaysMs.length && res.code !== 0; attempt++) {
+    const combined = `${res.stderr}\n${res.stdout}`;
+    if (!isGitLockError(combined)) break;
+    await sleep(retryDelaysMs[attempt]!);
+    res = await fn();
+  }
+  return res;
+}
+
 export async function createIssueWorktree(
   repoPath: string,
   opts: {
@@ -291,56 +349,110 @@ export async function createIssueWorktree(
     baseBranch: string;
     reuseExisting?: boolean;
     githubToken?: string | null;
+    retryDelaysMs?: readonly number[];
   },
 ): Promise<{ path: string; branch: string; reused: boolean }> {
-  const repoSlug = slugify(basename(repoPath));
-  const baseDir = join(homedir(), '.partyvibe', 'worktrees', repoSlug);
-  mkdirSync(baseDir, { recursive: true });
+  return withRepoGitLock(repoPath, async () => {
+    const retryDelaysMs = opts.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+    const baseBranch = normalizeGitBranchName(opts.baseBranch) || opts.baseBranch.trim();
+    const repoSlug = slugify(basename(repoPath));
+    const baseDir = join(homedir(), '.partyvibe', 'worktrees', repoSlug);
+    mkdirSync(baseDir, { recursive: true });
 
-  await runGit(repoPath, ['worktree', 'prune'], true);
+    await runWithGitLockRetry(() => runGit(repoPath, ['worktree', 'prune'], true), retryDelaysMs);
 
-  if (opts.reuseExisting) {
-    const existingList = await listWorktrees(repoPath, 'tmp', () => 'private');
-    const existingWt = existingList.find((wt) => wt.branch === opts.branchName);
-    if (existingWt && existsSync(existingWt.path)) {
-      return { path: resolve(existingWt.path), branch: existingWt.branch, reused: true };
+    if (opts.reuseExisting) {
+      const existingList = await listWorktrees(repoPath, 'tmp', () => 'private');
+      const existingWt = existingList.find((wt) => wt.branch === opts.branchName);
+      if (existingWt && existsSync(existingWt.path) && existsSync(join(existingWt.path, '.git'))) {
+        return { path: resolve(existingWt.path), branch: existingWt.branch, reused: true };
+      }
     }
-  }
 
-  const fetchRes = await runGitWithOptionalTokenFallback(
-    repoPath,
-    ['fetch', 'origin', opts.baseBranch],
-    opts.githubToken,
-  );
-  if (fetchRes.code !== 0) {
-    throw new Error(
-      formatGitErrorOutput(
-        fetchRes.stdout,
-        fetchRes.stderr,
-        `Не удалось выполнить git fetch origin ${opts.baseBranch}`,
-        { githubToken: opts.githubToken },
-      ),
+    const fetchRes = await runWithGitLockRetry(
+      () =>
+        runGitWithOptionalTokenFallback(repoPath, ['fetch', 'origin', baseBranch], opts.githubToken),
+      retryDelaysMs,
     );
-  }
-
-  let branch = opts.branchName;
-  let suffix = 2;
-  while (true) {
-    const check = await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`], true);
-    if (check.code !== 0) break;
-    branch = `${opts.branchName}-${suffix}`;
-    suffix += 1;
-    if (suffix > 20) {
-      throw new Error(`Не удалось подобрать свободное имя ветки на основе ${opts.branchName}`);
+    if (fetchRes.code !== 0) {
+      throw new Error(
+        formatGitErrorOutput(
+          fetchRes.stdout,
+          fetchRes.stderr,
+          `Не удалось выполнить git fetch origin ${baseBranch}`,
+          { githubToken: opts.githubToken },
+        ),
+      );
     }
-  }
 
-  const wtDirSlug = slugify(branch.replace(/\//g, '-'));
-  const targetPath = join(baseDir, `${wtDirSlug}-${Date.now().toString(36).slice(-4)}`);
-  const startPoint = `origin/${opts.baseBranch}`;
-  await runGit(repoPath, ['worktree', 'add', '-b', branch, targetPath, startPoint]);
+    const pickFreeBranch = async (): Promise<string> => {
+      let candidate = opts.branchName;
+      let suffix = 2;
+      while (true) {
+        const check = await runGit(
+          repoPath,
+          ['rev-parse', '--verify', `refs/heads/${candidate}`],
+          true,
+        );
+        if (check.code !== 0) return candidate;
+        candidate = `${opts.branchName}-${suffix}`;
+        suffix += 1;
+        if (suffix > 20) {
+          throw new Error(`Не удалось подобрать свободное имя ветки на основе ${opts.branchName}`);
+        }
+      }
+    };
 
-  return { path: resolve(targetPath), branch, reused: false };
+    const makeUniqueWorktreePath = (branchName: string): string => {
+      const wtDirSlug = slugify(branchName.replace(/\//g, '-'));
+      for (let i = 0; i < 20; i++) {
+        const rand = Math.random().toString(36).slice(2, 6);
+        const suffix = i === 0 ? Date.now().toString(36).slice(-4) : `${Date.now().toString(36).slice(-4)}-${rand}`;
+        const candidate = join(baseDir, `${wtDirSlug}-${suffix}`);
+        if (!existsSync(candidate)) return candidate;
+      }
+      return join(
+        baseDir,
+        `${wtDirSlug}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      );
+    };
+
+    const startPoint = `origin/${baseBranch}`;
+    let branch = await pickFreeBranch();
+    let targetPath = makeUniqueWorktreePath(branch);
+    let addRes = await runGit(
+      repoPath,
+      ['worktree', 'add', '--no-track', '-b', branch, targetPath, startPoint],
+      true,
+    );
+
+    for (let attempt = 0; attempt < retryDelaysMs.length && addRes.code !== 0; attempt++) {
+      const combined = `${addRes.stderr}\n${addRes.stdout}`;
+      if (!isGitLockError(combined)) break;
+      await sleep(retryDelaysMs[attempt]!);
+      await runGit(repoPath, ['worktree', 'prune'], true);
+      if (existsSync(targetPath)) {
+        rmSync(targetPath, { recursive: true, force: true });
+      }
+      branch = await pickFreeBranch();
+      targetPath = makeUniqueWorktreePath(branch);
+      addRes = await runGit(
+        repoPath,
+        ['worktree', 'add', '--no-track', '-b', branch, targetPath, startPoint],
+        true,
+      );
+    }
+
+    if (addRes.code !== 0) {
+      throw new Error(
+        addRes.stderr.trim() ||
+          addRes.stdout.trim() ||
+          `git worktree add --no-track -b ${branch} ${targetPath} ${startPoint} failed`,
+      );
+    }
+
+    return { path: resolve(targetPath), branch, reused: false };
+  });
 }
 
 export async function getWorktreeChangeState(

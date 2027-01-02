@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
 import {
@@ -28,8 +28,13 @@ import {
   type ProjectRecord,
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
+import {
+  createIssueWorktree,
+  formatGitErrorOutput,
+  isGitLockError,
+  pushWorktreeBranch,
+} from '../src/daemon/git-service.ts';
 import { GitHubClient } from '../src/daemon/github-client.ts';
-import { formatGitErrorOutput, pushWorktreeBranch } from '../src/daemon/git-service.ts';
 import {
   GitHubIssueWatcher,
   type GitHubIssueWatcherGitHubApi,
@@ -1294,6 +1299,495 @@ test('GitHubIssueWatcher handles pre-submission OpenCode HTTP 429 failure as err
   assert.equal(watcher.getSnapshot().tasks[0]?.provider, 'agy');
 });
 
+function initTempRepoWithOrigin(baseBranch = 'dev'): {
+  root: string;
+  originDir: string;
+  repoDir: string;
+  pushOriginCommit: (fileName: string, content: string) => void;
+} {
+  const root = mkdtempSync(join(tmpdir(), 'partyvibe-issue-wt-'));
+  const originDir = join(root, 'origin.git');
+  const seedDir = join(root, 'seed');
+  const repoDir = join(root, `repo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
+
+  execFileSync('git', ['init', '--bare', originDir], { stdio: 'ignore' });
+  execFileSync('git', ['init', '-b', baseBranch, seedDir], { stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: seedDir });
+  writeFileSync(join(seedDir, 'README.md'), 'init\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: seedDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: seedDir });
+  execFileSync('git', ['remote', 'add', 'origin', originDir], { cwd: seedDir });
+  execFileSync('git', ['push', '-u', 'origin', baseBranch], { cwd: seedDir, stdio: 'ignore' });
+  execFileSync('git', ['symbolic-ref', 'HEAD', `refs/heads/${baseBranch}`], { cwd: originDir });
+  execFileSync('git', ['clone', '--branch', baseBranch, originDir, repoDir], { stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+
+  const pushOriginCommit = (fileName: string, content: string): void => {
+    writeFileSync(join(seedDir, fileName), content, 'utf8');
+    execFileSync('git', ['add', fileName], { cwd: seedDir });
+    execFileSync('git', ['commit', '-m', `update ${fileName}`], { cwd: seedDir, stdio: 'ignore' });
+    execFileSync('git', ['push', 'origin', baseBranch], { cwd: seedDir, stdio: 'ignore' });
+  };
+
+  return { root, originDir, repoDir, pushOriginCommit };
+}
+
+function getGitConfigOptional(cwd: string, key: string): string | null {
+  try {
+    return execFileSync('git', ['config', '--get', key], { cwd, encoding: 'utf8' }).trim();
+  } catch {
+    return null;
+  }
+}
+
+test('createIssueWorktree creates branch with --no-track (no upstream config) and normalizes baseBranch (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    const wt = await createIssueWorktree(repoDir, {
+      branchName: 'agent/206-no-track',
+      baseBranch: 'origin/refs/heads/dev',
+    });
+    createdWorktreeDirs.add(dirname(wt.path));
+
+    assert.equal(wt.branch, 'agent/206-no-track');
+    assert.equal(existsSync(wt.path), true);
+    assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.remote`), null);
+    assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.merge`), null);
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('isGitLockError matches config.lock, index.lock, and ref lock errors (#206)', () => {
+  assert.equal(isGitLockError('error: could not lock config file .git/config: File exists'), true);
+  assert.equal(
+    isGitLockError("fatal: Unable to create '/repo/.git/index.lock': File exists."),
+    true,
+  );
+  assert.equal(
+    isGitLockError("error: cannot lock ref 'refs/remotes/origin/dev': Unable to create '.../dev.lock': File exists."),
+    true,
+  );
+  assert.equal(isGitLockError("fatal: couldn't find remote ref missing"), false);
+});
+
+test('createIssueWorktree retries transient git lock files instead of failing immediately (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    const lockPath = join(repoDir, '.git', 'refs', 'heads', 'agent', '206-lock-retry.lock');
+    mkdirSync(dirname(lockPath), { recursive: true });
+    writeFileSync(lockPath, 'lock', 'utf8');
+    const timer = setTimeout(() => {
+      rmSync(lockPath, { force: true });
+    }, 350);
+
+    try {
+      const wt = await createIssueWorktree(repoDir, {
+        branchName: 'agent/206-lock-retry',
+        baseBranch: 'dev',
+        retryDelaysMs: [150, 300, 500],
+      });
+      createdWorktreeDirs.add(dirname(wt.path));
+      assert.equal(existsSync(wt.path), true);
+      assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.merge`), null);
+    } finally {
+      clearTimeout(timer);
+      rmSync(lockPath, { force: true });
+    }
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createIssueWorktree serializes parallel calls for the same repo and handles leftover branches (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    // Simulate a leftover branch from an earlier failed attempt
+    execFileSync('git', ['branch', 'agent/206-leftover', 'origin/dev'], { cwd: repoDir });
+
+    const results = await Promise.all([
+      createIssueWorktree(repoDir, { branchName: 'agent/206-leftover', baseBranch: 'dev' }),
+      createIssueWorktree(repoDir, { branchName: 'agent/206-parallel-1', baseBranch: 'dev' }),
+      createIssueWorktree(repoDir, { branchName: 'agent/206-parallel-2', baseBranch: 'dev' }),
+      createIssueWorktree(repoDir, { branchName: 'agent/206-parallel-3', baseBranch: 'dev' }),
+    ]);
+
+    for (const wt of results) {
+      createdWorktreeDirs.add(dirname(wt.path));
+      assert.equal(existsSync(wt.path), true);
+      assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.remote`), null);
+      assert.equal(getGitConfigOptional(repoDir, `branch.${wt.branch}.merge`), null);
+    }
+    assert.equal(results[0]!.branch, 'agent/206-leftover-2');
+    assert.equal(new Set(results.map((r) => r.path)).size, 4);
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GitHubIssueWatcher starts two issues in one poll on same repo without lock error while running agents in parallel (#206)', async () => {
+  const { root, repoDir } = initTempRepoWithOrigin('dev');
+  const createdWorktreeDirs = new Set<string>();
+  try {
+    const issueA = makeIssue({ number: 401, title: 'First parallel task', labels: ['agent:grok'] });
+    const issueB = makeIssue({ number: 402, title: 'Second parallel task', labels: ['agent:grok'] });
+    const fakeGh = makeFakeGitHubApi([issueA, issueB]);
+
+    let activeAgents = 0;
+    let maxConcurrentAgents = 0;
+    let bothStartedResolve: (() => void) | null = null;
+    const bothStarted = new Promise<void>((resolve) => {
+      bothStartedResolve = resolve;
+    });
+
+    const watcher = new GitHubIssueWatcher({
+      github: fakeGh.api,
+      getToken: () => 'ghp_123456789012345678901234567890',
+      getSettings: () => makeWatcherTestSettings({ maxConcurrent: 2 }),
+      getProjects: () => [{ ...makeWatcherTestProject(), rootPath: repoDir }],
+      loadTasks: () => [],
+      saveTasks: () => {},
+      isAgentAvailable: async () => true,
+      fetchAgentModels: async () => [],
+      createIssueWorktree: async (rp, opts) => {
+        const wt = await createIssueWorktree(rp, opts);
+        createdWorktreeDirs.add(dirname(wt.path));
+        return wt;
+      },
+      getWorktreeChangeState: async () => ({
+        aheadCommits: 1,
+        uncommittedSafeFiles: [],
+        skippedSecretFiles: [],
+      }),
+      commitSafeWorktreeChanges: async () => null,
+      pushWorktreeBranch: async () => {},
+      hasAgentsMd: () => false,
+      createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+        id: `sess-${worktreeId}`,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        model,
+        threadId: `sess-${worktreeId}`,
+        handoffGroupId: `sess-${worktreeId}`,
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+      runSessionTurn: async ({ onEvent }) => {
+        activeAgents += 1;
+        maxConcurrentAgents = Math.max(maxConcurrentAgents, activeAgents);
+        if (activeAgents === 2) bothStartedResolve?.();
+        await Promise.race([bothStarted, new Promise((r) => setTimeout(r, 2000))]);
+        activeAgents -= 1;
+        onEvent({ id: 'ev-idle', ts: 2, type: 'status', state: 'idle' });
+      },
+      stopSessionTurn: async () => {},
+    });
+
+    await watcher.pollOnce();
+    await watcher.waitForActiveRuns();
+
+    assert.equal(maxConcurrentAgents, 2, 'agents should still run in parallel');
+    assert.ok(issueA.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+    assert.ok(issueB.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+    assert.equal(fakeGh.createdPrs.length, 2);
+  } finally {
+    for (const dir of createdWorktreeDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GitHubIssueWatcher fails immediately with question text and frees slot on question + waiting_input (#197)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const secretToken = 'ghp_QUESTIONSECRET1234567890123456';
+  const issue1 = makeIssue({ number: 399, labels: ['agent:claude'] });
+  const issue2 = makeIssue({ number: 400, labels: ['agent:claude'] });
+  const fakeGh = makeFakeGitHubApi([issue1, issue2]);
+  const stoppedSessions: string[] = [];
+  const turns: Array<{ issueNumber: number; agentType: string }> = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => secretToken,
+    getSettings: () =>
+      makeWatcherTestSettings({
+        maxConcurrent: 1,
+        fallbackRoute: {
+          enabled: true,
+          provider: 'agy',
+          model: 'gemini-4-neon-medium',
+        },
+      }),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: `/worktrees/${opts.branchName}`,
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType }): UnifiedSessionRecord => ({
+      id: `sess-${turns.length + 1}`,
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      threadId: `sess-${turns.length + 1}`,
+      handoffGroupId: `sess-${turns.length + 1}`,
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ session, onEvent }) => {
+      const issueNum = session.title.startsWith('#399') ? 399 : 400;
+      turns.push({ issueNumber: issueNum, agentType: session.agentType });
+      if (issueNum === 399) {
+        // Mirrors agent-manager.ts and agy-acp-sessions.ts: question then waiting_input, no idle/error.
+        onEvent({
+          id: 'q1',
+          ts: 1,
+          type: 'question',
+          requestId: 'req-1',
+          kind: 'question',
+          header: 'Уточнение реализации',
+          question: `Выбрать вариант A или B? (rate limit check ${secretToken})`,
+          options: [
+            { label: 'Вариант A', description: 'Минимальный фикс' },
+            { label: 'Вариант B' },
+          ],
+        });
+        onEvent({ id: 's1', ts: 2, type: 'status', state: 'waiting_input' });
+        return;
+      }
+      onEvent({ id: 's2', ts: 3, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async (_worktreeId, sessionId) => {
+      stoppedSessions.push(sessionId);
+    },
+  });
+
+  await watcher.pollOnce();
+  // Drain microtasks; if watcher hangs waiting for timeout, advance mock timer so test fails fast instead of deadlocking.
+  let settledBeforeTimeout = false;
+  const activePromise = watcher.waitForActiveRuns().then(() => {
+    settledBeforeTimeout = true;
+  });
+  for (let i = 0; i < 10 && !settledBeforeTimeout; i += 1) {
+    await flush();
+  }
+  const hungUntilTimeout = !settledBeforeTimeout;
+  if (hungUntilTimeout) {
+    t.mock.timers.tick(30 * 60_000);
+    await activePromise;
+  }
+
+  assert.equal(hungUntilTimeout, false, 'watcher must finish immediately on waiting_input without hitting timeout');
+  assert.deepEqual(stoppedSessions, ['sess-1']);
+  assert.equal(turns.length, 1, 'waiting_input must not trigger fallback route');
+  assert.ok(issue1.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.ok(!issue1.labels.includes(GITHUB_WATCHER_LABELS.IN_PROGRESS));
+  const comment1 = fakeGh.postedComments.filter((c) => c.issue === 399).at(-1)?.body ?? '';
+  assert.match(comment1, /Агенту нужен ответ/);
+  assert.match(comment1, /Уточнение реализации/);
+  assert.match(comment1, /Выбрать вариант A или B\?/);
+  assert.match(comment1, /Вариант A — Минимальный фикс/);
+  assert.match(comment1, /\[REDACTED_GITHUB_TOKEN\]/);
+  assert.doesNotMatch(comment1, new RegExp(secretToken));
+  assert.doesNotMatch(comment1, /Превышен таймаут/);
+
+  // Slot is freed immediately, so the next poll picks up issue #400.
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+  assert.equal(turns.length, 2);
+  assert.ok(issue2.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+});
+
+test('GitHubIssueWatcher captures question when waiting_input arrives before question event (OpenCode form order, #197)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const issue = makeIssue({ number: 401, labels: ['agent:opencode'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const stoppedSessions: string[] = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [{ id: 'opencode-go/deepseek-v4.1-flash' }],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: '/worktrees/agent-401',
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: 'sess-401',
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: 'sess-401',
+      handoffGroupId: 'sess-401',
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ onEvent }) => {
+      // Mirrors opencode-sessions.ts form.created: waiting_input emitted right before question.
+      onEvent({ id: 's1', ts: 1, type: 'status', state: 'waiting_input' });
+      onEvent({
+        id: 'q1',
+        ts: 2,
+        type: 'question',
+        requestId: 'form-1',
+        kind: 'question',
+        question: 'Нужно подтвердить схему миграции',
+        fields: [{ key: 'mode', title: 'Режим миграции', description: 'safe или fast', type: 'string' }],
+      });
+    },
+    stopSessionTurn: async (_worktreeId, sessionId) => {
+      stoppedSessions.push(sessionId);
+    },
+  });
+
+  await watcher.pollOnce();
+  let settledBeforeTimeout = false;
+  const activePromise = watcher.waitForActiveRuns().then(() => {
+    settledBeforeTimeout = true;
+  });
+  for (let i = 0; i < 10 && !settledBeforeTimeout; i += 1) {
+    await flush();
+  }
+  const hungUntilTimeout = !settledBeforeTimeout;
+  if (hungUntilTimeout) {
+    t.mock.timers.tick(30 * 60_000);
+    await activePromise;
+  }
+
+  assert.equal(hungUntilTimeout, false);
+  assert.deepEqual(stoppedSessions, ['sess-401']);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  const comment = fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.match(comment, /Агенту нужен ответ/);
+  assert.match(comment, /Нужно подтвердить схему миграции/);
+  assert.match(comment, /Режим миграции: safe или fast/);
+});
+
+test('GitHubIssueWatcher fails immediately on bare waiting_input without question event (#197)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const issue = makeIssue({ number: 402, labels: ['agent:agy'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const stoppedSessions: string[] = [];
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [{ id: 'gemini-4-neon-medium' }],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: '/worktrees/agent-402',
+      branch: opts.branchName,
+      reused: false,
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType, model }): UnifiedSessionRecord => ({
+      id: 'sess-402',
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      model,
+      threadId: 'sess-402',
+      handoffGroupId: 'sess-402',
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ onEvent }) => {
+      onEvent({
+        id: 't1',
+        ts: 1,
+        type: 'assistant_text',
+        messageId: 'm1',
+        delta: 'Уточните, пожалуйста, нужно ли менять API.',
+        done: true,
+      });
+      onEvent({ id: 's1', ts: 2, type: 'status', state: 'waiting_input' });
+    },
+    stopSessionTurn: async (_worktreeId, sessionId) => {
+      stoppedSessions.push(sessionId);
+    },
+  });
+
+  await watcher.pollOnce();
+  let settledBeforeTimeout = false;
+  const activePromise = watcher.waitForActiveRuns().then(() => {
+    settledBeforeTimeout = true;
+  });
+  for (let i = 0; i < 10 && !settledBeforeTimeout; i += 1) {
+    await flush();
+  }
+  const hungUntilTimeout = !settledBeforeTimeout;
+  if (hungUntilTimeout) {
+    t.mock.timers.tick(30 * 60_000);
+    await activePromise;
+  }
+
+  assert.equal(hungUntilTimeout, false);
+  assert.deepEqual(stoppedSessions, ['sess-402']);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  const comment = fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.match(comment, /Агенту нужен ответ/);
+  assert.match(comment, /Уточните, пожалуйста, нужно ли менять API\./);
+  assert.doesNotMatch(comment, /Превышен таймаут/);
+});
+
 test('pushWorktreeBranch preserves sanitized stdout+stderr tail on hook failure and supports noVerify (#207)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'partyvibe-push-hook-'));
   const remoteDir = join(root, 'origin.git');
@@ -1337,7 +1831,6 @@ test('pushWorktreeBranch preserves sanitized stdout+stderr tail on hook failure 
       cwd: repoDir,
     });
 
-    // With hooks enabled (default pushWorktreeBranch without noVerify), push fails and reports both stdout & stderr tail without token.
     let pushErr: Error | null = null;
     try {
       await pushWorktreeBranch(repoDir, branch, secretToken);
@@ -1354,7 +1847,6 @@ test('pushWorktreeBranch preserves sanitized stdout+stderr tail on hook failure 
     assert.ok(pushErr.message.length <= 2000, `expected bounded error length, got ${pushErr.message.length}`);
     assert.doesNotMatch(pushErr.message, /passing-noise-line-0\b/);
 
-    // With noVerify: true, git skips core.hooksPath pre-push and pushes cleanly.
     await pushWorktreeBranch(repoDir, branch, secretToken, { noVerify: true });
 
     const remoteRef = execFileSync('git', ['rev-parse', '--verify', `refs/heads/${branch}`], {
@@ -1449,11 +1941,11 @@ test('GitHubIssueWatcher passes noVerify according to runGitHooksOnPush setting 
     return pushCalls;
   };
 
-  const defaultCalls = await runWithHooksSetting(401, false);
+  const defaultCalls = await runWithHooksSetting(403, false);
   assert.equal(defaultCalls.length, 1);
   assert.deepEqual(defaultCalls[0]?.opts, { noVerify: true });
 
-  const hooksOnCalls = await runWithHooksSetting(402, true);
+  const hooksOnCalls = await runWithHooksSetting(404, true);
   assert.equal(hooksOnCalls.length, 1);
   assert.deepEqual(hooksOnCalls[0]?.opts, { noVerify: false });
 });
@@ -1544,7 +2036,6 @@ test('GitHubIssueWatcher separates push failure from agent failure and retries p
   assert.equal(failedTask?.failedStage, 'push');
   assert.equal(failedTask?.worktreePath, wtPath);
 
-  // Retry after push failure must reuse worktree & commit and NOT re-run the agent.
   await watcher.retryTask(failedTask!.id);
   await watcher.waitForActiveRuns();
 
@@ -1613,7 +2104,6 @@ test('GitHubIssueWatcher retry after push failure falls back to running agent if
   assert.equal(watcher.getSnapshot().tasks[0]?.failedStage, 'push');
   assert.equal(agentTurns, 1);
 
-  // Simulate user removing the worktree on disk before retrying.
   worktreeRemoved = true;
   await watcher.retryTask(watcher.getSnapshot().tasks[0]!.id);
   await watcher.waitForActiveRuns();

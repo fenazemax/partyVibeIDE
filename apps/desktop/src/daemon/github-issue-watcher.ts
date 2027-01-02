@@ -21,6 +21,7 @@ import {
   type ProjectRecord,
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
+import { normalizeGitBranchName } from './git-service';
 import type { GitHubClient, GitHubPullRequestResult } from './github-client';
 
 const MAX_STORED_TASKS = 50;
@@ -139,6 +140,45 @@ function formatCodeBlock(text: string): string {
     fence += '`';
   }
   return `${fence}\n${text}\n${fence}`;
+}
+
+function formatAgentQuestion(event: Extract<AgentEvent, { type: 'question' }>): string {
+  const parts: string[] = [];
+  const header = event.header?.trim();
+  const question = event.question.trim();
+  if (header && header !== question) {
+    parts.push(header);
+  }
+  if (question) {
+    parts.push(question);
+  }
+  if (event.options && event.options.length > 0) {
+    const opts = event.options
+      .map((opt) => {
+        const label = opt.label.trim();
+        if (!label) return '';
+        const desc = opt.description?.trim();
+        return desc ? `- ${label} — ${desc}` : `- ${label}`;
+      })
+      .filter(Boolean);
+    if (opts.length > 0) {
+      parts.push(`Варианты:\n${opts.join('\n')}`);
+    }
+  }
+  if (event.fields && event.fields.length > 0) {
+    const fields = event.fields
+      .map((field) => {
+        const title = field.title?.trim() || field.key.trim();
+        if (!title) return '';
+        const desc = field.description?.trim();
+        return desc ? `- ${title}: ${desc}` : `- ${title}`;
+      })
+      .filter(Boolean);
+    if (fields.length > 0) {
+      parts.push(`Поля:\n${fields.join('\n')}`);
+    }
+  }
+  return parts.join('\n').trim();
 }
 
 export class GitHubIssueWatcher {
@@ -447,10 +487,13 @@ export class GitHubIssueWatcher {
   }
 
   private async resolveBaseBranch(repoConfig: GitHubWatchedRepoConfig): Promise<string> {
-    if (repoConfig.baseBranch?.trim()) return repoConfig.baseBranch.trim();
+    if (repoConfig.baseBranch?.trim()) {
+      return normalizeGitBranchName(repoConfig.baseBranch) || repoConfig.baseBranch.trim();
+    }
     const cached = this.defaultBranchCache.get(repoConfig.repoFullName);
     if (cached) return cached;
-    const detected = await this.deps.github.getRepoDefaultBranch(repoConfig.repoFullName);
+    const rawDetected = await this.deps.github.getRepoDefaultBranch(repoConfig.repoFullName);
+    const detected = normalizeGitBranchName(rawDetected) || rawDetected.trim() || 'main';
     this.defaultBranchCache.set(repoConfig.repoFullName, detected);
     return detected;
   }
@@ -1073,13 +1116,19 @@ export class GitHubIssueWatcher {
     cwd: string;
     prompt: string;
     timeoutMs: number;
-  }): Promise<{ status: 'idle' | 'error' | 'timeout'; reason?: string; logSnippet: string }> {
+  }): Promise<{
+    status: 'idle' | 'error' | 'timeout' | 'waiting_input';
+    reason?: string;
+    logSnippet: string;
+  }> {
     let textTail = '';
+    let pendingQuestionText = '';
+    let waitingInputRequested = false;
     let settled = false;
 
     return await new Promise((resolve) => {
       const finish = (result: {
-        status: 'idle' | 'error' | 'timeout';
+        status: 'idle' | 'error' | 'timeout' | 'waiting_input';
         reason?: string;
         logSnippet: string;
       }) => {
@@ -1089,20 +1138,64 @@ export class GitHubIssueWatcher {
         resolve(result);
       };
 
-      const timer = setTimeout(() => {
+      const finishWaitingInput = () => {
+        if (settled) return;
+        const sanitizedQuestion = sanitizeGitHubTokenFromText(
+          pendingQuestionText.trim(),
+          this.deps.getToken(),
+        );
+        const reason = sanitizedQuestion
+          ? `Агенту нужен ответ:\n\n${sanitizedQuestion}`
+          : 'Агенту нужен ответ (статус waiting_input), но наблюдатель работает автономно.';
+        finish({
+          status: 'waiting_input',
+          reason,
+          logSnippet: sanitizeGitHubTokenFromText(textTail.trim(), this.deps.getToken()),
+        });
         void this.deps
           .stopSessionTurn(opts.session.worktreeId, opts.session.id)
           .catch(() => {});
+      };
+
+      const timer = setTimeout(() => {
         finish({
           status: 'timeout',
           reason: `Превышен таймаут выполнения (${Math.round(opts.timeoutMs / 60_000)} мин).`,
           logSnippet: sanitizeGitHubTokenFromText(textTail.trim(), this.deps.getToken()),
         });
+        void this.deps
+          .stopSessionTurn(opts.session.worktreeId, opts.session.id)
+          .catch(() => {});
       }, opts.timeoutMs);
 
       const onEvent = (event: AgentEvent) => {
         if (event.type === 'assistant_text' && event.delta) {
           textTail = (textTail + event.delta).slice(-MAX_ERROR_LOG_CHARS);
+        } else if (event.type === 'question' && event.kind === 'question') {
+          const formatted = formatAgentQuestion(event);
+          if (formatted) {
+            pendingQuestionText = formatted;
+          }
+          if (waitingInputRequested) {
+            finishWaitingInput();
+          } else {
+            queueMicrotask(() => {
+              if (!settled && pendingQuestionText) {
+                finishWaitingInput();
+              }
+            });
+          }
+        } else if (event.type === 'status' && event.state === 'waiting_input') {
+          waitingInputRequested = true;
+          if (pendingQuestionText) {
+            finishWaitingInput();
+          } else {
+            queueMicrotask(() => {
+              if (!settled && waitingInputRequested) {
+                finishWaitingInput();
+              }
+            });
+          }
         } else if (event.type === 'status' && event.state === 'idle') {
           finish({
             status: event.state,
