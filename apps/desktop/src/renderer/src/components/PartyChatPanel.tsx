@@ -19,6 +19,7 @@ import { VoiceNotePlayer } from './VoiceNotePlayer';
 import { VoiceRecordingBar } from './VoiceRecordingBar';
 import { MicAudioRecorder, uint8ToBase64, type RecordedAudio } from '../services/audioRecorder';
 import { formatUiError } from '../utils/errors';
+import { flatIconButton, flatToolbarButton } from '../utils/flatControls';
 
 export interface PartyChatPanelProps {
   mode: 'sidebar' | 'popout';
@@ -185,7 +186,7 @@ export function PartyChatPanel({
             <button
               type="button"
               onClick={onPopout}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={`${flatToolbarButton(false)} text-[11.5px]`}
               title="Вынести Пати-чат в отдельное окно (можно перенести на другой монитор)"
               aria-label="Вынести Пати-чат в отдельное окно"
             >
@@ -199,11 +200,7 @@ export function PartyChatPanel({
                 <button
                   type="button"
                   onClick={onToggleAlwaysOnTop}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${
-                    alwaysOnTop
-                      ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
+                  className={flatIconButton(alwaysOnTop)}
                   title={alwaysOnTop ? 'Открепить поверх всех окон' : 'Закрепить поверх всех окон'}
                   aria-label="Поверх всех окон"
                   aria-pressed={alwaysOnTop}
@@ -215,7 +212,7 @@ export function PartyChatPanel({
                 <button
                   type="button"
                   onClick={onDockBack}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className={`${flatToolbarButton(false)} text-[11.5px]`}
                   title="Вернуть чат в левый сайдбар IDE"
                   aria-label="Вернуть в IDE"
                 >
@@ -237,7 +234,7 @@ export function PartyChatPanel({
             <button
               type="button"
               onClick={() => setSidebarSection('party')}
-              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+              className={flatToolbarButton(false)}
             >
               Открыть вкладку «Пати»
             </button>
@@ -380,7 +377,7 @@ export function PartyChatPanel({
                     }
                   }
                 }}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                className={`${flatIconButton(false)} h-9 w-9 shrink-0`}
                 title="Записать голосовое сообщение (клик или удержание, до 60 сек)"
                 aria-label="Записать голосовое сообщение"
               >

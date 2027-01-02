@@ -3,6 +3,9 @@ import { redactAssignments, sensitivePrompt, StreamRedactor } from './stream-red
 export { sensitivePrompt };
 export * from './user-facing-error.js';
 export * from './github-watcher.js';
+export * from './review.js';
+import type { ReviewCommentMeta } from './review.js';
+export * from './workflows.js';
 
 export const AgentTypeSchema = z.enum([
   'claude',
@@ -34,6 +37,8 @@ export interface UnifiedSessionRecord {
   sessionKind?: SessionKind;
   helperStatus?: HelperStatus | null;
   helperSummary?: string | null;
+  workflowRunId?: string | null;
+  workflowStepId?: string | null;
   handoffGroupId: string;
   parentSessionId?: string | null;
   handoffSourceMode?: SessionMode | null;
@@ -434,6 +439,22 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     model: z.string().optional(),
     status: z.enum(['running', 'completed', 'failed', 'blocked', 'closed']),
     summary: z.string().optional(),
+    durationMs: z.number().optional(),
+  }),
+  z.object({
+    ...agentEventFields,
+    type: z.literal('workflow_update'),
+    workflowRunId: z.string(),
+    workflowName: z.string(),
+    workflowScope: z.enum(['project', 'global']),
+    trigger: z.enum(['manual', 'turn_finished']),
+    status: z.enum(['queued', 'running', 'done', 'failed', 'stopped', 'interrupted']),
+    phase: z.string().optional(),
+    stepsTotal: z.number().int().nonnegative(),
+    stepsDone: z.number().int().nonnegative(),
+    stepsRunning: z.number().int().nonnegative(),
+    summary: z.string().optional(),
+    error: z.string().optional(),
     durationMs: z.number().optional(),
   }),
   z.object({
@@ -900,6 +921,7 @@ export interface SideComment {
   text: string;
   emoji?: string;
   createdAt: number;
+  reviewMeta?: ReviewCommentMeta;
 }
 
 export const SpaceRoleSchema = z.enum(['owner', 'admin', 'moderator', 'member']);
@@ -1216,6 +1238,19 @@ export type PartyWsClientMsg =
       text: string;
       emoji?: string;
     }
+  | {
+      type: 'review.sync';
+      spaceId: string;
+      localWorktreeId: string;
+      reviewId: string;
+      stale?: boolean;
+      comments: Array<{
+        id: string;
+        anchorId: string;
+        text: string;
+        reviewMeta: ReviewCommentMeta;
+      }>;
+    }
   | { type: 'canvas.stroke'; stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'> }
   | { type: 'canvas.cursor'; worktreeId: string; x: number; y: number }
   | { type: 'canvas.clear'; worktreeId: string }
@@ -1424,6 +1459,7 @@ export type PartyWsServerMsg =
   | { type: 'pty.clear'; worktreeId: string; channel?: TerminalChannel }
   | { type: 'party.chat'; message: PartyChatMessage }
   | { type: 'side.comment'; comment: SideComment }
+  | { type: 'review.comments'; worktreeId: string; comments: SideComment[] }
   | { type: 'canvas.stroke'; stroke: CanvasStroke }
   | { type: 'canvas.cursor'; cursor: CanvasCursor }
   | { type: 'canvas.clear'; worktreeId: string }
@@ -1720,6 +1756,23 @@ export function redactAgentEvent(event: AgentEvent): AgentEvent {
         ...(preview ? { previewDataUrl: preview } : {}),
       };
     }
+    case 'helper_update':
+      return {
+        ...event,
+        ...(event.summary !== undefined
+          ? { summary: redactAssignments(redactSecrets(event.summary)) }
+          : {}),
+      };
+    case 'workflow_update':
+      return {
+        ...event,
+        ...(event.summary !== undefined
+          ? { summary: redactAssignments(redactSecrets(event.summary)) }
+          : {}),
+        ...(event.error !== undefined
+          ? { error: redactAssignments(redactSecrets(event.error)) }
+          : {}),
+      };
     case 'context_compaction':
       return {
         ...event,

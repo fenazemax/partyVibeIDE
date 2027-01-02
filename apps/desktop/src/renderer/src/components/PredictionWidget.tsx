@@ -18,6 +18,7 @@ import type {
   PredictionPresetId,
 } from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
+import { flatToolbarButton } from '../utils/flatControls';
 import { BingoToggleButton } from './BingoWidget';
 import { ChallengeWheelToggleButton } from './ChallengeWheelWidget';
 
@@ -222,20 +223,20 @@ export function PredictionPanel({ space }: { space: PartySpace }) {
   // IDLE STATE: compact 1-line strip + optional inline create form
   if (!isVisiblePrediction) {
     return (
-      <div className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/50 px-3.5 py-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+      <div className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/50 px-2.5 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+          <div className="flex shrink-0 items-center gap-1 text-[12px] text-[var(--text-secondary)]">
             <Coins className="h-3.5 w-3.5 text-amber-400" />
             <span className="tabular font-semibold text-[var(--text-primary)]">{myBalance}</span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-0.5">
             <ChallengeWheelToggleButton space={space} />
             <BingoToggleButton space={space} />
             <button
               type="button"
               disabled={!party?.connected}
               onClick={() => setShowCreate((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              className={`${flatToolbarButton(showCreate)} gap-1 px-1.5 text-[11.5px]`}
             >
               {showCreate ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
               <span>{showCreate ? 'Закрыть' : 'Ставка'}</span>

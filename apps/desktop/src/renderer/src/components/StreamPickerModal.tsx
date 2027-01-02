@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Monitor, Radio, RefreshCw, Volume2, X } from 'lucide-react';
 import type { DesktopCaptureSource, StreamQuality } from '@partyvibe/shared';
+import { FLAT_TABLIST, flatTabButton } from '../utils/flatControls';
 
 interface StreamPickerModalProps {
   onSelect: (opts: {
@@ -107,27 +108,23 @@ export function StreamPickerModal({ onSelect, onClose }: StreamPickerModalProps)
           <div className="flex items-center gap-4">
             <div
               role="tablist"
-              className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12px]"
+              className={FLAT_TABLIST}
             >
               <button
                 type="button"
+                role="tab"
+                aria-selected={quality === '720p30'}
                 onClick={() => setQuality('720p30')}
-                className={`rounded px-2.5 py-1 font-medium ${
-                  quality === '720p30'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)]'
-                }`}
+                className={`${flatTabButton(quality === '720p30')} text-[12px]`}
               >
                 720p · 30fps
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={quality === '1080p60'}
                 onClick={() => setQuality('1080p60')}
-                className={`rounded px-2.5 py-1 font-medium ${
-                  quality === '1080p60'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)]'
-                }`}
+                className={`${flatTabButton(quality === '1080p60')} text-[12px]`}
               >
                 1080p · 60fps
               </button>

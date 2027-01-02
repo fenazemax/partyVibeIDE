@@ -99,6 +99,35 @@ export function questionNotificationId(worktreeId: string, chatId: string, reque
   return `agent-question:${worktreeId}:${chatId}:${requestId}`;
 }
 
+const ATTENTION_KEY_SEPARATOR = '\u0000';
+
+export function attentionChatKey(worktreeId: string, chatId: string): string {
+  return `${worktreeId}${ATTENTION_KEY_SEPARATOR}${chatId}`;
+}
+
+export function addAttentionChat(keys: string[], key: string): string[] {
+  return keys.includes(key) ? keys : [...keys, key];
+}
+
+export function removeAttentionChat(keys: string[], key: string): string[] {
+  return keys.includes(key) ? keys.filter((item) => item !== key) : keys;
+}
+
+export function pruneAttentionChatsForWorktree(
+  keys: string[],
+  worktreeId: string,
+  chatIds: readonly string[],
+): string[] {
+  const prefix = `${worktreeId}${ATTENTION_KEY_SEPARATOR}`;
+  const valid = new Set(chatIds.map((chatId) => `${prefix}${chatId}`));
+  const next = keys.filter((key) => !key.startsWith(prefix) || valid.has(key));
+  return next.length === keys.length ? keys : next;
+}
+
+export function clearAttentionChatsForWorktree(keys: string[], worktreeId: string): string[] {
+  return pruneAttentionChatsForWorktree(keys, worktreeId, []);
+}
+
 export function buildAgentDoneNotification(options: {
   worktreeId: string;
   chatId: string;

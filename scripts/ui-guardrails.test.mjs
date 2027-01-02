@@ -64,6 +64,32 @@ test('only lucide-react may provide UI icons', () => {
   ]);
 });
 
+test('no-boxed-flat-controls flags bordered or surface-filled tablists, radiogroups and tabs', () => {
+  const boxedTablist = `
+    <div
+      role="tablist"
+      className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5"
+    >
+  `;
+  assert.deepEqual(ruleIds(boxedTablist), ['no-boxed-flat-controls']);
+
+  const boxedTab = `
+    <button
+      type="button"
+      role="tab"
+      className="rounded px-2 bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+    >Чат</button>
+  `;
+  assert.deepEqual(ruleIds(boxedTab), ['no-boxed-flat-controls']);
+
+  const flatControls = `
+    <div role="tablist" className="inline-flex items-center gap-0.5">
+      <button type="button" role="tab" className="rounded-md bg-transparent text-[var(--accent)] hover:bg-[var(--bg-hover)]">Чат</button>
+    </div>
+  `;
+  assert.deepEqual(ruleIds(flatControls), []);
+});
+
 test('splitByBaseline lets legacy findings through and flags anything above the baseline', () => {
   const findings = scanText(
     'components/Demo.tsx',

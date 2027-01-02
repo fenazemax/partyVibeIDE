@@ -6,7 +6,9 @@ import {
 import { dirname, join } from 'node:path';
 import {
   DEFAULT_GITHUB_WATCHER_SETTINGS,
+  DEFAULT_WORKFLOW_SETTINGS,
   normalizeGitHubWatcherSettings,
+  normalizeWorkflowSettings,
   type AgentType,
   type AutocompleteEngine,
   type AutocompleteIdleTimeoutMinutes,
@@ -22,6 +24,8 @@ import {
   type UiSetupPreference,
   type VoiceDictationSettings,
   type VoiceDictationSettingsUpdate,
+  type WorkflowSettings,
+  type WorkflowSettingsUpdate,
   type WorktreeVisibility,
 } from '@partyvibe/shared';
 
@@ -97,6 +101,7 @@ export interface PersistedState {
   autocomplete?: Partial<AutocompleteSettings>;
   githubWatcher?: Partial<PersistedGitHubWatcherConfig>;
   githubWatcherTasks?: GitHubWatcherTaskRecord[];
+  workflows?: Partial<WorkflowSettings>;
   party: PartyPersistedConfig;
 }
 
@@ -643,5 +648,34 @@ export class LocalStateStore {
   setGitHubWatcherTasks(tasks: GitHubWatcherTaskRecord[]): void {
     this.state.githubWatcherTasks = tasks.slice(0, 50);
     this.save();
+  }
+
+  getWorkflowSettings(): WorkflowSettings {
+    return normalizeWorkflowSettings(this.state.workflows ?? DEFAULT_WORKFLOW_SETTINGS);
+  }
+
+  updateWorkflowSettings(patch: WorkflowSettingsUpdate): WorkflowSettings {
+    const current = this.getWorkflowSettings();
+    const merged = normalizeWorkflowSettings({
+      ...current,
+      ...patch,
+      ...(patch.enabledById
+        ? {
+            enabledById: {
+              ...current.enabledById,
+              ...patch.enabledById,
+            },
+          }
+        : {}),
+    });
+    this.state.workflows = merged;
+    this.save();
+    return merged;
+  }
+
+  setWorkflowEnabled(workflowId: string, enabled: boolean): WorkflowSettings {
+    return this.updateWorkflowSettings({
+      enabledById: { [workflowId]: Boolean(enabled) },
+    });
   }
 }

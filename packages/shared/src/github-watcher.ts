@@ -5,6 +5,8 @@ export type GitHubIssueDifficulty = 'easy' | 'medium' | 'hard';
 export type GitHubWatcherEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export type GitHubWatcherTaskStatus = 'running' | 'done' | 'failed' | 'interrupted';
 export type GitHubWatcherTaskFailedStage = 'prepare' | 'agent' | 'commit' | 'push' | 'pr';
+export type GitHubWatcherPrState = 'open' | 'merged' | 'closed';
+export type GitHubWatcherWorktreeCleanupState = 'removed' | 'skipped';
 
 export const GITHUB_WATCHER_VALID_AGENTS: readonly GitHubWatcherCliAgent[] = [
   'claude',
@@ -80,6 +82,7 @@ export interface GitHubWatcherSettings {
   pickupDelaySeconds: number;
   openPrAsDraft: boolean;
   runGitHooksOnPush: boolean;
+  cleanupMergedWorktrees: boolean;
   trustedCommentLogins: string[];
   repos: GitHubWatchedRepoConfig[];
   difficultyRoutes: Record<GitHubIssueDifficulty, GitHubDifficultyRoute>;
@@ -111,6 +114,10 @@ export interface GitHubWatcherTaskRecord {
   status: GitHubWatcherTaskStatus;
   prUrl?: string;
   prNumber?: number;
+  prState?: GitHubWatcherPrState;
+  worktreeCleanupState?: GitHubWatcherWorktreeCleanupState;
+  worktreeCleanupReason?: string;
+  worktreeCleanedAt?: number;
   error?: string;
   failedStage?: GitHubWatcherTaskFailedStage;
   startedAt: number;
@@ -178,6 +185,7 @@ export const DEFAULT_GITHUB_WATCHER_SETTINGS: GitHubWatcherSettings = {
   pickupDelaySeconds: 0,
   openPrAsDraft: false,
   runGitHooksOnPush: false,
+  cleanupMergedWorktrees: true,
   trustedCommentLogins: [],
   repos: [],
   difficultyRoutes: {
@@ -617,6 +625,10 @@ export function normalizeGitHubWatcherSettings(
   base.pickupDelaySeconds = clampInt(input.pickupDelaySeconds, base.pickupDelaySeconds, 0, 3600);
   base.openPrAsDraft = Boolean(input.openPrAsDraft);
   base.runGitHooksOnPush = Boolean(input.runGitHooksOnPush);
+  base.cleanupMergedWorktrees =
+    typeof input.cleanupMergedWorktrees === 'boolean'
+      ? input.cleanupMergedWorktrees
+      : base.cleanupMergedWorktrees;
 
   if (Array.isArray(input.trustedCommentLogins)) {
     base.trustedCommentLogins = Array.from(

@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { DiffFileSummary } from '@partyvibe/shared';
 import { buildDiffTree, diffStatusLetter, type DiffTreeNode } from '../utils/diffTree';
+import { flatListRow } from '../utils/flatControls';
 
 interface DiffChangesTreeProps {
   files: DiffFileSummary[];
@@ -92,14 +93,12 @@ export function DiffChangesTree({
           title={title}
           onClick={() => onSelect(file)}
           style={{ paddingLeft: `${depth * 14 + 24}px` }}
-          className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[12.5px] transition-colors duration-150 ${
-            selected
-              ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-          }`}
+          className={`flex w-full items-center gap-1.5 py-1 pr-2 text-left text-[12.5px] ${flatListRow(selected)}`}
         >
-          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          <span className={`shrink-0 truncate ${selected ? 'text-[var(--text-primary)]' : ''}`}>
+          <FileCode2
+            className={`h-3.5 w-3.5 shrink-0 ${selected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}`}
+          />
+          <span className="shrink-0 truncate">
             {node.name}
           </span>
           {parentPath && (

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { FLAT_TOOLBAR_SELECT, flatToolbarButton } from '../utils/flatControls';
 import {
   ArrowDown,
   Check,
@@ -30,6 +31,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Workflow,
   X,
   Zap,
 } from 'lucide-react';
@@ -161,6 +163,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
     respondRemoteExec,
     watchRemoteStream,
     updateWatcherActivity,
+    openWorkflowsModal,
   } = state;
 
   const isSpectator = Boolean(activeRemoteWorktree);
@@ -1150,7 +1153,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             <span className="text-[var(--text-secondary)]">
               {activeRemoteWorktree.isOnline ? 'Только чтение' : 'Офлайн, показан кеш чата'}
             </span>
-            <button type="button" className="rounded-md border border-[var(--border-strong)] px-2 py-1 hover:bg-[var(--bg-hover)]"
+            <button type="button" className={flatToolbarButton(false)}
               onClick={() => {
                 const store = useAdeStore.getState();
                 const last = localStorage.getItem('partyvibe:lastWorktree');
@@ -1160,7 +1163,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             {party && activeRemoteWorktree.projectKey && state.projects.length > 0 && (
               <select aria-label="Связать с локальным проектом"
                 title="Показывать ветки друга в своём проекте и отмечать общие файлы в Diff. Связь видна только тебе."
-                className="max-w-48 truncate rounded bg-[var(--bg-elevated)] px-2 py-1 text-[12px]"
+                className={`max-w-48 truncate ${FLAT_TOOLBAR_SELECT}`}
                 value={state.projectLinks[remoteProjectKey(party, activeRemoteWorktree)] ?? ''}
                 onChange={(e) => state.linkProject(activeRemoteWorktree, e.target.value)}>
                 <option value="">Связать с проектом…</option>
@@ -1236,7 +1239,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                     value={selectedScript || activeRemoteWorktree.whitelistedScripts[0] || ''}
                     onChange={(e) => setSelectedScript(e.target.value)}
                     aria-label="Скрипт для запуска"
-                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono-code text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className={`font-mono-code ${FLAT_TOOLBAR_SELECT}`}
                   >
                     {activeRemoteWorktree.whitelistedScripts.map((sc) => (
                       <option key={sc} value={sc}>
@@ -1464,6 +1467,18 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                             void window.partyvibe
                               .closeHelper?.({ parentSessionId: chatId, helperId: helperSessionId })
                               ?.catch(() => {});
+                          }
+                        : undefined
+                    }
+                    onOpenWorkflowRun={
+                      !isSpectator
+                        ? (workflowRunId) => openWorkflowsModal(workflowRunId)
+                        : undefined
+                    }
+                    onStopWorkflowRun={
+                      !isSpectator
+                        ? (workflowRunId) => {
+                            void window.partyvibe.workflowsStop?.(workflowRunId).catch(() => {});
                           }
                         : undefined
                     }
@@ -2133,6 +2148,18 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                 )}
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {!isSpectator && (
+                    <button
+                      type="button"
+                      onClick={() => openWorkflowsModal()}
+                      disabled={!activeWorktree}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      title="Запустить или открыть Workflows"
+                      aria-label="Workflows"
+                    >
+                      <Workflow className="size-4" />
+                    </button>
+                  )}
                   {!isSpectator && (
                     <ContextUsageRing
                       events={events}
