@@ -15,9 +15,13 @@ import {
 } from '@partyvibe/agent-adapters';
 import { PROVIDER_BRAND_ASSETS } from '../src/renderer/src/components/ProviderIcon.tsx';
 import {
+  getAgentLoadingModels,
+  getAgentModelError,
   groupModelsIntoFamilies,
   resolveEffortForFamily,
   resolveModelForFamily,
+  setAgentLoadingModels,
+  setAgentModelError,
 } from '../src/renderer/src/components/ProviderModelPopover.tsx';
 import { listCliModels } from '../src/daemon/tui/cli-runner.ts';
 import { TuiRuntime } from '../src/daemon/tui/runtime.ts';
@@ -320,4 +324,43 @@ test('#185: TuiRuntime validates effort strictly against per-model supportedEffo
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('#198: previewing another provider scopes model errors and loading per agent without leaking to the active composer', () => {
+  // Active provider is claude (healthy); user previews codex (CLI missing in PATH) and presses Esc.
+  let errors = {};
+  let loading = {};
+
+  loading = setAgentLoadingModels(loading, 'codex', true);
+  assert.equal(getAgentLoadingModels(loading, 'codex'), true);
+  assert.equal(getAgentLoadingModels(loading, 'claude'), false);
+
+  errors = setAgentModelError(errors, 'codex', 'Codex CLI не найден в PATH.');
+  loading = setAgentLoadingModels(loading, 'codex', false);
+
+  // Inside popover while previewing codex: codex warning is visible.
+  assert.equal(getAgentModelError(errors, 'codex'), 'Codex CLI не найден в PATH.');
+  // Above composer for active agent claude (during preview and after Esc): no stale codex warning.
+  assert.equal(getAgentModelError(errors, 'claude'), '');
+  assert.equal(getAgentLoadingModels(loading, 'codex'), false);
+
+  // Previewing a healthy provider must not wipe an existing error for the active provider.
+  errors = setAgentModelError(errors, 'claude', 'Claude CLI не найден в PATH.');
+  errors = setAgentModelError(errors, 'opencode', '');
+  assert.equal(getAgentModelError(errors, 'claude'), 'Claude CLI не найден в PATH.');
+  assert.equal(getAgentModelError(errors, 'opencode'), '');
+
+  // Clearing an agent error removes only that agent's error.
+  errors = setAgentModelError(errors, 'codex', '');
+  assert.equal(getAgentModelError(errors, 'codex'), '');
+  assert.equal(getAgentModelError(errors, 'claude'), 'Claude CLI не найден в PATH.');
+
+  // Verify AgentWorkspace and ProviderModelPopover wire per-agent error state instead of a flat shared modelError.
+  const componentsDir = join(process.cwd(), '..', 'desktop', 'src', 'renderer', 'src', 'components');
+  const workspaceSource = readFileSync(join(componentsDir, 'AgentWorkspace.tsx'), 'utf8');
+  const popoverSource = readFileSync(join(componentsDir, 'ProviderModelPopover.tsx'), 'utf8');
+
+  assert.match(workspaceSource, /getAgentModelError\(modelErrorByAgent,\s*selectedAgent\)/);
+  assert.match(workspaceSource, /modelErrorByAgent=\{modelErrorByAgent\}/);
+  assert.match(popoverSource, /getAgentModelError\(modelErrorByAgent,\s*previewAgent\)/);
 });
