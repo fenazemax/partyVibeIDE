@@ -8,6 +8,7 @@ import {
   redactDraft,
   redactSecrets,
   REMOTE_TERMINAL_BUFFER_LIMIT,
+  sanitizeReviewText,
   type AgentEvent,
   type AgentType,
   type AssignableSpaceRole,
@@ -42,6 +43,7 @@ import {
 import type { LocalStateStore } from './store';
 import type { DesktopRestart } from '../preload';
 import type { ThreadTarget } from '../preload/collaboration';
+import type { ReviewSyncPayload } from './review-service';
 import { forwardPreviewRequest, type TunnelHttpResponse } from './tunnel-proxy';
 
 interface PendingRpc {
@@ -1407,6 +1409,37 @@ export class PartyNetworkClient {
         !this.sendWs({ type: 'side.comment', worktreeId, anchorType, anchorId, text, emoji })) {
       throw new Error('Комментарий не отправлен. Попробуй после подключения.');
     }
+  }
+
+  syncReviewComments(payload: ReviewSyncPayload): boolean {
+    const spaceId = this.snapshot.activeSpaceId;
+    if (!spaceId || !this.snapshot.connected || this.submissionsPaused()) return false;
+    const meta = this.worktreeMetaByLocalId.get(payload.localWorktreeId);
+    if (!meta || this.stateStore.getWorktreeVisibility(meta.path) === 'private') return false;
+
+    const safeComments = payload.comments
+      .filter((c) => !isSecretFile(c.reviewMeta.file))
+      .map((c) => ({
+        id: c.id,
+        anchorId: c.anchorId,
+        text: sanitizeReviewText(c.text, redactSecrets).slice(0, 1000),
+        reviewMeta: {
+          ...c.reviewMeta,
+          ...(c.reviewMeta.suggestion
+            ? { suggestion: sanitizeReviewText(c.reviewMeta.suggestion, redactSecrets).slice(0, 1000) }
+            : {}),
+        },
+      }))
+      .filter((c) => Boolean(c.text.trim()));
+
+    return this.sendWs({
+      type: 'review.sync',
+      spaceId,
+      localWorktreeId: payload.localWorktreeId,
+      reviewId: payload.reviewId,
+      stale: payload.stale,
+      comments: safeComments,
+    });
   }
 
   callRpc<T>(

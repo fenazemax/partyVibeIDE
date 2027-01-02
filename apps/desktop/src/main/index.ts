@@ -142,6 +142,7 @@ import {
   HelperBridge,
   buildParentHelpersInstruction,
 } from '../daemon/helper-bridge';
+import { ReviewService } from '../daemon/review-service';
 import { LocalTunnelProxyManager } from '../daemon/tunnel-proxy';
 import { EmbeddedBrowserManager } from './browser-manager';
 import { registerDesktopUpdates } from './electron-update';
@@ -183,6 +184,7 @@ let agentMediaStore: AgentMediaStore;
 let openCode: OpenCodeSessions;
 let agyAcp: AgyAcpSessionManager;
 let helperBridge: HelperBridge | null = null;
+let reviewService: ReviewService | null = null;
 let githubWatcher: GitHubIssueWatcher | null = null;
 let workflowRegistry: WorkflowRegistry | null = null;
 let workflowRunStore: WorkflowRunStore | null = null;
@@ -1417,6 +1419,7 @@ function registerIpcHandlers(): void {
           void getDiffSummary(worktreePath).then((diff) => {
             partyClient?.emitLocalDiffUpdate(wtId, diff);
           });
+          void reviewService?.markStaleIfDiffChanged(wtId, worktreePath);
         }
       });
       return { ok: true };
@@ -3519,7 +3522,7 @@ app.whenReady().then(() => {
         onEvent: (ev) => {
           helperBridge?.onHelperActivity(helperSession.id);
           if (ev.type === 'assistant_text' && ev.delta) {
-            lastText = (lastText + ev.delta).slice(-2000);
+            lastText = (lastText + ev.delta).slice(-128_000);
           }
           if (ev.type === 'status' && (ev.state === 'idle' || ev.state === 'error')) {
             void helperBridge?.onHelperTurnFinished(helperSession.id, ev.state, lastText);
@@ -3666,6 +3669,74 @@ app.whenReady().then(() => {
     console.error('[helper-bridge] failed to start:', err);
   });
 
+  reviewService = new ReviewService({
+    sessionStore,
+    helperBridge,
+    resolveWorktreePath: resolveLocalWorktreePathById,
+    getWorktreeVisibility: (wtPath) => stateStore.getWorktreeVisibility(wtPath),
+    emitReviewState: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('review:state', state);
+      }
+    },
+    emitEventToSession: (worktreeId, sessionId, agentType, event) => {
+      sessionStore?.appendEvent(sessionId, event);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('agents:event', {
+          worktreeId,
+          chatId: sessionId,
+          source: agentType,
+          event,
+        });
+      }
+    },
+    syncReviewToParty: (payload) => {
+      partyClient?.syncReviewComments(payload);
+    },
+  });
+
+  handleIpc('review:getState', (_e, worktreeId: string) => {
+    if (!reviewService) {
+      return {
+        worktreeId,
+        status: 'idle' as const,
+        activeRunId: null,
+        helperSessionId: null,
+        result: null,
+        error: null,
+        stale: false,
+      };
+    }
+    return reviewService.getState(worktreeId);
+  });
+  handleIpc(
+    'review:start',
+    (
+      _e,
+      opts: {
+        worktreeId: string;
+        parentSessionId: string;
+        agentType?: AgentType;
+        model?: string;
+        effort?: string;
+      },
+    ) => {
+      if (!reviewService) throw new Error('╨б╨╡╤А╨▓╨╕╤Б ╤А╨╡╨▓╤М╤О ╨╜╨╡ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨╕╤А╨╛╨▓╨░╨╜');
+      return reviewService.startReview(opts);
+    },
+  );
+  handleIpc('review:cancel', (_e, worktreeId: string) => {
+    if (!reviewService) throw new Error('╨б╨╡╤А╨▓╨╕╤Б ╤А╨╡╨▓╤М╤О ╨╜╨╡ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨╕╤А╨╛╨▓╨░╨╜');
+    return reviewService.cancelReview(worktreeId);
+  });
+  handleIpc(
+    'review:toggleResolved',
+    (_e, opts: { worktreeId: string; findingId: string }) => {
+      if (!reviewService) throw new Error('╨б╨╡╤А╨▓╨╕╤Б ╤А╨╡╨▓╤М╤О ╨╜╨╡ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨╕╤А╨╛╨▓╨░╨╜');
+      return reviewService.toggleFindingResolved(opts.worktreeId, opts.findingId);
+    },
+  );
+
   workflowRunStore = new WorkflowRunStore(join(app.getPath('userData'), 'workflows.sqlite'));
   workflowRegistry = new WorkflowRegistry({
     getProjects: () => stateStore.getState().projects,
@@ -3766,7 +3837,7 @@ app.whenReady().then(() => {
           };
         }
       }
-      throw new Error(`Worktree не найден: ${worktreeId}`);
+      throw new Error(`Worktree ╨╜╨╡ ╨╜╨░╨╣╨┤╨╡╨╜: ${worktreeId}`);
     },
     getChangesContext: (worktreePath) => getWorkflowChangeSummary(worktreePath),
     isAgentAvailable: async (provider) => {
@@ -3806,7 +3877,7 @@ app.whenReady().then(() => {
     wakeParentSession: async ({ parentSession, workflowName, runId, reportText }) => {
       const target = await resolveLocalWorktreePathById(parentSession.worktreeId);
       if (!target) return;
-      const wakePrompt = `[Workflow «${workflowName}» (${runId}) завершён]\nРезультат:\n${reportText}\n\nОзнакомься с результатом workflow и ответь пользователю.`;
+      const wakePrompt = `[Workflow ┬л${workflowName}┬╗ (${runId}) ╨╖╨░╨▓╨╡╤А╤И╤С╨╜]\n╨а╨╡╨╖╤Г╨╗╤М╤В╨░╤В:\n${reportText}\n\n╨Ю╨╖╨╜╨░╨║╨╛╨╝╤М╤Б╤П ╤Б ╤А╨╡╨╖╤Г╨╗╤М╤В╨░╤В╨╛╨╝ workflow ╨╕ ╨╛╤В╨▓╨╡╤В╤М ╨┐╨╛╨╗╤М╨╖╨╛╨▓╨░╤В╨╡╨╗╤О.`;
       await runInternalSessionTurn({
         session: parentSession,
         cwd: target,

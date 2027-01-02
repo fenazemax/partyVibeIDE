@@ -56,7 +56,9 @@ import {
   type VoiceParticipant,
   type WatcherActivity,
   type WorktreeInfo,
+  type WorktreeReviewState,
   type WorktreeVisibility,
+  buildFixPromptForFinding,
 } from '@partyvibe/shared';
 import {
   enqueuePromptItem,
@@ -527,6 +529,7 @@ interface AdeState {
   todosByChat: Record<string, AgentTodoItem[]>;
   backgroundTasksByChat: Record<string, AgentBackgroundTask[]>;
   sideCommentsByWorktree: Record<string, SideComment[]>;
+  reviewByWorktree: Record<string, WorktreeReviewState>;
   canvasStrokesByWorktree: Record<string, CanvasStroke[]>;
   canvasCursorsByWorktree: Record<string, CanvasCursor[]>;
   canvasPinsByWorktree: Record<string, CanvasPin[]>;
@@ -736,6 +739,21 @@ interface AdeState {
     text: string,
     emoji?: string,
   ) => Promise<boolean>;
+  setReviewState: (state: WorktreeReviewState) => void;
+  startWorktreeReview: (opts?: {
+    agentType?: AgentType;
+    model?: string;
+    effort?: EffortLevel;
+  }) => Promise<void>;
+  cancelWorktreeReview: () => Promise<void>;
+  toggleReviewFindingResolved: (findingId: string) => Promise<void>;
+  fixReviewFinding: (finding: {
+    file: string;
+    line?: number;
+    severity: 'error' | 'warning' | 'info';
+    message: string;
+    suggestion?: string;
+  }) => Promise<void>;
   commitCanvasStroke: (stroke: Omit<CanvasStroke, 'authorId' | 'authorHandle'>) => void;
   clearCanvas: (worktreeId: string) => void;
   addCanvasPin: (worktreeId: string, x: number, y: number, text: string) => void;
@@ -1044,6 +1062,7 @@ export const useAdeStore = create<AdeState>((set, get) => ({
   todosByChat: {},
   backgroundTasksByChat: {},
   sideCommentsByWorktree: {},
+  reviewByWorktree: {},
   canvasStrokesByWorktree: {},
   canvasCursorsByWorktree: {},
   canvasPinsByWorktree: {},
@@ -2403,6 +2422,20 @@ export const useAdeStore = create<AdeState>((set, get) => ({
           },
         };
       });
+      return;
+    }
+
+    if (msg.type === 'review.comments') {
+      set((s) => {
+        const prev = s.sideCommentsByWorktree[msg.worktreeId] ?? [];
+        const manualOnly = prev.filter((c) => !c.reviewMeta);
+        return {
+          sideCommentsByWorktree: {
+            ...s.sideCommentsByWorktree,
+            [msg.worktreeId]: mergeSideComments(manualOnly, msg.comments),
+          },
+        };
+      });
     }
   },
 
@@ -3574,6 +3607,92 @@ export const useAdeStore = create<AdeState>((set, get) => ({
       get().setToast(formatUiError(err, { action: 'отправить комментарий' }));
       return false;
     }
+  },
+
+  setReviewState: (reviewState) => {
+    set((s) => ({
+      reviewByWorktree: {
+        ...s.reviewByWorktree,
+        [reviewState.worktreeId]: reviewState,
+      },
+    }));
+  },
+
+  startWorktreeReview: async (opts) => {
+    const state = get();
+    const wt = state.activeWorktree;
+    if (!wt || state.activeRemoteWorktree) return;
+    const sessions = state.sessionsByWorktree[wt.id] ?? [];
+    const activeId = state.activeSessionIdByWorktree[wt.id];
+    const activeSession = sessions.find((s) => s.id === activeId) ?? sessions[0];
+    const parentSession =
+      activeSession?.sessionKind === 'helper' && activeSession.parentSessionId
+        ? sessions.find((s) => s.id === activeSession.parentSessionId) ?? activeSession
+        : activeSession;
+    if (!parentSession) {
+      get().setToast('Нет активной сессии для запуска ревью.');
+      return;
+    }
+    try {
+      const next = await window.partyvibe.reviewStart({
+        worktreeId: wt.id,
+        parentSessionId: parentSession.id,
+        ...(opts?.agentType ? { agentType: opts.agentType } : {}),
+        ...(opts?.model !== undefined ? { model: opts.model } : {}),
+        ...(opts?.effort !== undefined ? { effort: opts.effort } : {}),
+      });
+      get().setReviewState(next);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'запустить ревью' }));
+    }
+  },
+
+  cancelWorktreeReview: async () => {
+    const wt = get().activeWorktree;
+    if (!wt) return;
+    try {
+      const next = await window.partyvibe.reviewCancel(wt.id);
+      get().setReviewState(next);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'отменить ревью' }));
+    }
+  },
+
+  toggleReviewFindingResolved: async (findingId) => {
+    const wt = get().activeWorktree;
+    if (!wt) return;
+    try {
+      const next = await window.partyvibe.reviewToggleResolved({
+        worktreeId: wt.id,
+        findingId,
+      });
+      get().setReviewState(next);
+    } catch (err) {
+      get().setToast(formatUiError(err, { action: 'обновить статус замечания' }));
+    }
+  },
+
+  fixReviewFinding: async (finding) => {
+    const state = get();
+    const wt = state.activeWorktree;
+    if (!wt || state.activeRemoteWorktree) return;
+    const sessions = state.sessionsByWorktree[wt.id] ?? [];
+    const activeId = state.activeSessionIdByWorktree[wt.id];
+    const activeSession = sessions.find((s) => s.id === activeId);
+    const reviewParentId = state.reviewByWorktree[wt.id]?.result?.parentSessionId;
+    const targetParent =
+      (reviewParentId ? sessions.find((s) => s.id === reviewParentId) : undefined) ??
+      (activeSession?.sessionKind === 'helper' && activeSession.parentSessionId
+        ? sessions.find((s) => s.id === activeSession.parentSessionId)
+        : activeSession) ??
+      sessions.find((s) => s.sessionKind !== 'helper') ??
+      sessions[0];
+
+    if (targetParent && targetParent.id !== activeId) {
+      await get().selectWorktree(wt, { id: targetParent.id });
+    }
+    const prompt = buildFixPromptForFinding(finding);
+    await get().sendPrompt(prompt);
   },
 
   commitCanvasStroke: (stroke) => {

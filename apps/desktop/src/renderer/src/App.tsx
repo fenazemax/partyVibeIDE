@@ -231,6 +231,9 @@ export function App() {
     const offPartyEv = window.partyvibe.onPartyEvent((msg) => {
       handlePartyEvent(msg);
     });
+    const offReviewState = window.partyvibe.onReviewState?.((reviewState) => {
+      useAdeStore.getState().setReviewState(reviewState);
+    });
     const offPartyChatWin = window.partyvibe.onPartyChatWindowState?.((st) => {
       setPartyChatPoppedOut(Boolean(st.open));
     });
@@ -296,6 +299,7 @@ export function App() {
       offCodeGraph();
       offPartySnap();
       offPartyEv();
+      offReviewState?.();
       offPartyChatWin?.();
       offSpeaking();
       offNotification?.();

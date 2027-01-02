@@ -10,6 +10,9 @@ import {
   canModerateVoice,
   formatDisplayHandle,
   getSpaceRole,
+  isSecretFile,
+  redactSecrets,
+  sanitizeReviewText,
   type AgentEvent,
   type AgentStatus,
   type AgentType,
@@ -23,6 +26,7 @@ import {
   type PartyUser,
   type PublishedWorktreePayload,
   type RemoteWorktree,
+  type ReviewCommentMeta,
   type SessionMode,
   type SharedPort,
   type SideComment,
@@ -885,9 +889,12 @@ export class PartyServerStore {
     }
 
     // Remove worktrees that owner switched to private or deleted
-    this.removeWorktrees(
+    const removedIds = this.removeWorktrees(
       (w) => w.ownerId === ownerId && w.spaceId === spaceId && !keptIds.has(w.id),
     );
+    if (removedIds.size > 0) {
+      this.db.sideComments = this.db.sideComments.filter((c) => !removedIds.has(c.worktreeId));
+    }
     this.save();
     return space;
   }
@@ -1122,7 +1129,8 @@ export class PartyServerStore {
   ): SideComment | null {
     const wt = this.getWorktreeById(worktreeId);
     const user = this.getUserById(authorId);
-    if (!wt || !user) return null;
+    if (!wt || !user || wt.visibility === 'private') return null;
+    if (wt.visibility === 'diff_only' && anchorType === 'message') return null;
     const space = this.getSpaceById(wt.spaceId);
     if (!space || !space.memberIds.includes(authorId)) return null;
 
@@ -1134,7 +1142,7 @@ export class PartyServerStore {
       authorId,
       authorHandle: this.getPublicHandle(user),
       authorColor: user.avatarColor,
-      text: text.trim().slice(0, 1000),
+      text: sanitizeReviewText(text.trim(), redactSecrets).slice(0, 1000),
       emoji,
       createdAt: Date.now(),
     };
@@ -1143,10 +1151,70 @@ export class PartyServerStore {
     return comment;
   }
 
+  replaceReviewComments(
+    ownerId: string,
+    worktreeId: string,
+    incoming: Array<{
+      id: string;
+      anchorId: string;
+      text: string;
+      reviewMeta: ReviewCommentMeta;
+    }>,
+  ): SideComment[] | null {
+    const wt = this.getWorktreeById(worktreeId);
+    const user = this.getUserById(ownerId);
+    if (!wt || !user || wt.ownerId !== ownerId || wt.visibility === 'private') return null;
+    const space = this.getSpaceById(wt.spaceId);
+    if (!space || !space.memberIds.includes(ownerId)) return null;
+
+    // Preserve manual side comments; replace previous review findings for this worktree.
+    this.db.sideComments = this.db.sideComments.filter(
+      (c) => !(c.worktreeId === worktreeId && Boolean(c.reviewMeta)),
+    );
+
+    const now = Date.now();
+    const created: SideComment[] = [];
+    for (const item of incoming) {
+      if (isSecretFile(item.reviewMeta.file)) continue;
+      const cleanText = sanitizeReviewText(item.text.trim(), redactSecrets).slice(0, 1000);
+      if (!cleanText) continue;
+      const cleanSuggestion = item.reviewMeta.suggestion
+        ? sanitizeReviewText(item.reviewMeta.suggestion.trim(), redactSecrets).slice(0, 1000)
+        : undefined;
+      const comment: SideComment = {
+        id: item.id,
+        worktreeId,
+        anchorType: 'diff_line',
+        anchorId: item.anchorId,
+        authorId: ownerId,
+        authorHandle: this.getPublicHandle(user),
+        authorColor: user.avatarColor,
+        text: cleanText,
+        createdAt: now,
+        reviewMeta: {
+          ...item.reviewMeta,
+          ...(cleanSuggestion !== undefined ? { suggestion: cleanSuggestion } : {}),
+        },
+      };
+      this.db.sideComments.push(comment);
+      created.push(comment);
+    }
+
+    this.save();
+    return created;
+  }
+
   getSideComments(worktreeId: string, viewerId?: string): SideComment[] {
+    const wt = this.getWorktreeById(worktreeId);
+    if (!wt || wt.visibility === 'private') return [];
     const viewerAnonymous = Boolean(viewerId && this.getUserById(viewerId)?.anonymousMode);
     return this.db.sideComments
-      .filter((c) => c.worktreeId === worktreeId)
+      .filter((c) => {
+        if (c.worktreeId !== worktreeId) return false;
+        if (wt.visibility === 'diff_only' && c.anchorType === 'message') return false;
+        if (c.reviewMeta && isSecretFile(c.reviewMeta.file)) return false;
+        return true;
+      })
       .map((c) => {
         const author = this.getUserById(c.authorId);
         return {

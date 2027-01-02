@@ -75,6 +75,7 @@ import type {
   WorkflowValidationResult,
   WorktreeInfo,
   WorktreeMention,
+  WorktreeReviewState,
   WorktreeVisibility,
 } from '@partyvibe/shared';
 
@@ -660,6 +661,22 @@ export interface PartyVibeAPI {
   }) => void;
   onPartySnapshot: (cb: (snapshot: PartySessionSnapshot) => void) => () => void;
   onPartyEvent: (cb: (msg: PartyWsServerMsg) => void) => () => void;
+
+  // Code Review (REVIEW.md)
+  reviewGetState: (worktreeId: string) => Promise<WorktreeReviewState>;
+  reviewStart: (opts: {
+    worktreeId: string;
+    parentSessionId: string;
+    agentType?: AgentType;
+    model?: string;
+    effort?: string;
+  }) => Promise<WorktreeReviewState>;
+  reviewCancel: (worktreeId: string) => Promise<WorktreeReviewState>;
+  reviewToggleResolved: (opts: {
+    worktreeId: string;
+    findingId: string;
+  }) => Promise<WorktreeReviewState>;
+  onReviewState: (cb: (state: WorktreeReviewState) => void) => () => void;
 }
 
 const api: PartyVibeAPI = {
@@ -1149,6 +1166,16 @@ const api: PartyVibeAPI = {
     const listener = (_e: Electron.IpcRendererEvent, msg: PartyWsServerMsg) => cb(msg);
     ipcRenderer.on('party:event', listener);
     return () => ipcRenderer.removeListener('party:event', listener);
+  },
+
+  reviewGetState: (worktreeId) => ipcRenderer.invoke('review:getState', worktreeId),
+  reviewStart: (opts) => ipcRenderer.invoke('review:start', opts),
+  reviewCancel: (worktreeId) => ipcRenderer.invoke('review:cancel', worktreeId),
+  reviewToggleResolved: (opts) => ipcRenderer.invoke('review:toggleResolved', opts),
+  onReviewState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: WorktreeReviewState) => cb(state);
+    ipcRenderer.on('review:state', listener);
+    return () => ipcRenderer.removeListener('review:state', listener);
   },
 };
 
