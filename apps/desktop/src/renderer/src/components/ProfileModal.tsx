@@ -21,7 +21,7 @@ import type { BusySendMode } from '../store/chatQueue';
 import type { UiSetupPreference } from '@partyvibe/shared';
 import { APP_THEMES } from '../themes';
 import { formatUiError, sanitizeUiErrorText } from '../utils/errors';
-import { flatListRow } from '../utils/flatControls';
+import { FLAT_FOCUS_RING, flatListRow } from '../utils/flatControls';
 import { AutocompleteSettingsSection } from './AutocompleteSettingsSection';
 import { GitHubReleaseButton } from './DesktopUpdate';
 import { FriendsSection } from './FriendsSection';
@@ -245,6 +245,8 @@ export function ProfileModal({
     setBusySendMode,
     vscodeDiffTree,
     setVscodeDiffTree,
+    sidebarCards,
+    setSidebarCards,
     themeId,
     setThemeId,
     uiSetupMode,
@@ -681,6 +683,35 @@ export function ProfileModal({
                           </button>
                         );
                       })}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 pt-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                          Карточки для пространств и ворктри
+                        </div>
+                        <p className="text-[12px] leading-snug text-[var(--text-muted)]">
+                          Выделять карточки у пространств во вкладке «Пати» и у ворктри во вкладке «Мои».
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={sidebarCards}
+                        aria-label="Карточки для пространств и ворктри"
+                        onClick={() => setSidebarCards(!sidebarCards)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 ${FLAT_FOCUS_RING} ${
+                          sidebarCards ? 'bg-[var(--accent)]' : 'bg-[var(--border-strong)]'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full transition-transform duration-150 ${
+                            sidebarCards
+                              ? 'translate-x-4.5 bg-[var(--accent-fg)]'
+                              : 'translate-x-1 bg-[var(--text-primary)]'
+                          }`}
+                        />
+                      </button>
                     </div>
                   </div>
 
