@@ -37,6 +37,26 @@ test('preserves the client message variants, including optional and opaque field
     'pty.output': { ...local, sessionId: 'pty-1', seq: 4, data: 'hello' },
     'party.chat': { spaceId, text: 'hello' },
     'side.comment': { worktreeId, anchorType: 'message', anchorId: 'm', text: '', emoji: '👍' },
+    'review.sync': {
+      ...local,
+      reviewId: 'rev-1',
+      stale: false,
+      comments: [
+        {
+          id: 'revf-1',
+          anchorId: 'a.ts:12',
+          text: 'Check error handling',
+          reviewMeta: {
+            reviewId: 'rev-1',
+            file: 'a.ts',
+            line: 12,
+            severity: 'error',
+            suggestion: 'Add try/catch',
+            stale: false,
+          },
+        },
+      ],
+    },
     'canvas.stroke': { stroke },
     'canvas.cursor': { worktreeId, ...point },
     'canvas.clear': { worktreeId },

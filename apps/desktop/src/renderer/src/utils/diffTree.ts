@@ -16,7 +16,13 @@ export type DiffTreeNode =
 
 function compareNodes(a: DiffTreeNode, b: DiffTreeNode): number {
   if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-  return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  const byName = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  if (byName !== 0) return byName;
+  // Numeric collation treats names like "01" and "1" as equal; tie-break on the
+  // raw name and path so the tree does not depend on the input file order.
+  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  return 0;
 }
 
 function sortTree(nodes: DiffTreeNode[]): void {
@@ -30,10 +36,18 @@ function sortTree(nodes: DiffTreeNode[]): void {
  * Builds a VS Code-like collapsible folder tree from the flat git diff summary.
  * Paths use forward slashes; Windows separators are normalized defensively.
  */
+function isPreferredFile(candidate: DiffFileSummary, current: DiffFileSummary): boolean {
+  if (candidate.path !== current.path) return candidate.path < current.path;
+  if (candidate.status !== current.status) return candidate.status < current.status;
+  if (candidate.additions !== current.additions) return candidate.additions < current.additions;
+  if (candidate.deletions !== current.deletions) return candidate.deletions < current.deletions;
+  return candidate.isSecret === false && current.isSecret === true;
+}
+
 export function buildDiffTree(files: readonly DiffFileSummary[]): DiffTreeNode[] {
   const roots: DiffTreeNode[] = [];
   const directories = new Map<string, Extract<DiffTreeNode, { kind: 'dir' }>>();
-  const seen = new Set<string>();
+  const seen = new Map<string, DiffFileSummary>();
 
   const childrenFor = (segments: string[]): DiffTreeNode[] => {
     let children = roots;
@@ -53,8 +67,12 @@ export function buildDiffTree(files: readonly DiffFileSummary[]): DiffTreeNode[]
 
   for (const file of files) {
     const normalized = file.path.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
+    if (!normalized) continue;
+    const current = seen.get(normalized);
+    if (!current || isPreferredFile(file, current)) seen.set(normalized, file);
+  }
+
+  for (const [normalized, file] of seen) {
     const segments = normalized.split('/').filter(Boolean);
     const name = segments.pop();
     if (!name) continue;

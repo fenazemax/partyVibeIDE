@@ -21,8 +21,19 @@ import {
   type ProjectRecord,
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
-import { normalizeGitBranchName } from './git-service';
-import type { GitHubClient, GitHubPullRequestResult } from './github-client';
+import {
+  deleteLocalBranch,
+  getWorktreeCleanupSafety,
+  isManagedWorktreePath,
+  normalizeGitBranchName,
+  removeWorktree,
+  type WorktreeCleanupSafetyResult,
+} from './git-service';
+import type {
+  GitHubClient,
+  GitHubPullRequestResult,
+  GitHubPullRequestState,
+} from './github-client';
 
 const MAX_STORED_TASKS = 50;
 const MAX_ERROR_LOG_CHARS = 1800;
@@ -48,6 +59,10 @@ export interface GitHubIssueWatcherGitHubApi {
   addLabels(repoFullName: string, issueNumber: number, labels: string[]): Promise<void>;
   removeLabel(repoFullName: string, issueNumber: number, label: string): Promise<void>;
   createIssueComment(repoFullName: string, issueNumber: number, body: string): Promise<void>;
+  getPullRequest?(
+    repoFullName: string,
+    pullNumber: number,
+  ): Promise<GitHubPullRequestState | null>;
   findOpenPullRequestByHead(
     repoFullName: string,
     headBranch: string,
@@ -97,6 +112,22 @@ export interface GitHubIssueWatcherDeps {
     githubToken?: string | null,
     opts?: { noVerify?: boolean },
   ) => Promise<void>;
+  isManagedWorktreePath?: (worktreePath: string) => boolean;
+  getWorktreeCleanupSafety?: (
+    worktreePath: string,
+    opts: {
+      prHeadSha?: string | null;
+      branchName?: string;
+      baseBranch?: string;
+    },
+  ) => Promise<WorktreeCleanupSafetyResult>;
+  removeIssueWorktree?: (opts: {
+    projectId: string;
+    repoPath: string;
+    worktreePath: string;
+    branchName?: string;
+    force?: boolean;
+  }) => Promise<void>;
   hasAgentsMd: (worktreePath: string) => boolean;
   createSession: (opts: {
     worktreeId: string;
@@ -249,6 +280,57 @@ export class GitHubIssueWatcher {
     this.emitState();
   }
 
+  private updateTaskInPlace(task: GitHubWatcherTaskRecord): void {
+    const idx = this.tasks.findIndex((t) => t.id === task.id);
+    if (idx >= 0) {
+      this.tasks[idx] = task;
+    } else {
+      this.tasks.unshift(task);
+    }
+    this.persistTasks();
+    this.emitState();
+  }
+
+  private checkManagedWorktreePath(worktreePath: string): boolean {
+    return this.deps.isManagedWorktreePath
+      ? this.deps.isManagedWorktreePath(worktreePath)
+      : isManagedWorktreePath(worktreePath);
+  }
+
+  private async checkWorktreeCleanupSafety(
+    worktreePath: string,
+    opts: { prHeadSha?: string | null; branchName?: string; baseBranch?: string },
+  ): Promise<WorktreeCleanupSafetyResult> {
+    return this.deps.getWorktreeCleanupSafety
+      ? this.deps.getWorktreeCleanupSafety(worktreePath, opts)
+      : getWorktreeCleanupSafety(worktreePath, opts);
+  }
+
+  private async deleteManagedWorktree(opts: {
+    projectId: string;
+    repoPath: string;
+    worktreePath: string;
+    branchName?: string;
+    force?: boolean;
+  }): Promise<void> {
+    if (!this.checkManagedWorktreePath(opts.worktreePath)) {
+      throw new Error('Worktree находится вне управляемой папки наблюдателя');
+    }
+    if (this.deps.removeIssueWorktree) {
+      await this.deps.removeIssueWorktree(opts);
+      return;
+    }
+    await removeWorktree(opts.repoPath, opts.worktreePath, opts.force ?? false);
+    if (opts.branchName) {
+      await deleteLocalBranch(opts.repoPath, opts.branchName, { force: true }).catch((err) => {
+        this.log(
+          'warn',
+          `Failed to delete local branch ${opts.branchName}: ${this.safeError(err)}`,
+        );
+      });
+    }
+  }
+
   getSnapshot(): GitHubWatcherSnapshot {
     const settings = this.deps.getSettings();
     return {
@@ -376,6 +458,10 @@ export class GitHubIssueWatcher {
           this.activeRuns.set(taskId, runPromise);
         }
       }
+
+      if (!this.disposed && settings.cleanupMergedWorktrees) {
+        await this.cleanupMergedTaskWorktrees(projectsById);
+      }
     } finally {
       this.polling = false;
       this.lastPollAt = this.now();
@@ -389,6 +475,161 @@ export class GitHubIssueWatcher {
   async waitForActiveRuns(): Promise<void> {
     if (this.activeRuns.size === 0) return;
     await Promise.allSettled(Array.from(this.activeRuns.values()));
+  }
+
+  private async cleanupMergedTaskWorktrees(
+    projectsById: Map<string, ProjectRecord>,
+  ): Promise<void> {
+    if (!this.deps.github.getPullRequest) return;
+
+    const candidates = this.tasks.filter(
+      (task) =>
+        task.status === 'done' &&
+        typeof task.prNumber === 'number' &&
+        task.prNumber > 0 &&
+        Boolean(task.worktreePath) &&
+        task.worktreeCleanupState !== 'removed' &&
+        task.worktreeCleanupState !== 'skipped' &&
+        task.prState !== 'closed' &&
+        !this.activeRuns.has(task.id),
+    );
+
+    for (const task of candidates) {
+      if (this.disposed) break;
+      const project = projectsById.get(task.projectId);
+      if (!project || !task.worktreePath || !task.prNumber) continue;
+
+      let pr: GitHubPullRequestState | null;
+      try {
+        pr = await this.deps.github.getPullRequest(task.repoFullName, task.prNumber);
+      } catch (err) {
+        this.log(
+          'warn',
+          `Failed to check PR #${task.prNumber} for ${task.id}: ${this.safeError(err)}`,
+        );
+        continue;
+      }
+      if (!pr) continue;
+
+      if (pr.merged) {
+        if (!this.checkManagedWorktreePath(task.worktreePath)) {
+          this.updateTaskInPlace({
+            ...task,
+            prState: 'merged',
+            worktreeCleanupState: 'skipped',
+            worktreeCleanupReason: 'worktree оставлен: путь вне управляемой папки',
+            updatedAt: this.now(),
+          });
+          continue;
+        }
+
+        let safety: WorktreeCleanupSafetyResult;
+        try {
+          safety = await this.checkWorktreeCleanupSafety(task.worktreePath, {
+            prHeadSha: pr.headSha,
+            branchName: task.branchName,
+            baseBranch: task.baseBranch,
+          });
+        } catch (err) {
+          this.log(
+            'warn',
+            `Failed to inspect worktree ${task.worktreePath} for ${task.id}: ${this.safeError(err)}`,
+          );
+          continue;
+        }
+
+        if (!safety.safe) {
+          const reason =
+            safety.reason === 'unmerged_commits'
+              ? 'worktree оставлен: есть локальные коммиты, не вошедшие в PR'
+              : 'worktree оставлен: есть локальные изменения';
+          this.updateTaskInPlace({
+            ...task,
+            prState: 'merged',
+            worktreeCleanupState: 'skipped',
+            worktreeCleanupReason: reason,
+            updatedAt: this.now(),
+          });
+          continue;
+        }
+
+        try {
+          await this.deleteManagedWorktree({
+            projectId: project.id,
+            repoPath: project.rootPath,
+            worktreePath: task.worktreePath,
+            branchName: task.branchName,
+            force: false,
+          });
+        } catch (err) {
+          this.log(
+            'warn',
+            `Failed to remove merged worktree for ${task.id}: ${this.safeError(err)}`,
+          );
+          continue;
+        }
+
+        const cleanedAt = this.now();
+        const updated: GitHubWatcherTaskRecord = {
+          ...task,
+          prState: 'merged',
+          worktreeCleanupState: 'removed',
+          worktreeCleanedAt: cleanedAt,
+          updatedAt: cleanedAt,
+        };
+        delete updated.worktreeCleanupReason;
+        this.updateTaskInPlace(updated);
+        this.deps.onWorktreesChanged?.(project.id);
+        continue;
+      }
+
+      if (pr.state === 'closed') {
+        this.updateTaskInPlace({
+          ...task,
+          prState: 'closed',
+          updatedAt: this.now(),
+        });
+      }
+    }
+  }
+
+  async removeTaskWorktree(taskId: string): Promise<GitHubWatcherSnapshot> {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return this.getSnapshot();
+    if (task.status === 'running' || this.activeRuns.has(taskId)) {
+      throw new Error('Нельзя удалить worktree активной задачи');
+    }
+    if (!task.worktreePath || task.worktreeCleanupState === 'removed') {
+      return this.getSnapshot();
+    }
+    if (!this.checkManagedWorktreePath(task.worktreePath)) {
+      throw new Error('Worktree находится вне управляемой папки наблюдателя');
+    }
+
+    const project = this.deps.getProjects().find((p) => p.id === task.projectId);
+    if (!project) {
+      throw new Error(`Проект для ${task.repoFullName} не найден в PartyVibeIDE`);
+    }
+
+    await this.deleteManagedWorktree({
+      projectId: project.id,
+      repoPath: project.rootPath,
+      worktreePath: task.worktreePath,
+      branchName: task.branchName,
+      force: true,
+    });
+
+    const cleanedAt = this.now();
+    const updated: GitHubWatcherTaskRecord = {
+      ...task,
+      worktreeCleanupState: 'removed',
+      worktreeCleanedAt: cleanedAt,
+      updatedAt: cleanedAt,
+    };
+    delete updated.worktreeCleanupReason;
+    this.updateTaskInPlace(updated);
+    this.deps.onWorktreesChanged?.(project.id);
+    return this.getSnapshot();
   }
 
   async markInterruptedTaskFailed(taskId: string): Promise<GitHubWatcherSnapshot> {
@@ -636,6 +877,10 @@ export class GitHubIssueWatcher {
     delete task.error;
     delete task.failedStage;
     delete task.finishedAt;
+    delete task.prState;
+    delete task.worktreeCleanupState;
+    delete task.worktreeCleanupReason;
+    delete task.worktreeCleanedAt;
     this.upsertTask(task);
     this.deps.onWorktreesChanged?.(project.id);
 
@@ -1103,8 +1348,12 @@ export class GitHubIssueWatcher {
     task.status = 'done';
     delete task.error;
     delete task.failedStage;
+    delete task.worktreeCleanupState;
+    delete task.worktreeCleanupReason;
+    delete task.worktreeCleanedAt;
     task.prUrl = pr.htmlUrl;
     task.prNumber = pr.number;
+    task.prState = 'open';
     task.updatedAt = this.now();
     task.finishedAt = this.now();
     this.upsertTask(task);

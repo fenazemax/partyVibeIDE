@@ -27,6 +27,7 @@
     "no-decorative-blur": { "allowFiles": [] },
     "no-transition-all": { "allowFiles": [] },
     "no-oversized-radius": { "allowFiles": [] },
-    "no-foreign-icon-library": { "allowFiles": [] }
+    "no-foreign-icon-library": { "allowFiles": [] },
+    "no-boxed-flat-controls": { "allowFiles": [] }
   }
 }

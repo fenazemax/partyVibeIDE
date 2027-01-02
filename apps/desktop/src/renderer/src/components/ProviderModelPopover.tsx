@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 import type { EffortLevel } from '../store/adeStore';
+import { flatIconButton } from '../utils/flatControls';
 import { ProviderIcon } from './ProviderIcon';
 
 export interface PopoverModelOption {
@@ -469,12 +470,8 @@ export function ProviderModelPopover({
                       aria-label={`${label}${agent.available ? '' : ' (не найден в PATH)'}`}
                       onClick={() => handleSelectProviderTab(agent.type)}
                       title={`${label}${agent.available ? '' : ' (не найден в PATH)'}`}
-                      className={`relative inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] ${
-                        isPreview
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/60'
-                          : isCurrent
-                            ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      className={`relative ${flatIconButton(isPreview)} h-8 w-8 rounded-lg ${
+                        !isPreview && isCurrent ? 'text-[var(--text-primary)]' : ''
                       } ${!agent.available ? 'opacity-45' : ''}`}
                     >
                       <ProviderIcon provider={agent.type} className="h-[18px] w-[18px] shrink-0" />

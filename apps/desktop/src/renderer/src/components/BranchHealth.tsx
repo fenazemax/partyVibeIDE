@@ -5,6 +5,7 @@ import {
   useBranchHealthStore,
   type BranchHealthInfo,
 } from '../store/branchHealth';
+import { FLAT_TOOLBAR_SELECT, flatIconButton, flatToolbarButton } from '../utils/flatControls';
 
 function summary(info: BranchHealthInfo): string {
   switch (info.status) {
@@ -81,7 +82,7 @@ function WorktreeHealth({ worktreeId, cwd }: { worktreeId: string; cwd: string }
           aria-label="Обновить локальный статус"
           disabled={busy}
           onClick={() => void refresh(worktreeId, cwd)}
-          className="shrink-0 rounded p-1 hover:bg-[var(--bg-hover)]"
+          className={`shrink-0 ${flatIconButton(false)}`}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
         </button>
@@ -98,7 +99,7 @@ function WorktreeHealth({ worktreeId, cwd }: { worktreeId: string; cwd: string }
                 configure(worktreeId, { base: nextBase, autoFetch: false });
                 void refresh(worktreeId, cwd);
               }}
-              className="min-w-0 max-w-full grow basis-36 truncate rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono-code text-[var(--text-primary)]"
+              className={`min-w-0 max-w-full grow basis-36 truncate font-mono-code ${FLAT_TOOLBAR_SELECT}`}
             >
               <option value="">База: автоматически</option>
               {base && !info?.bases.includes(base) && (
@@ -117,7 +118,7 @@ function WorktreeHealth({ worktreeId, cwd }: { worktreeId: string; cwd: string }
               disabled={busy || !canFetch}
               onClick={() => info?.base && void refresh(worktreeId, cwd, info.base)}
               title="Обновить данные о базовой ветке без изменения рабочих файлов"
-              className="rounded border border-[var(--border-strong)] px-2 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              className={flatToolbarButton(false)}
             >
               git fetch
             </button>

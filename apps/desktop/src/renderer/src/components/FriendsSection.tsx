@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, UserPlus, Users, X } from 'lucide-react';
 import { useAdeStore } from '../store/adeStore';
+import { flatIconButton } from '../utils/flatControls';
 
 interface FriendsSectionProps {
   onGoToPartyLogin?: () => void;
@@ -74,7 +75,7 @@ export function FriendsSection({ onGoToPartyLogin, compact = false }: FriendsSec
         />
         <button
           type="submit"
-          className="rounded-md border border-[var(--border-strong)] px-2.5 py-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className={`${flatIconButton(false)} h-8 w-8`}
           title="Отправить заявку"
           aria-label="Отправить заявку в друзья"
         >

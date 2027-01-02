@@ -17,7 +17,9 @@ import {
   Lock,
   UnfoldVertical,
 } from 'lucide-react';
-import type { FileDiffDetail } from '@partyvibe/shared';
+import { normalizeReviewFilePath, type FileDiffDetail } from '@partyvibe/shared';
+import { FLAT_TABLIST, flatIconButton, flatTabButton } from '../utils/flatControls';
+import { ReviewFindingCard, type DisplayReviewFinding } from './ReviewControls';
 import {
   buildDiffDocument,
   buildExpandedGapRows,
@@ -319,6 +321,10 @@ interface DiffViewerProps {
   diffOnly?: boolean;
   mode: 'unified' | 'split';
   onModeChange: (mode: 'unified' | 'split') => void;
+  findings?: DisplayReviewFinding[];
+  canFixFindings?: boolean;
+  onFixFinding?: (finding: DisplayReviewFinding) => void;
+  onToggleFindingResolved?: (findingId: string) => void;
 }
 
 export function DiffViewer({
@@ -328,6 +334,10 @@ export function DiffViewer({
   diffOnly = false,
   mode: preferredMode,
   onModeChange,
+  findings = [],
+  canFixFindings = false,
+  onFixFinding,
+  onToggleFindingResolved,
 }: DiffViewerProps) {
   // Spectating a diff-only worktree must not change the user's saved layout.
   const mode = diffOnly ? 'unified' : preferredMode;
@@ -517,6 +527,44 @@ export function DiffViewer({
 
   const langLabel = getLanguageLabel(doc?.language ?? null);
   const displayPath = detail?.path ?? fallbackPath ?? '';
+  const isDeletedFile = detail?.status === 'D';
+
+  const { findingsByLine, fileLevelFindings } = useMemo(() => {
+    const byLine = new Map<number, DisplayReviewFinding[]>();
+    const fileLevel: DisplayReviewFinding[] = [];
+    if (!displayPath || findings.length === 0) {
+      return { findingsByLine: byLine, fileLevelFindings: fileLevel };
+    }
+    const targetPath = normalizeReviewFilePath(displayPath);
+    const matching = findings.filter((f) => normalizeReviewFilePath(f.file) === targetPath);
+    if (matching.length === 0) {
+      return { findingsByLine: byLine, fileLevelFindings: fileLevel };
+    }
+
+    const visibleLines = new Set<number>();
+    for (const item of resolvedSections) {
+      const rows =
+        item.kind === 'hunk'
+          ? item.section.unifiedRows
+          : [...item.topUnified, ...item.bottomUnified];
+      for (const row of rows) {
+        const lineNum = isDeletedFile ? row.oldLine : row.newLine;
+        if (lineNum !== null) visibleLines.add(lineNum);
+      }
+    }
+
+    for (const finding of matching) {
+      if (finding.line !== undefined && visibleLines.has(finding.line)) {
+        const list = byLine.get(finding.line) ?? [];
+        list.push(finding);
+        byLine.set(finding.line, list);
+      } else {
+        fileLevel.push(finding);
+      }
+    }
+
+    return { findingsByLine: byLine, fileLevelFindings: fileLevel };
+  }, [displayPath, findings, resolvedSections, isDeletedFile]);
 
   // Estimate total rows to decide whether to apply off-screen chunk deferral
   const totalRowCount = useMemo(() => {
@@ -547,24 +595,88 @@ export function DiffViewer({
               : undefined
           }
         >
-          {chunk.map((row) => (
-            <UnifiedRow
-              key={row.id}
-              row={row}
-              isActiveChange={activeChangeIdx >= 0 && row.changeIndex === activeChangeIdx}
-              registerChangeEl={
-                row.isChangeStart && row.changeIndex !== null
-                  ? (el) => {
-                      if (el) changeElMapRef.current.set(row.changeIndex!, el);
-                      else changeElMapRef.current.delete(row.changeIndex!);
-                    }
-                  : undefined
-              }
-            />
-          ))}
+          {chunk.map((row) => {
+            const targetLine = isDeletedFile ? row.oldLine : row.newLine;
+            const rowFindings =
+              targetLine !== null ? findingsByLine.get(targetLine) : undefined;
+            return (
+              <Fragment key={row.id}>
+                <UnifiedRow
+                  row={row}
+                  isActiveChange={activeChangeIdx >= 0 && row.changeIndex === activeChangeIdx}
+                  registerChangeEl={
+                    row.isChangeStart && row.changeIndex !== null
+                      ? (el) => {
+                          if (el) changeElMapRef.current.set(row.changeIndex!, el);
+                          else changeElMapRef.current.delete(row.changeIndex!);
+                        }
+                      : undefined
+                  }
+                />
+                {rowFindings && rowFindings.length > 0 && (
+                  <div className="max-w-full whitespace-normal">
+                    {rowFindings.map((finding) => (
+                      <ReviewFindingCard
+                        key={finding.id}
+                        finding={finding}
+                        canFix={canFixFindings}
+                        onFix={onFixFinding}
+                        onToggleResolved={onToggleFindingResolved}
+                      />
+                    ))}
+                  </div>
+                )}
+              </Fragment>
+            );
+          })}
         </div>
       );
     });
+  };
+
+  const renderSplitRowWithFindings = (
+    row: DiffRowSplit,
+    side: 'left' | 'right',
+    allowActiveChange: boolean,
+  ) => {
+    const isLeft = side === 'left';
+    const targetSide = isDeletedFile ? row.left : row.right;
+    const rowFindings =
+      targetSide.lineNumber !== null ? findingsByLine.get(targetSide.lineNumber) : undefined;
+    const isMirrorPane = isDeletedFile ? !isLeft : isLeft;
+
+    return (
+      <Fragment key={`${side}-${row.id}`}>
+        <SplitSideRow
+          side={isLeft ? row.left : row.right}
+          isActiveChange={
+            allowActiveChange && activeChangeIdx >= 0 && row.changeIndex === activeChangeIdx
+          }
+          registerChangeEl={
+            allowActiveChange && !isLeft && row.isChangeStart && row.changeIndex !== null
+              ? (el) => {
+                  if (el) changeElMapRef.current.set(row.changeIndex!, el);
+                  else changeElMapRef.current.delete(row.changeIndex!);
+                }
+              : undefined
+          }
+        />
+        {rowFindings && rowFindings.length > 0 && (
+          <div className="max-w-full whitespace-normal">
+            {rowFindings.map((finding) => (
+              <ReviewFindingCard
+                key={`${side}-${finding.id}`}
+                finding={finding}
+                canFix={canFixFindings}
+                onFix={onFixFinding}
+                onToggleResolved={onToggleFindingResolved}
+                mirrorHidden={isMirrorPane}
+              />
+            ))}
+          </div>
+        )}
+      </Fragment>
+    );
   };
 
   const renderSplitPane = (side: 'left' | 'right') => {
@@ -584,13 +696,7 @@ export function DiffViewer({
                 <Fragment key={`${side}-${item.gap.id}`}>
                   {topChunks.map((chunk, cIdx) => (
                     <div key={`t-${cIdx}`}>
-                      {chunk.map((row) => (
-                        <SplitSideRow
-                          key={`${side}-${row.id}`}
-                          side={isLeft ? row.left : row.right}
-                          isActiveChange={false}
-                        />
-                      ))}
+                      {chunk.map((row) => renderSplitRowWithFindings(row, side, false))}
                     </div>
                   ))}
                   {item.remaining > 0 && (
@@ -606,13 +712,7 @@ export function DiffViewer({
                   )}
                   {bottomChunks.map((chunk, cIdx) => (
                     <div key={`b-${cIdx}`}>
-                      {chunk.map((row) => (
-                        <SplitSideRow
-                          key={`${side}-${row.id}`}
-                          side={isLeft ? row.left : row.right}
-                          isActiveChange={false}
-                        />
-                      ))}
+                      {chunk.map((row) => renderSplitRowWithFindings(row, side, false))}
                     </div>
                   ))}
                 </Fragment>
@@ -634,23 +734,7 @@ export function DiffViewer({
                           : undefined
                       }
                     >
-                      {chunk.map((row) => (
-                        <SplitSideRow
-                          key={`${side}-${row.id}`}
-                          side={isLeft ? row.left : row.right}
-                          isActiveChange={
-                            activeChangeIdx >= 0 && row.changeIndex === activeChangeIdx
-                          }
-                          registerChangeEl={
-                            !isLeft && row.isChangeStart && row.changeIndex !== null
-                              ? (el) => {
-                                  if (el) changeElMapRef.current.set(row.changeIndex!, el);
-                                  else changeElMapRef.current.delete(row.changeIndex!);
-                                }
-                              : undefined
-                          }
-                        />
-                      ))}
+                      {chunk.map((row) => renderSplitRowWithFindings(row, side, true))}
                     </div>
                   );
                 })}
@@ -699,23 +783,23 @@ export function DiffViewer({
         <div className="flex shrink-0 items-center gap-1.5">
           {/* Prev / Next Change Navigation */}
           {doc && doc.changeCount > 0 && (
-            <div className="inline-flex items-center rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1 py-0.5">
+            <div className="inline-flex items-center gap-0.5">
               <button
                 type="button"
                 onClick={() => jumpToChange(-1)}
-                className="rounded p-0.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className={`${flatIconButton(false)} h-6 w-6`}
                 title="Предыдущее изменение (Shift+F7 / Alt+↑)"
                 aria-label="Предыдущее изменение"
               >
                 <ChevronUp className="h-3.5 w-3.5" />
               </button>
-              <span className="px-1.5 font-mono-code tabular text-[11px] text-[var(--text-muted)]">
+              <span className="px-1 font-mono-code tabular text-[11px] text-[var(--text-muted)]">
                 {activeChangeIdx >= 0 ? activeChangeIdx + 1 : 0}/{doc.changeCount}
               </span>
               <button
                 type="button"
                 onClick={() => jumpToChange(1)}
-                className="rounded p-0.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className={`${flatIconButton(false)} h-6 w-6`}
                 title="Следующее изменение (F7 / Alt+↓)"
                 aria-label="Следующее изменение"
               >
@@ -729,7 +813,7 @@ export function DiffViewer({
             <button
               type="button"
               onClick={toggleExpandAll}
-              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={flatIconButton(false)}
               title={allExpanded ? 'Свернуть неизменённый контекст' : 'Развернуть весь контекст'}
               aria-label={allExpanded ? 'Свернуть контекст' : 'Развернуть весь контекст'}
             >
@@ -744,18 +828,14 @@ export function DiffViewer({
           {/* Unified / Split Toggle */}
           <div
             role="tablist"
-            className="inline-flex rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12px]"
+            className={FLAT_TABLIST}
           >
             <button
               type="button"
               role="tab"
               aria-selected={mode === 'unified'}
               onClick={diffOnly ? undefined : () => onModeChange('unified')}
-              className={`rounded px-2 py-0.5 transition-colors ${
-                mode === 'unified'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
+              className={`${flatTabButton(mode === 'unified')} px-2 py-0.5 text-[12px]`}
             >
               Unified
             </button>
@@ -765,11 +845,7 @@ export function DiffViewer({
               aria-selected={mode === 'split'}
               disabled={diffOnly}
               onClick={() => onModeChange('split')}
-              className={`rounded px-2 py-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                mode === 'split'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] enabled:hover:text-[var(--text-primary)]'
-              }`}
+              className={`${flatTabButton(mode === 'split')} px-2 py-0.5 text-[12px]`}
             >
               Split
             </button>
@@ -779,6 +855,19 @@ export function DiffViewer({
 
       {/* Diff Body */}
       <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)] font-mono-code text-[12px]">
+        {fileLevelFindings.length > 0 && (
+          <div className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/40 py-1.5">
+            {fileLevelFindings.map((finding) => (
+              <ReviewFindingCard
+                key={finding.id}
+                finding={finding}
+                canFix={canFixFindings}
+                onFix={onFixFinding}
+                onToggleResolved={onToggleFindingResolved}
+              />
+            ))}
+          </div>
+        )}
         {remoteError ? (
           <div className="p-4 font-sans text-[13px] text-[var(--sem-warn)]">{remoteError}</div>
         ) : !detail ? (

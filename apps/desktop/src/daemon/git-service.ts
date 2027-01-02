@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -16,6 +17,7 @@ import {
   type WorktreeInfo,
   type WorktreeSnapshot,
   type WorktreeVisibility,
+  type WorkflowChangeSummary,
 } from '@partyvibe/shared';
 
 const execFileAsync = promisify(execFile);
@@ -494,6 +496,219 @@ export async function getWorktreeChangeState(
   }
 
   return { aheadCommits, uncommittedSafeFiles, skippedSecretFiles };
+}
+
+export type WorktreeCleanupSafetyReason =
+  | 'uncommitted_changes'
+  | 'unmerged_commits'
+  | 'missing_worktree';
+
+export interface WorktreeCleanupSafetyResult {
+  safe: boolean;
+  reason?: WorktreeCleanupSafetyReason;
+  headSha?: string;
+}
+
+export async function getWorktreeCleanupSafety(
+  worktreePath: string,
+  opts: {
+    prHeadSha?: string | null;
+    branchName?: string;
+    baseBranch?: string;
+  } = {},
+): Promise<WorktreeCleanupSafetyResult> {
+  if (!existsSync(worktreePath)) {
+    return { safe: true, reason: 'missing_worktree' };
+  }
+
+  const baseBranch = opts.baseBranch ? normalizeGitBranchName(opts.baseBranch) : '';
+  const changeState = await getWorktreeChangeState(worktreePath, baseBranch || 'HEAD');
+  if (changeState.uncommittedSafeFiles.length > 0 || changeState.skippedSecretFiles.length > 0) {
+    return { safe: false, reason: 'uncommitted_changes' };
+  }
+
+  const headRes = await runGit(worktreePath, ['rev-parse', 'HEAD'], true);
+  if (headRes.code !== 0 || !headRes.stdout.trim()) {
+    return { safe: false, reason: 'unmerged_commits' };
+  }
+  const headSha = headRes.stdout.trim();
+
+  const prHeadSha = opts.prHeadSha?.trim() || '';
+  if (prHeadSha) {
+    if (headSha === prHeadSha) {
+      return { safe: true, headSha };
+    }
+
+    const hasPrHead = await runGit(worktreePath, ['cat-file', '-e', `${prHeadSha}^{commit}`], true);
+    if (hasPrHead.code === 0) {
+      const isAncestor = await runGit(
+        worktreePath,
+        ['merge-base', '--is-ancestor', 'HEAD', prHeadSha],
+        true,
+      );
+      return isAncestor.code === 0
+        ? { safe: true, headSha }
+        : { safe: false, reason: 'unmerged_commits', headSha };
+    }
+
+    // PR head commit is not present locally (e.g. "Update branch" on GitHub).
+    // Check whether local HEAD was already pushed to origin/<branchName> or is in origin/<baseBranch>.
+    const branch = opts.branchName ? normalizeGitBranchName(opts.branchName) : '';
+    if (branch) {
+      const remoteRef = `refs/remotes/origin/${branch}`;
+      const hasRemote = await runGit(worktreePath, ['rev-parse', '--verify', remoteRef], true);
+      if (hasRemote.code === 0) {
+        const isAncRemote = await runGit(
+          worktreePath,
+          ['merge-base', '--is-ancestor', 'HEAD', remoteRef],
+          true,
+        );
+        if (isAncRemote.code === 0) {
+          return { safe: true, headSha };
+        }
+      }
+    }
+  }
+
+  if (baseBranch) {
+    const isAncBase = await runGit(
+      worktreePath,
+      ['merge-base', '--is-ancestor', 'HEAD', `origin/${baseBranch}`],
+      true,
+    );
+    if (isAncBase.code === 0) {
+      return { safe: true, headSha };
+    }
+  }
+
+  return { safe: false, reason: 'unmerged_commits', headSha };
+}
+
+export async function deleteLocalBranch(
+  repoPath: string,
+  branchName: string,
+  opts?: {
+    force?: boolean;
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<boolean> {
+  const branch = normalizeGitBranchName(branchName);
+  if (!branch) return false;
+  const retryDelaysMs = opts?.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+
+  return withRepoGitLock(repoPath, async () => {
+    const existsRes = await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`], true);
+    if (existsRes.code !== 0) return false;
+
+    const flag = opts?.force ? '-D' : '-d';
+    const delRes = await runWithGitLockRetry(
+      () => runGit(repoPath, ['branch', flag, branch], true),
+      retryDelaysMs,
+    );
+    if (delRes.code !== 0) {
+      const combined = `${delRes.stderr}\n${delRes.stdout}`;
+      if (/not found/i.test(combined)) return false;
+      throw new Error(
+        formatGitErrorOutput(
+          delRes.stdout,
+          delRes.stderr,
+          `git branch ${flag} ${branch} failed`,
+        ),
+      );
+    }
+    return true;
+  });
+}
+
+/**
+ * Captures a compact fingerprint of the current worktree state (HEAD + tracked/untracked
+ * status + content hashes of dirty/untracked files) so turn_finished triggers reliably detect
+ * whether an agent turn actually modified anything, including new untracked files or extra
+ * edits to already-dirty files.
+ */
+export async function captureWorktreeFingerprint(worktreePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  const headRes = await runGit(worktreePath, ['rev-parse', 'HEAD'], true);
+  hash.update(`HEAD:${headRes.code === 0 ? headRes.stdout.trim() : ''}\n`);
+
+  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall'], true);
+  if (statusRes.code !== 0) {
+    return hash.digest('hex');
+  }
+  hash.update(`STATUS:${statusRes.stdout}\n`);
+
+  const tokens = statusRes.stdout.split('\0');
+  let inspected = 0;
+  for (let i = 0; i < tokens.length && inspected < 200; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (xy.includes('R') || xy.includes('C')) i++;
+    if (!filePath) continue;
+    inspected++;
+    try {
+      const abs = worktreeFilePath(worktreePath, filePath);
+      const st = lstatSync(abs);
+      if (st.isFile()) {
+        hash.update(`F:${filePath}:${st.size}:${Math.trunc(st.mtimeMs)}\n`);
+        if (st.size <= 128 * 1024) {
+          hash.update(readFileSync(abs));
+        }
+      }
+    } catch {
+      hash.update(`D:${filePath}\n`);
+    }
+  }
+  return hash.digest('hex');
+}
+
+export async function getWorkflowChangeSummary(
+  worktreePath: string,
+  maxDiffBytes = 64 * 1024,
+): Promise<WorkflowChangeSummary> {
+  const summary = await getDiffSummary(worktreePath);
+  const safeFiles = summary.filter((f) => !f.isSecret);
+  const files = safeFiles.map((f) => ({
+    path: f.path,
+    status: f.status,
+    additions: f.additions,
+    deletions: f.deletions,
+  }));
+
+  const diffChunks: string[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  for (const file of safeFiles) {
+    if (truncated) break;
+    try {
+      const detail = await getFileDiff(worktreePath, file.path, file.status);
+      if (detail.isBinary || !detail.unifiedDiff) continue;
+      const safeDiff = redactSecrets(detail.unifiedDiff);
+      const chunk = `${safeDiff}\n`;
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      if (totalBytes + chunkBytes > maxDiffBytes) {
+        const remaining = Math.max(0, maxDiffBytes - totalBytes);
+        if (remaining > 0) {
+          diffChunks.push(chunk.slice(0, remaining));
+        }
+        truncated = true;
+        break;
+      }
+      diffChunks.push(chunk);
+      totalBytes += chunkBytes;
+    } catch {
+      // skip unreadable file
+    }
+  }
+
+  return {
+    files,
+    diff: diffChunks.join(''),
+    truncated,
+    totalFiles: files.length,
+  };
 }
 
 export async function commitSafeWorktreeChanges(

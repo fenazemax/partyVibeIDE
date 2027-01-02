@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Terminal,
   Users,
+  Workflow,
   Wrench,
   X,
 } from 'lucide-react';
@@ -68,6 +69,7 @@ export interface AgentTurn {
     | { kind: 'question_resolved'; event: Extract<AgentEvent, { type: 'question_resolved' }> }
   >;
   helperUpdates?: Array<Extract<AgentEvent, { type: 'helper_update' }>>;
+  workflowUpdates?: Array<Extract<AgentEvent, { type: 'workflow_update' }>>;
   agentMedia?: Array<Extract<AgentEvent, { type: 'agent_media' }>>;
   assistantTexts: Extract<AgentEvent, { type: 'assistant_text' }>[];
   startedAt: number;
@@ -217,6 +219,15 @@ export function groupEventsIntoTurns(events: AgentEvent[]): AgentTurn[] {
         list.push(ev);
       }
       turn.helperUpdates = list;
+    } else if (ev.type === 'workflow_update') {
+      const list = turn.workflowUpdates ?? [];
+      const existingIdx = list.findIndex((w) => w.workflowRunId === ev.workflowRunId);
+      if (existingIdx >= 0) {
+        list[existingIdx] = ev;
+      } else {
+        list.push(ev);
+      }
+      turn.workflowUpdates = list;
     } else if (ev.type === 'agent_media') {
       const list = turn.agentMedia ?? [];
       if (!list.some((m) => m.mediaId === ev.mediaId && m.id === ev.id)) {
@@ -597,6 +608,8 @@ interface AgentTurnBlockProps {
   onOpenLink?: (href: string) => void;
   onOpenHelperSession?: (helperSessionId: string) => void;
   onCloseHelperSession?: (helperSessionId: string) => void;
+  onOpenWorkflowRun?: (workflowRunId: string) => void;
+  onStopWorkflowRun?: (workflowRunId: string) => void;
   mediaContext?: AgentMediaContext;
 }
 
@@ -614,6 +627,8 @@ export function AgentTurnBlock({
   onOpenLink,
   onOpenHelperSession,
   onCloseHelperSession,
+  onOpenWorkflowRun,
+  onStopWorkflowRun,
   mediaContext,
 }: AgentTurnBlockProps) {
   const scopeKey = `${threadId}:${turn.id}`;
@@ -1204,6 +1219,99 @@ export function AgentTurnBlock({
                     </span>
                   )}
                 </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 2c. Workflow run status cards */}
+      {turn.workflowUpdates && turn.workflowUpdates.length > 0 && (
+        <div className="space-y-1.5">
+          {turn.workflowUpdates.map((wf) => {
+            const isWfRunning = wf.status === 'running' || wf.status === 'queued';
+            const isWfDone = wf.status === 'done';
+            const isWfFailed = wf.status === 'failed';
+            const statusText =
+              wf.status === 'queued'
+                ? 'в очереди'
+                : wf.status === 'running'
+                  ? 'выполняется'
+                  : wf.status === 'done'
+                    ? 'завершён'
+                    : wf.status === 'failed'
+                      ? 'ошибка'
+                      : wf.status === 'interrupted'
+                        ? 'прерван'
+                        : 'остановлен';
+            const canInspect = !isSpectator && Boolean(onOpenWorkflowRun);
+            return (
+              <div
+                key={wf.workflowRunId}
+                className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-rail)]/60 px-3 py-2 text-[12px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {isWfRunning ? (
+                      <RefreshCw className="size-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                    ) : isWfDone ? (
+                      <Check className="size-3.5 shrink-0 text-[var(--sem-add)]" />
+                    ) : isWfFailed ? (
+                      <X className="size-3.5 shrink-0 text-[var(--sem-del)]" />
+                    ) : (
+                      <Workflow className="size-3.5 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <button
+                      type="button"
+                      disabled={!canInspect}
+                      onClick={() => canInspect && onOpenWorkflowRun?.(wf.workflowRunId)}
+                      className={`truncate font-mono-code font-medium underline-offset-2 ${
+                        canInspect
+                          ? 'cursor-pointer text-[var(--text-primary)] underline decoration-[var(--border-strong)] hover:decoration-[var(--accent)]'
+                          : 'cursor-default text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {wf.workflowName}
+                    </button>
+                    <span className="shrink-0 text-[11px] text-[var(--text-muted)] tabular">
+                      {statusText}
+                      {wf.phase ? ` · ${wf.phase}` : ''}
+                      {wf.stepsTotal > 0 ? ` · шаги ${wf.stepsDone}/${wf.stepsTotal}` : ''}
+                      {wf.durationMs ? ` · ${formatDuration(wf.durationMs)}` : ''}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {canInspect && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenWorkflowRun?.(wf.workflowRunId)}
+                        className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        Подробнее
+                      </button>
+                    )}
+                    {!isSpectator && isWfRunning && onStopWorkflowRun && (
+                      <button
+                        type="button"
+                        onClick={() => onStopWorkflowRun(wf.workflowRunId)}
+                        className="rounded px-1.5 py-0.5 text-[11px] text-[var(--sem-del)] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                        title="Остановить workflow и все подтреды"
+                      >
+                        Стоп
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {wf.error && (
+                  <div className="truncate text-[12px] text-[var(--sem-del)]" title={wf.error}>
+                    {wf.error}
+                  </div>
+                )}
+                {!wf.error && wf.summary && (
+                  <div className="truncate text-[12px] text-[var(--text-secondary)]" title={wf.summary}>
+                    {wf.summary}
+                  </div>
+                )}
               </div>
             );
           })}

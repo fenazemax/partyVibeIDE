@@ -14,6 +14,7 @@ import type { RemoteWorktree } from '@partyvibe/shared';
 import type { DrawTool } from './ChatCanvasOverlay';
 import { PredictionMiniPill } from './PredictionWidget';
 import { UserAvatar } from './UserAvatar';
+import { flatIconButton, flatToolbarButton } from '../utils/flatControls';
 
 const CANVAS_COLORS = ['#e85d2a', '#f3f1ea', '#38c172', '#d9a036'];
 
@@ -146,13 +147,7 @@ export function CanvasToolPopover({
   return (
     <>
       <div className="pointer-events-none absolute top-3 left-4 z-20 flex items-center">
-        <div
-          className={`pointer-events-auto inline-flex items-center overflow-hidden rounded-lg border-[1.5px] border-[var(--accent)] transition-colors duration-150 ${
-            drawTool !== 'off'
-              ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-md'
-              : 'bg-[var(--bg-rail)] text-[var(--text-primary)] shadow-sm hover:bg-[var(--bg-hover)]'
-          }`}
-        >
+        <div className="pointer-events-auto inline-flex items-center gap-0.5">
           <button
             ref={triggerRef}
             type="button"
@@ -161,9 +156,7 @@ export function CanvasToolPopover({
             aria-label="Инструменты холста"
             title={`Инструменты холста (${activeToolLabel})`}
             onClick={() => setOpen((v) => !v)}
-            className={`inline-flex h-8 items-center justify-center text-[12px] font-medium ${
-              drawTool !== 'off' ? 'gap-1.5 px-2.5' : 'w-8'
-            }`}
+            className={drawTool !== 'off' ? `${flatToolbarButton(true)} h-8 px-2.5` : `${flatIconButton(open)} h-8 w-8`}
           >
             {activeToolIcon}
             {drawTool !== 'off' && <span>{activeToolLabel}</span>}
@@ -175,7 +168,7 @@ export function CanvasToolPopover({
               onClick={() => onSelectTool('off')}
               title="Вернуться к курсору (Esc)"
               aria-label="Вернуться к курсору"
-              className="inline-flex h-8 items-center justify-center border-l border-[var(--accent)]/40 px-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className={`${flatIconButton(false)} h-8 w-8`}
             >
               <X className="h-3.5 w-3.5" />
             </button>

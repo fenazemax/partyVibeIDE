@@ -86,6 +86,8 @@ interface RawSessionRow {
   session_kind: string | null;
   helper_status: string | null;
   helper_summary: string | null;
+  workflow_run_id: string | null;
+  workflow_step_id: string | null;
   handoff_group_id: string;
   parent_session_id: string | null;
   handoff_source_mode: string | null;
@@ -117,6 +119,8 @@ function mapSessionRow(row: RawSessionRow): UnifiedSessionRecord {
       ? { helperStatus: row.helper_status as HelperStatus }
       : {}),
     ...(row.helper_summary != null ? { helperSummary: String(row.helper_summary) } : {}),
+    ...(row.workflow_run_id != null ? { workflowRunId: String(row.workflow_run_id) } : {}),
+    ...(row.workflow_step_id != null ? { workflowStepId: String(row.workflow_step_id) } : {}),
     handoffGroupId: String(row.handoff_group_id),
     parentSessionId: row.parent_session_id ? String(row.parent_session_id) : null,
     handoffSourceMode: row.handoff_source_mode ? normalizeMode(row.handoff_source_mode) : null,
@@ -152,6 +156,8 @@ export class UnifiedSessionStore implements AgentSessionStore {
           session_kind TEXT DEFAULT 'normal',
           helper_status TEXT,
           helper_summary TEXT,
+          workflow_run_id TEXT,
+          workflow_step_id TEXT,
           handoff_group_id TEXT NOT NULL,
           parent_session_id TEXT,
           handoff_source_mode TEXT,
@@ -199,6 +205,12 @@ export class UnifiedSessionStore implements AgentSessionStore {
       }
       if (!colNames.has('helper_summary')) {
         this.db.exec('ALTER TABLE sessions ADD COLUMN helper_summary TEXT');
+      }
+      if (!colNames.has('workflow_run_id')) {
+        this.db.exec('ALTER TABLE sessions ADD COLUMN workflow_run_id TEXT');
+      }
+      if (!colNames.has('workflow_step_id')) {
+        this.db.exec('ALTER TABLE sessions ADD COLUMN workflow_step_id TEXT');
       }
       // Migrate legacy Cursor CLI sessions and bindings to Grok CLI.
       this.db.exec(`
@@ -261,9 +273,10 @@ export class UnifiedSessionStore implements AgentSessionStore {
         `INSERT INTO sessions(
           id, worktree_id, mode, title, agent_type, model, effort, thread_id,
           private_chat, session_kind, helper_status, helper_summary,
+          workflow_run_id, workflow_step_id,
           handoff_group_id, parent_session_id, handoff_source_mode,
           handoff_source_title, handoff_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           worktree_id = excluded.worktree_id,
           mode = excluded.mode,
@@ -276,6 +289,8 @@ export class UnifiedSessionStore implements AgentSessionStore {
           session_kind = excluded.session_kind,
           helper_status = excluded.helper_status,
           helper_summary = excluded.helper_summary,
+          workflow_run_id = excluded.workflow_run_id,
+          workflow_step_id = excluded.workflow_step_id,
           handoff_group_id = excluded.handoff_group_id,
           parent_session_id = excluded.parent_session_id,
           handoff_source_mode = excluded.handoff_source_mode,
@@ -296,6 +311,8 @@ export class UnifiedSessionStore implements AgentSessionStore {
         record.sessionKind ?? 'normal',
         record.helperStatus ?? null,
         record.helperSummary ?? null,
+        record.workflowRunId ?? null,
+        record.workflowStepId ?? null,
         record.handoffGroupId,
         record.parentSessionId ?? null,
         record.handoffSourceMode ?? null,

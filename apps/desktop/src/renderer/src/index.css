@@ -221,6 +221,12 @@ body,
   color: var(--text-primary);
 }
 
+select option,
+select optgroup {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
 .font-mono-code {
   font-family: var(--font-mono);
 }

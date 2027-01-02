@@ -68,8 +68,14 @@ import type {
   VoiceDictationSettings,
   VoiceDictationSettingsUpdate,
   WatcherActivity,
+  WorkflowRunRecord,
+  WorkflowRunRequest,
+  WorkflowSettingsUpdate,
+  WorkflowSnapshot,
+  WorkflowValidationResult,
   WorktreeInfo,
   WorktreeMention,
+  WorktreeReviewState,
   WorktreeVisibility,
 } from '@partyvibe/shared';
 
@@ -124,7 +130,19 @@ export interface PartyVibeAPI {
   githubWatcherPollNow: () => Promise<GitHubWatcherSnapshot>;
   githubWatcherMarkFailed: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   githubWatcherRetryTask: (taskId: string) => Promise<GitHubWatcherSnapshot>;
+  githubWatcherRemoveWorktree: (taskId: string) => Promise<GitHubWatcherSnapshot>;
   onGitHubWatcherState: (cb: (snapshot: GitHubWatcherSnapshot) => void) => () => void;
+  workflowsGetSnapshot: (projectId?: string) => Promise<WorkflowSnapshot>;
+  workflowsRefresh: (projectId?: string) => Promise<WorkflowSnapshot>;
+  workflowsSetEnabled: (workflowId: string, enabled: boolean) => Promise<WorkflowSnapshot>;
+  workflowsUpdateSettings: (patch: WorkflowSettingsUpdate) => Promise<WorkflowSnapshot>;
+  workflowsRun: (req: WorkflowRunRequest) => Promise<WorkflowRunRecord>;
+  workflowsStop: (runId: string) => Promise<{ ok: boolean }>;
+  workflowsResume: (runId: string) => Promise<WorkflowRunRecord>;
+  workflowsGetRun: (runId: string) => Promise<WorkflowRunRecord | null>;
+  workflowsOpenFile: (filePath: string) => Promise<{ ok: boolean }>;
+  workflowsValidateFile: (filePath: string) => Promise<WorkflowValidationResult>;
+  onWorkflowsState: (cb: (snapshot: WorkflowSnapshot) => void) => () => void;
   onAutocompleteDownloadProgress: (
     cb: (event: AutocompleteDownloadProgressEvent) => void,
   ) => () => void;
@@ -644,6 +662,22 @@ export interface PartyVibeAPI {
   }) => void;
   onPartySnapshot: (cb: (snapshot: PartySessionSnapshot) => void) => () => void;
   onPartyEvent: (cb: (msg: PartyWsServerMsg) => void) => () => void;
+
+  // Code Review (REVIEW.md)
+  reviewGetState: (worktreeId: string) => Promise<WorktreeReviewState>;
+  reviewStart: (opts: {
+    worktreeId: string;
+    parentSessionId: string;
+    agentType?: AgentType;
+    model?: string;
+    effort?: string;
+  }) => Promise<WorktreeReviewState>;
+  reviewCancel: (worktreeId: string) => Promise<WorktreeReviewState>;
+  reviewToggleResolved: (opts: {
+    worktreeId: string;
+    findingId: string;
+  }) => Promise<WorktreeReviewState>;
+  onReviewState: (cb: (state: WorktreeReviewState) => void) => () => void;
 }
 
 const api: PartyVibeAPI = {
@@ -687,11 +721,29 @@ const api: PartyVibeAPI = {
   githubWatcherPollNow: () => ipcRenderer.invoke('githubWatcher:pollNow'),
   githubWatcherMarkFailed: (taskId) => ipcRenderer.invoke('githubWatcher:markFailed', taskId),
   githubWatcherRetryTask: (taskId) => ipcRenderer.invoke('githubWatcher:retryTask', taskId),
+  githubWatcherRemoveWorktree: (taskId) =>
+    ipcRenderer.invoke('githubWatcher:removeWorktree', taskId),
   onGitHubWatcherState: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, snapshot: GitHubWatcherSnapshot) =>
       cb(snapshot);
     ipcRenderer.on('githubWatcher:state', listener);
     return () => ipcRenderer.removeListener('githubWatcher:state', listener);
+  },
+  workflowsGetSnapshot: (projectId) => ipcRenderer.invoke('workflows:getSnapshot', projectId),
+  workflowsRefresh: (projectId) => ipcRenderer.invoke('workflows:refresh', projectId),
+  workflowsSetEnabled: (workflowId, enabled) =>
+    ipcRenderer.invoke('workflows:setEnabled', { workflowId, enabled }),
+  workflowsUpdateSettings: (patch) => ipcRenderer.invoke('workflows:updateSettings', patch),
+  workflowsRun: (req) => ipcRenderer.invoke('workflows:run', req),
+  workflowsStop: (runId) => ipcRenderer.invoke('workflows:stop', runId),
+  workflowsResume: (runId) => ipcRenderer.invoke('workflows:resume', runId),
+  workflowsGetRun: (runId) => ipcRenderer.invoke('workflows:getRun', runId),
+  workflowsOpenFile: (filePath) => ipcRenderer.invoke('workflows:openFile', filePath),
+  workflowsValidateFile: (filePath) => ipcRenderer.invoke('workflows:validateFile', filePath),
+  onWorkflowsState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, snapshot: WorkflowSnapshot) => cb(snapshot);
+    ipcRenderer.on('workflows:state', listener);
+    return () => ipcRenderer.removeListener('workflows:state', listener);
   },
   onAutocompleteDownloadProgress: (cb) => {
     const listener = (
@@ -1116,6 +1168,16 @@ const api: PartyVibeAPI = {
     const listener = (_e: Electron.IpcRendererEvent, msg: PartyWsServerMsg) => cb(msg);
     ipcRenderer.on('party:event', listener);
     return () => ipcRenderer.removeListener('party:event', listener);
+  },
+
+  reviewGetState: (worktreeId) => ipcRenderer.invoke('review:getState', worktreeId),
+  reviewStart: (opts) => ipcRenderer.invoke('review:start', opts),
+  reviewCancel: (worktreeId) => ipcRenderer.invoke('review:cancel', worktreeId),
+  reviewToggleResolved: (opts) => ipcRenderer.invoke('review:toggleResolved', opts),
+  onReviewState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: WorktreeReviewState) => cb(state);
+    ipcRenderer.on('review:state', listener);
+    return () => ipcRenderer.removeListener('review:state', listener);
   },
 };
 
