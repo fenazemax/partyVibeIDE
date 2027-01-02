@@ -2023,9 +2023,9 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                   />
                 </div>
               )}
-              <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="mt-2 flex min-w-0 shrink-0 flex-nowrap items-center justify-between gap-2 pt-1">
                 {!isSpectator && selectedAgent !== 'pty' ? (
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5">
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -2041,7 +2041,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
                       disabled={!agents.length || attachments.length >= MAX_PROMPT_ATTACHMENTS}
-                      className="rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      className="shrink-0 rounded-md p-1.5 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                       title="Прикрепить файл или изображение (или перетащите / вставьте через Ctrl+V)"
                       aria-label="Прикрепить файл или изображение"
                     >
@@ -2080,7 +2080,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                         type="button"
                         disabled={isRunning}
                         title="Начать отдельную сессию в этом worktree. Старая останется в OpenCode."
-                        className="rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                         onClick={() => void createChatSession(activeWorktree)}
                       >
                         + Новый чат
@@ -2147,7 +2147,7 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                   </span>
                 )}
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
                   {!isSpectator && (
                     <button
                       type="button"

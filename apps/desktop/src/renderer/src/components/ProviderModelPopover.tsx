@@ -13,6 +13,7 @@ import {
 import type { AgentType, DetectedAgent } from '@partyvibe/shared';
 import type { EffortLevel } from '../store/adeStore';
 import { flatIconButton } from '../utils/flatControls';
+import { shortModelLabel } from '../utils/modelLabel';
 import { ProviderIcon } from './ProviderIcon';
 
 export interface PopoverModelOption {
@@ -379,7 +380,7 @@ export function ProviderModelPopover({
       : PROVIDER_LABELS[selectedAgent] ?? selectedAgent;
 
   const triggerModelLabel = selectedModel
-    ? activeFamily?.label ?? selectedModel
+    ? shortModelLabel(activeFamily?.label ?? selectedModel)
     : 'По умолчанию';
 
   const activeValidEffort = useMemo(() => {
@@ -405,7 +406,7 @@ export function ProviderModelPopover({
         aria-haspopup="dialog"
         aria-label={`Провайдер ${triggerProviderLabel}, модель ${triggerModelLabel}${activeEffortShort ? `, усилие ${activeEffortShort}` : ''}`}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
+        className={`inline-flex min-w-0 max-w-[260px] items-center gap-1.5 overflow-hidden rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[12.5px] transition-colors duration-150 disabled:opacity-40 ${
           open
             ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
             : isSelectedModelMissing
@@ -420,7 +421,7 @@ export function ProviderModelPopover({
       >
         <ProviderIcon provider={selectedAgent} className="h-4 w-4 shrink-0 text-[var(--accent)]" />
         <span
-          className={`min-w-0 truncate ${
+          className={`min-w-0 truncate text-ellipsis ${
             isSelectedModelMissing ? 'text-[var(--sem-warn)]' : ''
           }`}
         >

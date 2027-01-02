@@ -14,6 +14,8 @@ import {
   type GitHubWatchedRepoConfig,
   type GitHubWatcherCliAgent,
   type GitHubWatcherEffort,
+  type GitHubWatcherMainRepoSyncState,
+  type GitHubWatcherMergeMethod,
   type GitHubWatcherSettings,
   type GitHubWatcherSnapshot,
   type GitHubWatcherTaskFailedStage,
@@ -27,12 +29,18 @@ import {
   isManagedWorktreePath,
   normalizeGitBranchName,
   removeWorktree,
+  syncMainCloneFastForward,
+  type MainCloneSyncResult,
   type WorktreeCleanupSafetyResult,
 } from './git-service';
-import type {
-  GitHubClient,
-  GitHubPullRequestResult,
-  GitHubPullRequestState,
+import {
+  GitHubApiError,
+  isGitHubPermissionError,
+  type GitHubClient,
+  type GitHubMergePullRequestResult,
+  type GitHubPullRequestResult,
+  type GitHubPullRequestState,
+  type GitHubWorkflowRunSummary,
 } from './github-client';
 
 const MAX_STORED_TASKS = 50;
@@ -50,6 +58,31 @@ export interface GitHubIssueWatcherLifecycleEvent {
   task: GitHubWatcherTaskRecord;
 }
 
+export type GitHubCiEvaluation =
+  | { state: 'missing' }
+  | { state: 'pending'; pendingRuns: GitHubWorkflowRunSummary[] }
+  | { state: 'success'; completedRuns: GitHubWorkflowRunSummary[] }
+  | { state: 'failed'; failedRuns: GitHubWorkflowRunSummary[] };
+
+export function evaluateWorkflowRunsCiStatus(
+  runs: readonly GitHubWorkflowRunSummary[],
+): GitHubCiEvaluation {
+  if (runs.length === 0) {
+    return { state: 'missing' };
+  }
+  const pendingRuns = runs.filter((run) => run.status !== 'completed');
+  if (pendingRuns.length > 0) {
+    return { state: 'pending', pendingRuns };
+  }
+  const failedRuns = runs.filter(
+    (run) => run.conclusion !== 'success' && run.conclusion !== 'skipped',
+  );
+  if (failedRuns.length > 0) {
+    return { state: 'failed', failedRuns };
+  }
+  return { state: 'success', completedRuns: [...runs] };
+}
+
 export interface GitHubIssueWatcherGitHubApi {
   verifyToken(tokenOverride?: string | null): Promise<GitHubTokenCheckResult>;
   getRepoDefaultBranch(repoFullName: string): Promise<string>;
@@ -63,6 +96,16 @@ export interface GitHubIssueWatcherGitHubApi {
     repoFullName: string,
     pullNumber: number,
   ): Promise<GitHubPullRequestState | null>;
+  listWorkflowRunsForCommit?(
+    repoFullName: string,
+    headSha: string,
+  ): Promise<GitHubWorkflowRunSummary[]>;
+  mergePullRequest?(
+    repoFullName: string,
+    pullNumber: number,
+    params: { sha: string; mergeMethod: GitHubWatcherMergeMethod },
+  ): Promise<GitHubMergePullRequestResult>;
+  deleteBranch?(repoFullName: string, branchName: string): Promise<boolean>;
   findOpenPullRequestByHead(
     repoFullName: string,
     headBranch: string,
@@ -128,6 +171,11 @@ export interface GitHubIssueWatcherDeps {
     branchName?: string;
     force?: boolean;
   }) => Promise<void>;
+  syncMainCloneFastForward?: (
+    repoPath: string,
+    baseBranch: string,
+    githubToken?: string | null,
+  ) => Promise<MainCloneSyncResult>;
   hasAgentsMd: (worktreePath: string) => boolean;
   createSession: (opts: {
     worktreeId: string;
@@ -459,8 +507,13 @@ export class GitHubIssueWatcher {
         }
       }
 
+      const mergedPrCache = new Map<string, GitHubPullRequestState>();
+      if (!this.disposed && settings.autoMergePrs) {
+        await this.processAutoMergePrs(projectsById, settings, mergedPrCache);
+      }
+
       if (!this.disposed && settings.cleanupMergedWorktrees) {
-        await this.cleanupMergedTaskWorktrees(projectsById);
+        await this.cleanupMergedTaskWorktrees(projectsById, mergedPrCache);
       }
     } finally {
       this.polling = false;
@@ -477,8 +530,355 @@ export class GitHubIssueWatcher {
     await Promise.allSettled(Array.from(this.activeRuns.values()));
   }
 
+  private async processAutoMergePrs(
+    projectsById: Map<string, ProjectRecord>,
+    settings: GitHubWatcherSettings,
+    mergedPrCache: Map<string, GitHubPullRequestState>,
+  ): Promise<void> {
+    if (
+      !this.deps.github.getPullRequest ||
+      !this.deps.github.listWorkflowRunsForCommit ||
+      !this.deps.github.mergePullRequest
+    ) {
+      return;
+    }
+
+    const candidates = this.tasks.filter(
+      (task) =>
+        task.status === 'done' &&
+        typeof task.prNumber === 'number' &&
+        task.prNumber > 0 &&
+        task.branchName.startsWith('agent/') &&
+        task.prState !== 'merged' &&
+        task.prState !== 'closed' &&
+        !this.activeRuns.has(task.id),
+    );
+
+    const syncMainClone = this.deps.syncMainCloneFastForward ?? syncMainCloneFastForward;
+
+    for (const task of candidates) {
+      if (this.disposed) break;
+      const project = projectsById.get(task.projectId);
+      if (!project || !task.prNumber) continue;
+
+      let pr: GitHubPullRequestState | null;
+      try {
+        pr = await this.deps.github.getPullRequest(task.repoFullName, task.prNumber);
+      } catch (err) {
+        this.log(
+          'warn',
+          `Auto-merge: failed to fetch PR #${task.prNumber} for ${task.id}: ${this.safeError(err)}`,
+        );
+        continue;
+      }
+      if (!pr) continue;
+
+      if (pr.merged) {
+        mergedPrCache.set(task.id, pr);
+        this.updateTaskInPlace({
+          ...task,
+          prState: 'merged',
+          updatedAt: this.now(),
+        });
+        continue;
+      }
+
+      if (pr.state !== 'open') {
+        this.updateTaskInPlace({
+          ...task,
+          prState: 'closed',
+          updatedAt: this.now(),
+        });
+        continue;
+      }
+
+      if (pr.draft) {
+        this.log('info', `Auto-merge: skipping draft PR #${pr.number} for ${task.id}`);
+        continue;
+      }
+
+      if (pr.headRef && (!pr.headRef.startsWith('agent/') || pr.headRef !== task.branchName)) {
+        this.log(
+          'warn',
+          `Auto-merge: skipping PR #${pr.number} for ${task.id} because head branch "${pr.headRef}" does not match watcher branch "${task.branchName}"`,
+        );
+        continue;
+      }
+
+      const headSha = pr.headSha?.trim();
+      if (!headSha) continue;
+
+      if (task.autoMergeState === 'ci_failed' && task.autoMergeCheckedSha === headSha) {
+        continue;
+      }
+
+      let runs: GitHubWorkflowRunSummary[];
+      try {
+        runs = await this.deps.github.listWorkflowRunsForCommit(task.repoFullName, headSha);
+      } catch (err) {
+        const detail = this.safeError(err);
+        if (isGitHubPermissionError(err)) {
+          const message = `Недостаточно прав токена для чтения статуса CI: требуется право Actions: read (${detail})`;
+          this.log('error', `Auto-merge: ${task.id} PR #${pr.number}: ${message}`);
+          this.updateTaskInPlace({
+            ...task,
+            autoMergeState: 'error',
+            autoMergeMessage: message,
+            autoMergeCheckedSha: headSha,
+            updatedAt: this.now(),
+          });
+        } else {
+          this.log(
+            'warn',
+            `Auto-merge: failed to list workflow runs for ${task.id} PR #${pr.number} (${headSha}): ${detail}`,
+          );
+        }
+        continue;
+      }
+
+      const ci = evaluateWorkflowRunsCiStatus(runs);
+
+      if (ci.state === 'missing') {
+        this.log(
+          'info',
+          `Auto-merge: no Actions runs yet for ${task.id} PR #${pr.number} (${headSha.slice(0, 7)}), waiting for next poll`,
+        );
+        if (task.autoMergeState !== 'waiting_ci' || task.autoMergeCheckedSha !== headSha || task.autoMergeMessage) {
+          const updated: GitHubWatcherTaskRecord = {
+            ...task,
+            autoMergeState: 'waiting_ci',
+            autoMergeCheckedSha: headSha,
+            updatedAt: this.now(),
+          };
+          delete updated.autoMergeMessage;
+          this.updateTaskInPlace(updated);
+        }
+        continue;
+      }
+
+      if (ci.state === 'pending') {
+        this.log(
+          'info',
+          `Auto-merge: CI still running for ${task.id} PR #${pr.number} (${ci.pendingRuns.map((r) => `${r.name}:${r.status}`).join(', ')})`,
+        );
+        if (task.autoMergeState !== 'waiting_ci' || task.autoMergeCheckedSha !== headSha || task.autoMergeMessage) {
+          const updated: GitHubWatcherTaskRecord = {
+            ...task,
+            autoMergeState: 'waiting_ci',
+            autoMergeCheckedSha: headSha,
+            updatedAt: this.now(),
+          };
+          delete updated.autoMergeMessage;
+          this.updateTaskInPlace(updated);
+        }
+        continue;
+      }
+
+      if (ci.state === 'failed') {
+        const failedLines = ci.failedRuns.map((run) => {
+          const conclusion = run.conclusion ?? 'failed';
+          return run.htmlUrl
+            ? `- **${run.name}** (${conclusion}) — ${run.htmlUrl}`
+            : `- **${run.name}** (${conclusion})`;
+        });
+        const failedNames = ci.failedRuns.map((run) => `${run.name} (${run.conclusion ?? 'failed'})`);
+        const marker = formatWatcherMarker({
+          kind: 'ci-failed',
+          issueNumber: task.issueNumber,
+          provider: task.provider,
+          model: task.model,
+        });
+        const commentBody = [
+          `Автомердж остановлен: проверки CI для коммита \`${headSha.slice(0, 7)}\` завершились с ошибкой:`,
+          '',
+          ...failedLines,
+          '',
+          'Наблюдатель не будет повторять попытку автомерджа до появления нового коммита в PR.',
+          '',
+          marker,
+        ].join('\n');
+
+        try {
+          await this.deps.github.createIssueComment(task.repoFullName, pr.number, commentBody);
+        } catch (err) {
+          this.log(
+            'warn',
+            `Auto-merge: failed to post CI failure comment on PR #${pr.number} for ${task.id}: ${this.safeError(err)}`,
+          );
+        }
+        try {
+          await this.deps.github.addLabels(task.repoFullName, pr.number, [
+            GITHUB_WATCHER_LABELS.CI_FAILED,
+          ]);
+        } catch (err) {
+          this.log(
+            'warn',
+            `Auto-merge: failed to add ${GITHUB_WATCHER_LABELS.CI_FAILED} label on PR #${pr.number} for ${task.id}: ${this.safeError(err)}`,
+          );
+        }
+
+        this.log(
+          'warn',
+          `Auto-merge: CI failed for ${task.id} PR #${pr.number} (${headSha.slice(0, 7)}): ${failedNames.join(', ')}`,
+        );
+        this.updateTaskInPlace({
+          ...task,
+          autoMergeState: 'ci_failed',
+          autoMergeCheckedSha: headSha,
+          autoMergeMessage: `CI упал: ${failedNames.join(', ')}`,
+          updatedAt: this.now(),
+        });
+        continue;
+      }
+
+      // ci.state === 'success': all runs completed with success or skipped.
+      let mergeResult: GitHubMergePullRequestResult;
+      try {
+        mergeResult = await this.deps.github.mergePullRequest(task.repoFullName, pr.number, {
+          sha: headSha,
+          mergeMethod: settings.autoMergeMethod,
+        });
+      } catch (err) {
+        const detail = this.safeError(err);
+        if (err instanceof GitHubApiError && err.status === 409) {
+          this.log(
+            'info',
+            `Auto-merge: head SHA mismatch (409) while merging PR #${pr.number} for ${task.id}; will re-check on next poll`,
+          );
+          const updated: GitHubWatcherTaskRecord = {
+            ...task,
+            autoMergeState: 'waiting_ci',
+            updatedAt: this.now(),
+          };
+          delete updated.autoMergeMessage;
+          this.updateTaskInPlace(updated);
+          continue;
+        }
+        const message = isGitHubPermissionError(err)
+          ? `Недостаточно прав токена для мерджа PR: требуются права Contents: write и Pull requests: write (${detail})`
+          : `Не удалось смерджить PR #${pr.number}: ${detail}`;
+        this.log(
+          isGitHubPermissionError(err) ? 'error' : 'warn',
+          `Auto-merge: ${task.id} PR #${pr.number}: ${message}`,
+        );
+        this.updateTaskInPlace({
+          ...task,
+          autoMergeState: 'error',
+          autoMergeMessage: message,
+          autoMergeCheckedSha: headSha,
+          updatedAt: this.now(),
+        });
+        continue;
+      }
+
+      if (!mergeResult.merged) {
+        const message = mergeResult.message
+          ? `Не удалось смерджить PR #${pr.number}: ${mergeResult.message}`
+          : `GitHub отклонил мердж PR #${pr.number}`;
+        this.log('warn', `Auto-merge: ${task.id}: ${message}`);
+        this.updateTaskInPlace({
+          ...task,
+          autoMergeState: 'error',
+          autoMergeMessage: message,
+          autoMergeCheckedSha: headSha,
+          updatedAt: this.now(),
+        });
+        continue;
+      }
+
+      const mergedAt = this.now();
+      this.log(
+        'info',
+        `Auto-merge: merged PR #${pr.number} for ${task.id} via ${settings.autoMergeMethod} (sha=${headSha.slice(0, 7)})`,
+      );
+
+      if (this.deps.github.deleteBranch) {
+        const remoteBranch = pr.headRef || task.branchName;
+        try {
+          await this.deps.github.deleteBranch(task.repoFullName, remoteBranch);
+          this.log('info', `Auto-merge: deleted remote branch ${remoteBranch} for ${task.id}`);
+        } catch (err) {
+          const detail = this.safeError(err);
+          const hint = isGitHubPermissionError(err)
+            ? ' (требуется право токена Contents: write)'
+            : '';
+          this.log(
+            'warn',
+            `Auto-merge: failed to delete remote branch ${remoteBranch} for ${task.id}${hint}: ${detail}`,
+          );
+        }
+      }
+
+      if (task.autoMergeState === 'ci_failed') {
+        await this.deps.github
+          .removeLabel(task.repoFullName, pr.number, GITHUB_WATCHER_LABELS.CI_FAILED)
+          .catch(() => {});
+      }
+
+      mergedPrCache.set(task.id, {
+        ...pr,
+        state: 'closed',
+        merged: true,
+        mergedAt: new Date(mergedAt).toISOString(),
+      });
+
+      let mainRepoSyncState: GitHubWatcherMainRepoSyncState = 'up_to_date';
+      let mainRepoSyncMessage = '';
+      try {
+        const syncRes = await syncMainClone(
+          project.rootPath,
+          task.baseBranch,
+          this.deps.getToken(),
+        );
+        mainRepoSyncMessage = syncRes.message;
+        if (syncRes.status === 'updated') {
+          mainRepoSyncState = 'updated';
+          this.deps.onWorktreesChanged?.(project.id);
+        } else if (syncRes.status === 'up_to_date') {
+          mainRepoSyncState = 'up_to_date';
+        } else if (
+          syncRes.status === 'skipped_wrong_branch' ||
+          syncRes.status === 'skipped_dirty'
+        ) {
+          mainRepoSyncState = 'warning';
+        } else {
+          mainRepoSyncState = 'error';
+        }
+        const logLevel =
+          mainRepoSyncState === 'error'
+            ? 'error'
+            : mainRepoSyncState === 'warning'
+              ? 'warn'
+              : 'info';
+        const gitLogBlock = syncRes.gitOutput ? `\n${syncRes.gitOutput}` : '';
+        this.log(
+          logLevel,
+          `Auto-merge: main clone sync for ${task.id} (${project.rootPath}): ${syncRes.message}${gitLogBlock}`,
+        );
+      } catch (err) {
+        mainRepoSyncState = 'error';
+        mainRepoSyncMessage = `Не удалось обновить главный клон: ${this.safeError(err)}`;
+        this.log('error', `Auto-merge: main clone sync failed for ${task.id}: ${mainRepoSyncMessage}`);
+      }
+
+      const updated: GitHubWatcherTaskRecord = {
+        ...task,
+        prState: 'merged',
+        autoMergeState: 'merged',
+        autoMergeCheckedSha: headSha,
+        autoMergedAt: mergedAt,
+        mainRepoSyncState,
+        mainRepoSyncMessage,
+        updatedAt: mergedAt,
+      };
+      delete updated.autoMergeMessage;
+      this.updateTaskInPlace(updated);
+    }
+  }
+
   private async cleanupMergedTaskWorktrees(
     projectsById: Map<string, ProjectRecord>,
+    mergedPrCache?: Map<string, GitHubPullRequestState>,
   ): Promise<void> {
     if (!this.deps.github.getPullRequest) return;
 
@@ -499,15 +899,17 @@ export class GitHubIssueWatcher {
       const project = projectsById.get(task.projectId);
       if (!project || !task.worktreePath || !task.prNumber) continue;
 
-      let pr: GitHubPullRequestState | null;
-      try {
-        pr = await this.deps.github.getPullRequest(task.repoFullName, task.prNumber);
-      } catch (err) {
-        this.log(
-          'warn',
-          `Failed to check PR #${task.prNumber} for ${task.id}: ${this.safeError(err)}`,
-        );
-        continue;
+      let pr: GitHubPullRequestState | null = mergedPrCache?.get(task.id) ?? null;
+      if (!pr) {
+        try {
+          pr = await this.deps.github.getPullRequest(task.repoFullName, task.prNumber);
+        } catch (err) {
+          this.log(
+            'warn',
+            `Failed to check PR #${task.prNumber} for ${task.id}: ${this.safeError(err)}`,
+          );
+          continue;
+        }
       }
       if (!pr) continue;
 
@@ -878,6 +1280,12 @@ export class GitHubIssueWatcher {
     delete task.failedStage;
     delete task.finishedAt;
     delete task.prState;
+    delete task.autoMergeState;
+    delete task.autoMergeMessage;
+    delete task.autoMergeCheckedSha;
+    delete task.autoMergedAt;
+    delete task.mainRepoSyncState;
+    delete task.mainRepoSyncMessage;
     delete task.worktreeCleanupState;
     delete task.worktreeCleanupReason;
     delete task.worktreeCleanedAt;
@@ -1348,6 +1756,12 @@ export class GitHubIssueWatcher {
     task.status = 'done';
     delete task.error;
     delete task.failedStage;
+    delete task.autoMergeState;
+    delete task.autoMergeMessage;
+    delete task.autoMergeCheckedSha;
+    delete task.autoMergedAt;
+    delete task.mainRepoSyncState;
+    delete task.mainRepoSyncMessage;
     delete task.worktreeCleanupState;
     delete task.worktreeCleanupReason;
     delete task.worktreeCleanedAt;
