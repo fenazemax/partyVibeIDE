@@ -816,7 +816,10 @@ function createWindow(): void {
   desktopUpdates.refresh();
 }
 
-function broadcastParty(channel: 'party:event' | 'party:snapshot', payload: unknown): void {
+function broadcastParty(
+  channel: 'party:event' | 'party:snapshot' | 'party:fileUploadProgress',
+  payload: unknown,
+): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
   }
@@ -2989,6 +2992,78 @@ function registerIpcHandlers(): void {
   });
   handleIpc('party:fetchEmoji', (_e, opts: { spaceId: string; emojiId: string }) =>
     partyClient.fetchPartyEmoji(opts.spaceId, opts.emojiId),
+  );
+  handleIpc(
+    'party:uploadChatFile',
+    async (
+      _e,
+      opts: {
+        uploadId: string;
+        spaceId: string;
+        fileName: string;
+        mimeType: string;
+        filePath?: string;
+        bytes?: Uint8Array;
+      },
+    ) =>
+      partyClient.uploadPartyChatFile({
+        ...opts,
+        onProgress: (event) => broadcastParty('party:fileUploadProgress', event),
+      }),
+  );
+  handleIpc('party:cancelChatFileUpload', (_e, uploadId: string) => ({
+    ok: partyClient.cancelPartyChatFileUpload(uploadId),
+  }));
+  handleIpc(
+    'party:deletePendingChatFile',
+    async (_e, opts: { spaceId: string; fileId: string }) => {
+      await partyClient.deletePendingPartyChatFile(opts.spaceId, opts.fileId);
+      return { ok: true };
+    },
+  );
+  handleIpc(
+    'party:sendChatWithAttachments',
+    async (_e, opts: { spaceId: string; text: string; attachmentIds: string[] }) => {
+      const message = await partyClient.sendPartyChatWithAttachments(opts);
+      return { ok: true, message };
+    },
+  );
+  handleIpc('party:fetchChatFile', (_e, opts: { spaceId: string; fileId: string }) =>
+    partyClient.fetchPartyChatFile(opts.spaceId, opts.fileId),
+  );
+  handleIpc(
+    'party:saveChatFile',
+    async (e, opts: { spaceId: string; fileId: string; fileName: string }) => {
+      const win = BrowserWindow.fromWebContents(e.sender) ?? mainWindow;
+      const safeDefault =
+        opts.fileName
+          .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+          .trim()
+          .slice(0, 180) || 'file';
+      const saveOpts = {
+        title: 'Сохранить файл из Пати-чата',
+        defaultPath: join(app.getPath('downloads'), safeDefault),
+      };
+      const picked = win
+        ? await dialog.showSaveDialog(win, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+      if (picked.canceled || !picked.filePath) {
+        return { ok: false as const, canceled: true };
+      }
+      const result = await partyClient.downloadPartyChatFileToPath(
+        opts.spaceId,
+        opts.fileId,
+        picked.filePath,
+      );
+      if (!result.ok) {
+        return result;
+      }
+      return {
+        ok: true as const,
+        filePath: picked.filePath,
+        bytesWritten: result.bytesWritten,
+      };
+    },
   );
   handleIpc(
     'party:predictionCreate',

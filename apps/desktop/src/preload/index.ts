@@ -42,6 +42,9 @@ import type {
   IceServerConfig,
   MediaReadRpcResult,
   PartyEmoji,
+  PartyChatAttachment,
+  PartyChatMessage,
+  PartyFileUploadProgressEvent,
   PartySessionSnapshot,
   PartyWsServerMsg,
   PredictionOutcomeKey,
@@ -541,6 +544,39 @@ export interface PartyVibeAPI {
     spaceId: string,
     emojiId: string,
   ) => Promise<{ imageBase64: string; mimeType: string }>;
+  partyUploadChatFile: (opts: {
+    uploadId: string;
+    spaceId: string;
+    fileName: string;
+    mimeType: string;
+    filePath?: string;
+    bytes?: Uint8Array;
+  }) => Promise<PartyChatAttachment>;
+  partyCancelChatFileUpload: (uploadId: string) => Promise<{ ok: boolean }>;
+  partyDeletePendingChatFile: (spaceId: string, fileId: string) => Promise<{ ok: boolean }>;
+  partySendChatWithAttachments: (opts: {
+    spaceId: string;
+    text: string;
+    attachmentIds: string[];
+  }) => Promise<{ ok: boolean; message: PartyChatMessage }>;
+  partyFetchChatFile: (
+    spaceId: string,
+    fileId: string,
+  ) => Promise<
+    | { ok: true; bytes: Uint8Array; mimeType: string }
+    | { ok: false; expired: boolean; error: string }
+  >;
+  partySaveChatFile: (opts: {
+    spaceId: string;
+    fileId: string;
+    fileName: string;
+  }) => Promise<
+    | { ok: true; filePath: string; bytesWritten: number }
+    | { ok: false; canceled?: boolean; expired?: boolean; error?: string }
+  >;
+  onPartyFileUploadProgress: (
+    cb: (event: PartyFileUploadProgressEvent) => void,
+  ) => () => void;
   partyPredictionCreate: (opts: {
     spaceId: string;
     preset: PredictionPresetId;
@@ -1092,6 +1128,24 @@ const api: PartyVibeAPI = {
     ipcRenderer.invoke('party:deleteEmoji', { spaceId, emojiId }),
   partyFetchEmoji: (spaceId, emojiId) =>
     ipcRenderer.invoke('party:fetchEmoji', { spaceId, emojiId }),
+  partyUploadChatFile: (opts) => ipcRenderer.invoke('party:uploadChatFile', opts),
+  partyCancelChatFileUpload: (uploadId) =>
+    ipcRenderer.invoke('party:cancelChatFileUpload', uploadId),
+  partyDeletePendingChatFile: (spaceId, fileId) =>
+    ipcRenderer.invoke('party:deletePendingChatFile', { spaceId, fileId }),
+  partySendChatWithAttachments: (opts) =>
+    ipcRenderer.invoke('party:sendChatWithAttachments', opts),
+  partyFetchChatFile: (spaceId, fileId) =>
+    ipcRenderer.invoke('party:fetchChatFile', { spaceId, fileId }),
+  partySaveChatFile: (opts) => ipcRenderer.invoke('party:saveChatFile', opts),
+  onPartyFileUploadProgress: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      event: PartyFileUploadProgressEvent,
+    ) => cb(event);
+    ipcRenderer.on('party:fileUploadProgress', listener);
+    return () => ipcRenderer.removeListener('party:fileUploadProgress', listener);
+  },
   partyPredictionCreate: (opts) => ipcRenderer.invoke('party:predictionCreate', opts),
   partyPredictionBet: (opts) => ipcRenderer.invoke('party:predictionBet', opts),
   partyPredictionLock: (spaceId, predictionId) =>

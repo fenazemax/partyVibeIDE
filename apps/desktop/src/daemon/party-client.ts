@@ -1,11 +1,26 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { basename, join } from 'node:path';
 import WebSocket from 'ws';
 import {
   AGENT_DRAFT_TEXT_LIMIT,
   AgentEventRedactor,
   isSecretFile,
+  MAX_PARTY_CHAT_ATTACHMENTS,
+  MAX_PARTY_CHAT_FILE_BYTES,
+  PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE,
   redactAgentEvent,
   redactDraft,
   redactSecrets,
@@ -18,6 +33,9 @@ import {
   type DiffFileSummary,
   type IceServerConfig,
   type PartyEmoji,
+  type PartyChatAttachment,
+  type PartyChatMessage,
+  type PartyFileUploadProgressEvent,
   type PartySessionSnapshot,
   type PartyWsClientMsg,
   type PartyWsServerMsg,
@@ -77,6 +95,7 @@ export class PartyNetworkClient {
   private readonly agentStatus = new Map<string, Extract<AgentEvent, { type: 'status' }>['state']>();
   private readonly sharedRuns = new Map<string, { chatId?: string; publish: (event: AgentEvent) => void }>();
   private readonly diffRefreshes = new Map<string, NodeJS.Timeout>();
+  private readonly activeFileUploads = new Map<string, AbortController>();
   private snapshot: PartySessionSnapshot;
   private restart: DesktopRestart | null = null;
   private agentMediaStore: AgentMediaStore | null = null;
@@ -123,7 +142,9 @@ export class PartyNetworkClient {
     if (this.getRelayRestart()) return 'Дождитесь окончания голосования или перезапуска сервера.';
     if (this.pendingExec.size) return 'Ответьте на запросы запуска скриптов.';
     if (this.runningScripts) return 'Дождитесь завершения запущенных по запросу скриптов.';
-    if (this.pendingRpcs.size || this.ws?.bufferedAmount) return 'Дождитесь завершения обмена данными с пати.';
+    if (this.pendingRpcs.size || this.activeFileUploads.size || this.ws?.bufferedAmount) {
+      return 'Дождитесь завершения обмена данными с пати.';
+    }
     if (this.pendingTunnelReqs.size || [...this.sharedPortsByLocalId.values()].some(ports => ports.length)) {
       return 'Остановите общий доступ к портам и дождитесь завершения запросов.';
     }
@@ -147,7 +168,7 @@ export class PartyNetworkClient {
     if (!this.snapshot.connected || restart?.phase !== 'pending' || restart.requestId !== requestId ||
         typeof agree !== 'boolean' || restart.localVote === false || restart.localVote === agree) return false;
     if (agree && (this.pendingExec.size || this.runningScripts || this.pendingRpcs.size || this.pendingTunnelReqs.size ||
-        this.sharedRuns.size || this.ws?.bufferedAmount)) return false;
+        this.activeFileUploads.size || this.sharedRuns.size || this.ws?.bufferedAmount)) return false;
     if (!this.sendWs({ type: 'relay.restart.vote', requestId, agree })) return false;
     // A yes can be withdrawn with Later until the relay announces approval.
     restart.localVote = agree;
@@ -601,6 +622,10 @@ export class PartyNetworkClient {
     this.clearSharedRuns();
     this.pendingExec.clear();
     this.worktreeMetaByLocalId.clear();
+    for (const controller of this.activeFileUploads.values()) {
+      controller.abort();
+    }
+    this.activeFileUploads.clear();
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = null;
     for (const pending of [this.pendingRpcs, this.pendingTunnelReqs]) {
@@ -1380,6 +1405,406 @@ export class PartyNetworkClient {
       }
     }
     return result;
+  }
+
+  private markLocalAttachmentExpired(spaceId: string, fileId: string): void {
+    const space = this.snapshot.spaces.find((s) => s.id === spaceId);
+    if (!space) return;
+    let changed = false;
+    for (const msg of space.chatMessages) {
+      if (!msg.attachments) continue;
+      for (const att of msg.attachments) {
+        if (att.id === fileId && !att.expired) {
+          att.expired = true;
+          delete att.textPreview;
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.emitSnapshot();
+  }
+
+  cancelPartyChatFileUpload(uploadId: string): boolean {
+    const controller = this.activeFileUploads.get(uploadId);
+    if (!controller) return false;
+    this.activeFileUploads.delete(uploadId);
+    controller.abort();
+    return true;
+  }
+
+  async uploadPartyChatFile(opts: {
+    uploadId: string;
+    spaceId: string;
+    fileName: string;
+    mimeType: string;
+    filePath?: string;
+    bytes?: Uint8Array;
+    onProgress?: (event: PartyFileUploadProgressEvent) => void;
+  }): Promise<PartyChatAttachment> {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    const token = this.getToken();
+    if (!this.snapshot.connected || !token) {
+      throw new Error('Файл не отправлен: нет связи с пати');
+    }
+
+    let totalBytes = 0;
+    const filePath = opts.filePath?.trim() || undefined;
+    const rawBytes = opts.bytes ? Buffer.from(opts.bytes.buffer, opts.bytes.byteOffset, opts.bytes.byteLength) : undefined;
+    if (filePath) {
+      const st = statSync(filePath);
+      if (!st.isFile()) throw new Error('Выбранный объект не является файлом');
+      totalBytes = st.size;
+    } else if (rawBytes) {
+      totalBytes = rawBytes.byteLength;
+    } else {
+      throw new Error('Не передано содержимое файла');
+    }
+
+    if (totalBytes <= 0) {
+      throw new Error('Пустой файл нельзя отправить');
+    }
+    if (totalBytes > MAX_PARTY_CHAT_FILE_BYTES) {
+      const maxMb = Math.round(MAX_PARTY_CHAT_FILE_BYTES / (1024 * 1024));
+      throw new Error(`Файл «${opts.fileName}» превышает лимит ${maxMb} МБ`);
+    }
+
+    const cleanName = opts.fileName.trim() || (filePath ? basename(filePath) : 'file');
+    const url = new URL(`${this.getBaseUrl()}/spaces/${encodeURIComponent(opts.spaceId)}/files`);
+    const transport = url.protocol === 'https:' ? https : http;
+    const controller = new AbortController();
+    this.activeFileUploads.set(opts.uploadId, controller);
+
+    const emitProgress = (loadedBytes: number) => {
+      opts.onProgress?.({
+        uploadId: opts.uploadId,
+        spaceId: opts.spaceId,
+        fileName: cleanName,
+        loadedBytes: Math.min(loadedBytes, totalBytes),
+        totalBytes,
+      });
+    };
+
+    try {
+      return await new Promise<PartyChatAttachment>((resolve, reject) => {
+        let settled = false;
+        const finishError = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
+        const finishOk = (att: PartyChatAttachment) => {
+          if (settled) return;
+          settled = true;
+          resolve(att);
+        };
+
+        const req = transport.request(
+          url,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(totalBytes),
+              'X-File-Name': encodeURIComponent(cleanName),
+              'X-File-Mime': opts.mimeType || 'application/octet-stream',
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => {
+              const rawBody = Buffer.concat(chunks).toString('utf8');
+              type UploadResponseBody = {
+                ok?: boolean;
+                attachment?: PartyChatAttachment;
+                error?: string;
+              };
+              let parsed: UploadResponseBody | null = null;
+              try {
+                parsed = JSON.parse(rawBody) as UploadResponseBody;
+              } catch {
+                parsed = null;
+              }
+              const status = res.statusCode ?? 500;
+              if (status >= 200 && status < 300 && parsed?.attachment) {
+                emitProgress(totalBytes);
+                finishOk(parsed.attachment);
+              } else {
+                finishError(
+                  new Error(parsed?.error || `Ошибка загрузки файла (HTTP ${status})`),
+                );
+              }
+            });
+            res.on('error', (err) => finishError(err));
+          },
+        );
+
+        let readStream: ReturnType<typeof createReadStream> | null = null;
+        const onAbort = () => {
+          readStream?.destroy();
+          req.destroy();
+          finishError(new Error('Загрузка отменена'));
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+
+        req.on('error', (err) => {
+          readStream?.destroy();
+          if (controller.signal.aborted) {
+            finishError(new Error('Загрузка отменена'));
+          } else {
+            finishError(err);
+          }
+        });
+
+        emitProgress(0);
+
+        if (filePath) {
+          let loaded = 0;
+          readStream = createReadStream(filePath, { highWaterMark: 64 * 1024 });
+          readStream.on('data', (chunk: string | Buffer) => {
+            if (controller.signal.aborted) return;
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+            loaded += buf.byteLength;
+            emitProgress(loaded);
+            if (!req.write(buf)) {
+              readStream?.pause();
+              req.once('drain', () => {
+                if (!controller.signal.aborted) readStream?.resume();
+              });
+            }
+          });
+          readStream.on('end', () => {
+            if (!controller.signal.aborted) req.end();
+          });
+          readStream.on('error', (err) => {
+            req.destroy();
+            finishError(err);
+          });
+        } else if (rawBytes) {
+          const CHUNK_SIZE = 64 * 1024;
+          let offset = 0;
+          const pump = () => {
+            while (!controller.signal.aborted && offset < rawBytes.byteLength) {
+              const end = Math.min(offset + CHUNK_SIZE, rawBytes.byteLength);
+              const slice = rawBytes.subarray(offset, end);
+              offset = end;
+              emitProgress(offset);
+              if (!req.write(slice)) {
+                req.once('drain', pump);
+                return;
+              }
+            }
+            if (!controller.signal.aborted) {
+              req.end();
+            }
+          };
+          pump();
+        }
+      });
+    } finally {
+      this.activeFileUploads.delete(opts.uploadId);
+    }
+  }
+
+  async deletePendingPartyChatFile(spaceId: string, fileId: string): Promise<void> {
+    const token = this.getToken();
+    if (!token) return;
+    try {
+      await fetch(
+        `${this.getBaseUrl()}/spaces/${encodeURIComponent(spaceId)}/files/${encodeURIComponent(fileId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(8_000),
+          redirect: 'error',
+        },
+      );
+    } catch {
+      // best-effort cleanup
+    }
+  }
+
+  async sendPartyChatWithAttachments(opts: {
+    spaceId: string;
+    text: string;
+    attachmentIds: string[];
+  }): Promise<PartyChatMessage> {
+    if (this.submissionsPaused()) {
+      throw new Error('Отправка приостановлена на время обновления.');
+    }
+    const token = this.getToken();
+    if (!this.snapshot.connected || !token) {
+      throw new Error('Сообщение не отправлено: нет связи с пати');
+    }
+    if (opts.attachmentIds.length > MAX_PARTY_CHAT_ATTACHMENTS) {
+      throw new Error(`Максимум ${MAX_PARTY_CHAT_ATTACHMENTS} файлов в одном сообщении`);
+    }
+    const res = await fetch(
+      `${this.getBaseUrl()}/spaces/${encodeURIComponent(opts.spaceId)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          text: opts.text,
+          attachmentIds: opts.attachmentIds,
+        }),
+        signal: AbortSignal.timeout(15_000),
+        redirect: 'error',
+      },
+    );
+    const payload = (await res.json().catch(() => null)) as
+      | { ok?: boolean; message?: PartyChatMessage; error?: string }
+      | null;
+    if (!res.ok || !payload?.message) {
+      throw new Error(payload?.error || `Ошибка отправки сообщения (HTTP ${res.status})`);
+    }
+    return payload.message;
+  }
+
+  async fetchPartyChatFile(
+    spaceId: string,
+    fileId: string,
+  ): Promise<
+    | { ok: true; bytes: Uint8Array; mimeType: string }
+    | { ok: false; expired: boolean; error: string }
+  > {
+    const token = this.getToken();
+    if (!token) {
+      return { ok: false, expired: false, error: 'Нет авторизации в пати' };
+    }
+    const res = await fetch(
+      `${this.getBaseUrl()}/spaces/${encodeURIComponent(spaceId)}/files/${encodeURIComponent(fileId)}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(30_000),
+        redirect: 'error',
+      },
+    );
+    if (res.status === 410) {
+      const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+      this.markLocalAttachmentExpired(spaceId, fileId);
+      return {
+        ok: false,
+        expired: true,
+        error: payload?.error || PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE,
+      };
+    }
+    if (!res.ok) {
+      const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+      return {
+        ok: false,
+        expired: false,
+        error: payload?.error || `Файл недоступен (HTTP ${res.status})`,
+      };
+    }
+    const mimeType = res.headers.get('content-type') || 'application/octet-stream';
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return { ok: true, bytes: buf, mimeType };
+  }
+
+  async downloadPartyChatFileToPath(
+    spaceId: string,
+    fileId: string,
+    targetPath: string,
+  ): Promise<{ ok: true; bytesWritten: number } | { ok: false; expired?: boolean; error: string }> {
+    const token = this.getToken();
+    if (!token) {
+      return { ok: false, error: 'Нет авторизации в пати' };
+    }
+    const url = new URL(
+      `${this.getBaseUrl()}/spaces/${encodeURIComponent(spaceId)}/files/${encodeURIComponent(fileId)}`,
+    );
+    const transport = url.protocol === 'https:' ? https : http;
+    const tmpPath = `${targetPath}.${crypto.randomUUID().slice(0, 8)}.part`;
+
+    return await new Promise((resolve) => {
+      const req = transport.request(
+        url,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        (res) => {
+          const status = res.statusCode ?? 500;
+          if (status !== 200) {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              type ErrorResponseBody = { error?: string; expired?: boolean };
+              let parsed: ErrorResponseBody | null = null;
+              try {
+                parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as ErrorResponseBody;
+              } catch {
+                parsed = null;
+              }
+              if (status === 410) {
+                this.markLocalAttachmentExpired(spaceId, fileId);
+                resolve({
+                  ok: false,
+                  expired: true,
+                  error: parsed?.error || PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE,
+                });
+                return;
+              }
+              resolve({
+                ok: false,
+                error: parsed?.error || `Ошибка скачивания файла (HTTP ${status})`,
+              });
+            });
+            return;
+          }
+
+          let bytesWritten = 0;
+          const ws = createWriteStream(tmpPath);
+          const cleanupTmp = () => {
+            try {
+              if (existsSync(tmpPath)) unlinkSync(tmpPath);
+            } catch {
+              // ignore
+            }
+          };
+
+          res.on('data', (chunk: Buffer) => {
+            bytesWritten += chunk.byteLength;
+          });
+          res.pipe(ws);
+
+          ws.on('finish', () => {
+            ws.close(() => {
+              try {
+                renameSync(tmpPath, targetPath);
+                resolve({ ok: true, bytesWritten });
+              } catch (err) {
+                cleanupTmp();
+                resolve({
+                  ok: false,
+                  error: err instanceof Error ? err.message : 'Не удалось сохранить файл',
+                });
+              }
+            });
+          });
+
+          const onErr = (err: Error) => {
+            ws.destroy();
+            cleanupTmp();
+            resolve({ ok: false, error: err.message || 'Ошибка скачивания файла' });
+          };
+          ws.on('error', onErr);
+          res.on('error', onErr);
+        },
+      );
+
+      req.on('error', (err) => {
+        resolve({ ok: false, error: err.message || 'Ошибка соединения при скачивании' });
+      });
+      req.end();
+    });
   }
 
   createPrediction(opts: {

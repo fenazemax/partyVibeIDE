@@ -1,0 +1,54 @@
+name: Nightly Promote dev -> master
+
+on:
+  schedule:
+    # 16:00 UTC = 21:00 Asia/Yekaterinburg (UTC+5)
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run without creating PRs, merging, or running hotfix agent'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.repository == 'fenazemax/partyVibeIDE'
+    runs-on: ubuntu-latest
+    # Keep well below GitHub Actions' 6h job limit while allowing initial CI + up to 2 hotfix cycles.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Install workspace dependencies (for local verification during hotfixes)
+        if: ${{ inputs.dry_run != true }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Install OpenCode CLI
+        if: ${{ inputs.dry_run != true }}
+        run: npm install --global @opencode/cli
+
+      - name: Run nightly promote
+        env:
+          PROMOTE_TOKEN: ${{ secrets.PROMOTE_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        run: node scripts/nightly-promote.mjs

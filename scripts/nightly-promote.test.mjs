@@ -1,0 +1,450 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  DEFAULT_AGENT_MODEL,
+  assertHotfixBranch,
+  buildAgentEnv,
+  buildFailureIssueBody,
+  buildHotfixBranchName,
+  buildHotfixPrompt,
+  classifyWorkflowRuns,
+  parseCliArgs,
+  runNightlyPromote,
+  truncateLog,
+  waitForCi,
+} from './nightly-promote.mjs';
+
+function createFakeClock(startIso = '2027-01-02T16:00:00.000Z') {
+  let currentMs = Date.parse(startIso);
+  return {
+    now: () => new Date(currentMs),
+    sleep: async (ms) => {
+      currentMs += Math.max(0, ms);
+    },
+  };
+}
+
+function createMockDeps(overrides = {}) {
+  const clock = createFakeClock();
+  const calls = [];
+  let nextPrNumber = 100;
+  let shaCounter = 1;
+
+  const base = {
+    now: clock.now,
+    sleep: async (ms) => {
+      calls.push({ type: 'sleep', ms });
+      await clock.sleep(ms);
+    },
+    log: (msg) => calls.push({ type: 'log', msg }),
+    compareBranches: async (baseBranch, headBranch) => {
+      calls.push({ type: 'compareBranches', baseBranch, headBranch });
+      return { aheadBy: 3, behindBy: 0, status: 'ahead' };
+    },
+    findOpenPr: async (baseBranch, headBranch) => {
+      calls.push({ type: 'findOpenPr', baseBranch, headBranch });
+      return null;
+    },
+    createPr: async ({ base: baseBranch, head, title, body }) => {
+      const number = nextPrNumber++;
+      const pr = { number, url: `https://github.com/fenazemax/partyVibeIDE/pull/${number}` };
+      calls.push({ type: 'createPr', base: baseBranch, head, title, body, pr });
+      return pr;
+    },
+    mergePr: async (prNumber, opts) => {
+      const mergeSha = `sha${String(shaCounter++).padStart(37, '0')}`;
+      calls.push({ type: 'mergePr', prNumber, opts, mergeSha });
+      return { mergeSha };
+    },
+    getBranchHeadSha: async (branch) => {
+      calls.push({ type: 'getBranchHeadSha', branch });
+      return 'deadbeef00000000000000000000000000000000';
+    },
+    listWorkflowRunsForSha: async (sha) => {
+      calls.push({ type: 'listWorkflowRunsForSha', sha });
+      return [
+        {
+          id: 501,
+          name: 'Build & Release PartyVibeIDE',
+          path: '.github/workflows/release.yml',
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://github.com/fenazemax/partyVibeIDE/actions/runs/501',
+        },
+      ];
+    },
+    getFailedRunLogs: async (runId) => {
+      calls.push({ type: 'getFailedRunLogs', runId });
+      return `Error in run ${runId}: AssertionError: expected 1 to equal 2`;
+    },
+    prepareHotfixBranch: async (branchName, baseSha) => {
+      calls.push({ type: 'prepareHotfixBranch', branchName, baseSha });
+    },
+    runAgent: async ({ prompt, model, hotfixBranch }) => {
+      calls.push({ type: 'runAgent', prompt, model, hotfixBranch });
+      return { exitCode: 0 };
+    },
+    commitAndPushHotfix: async ({ branchName, baseSha, commitMessage }) => {
+      calls.push({ type: 'commitAndPushHotfix', branchName, baseSha, commitMessage });
+      return { pushed: true, commitCount: 1, headSha: 'hotfixsha0000000000000000000000000000001' };
+    },
+    createIssue: async ({ title, body, labels }) => {
+      const issue = { url: 'https://github.com/fenazemax/partyVibeIDE/issues/999' };
+      calls.push({ type: 'createIssue', title, body, labels, issue });
+      return issue;
+    },
+  };
+
+  return { deps: { ...base, ...overrides }, calls };
+}
+
+test('no new commits in dev relative to master exits early without creating PR or merging', async () => {
+  const { deps, calls } = createMockDeps({
+    compareBranches: async (baseBranch, headBranch) => {
+      calls.push({ type: 'compareBranches', baseBranch, headBranch });
+      return { aheadBy: 0, behindBy: 0, status: 'identical' };
+    },
+  });
+
+  const result = await runNightlyPromote({ dryRun: false }, deps);
+  assert.equal(result.status, 'no-op');
+  assert.equal(result.reason, 'no_new_commits');
+  assert.equal(calls.filter((c) => c.type === 'createPr').length, 0);
+  assert.equal(calls.filter((c) => c.type === 'mergePr').length, 0);
+  assert.equal(calls.filter((c) => c.type === 'runAgent').length, 0);
+});
+
+test('dry_run compares branches and never creates PRs, merges, or runs agent', async () => {
+  const { deps, calls } = createMockDeps();
+
+  const result = await runNightlyPromote({ dryRun: true }, deps);
+  assert.equal(result.status, 'dry-run');
+  assert.equal(result.aheadBy, 3);
+  assert.equal(calls.filter((c) => c.type === 'createPr').length, 0);
+  assert.equal(calls.filter((c) => c.type === 'mergePr').length, 0);
+  assert.equal(calls.filter((c) => c.type === 'runAgent').length, 0);
+  assert.equal(calls.filter((c) => c.type === 'createIssue').length, 0);
+});
+
+test('successful promote merges via merge commit + admin bypass, polls CI, and finishes without hotfix', async () => {
+  let pollCount = 0;
+  const { deps, calls } = createMockDeps({
+    listWorkflowRunsForSha: async (sha) => {
+      pollCount += 1;
+      calls.push({ type: 'listWorkflowRunsForSha', sha, pollCount });
+      if (pollCount === 1) {
+        return []; // not registered yet
+      }
+      if (pollCount === 2) {
+        return [
+          {
+            id: 701,
+            name: 'Build & Release PartyVibeIDE',
+            path: '.github/workflows/release.yml',
+            status: 'in_progress',
+            conclusion: null,
+          },
+        ];
+      }
+      return [
+        {
+          id: 701,
+          name: 'Build & Release PartyVibeIDE',
+          path: '.github/workflows/release.yml',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        {
+          id: 702,
+          name: 'Nightly Promote dev -> master',
+          path: '.github/workflows/nightly-promote.yml',
+          status: 'in_progress',
+          conclusion: null,
+        },
+      ];
+    },
+  });
+
+  const result = await runNightlyPromote(
+    { dryRun: false, pollIntervalMs: 180_000, ciTimeoutMs: 3_600_000 },
+    deps,
+  );
+
+  assert.equal(result.status, 'promoted');
+  assert.equal(result.prNumber, 100);
+  assert.equal(pollCount, 3);
+
+  const createdPrs = calls.filter((c) => c.type === 'createPr');
+  assert.equal(createdPrs.length, 1);
+  assert.equal(createdPrs[0].base, 'master');
+  assert.equal(createdPrs[0].head, 'dev');
+
+  const merges = calls.filter((c) => c.type === 'mergePr');
+  assert.equal(merges.length, 1);
+  assert.deepEqual(merges[0].opts, { method: 'merge', admin: true });
+
+  assert.equal(calls.filter((c) => c.type === 'runAgent').length, 0);
+  assert.equal(calls.filter((c) => c.type === 'createIssue').length, 0);
+});
+
+test('CI failure triggers opencode hotfix PR to master, passes CI, and back-merges master -> dev', async () => {
+  const { deps, calls } = createMockDeps({
+    listWorkflowRunsForSha: async (sha) => {
+      calls.push({ type: 'listWorkflowRunsForSha', sha });
+      // First merge (dev -> master) fails CI
+      if (sha.endsWith('0001')) {
+        return [
+          {
+            id: 801,
+            name: 'Build & Release PartyVibeIDE',
+            path: '.github/workflows/release.yml',
+            status: 'completed',
+            conclusion: 'failure',
+            html_url: 'https://github.com/fenazemax/partyVibeIDE/actions/runs/801',
+          },
+        ];
+      }
+      // Second merge (hotfix -> master) passes CI
+      return [
+        {
+          id: 802,
+          name: 'Build & Release PartyVibeIDE',
+          path: '.github/workflows/release.yml',
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://github.com/fenazemax/partyVibeIDE/actions/runs/802',
+        },
+      ];
+    },
+  });
+
+  const result = await runNightlyPromote({ dryRun: false }, deps);
+  assert.equal(result.status, 'hotfixed');
+  assert.equal(result.attempts.length, 1);
+  assert.equal(result.attempts[0].branch, 'hotfix/nightly-2027-01-02');
+  assert.equal(result.attempts[0].outcome, 'ci_passed');
+  assert.equal(result.backMergePrNumber, 102);
+
+  // Verify agent invocation used exact DeepSeek 4.1 flash model and received failed logs
+  const agentCalls = calls.filter((c) => c.type === 'runAgent');
+  assert.equal(agentCalls.length, 1);
+  assert.equal(agentCalls[0].model, DEFAULT_AGENT_MODEL);
+  assert.equal(agentCalls[0].model, 'opencode-go/deepseek-v4.1-flash');
+  assert.match(agentCalls[0].prompt, /AssertionError: expected 1 to equal 2/);
+  assert.match(agentCalls[0].prompt, /hotfix\/nightly-2027-01-02/);
+
+  // Verify push went only to hotfix branch, never master
+  const pushCalls = calls.filter((c) => c.type === 'commitAndPushHotfix');
+  assert.equal(pushCalls.length, 1);
+  assert.equal(pushCalls[0].branchName, 'hotfix/nightly-2027-01-02');
+
+  // Verify 3 PRs in exact order: dev->master, hotfix->master, master->dev
+  const createdPrs = calls.filter((c) => c.type === 'createPr');
+  assert.equal(createdPrs.length, 3);
+  assert.deepEqual(
+    createdPrs.map((c) => `${c.head}->${c.base}`),
+    ['dev->master', 'hotfix/nightly-2027-01-02->master', 'master->dev'],
+  );
+
+  // All merges use merge commit + admin bypass
+  const merges = calls.filter((c) => c.type === 'mergePr');
+  assert.equal(merges.length, 3);
+  for (const m of merges) {
+    assert.deepEqual(m.opts, { method: 'merge', admin: true });
+  }
+
+  assert.equal(calls.filter((c) => c.type === 'createIssue').length, 0);
+});
+
+test('exhausting 2 hotfix attempts stops, skips back-merge, and opens a bug issue with failed logs', async () => {
+  const { deps, calls } = createMockDeps({
+    listWorkflowRunsForSha: async (sha) => {
+      calls.push({ type: 'listWorkflowRunsForSha', sha });
+      return [
+        {
+          id: 901,
+          name: 'Build & Release PartyVibeIDE',
+          path: '.github/workflows/release.yml',
+          status: 'completed',
+          conclusion: 'failure',
+          html_url: 'https://github.com/fenazemax/partyVibeIDE/actions/runs/901',
+        },
+      ];
+    },
+  });
+
+  const result = await runNightlyPromote({ dryRun: false, maxHotfixAttempts: 2 }, deps);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.attempts.length, 2);
+  assert.equal(result.attempts[0].branch, 'hotfix/nightly-2027-01-02');
+  assert.equal(result.attempts[1].branch, 'hotfix/nightly-2027-01-02-2');
+  assert.equal(result.issueUrl, 'https://github.com/fenazemax/partyVibeIDE/issues/999');
+
+  // Exactly 2 agent runs
+  assert.equal(calls.filter((c) => c.type === 'runAgent').length, 2);
+
+  // No back-merge PR (only dev->master + 2 hotfix PRs)
+  const createdPrs = calls.filter((c) => c.type === 'createPr');
+  assert.deepEqual(
+    createdPrs.map((c) => `${c.head}->${c.base}`),
+    ['dev->master', 'hotfix/nightly-2027-01-02->master', 'hotfix/nightly-2027-01-02-2->master'],
+  );
+
+  // Bug issue created with logs
+  const issues = calls.filter((c) => c.type === 'createIssue');
+  assert.equal(issues.length, 1);
+  assert.deepEqual(issues[0].labels, ['bug']);
+  assert.match(issues[0].body, /AssertionError: expected 1 to equal 2/);
+  assert.match(issues[0].body, /hotfix\/nightly-2027-01-02-2/);
+});
+
+test('agent producing no changes on attempt 1 still retries attempt 2 and succeeds', async () => {
+  let attemptIdx = 0;
+  const { deps, calls } = createMockDeps({
+    commitAndPushHotfix: async ({ branchName, baseSha, commitMessage }) => {
+      attemptIdx += 1;
+      calls.push({ type: 'commitAndPushHotfix', branchName, baseSha, commitMessage, attemptIdx });
+      if (attemptIdx === 1) {
+        return { pushed: false, commitCount: 0, headSha: baseSha };
+      }
+      return { pushed: true, commitCount: 1, headSha: 'hotfixsha0000000000000000000000000000002' };
+    },
+    listWorkflowRunsForSha: async (sha) => {
+      calls.push({ type: 'listWorkflowRunsForSha', sha });
+      if (sha.endsWith('0001')) {
+        return [
+          {
+            id: 950,
+            name: 'Build & Release PartyVibeIDE',
+            path: '.github/workflows/release.yml',
+            status: 'completed',
+            conclusion: 'failure',
+          },
+        ];
+      }
+      return [
+        {
+          id: 951,
+          name: 'Build & Release PartyVibeIDE',
+          path: '.github/workflows/release.yml',
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ];
+    },
+  });
+
+  const result = await runNightlyPromote({ dryRun: false }, deps);
+  assert.equal(result.status, 'hotfixed');
+  assert.equal(result.attempts.length, 2);
+  assert.equal(result.attempts[0].outcome, 'no_changes');
+  assert.equal(result.attempts[1].outcome, 'ci_passed');
+});
+
+test('waitForCi times out cleanly when workflows stay in_progress past ciTimeoutMs', async () => {
+  const { deps } = createMockDeps({
+    listWorkflowRunsForSha: async () => [
+      {
+        id: 601,
+        name: 'Build & Release PartyVibeIDE',
+        path: '.github/workflows/release.yml',
+        status: 'in_progress',
+        conclusion: null,
+      },
+    ],
+  });
+
+  const ci = await waitForCi(
+    { sha: 'abcdef1234567890', pollIntervalMs: 180_000, ciTimeoutMs: 540_000 },
+    deps,
+  );
+  assert.equal(ci.ok, false);
+  assert.equal(ci.reason, 'ci_timeout');
+  assert.equal(ci.failedRuns.length, 1);
+});
+
+test('buildAgentEnv strips GitHub/promote tokens and git credential env vars while keeping OPENCODE_API_KEY', () => {
+  const env = buildAgentEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/runner',
+    PROMOTE_TOKEN: 'ghp_secret_promote',
+    GH_TOKEN: 'ghp_secret_gh',
+    GITHUB_TOKEN: 'ghs_secret_actions',
+    GIT_ASKPASS: '/tmp/askpass.sh',
+    GIT_CONFIG_PARAMETERS: "'http.extraheader=secret'",
+    GIT_CONFIG_KEY_0: 'http.extraheader',
+    GIT_CONFIG_VALUE_0: 'secret',
+    OPENCODE_API_KEY: 'oc_go_key_123',
+  });
+
+  assert.equal(env.PROMOTE_TOKEN, undefined);
+  assert.equal(env.GH_TOKEN, undefined);
+  assert.equal(env.GITHUB_TOKEN, undefined);
+  assert.equal(env.GIT_ASKPASS, undefined);
+  assert.equal(env.GIT_CONFIG_PARAMETERS, undefined);
+  assert.equal(env.GIT_CONFIG_KEY_0, undefined);
+  assert.equal(env.GIT_CONFIG_VALUE_0, undefined);
+  assert.equal(env.OPENCODE_API_KEY, 'oc_go_key_123');
+  assert.equal(env.CI, '1');
+  assert.equal(env.PATH, '/usr/bin');
+});
+
+test('assertHotfixBranch forbids master, dev, and arbitrary non-hotfix branches', () => {
+  assert.doesNotThrow(() => assertHotfixBranch(buildHotfixBranchName('2027-01-02', 1)));
+  assert.doesNotThrow(() => assertHotfixBranch(buildHotfixBranchName('2027-01-02', 2)));
+  assert.throws(() => assertHotfixBranch('master'), /Refusing non-hotfix branch/);
+  assert.throws(() => assertHotfixBranch('dev'), /Refusing non-hotfix branch/);
+  assert.throws(() => assertHotfixBranch('main'), /Refusing non-hotfix branch/);
+  assert.throws(() => assertHotfixBranch('feature/something'), /Refusing non-hotfix branch/);
+});
+
+test('helpers: classifyWorkflowRuns, truncateLog, parseCliArgs, prompts and issue bodies', () => {
+  assert.equal(classifyWorkflowRuns([]).status, 'none');
+  assert.equal(
+    classifyWorkflowRuns([
+      { id: 1, path: '.github/workflows/nightly-promote.yml', status: 'in_progress' },
+    ]).status,
+    'none',
+  );
+  assert.equal(
+    classifyWorkflowRuns([
+      { id: 2, path: '.github/workflows/release.yml', status: 'completed', conclusion: 'skipped' },
+    ]).status,
+    'success',
+  );
+
+  const longText = 'A'.repeat(100) + 'TAIL';
+  const truncated = truncateLog(longText, 10);
+  assert.match(truncated, /truncated 94 leading characters/);
+  assert.ok(truncated.endsWith('TAIL'));
+
+  const parsed = parseCliArgs(['--dry-run', '--max-hotfix-attempts', '3'], {});
+  assert.equal(parsed.dryRun, true);
+  assert.equal(parsed.maxHotfixAttempts, 3);
+  assert.equal(parsed.agentModel, 'opencode-go/deepseek-v4.1-flash');
+
+  const prompt = buildHotfixPrompt({
+    repo: 'fenazemax/partyVibeIDE',
+    targetBranch: 'master',
+    hotfixBranch: 'hotfix/nightly-2027-01-02',
+    mergeSha: '1234567',
+    attempt: 1,
+    maxAttempts: 2,
+    failedRuns: [{ id: 1, name: 'Release', conclusion: 'failure' }],
+    failedLogs: 'boom',
+  });
+  assert.match(prompt, /Do NOT run `git push`/);
+
+  const body = buildFailureIssueBody({
+    repo: 'fenazemax/partyVibeIDE',
+    sourceBranch: 'dev',
+    targetBranch: 'master',
+    initialMergeSha: '1234567',
+    attempts: [{ attempt: 1, branch: 'hotfix/nightly-2027-01-02', outcome: 'ci_failed' }],
+    lastFailedRuns: [{ id: 1, name: 'Release', conclusion: 'failure' }],
+    lastFailedLogs: 'boom',
+  });
+  assert.match(body, /hotfix\/nightly-2027-01-02/);
+  assert.match(body, /boom/);
+});

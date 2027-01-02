@@ -37,9 +37,17 @@ import {
   isManagedWorktreePath,
   pushWorktreeBranch,
   removeWorktree,
+  syncMainCloneFastForward,
 } from '../src/daemon/git-service.ts';
-import { GitHubClient, type GitHubPullRequestState } from '../src/daemon/github-client.ts';
 import {
+  GitHubApiError,
+  GitHubClient,
+  isGitHubPermissionError,
+  type GitHubPullRequestState,
+  type GitHubWorkflowRunSummary,
+} from '../src/daemon/github-client.ts';
+import {
+  evaluateWorkflowRunsCiStatus,
   GitHubIssueWatcher,
   type GitHubIssueWatcherGitHubApi,
 } from '../src/daemon/github-issue-watcher.ts';
@@ -2576,4 +2584,650 @@ test('GitHubIssueWatcher cleans up merged PR worktree, skips dirty/unmerged/unma
   const afterManual = new Map(watcher.getSnapshot().tasks.map((t) => [t.id, t]));
   assert.equal(afterManual.get('fenazemax/partyVibeIDE#503')?.worktreeCleanupState, 'removed');
   assert.equal(afterManual.get('fenazemax/partyVibeIDE#505')?.worktreeCleanupState, 'removed');
+});
+
+test('auto-merge settings default to disabled/squash and agent:ci-failed is a status label (#220)', () => {
+  assert.equal(DEFAULT_GITHUB_WATCHER_SETTINGS.autoMergePrs, false);
+  assert.equal(DEFAULT_GITHUB_WATCHER_SETTINGS.autoMergeMethod, 'squash');
+
+  const normalizedDefault = normalizeGitHubWatcherSettings({});
+  assert.equal(normalizedDefault.autoMergePrs, false);
+  assert.equal(normalizedDefault.autoMergeMethod, 'squash');
+
+  const normalizedCustom = normalizeGitHubWatcherSettings({
+    autoMergePrs: true,
+    autoMergeMethod: 'rebase',
+  });
+  assert.equal(normalizedCustom.autoMergePrs, true);
+  assert.equal(normalizedCustom.autoMergeMethod, 'rebase');
+
+  const normalizedInvalid = normalizeGitHubWatcherSettings({
+    autoMergePrs: true,
+    autoMergeMethod: 'invalid' as 'squash',
+  });
+  assert.equal(normalizedInvalid.autoMergeMethod, 'squash');
+
+  assert.equal(
+    isIssueEligibleForWatcher(makeIssue({ labels: ['agent:opencode', GITHUB_WATCHER_LABELS.CI_FAILED] })),
+    false,
+  );
+  assert.equal(
+    isIssueEligibleForWatcher(makeIssue({ labels: [GITHUB_WATCHER_LABELS.CI_FAILED] })),
+    false,
+  );
+});
+
+test('GitHubClient Actions API, mergePullRequest, deleteBranch, and permission error detection (#220)', async () => {
+  const requests: Array<{ method: string; pathname: string; search: string; body: unknown }> = [];
+  const client = new GitHubClient({
+    getToken: () => 'github_pat_TESTSECRET1234567890ABCDEF',
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
+      );
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      requests.push({ method, pathname: url.pathname, search: url.search, body });
+
+      if (url.pathname === '/repos/fenazemax/partyVibeIDE/actions/runs') {
+        return new Response(
+          JSON.stringify({
+            total_count: 2,
+            workflow_runs: [
+              {
+                id: 101,
+                name: 'CI',
+                status: 'completed',
+                conclusion: 'success',
+                html_url: 'https://github.com/fenazemax/partyVibeIDE/actions/runs/101',
+                head_sha: 'sha-abc',
+              },
+              {
+                id: 102,
+                name: 'UI Guardrails',
+                status: 'completed',
+                conclusion: 'skipped',
+                html_url: 'https://github.com/fenazemax/partyVibeIDE/actions/runs/102',
+                head_sha: 'sha-abc',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/repos/fenazemax/partyVibeIDE/pulls/220/merge' && method === 'PUT') {
+        return new Response(
+          JSON.stringify({ merged: true, sha: 'merged-sha-1', message: 'Pull Request successfully merged' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (
+        url.pathname === '/repos/fenazemax/partyVibeIDE/git/refs/heads/agent/220-auto-merge' &&
+        method === 'DELETE'
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      if (
+        url.pathname === '/repos/fenazemax/partyVibeIDE/git/refs/heads/agent/220-missing' &&
+        method === 'DELETE'
+      ) {
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
+      if (url.pathname === '/repos/fenazemax/forbidden/actions/runs') {
+        return new Response(
+          JSON.stringify({ message: 'Resource not accessible by personal access token' }),
+          { status: 403, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    }) as typeof fetch,
+  });
+
+  const runs = await client.listWorkflowRunsForCommit('fenazemax/partyVibeIDE', 'sha-abc');
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0]?.name, 'CI');
+  assert.equal(runs[1]?.conclusion, 'skipped');
+  assert.equal(requests[0]?.search, '?head_sha=sha-abc&per_page=100');
+
+  const mergeRes = await client.mergePullRequest('fenazemax/partyVibeIDE', 220, {
+    sha: 'sha-abc',
+    mergeMethod: 'squash',
+  });
+  assert.equal(mergeRes.merged, true);
+  assert.deepEqual(requests[1]?.body, { sha: 'sha-abc', merge_method: 'squash' });
+
+  const deleted = await client.deleteBranch('fenazemax/partyVibeIDE', 'agent/220-auto-merge');
+  assert.equal(deleted, true);
+
+  const deletedMissing = await client.deleteBranch('fenazemax/partyVibeIDE', 'agent/220-missing');
+  assert.equal(deletedMissing, false);
+
+  await assert.rejects(
+    () => client.listWorkflowRunsForCommit('fenazemax/forbidden', 'sha-abc'),
+    (err: unknown) => {
+      assert.ok(err instanceof GitHubApiError);
+      assert.equal(err.status, 403);
+      assert.equal(isGitHubPermissionError(err), true);
+      return true;
+    },
+  );
+});
+
+test('evaluateWorkflowRunsCiStatus distinguishes missing, pending, failed, and green (success/skipped) CI (#220)', () => {
+  assert.equal(evaluateWorkflowRunsCiStatus([]).state, 'missing');
+
+  assert.equal(
+    evaluateWorkflowRunsCiStatus([
+      { id: 1, name: 'CI', status: 'completed', conclusion: 'success', htmlUrl: '', headSha: 's1' },
+      { id: 2, name: 'Build', status: 'in_progress', conclusion: null, htmlUrl: '', headSha: 's1' },
+    ]).state,
+    'pending',
+  );
+
+  assert.equal(
+    evaluateWorkflowRunsCiStatus([
+      { id: 1, name: 'CI', status: 'completed', conclusion: 'success', htmlUrl: '', headSha: 's1' },
+      { id: 2, name: 'UI', status: 'completed', conclusion: 'skipped', htmlUrl: '', headSha: 's1' },
+    ]).state,
+    'success',
+  );
+
+  const failed = evaluateWorkflowRunsCiStatus([
+    { id: 1, name: 'CI', status: 'completed', conclusion: 'success', htmlUrl: '', headSha: 's1' },
+    { id: 2, name: 'Lint', status: 'completed', conclusion: 'failure', htmlUrl: 'https://ci/2', headSha: 's1' },
+    { id: 3, name: 'E2E', status: 'completed', conclusion: 'timed_out', htmlUrl: 'https://ci/3', headSha: 's1' },
+  ]);
+  assert.equal(failed.state, 'failed');
+  if (failed.state === 'failed') {
+    assert.deepEqual(
+      failed.failedRuns.map((r) => r.name),
+      ['Lint', 'E2E'],
+    );
+  }
+});
+
+test('syncMainCloneFastForward updates clean dev, skips dirty repo and wrong branch without reset/stash (#220)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'partyvibe-main-sync-'));
+  const originDir = join(root, 'origin.git');
+  const mainCloneDir = join(root, 'main-clone');
+  const remoteUpdaterDir = join(root, 'remote-updater');
+
+  try {
+    execFileSync('git', ['init', '--bare', originDir], { stdio: 'ignore' });
+    execFileSync('git', ['clone', originDir, mainCloneDir], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: mainCloneDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainCloneDir, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '-b', 'dev'], { cwd: mainCloneDir, stdio: 'ignore' });
+    writeFileSync(join(mainCloneDir, 'README.md'), 'v1\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: mainCloneDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: mainCloneDir, stdio: 'ignore' });
+    execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: mainCloneDir, stdio: 'ignore' });
+
+    // Second clone simulates GitHub merging a PR into origin/dev.
+    execFileSync('git', ['clone', '-b', 'dev', originDir, remoteUpdaterDir], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'GitHub'], { cwd: remoteUpdaterDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'github@example.com'], { cwd: remoteUpdaterDir, stdio: 'ignore' });
+
+    const pushRemoteCommit = (file: string, content: string, msg: string): string => {
+      writeFileSync(join(remoteUpdaterDir, file), content, 'utf8');
+      execFileSync('git', ['add', file], { cwd: remoteUpdaterDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', msg], { cwd: remoteUpdaterDir, stdio: 'ignore' });
+      execFileSync('git', ['push', 'origin', 'dev'], { cwd: remoteUpdaterDir, stdio: 'ignore' });
+      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: remoteUpdaterDir, encoding: 'utf8' }).trim();
+    };
+
+    // 1. Clean main clone on dev -> fast-forwards cleanly.
+    const sha2 = pushRemoteCommit('a.txt', 'hello\n', 'feat: merge PR 1');
+    const updatedRes = await syncMainCloneFastForward(mainCloneDir, 'dev', null, { retryDelaysMs: [10] });
+    assert.equal(updatedRes.status, 'updated');
+    assert.match(updatedRes.gitOutput, /git fetch origin/);
+    assert.match(updatedRes.gitOutput, /git merge --ff-only origin\/dev/);
+    const mainHeadAfter1 = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: mainCloneDir,
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(mainHeadAfter1, sha2);
+
+    // 2. Already up-to-date -> up_to_date.
+    const upToDateRes = await syncMainCloneFastForward(mainCloneDir, 'dev', null, { retryDelaysMs: [10] });
+    assert.equal(upToDateRes.status, 'up_to_date');
+
+    // 3. Dirty main clone -> only git fetch, does not merge or touch local file.
+    const sha3 = pushRemoteCommit('b.txt', 'world\n', 'feat: merge PR 2');
+    writeFileSync(join(mainCloneDir, 'local-wip.txt'), 'keep me\n', 'utf8');
+    const dirtyRes = await syncMainCloneFastForward(mainCloneDir, 'dev', null, { retryDelaysMs: [10] });
+    assert.equal(dirtyRes.status, 'skipped_dirty');
+    assert.match(dirtyRes.message, /незакоммиченные изменения/);
+    assert.equal(existsSync(join(mainCloneDir, 'local-wip.txt')), true);
+    assert.equal(
+      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: mainCloneDir, encoding: 'utf8' }).trim(),
+      sha2,
+    );
+    assert.equal(
+      execFileSync('git', ['rev-parse', 'origin/dev'], { cwd: mainCloneDir, encoding: 'utf8' }).trim(),
+      sha3,
+      'origin/dev must still be fetched even when main clone is dirty',
+    );
+    rmSync(join(mainCloneDir, 'local-wip.txt'), { force: true });
+
+    // 4. Main clone on another branch -> only git fetch, does not switch branch or merge.
+    execFileSync('git', ['checkout', '-b', 'feature/manual-work'], { cwd: mainCloneDir, stdio: 'ignore' });
+    const sha4 = pushRemoteCommit('c.txt', 'next\n', 'feat: merge PR 3');
+    const wrongBranchRes = await syncMainCloneFastForward(mainCloneDir, 'dev', null, { retryDelaysMs: [10] });
+    assert.equal(wrongBranchRes.status, 'skipped_wrong_branch');
+    assert.equal(wrongBranchRes.currentBranch, 'feature/manual-work');
+    assert.match(wrongBranchRes.message, /feature\/manual-work/);
+    assert.equal(
+      execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: mainCloneDir, encoding: 'utf8' }).trim(),
+      'feature/manual-work',
+    );
+    assert.equal(
+      execFileSync('git', ['rev-parse', 'origin/dev'], { cwd: mainCloneDir, encoding: 'utf8' }).trim(),
+      sha4,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GitHubIssueWatcher auto-merges green CI PRs, handles pending/missing/red CI, permission errors, dirty/wrong-branch sync, foreign PRs, and coordinates with worktree cleanup (#220)', async () => {
+  const managedRoot = join(tmpdir(), 'partyvibe-automerge-wt-test');
+  const managedPath = (name: string) => join(managedRoot, 'partyvibeide', name);
+
+  const prStateByNumber = new Map<number, GitHubPullRequestState>([
+    [
+      701,
+      {
+        number: 701,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/701',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-green-701',
+        headRef: 'agent/701-green',
+      },
+    ],
+    [
+      702,
+      {
+        number: 702,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/702',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-pending-702',
+        headRef: 'agent/702-pending',
+      },
+    ],
+    [
+      703,
+      {
+        number: 703,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/703',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-missing-703',
+        headRef: 'agent/703-missing',
+      },
+    ],
+    [
+      704,
+      {
+        number: 704,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/704',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-red-704-v1',
+        headRef: 'agent/704-red',
+      },
+    ],
+    [
+      705,
+      {
+        number: 705,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/705',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-foreign-705',
+        headRef: 'feature/human-pr',
+      },
+    ],
+    [
+      706,
+      {
+        number: 706,
+        htmlUrl: 'https://github.com/fenazemax/partyVibeIDE/pull/706',
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        headSha: 'sha-draft-706',
+        headRef: 'agent/706-draft',
+        draft: true,
+      },
+    ],
+  ]);
+
+  const runsBySha = new Map<string, GitHubWorkflowRunSummary[]>([
+    [
+      'sha-green-701',
+      [
+        { id: 1, name: 'CI', status: 'completed', conclusion: 'success', htmlUrl: 'https://ci/1', headSha: 'sha-green-701' },
+        { id: 2, name: 'UI Guardrails', status: 'completed', conclusion: 'skipped', htmlUrl: 'https://ci/2', headSha: 'sha-green-701' },
+      ],
+    ],
+    [
+      'sha-pending-702',
+      [
+        { id: 3, name: 'CI', status: 'in_progress', conclusion: null, htmlUrl: 'https://ci/3', headSha: 'sha-pending-702' },
+      ],
+    ],
+    ['sha-missing-703', []],
+    [
+      'sha-red-704-v1',
+      [
+        { id: 4, name: 'CI', status: 'completed', conclusion: 'failure', htmlUrl: 'https://ci/4', headSha: 'sha-red-704-v1' },
+      ],
+    ],
+    [
+      'sha-red-704-v2',
+      [
+        { id: 5, name: 'CI', status: 'completed', conclusion: 'success', htmlUrl: 'https://ci/5', headSha: 'sha-red-704-v2' },
+      ],
+    ],
+  ]);
+
+  const makeDoneTask = (num: number, branchName: string): GitHubWatcherTaskRecord => ({
+    id: `fenazemax/partyVibeIDE#${num}`,
+    projectId: 'proj-1',
+    repoFullName: 'fenazemax/partyVibeIDE',
+    issueNumber: num,
+    issueTitle: `Task ${num}`,
+    issueUrl: `https://github.com/fenazemax/partyVibeIDE/issues/${num}`,
+    provider: 'agy',
+    baseBranch: 'dev',
+    branchName,
+    worktreePath: managedPath(`agent-${num}`),
+    status: 'done',
+    prNumber: num,
+    prUrl: `https://github.com/fenazemax/partyVibeIDE/pull/${num}`,
+    prState: 'open',
+    startedAt: 100,
+    updatedAt: 100,
+    finishedAt: 110,
+  });
+
+  let persistedTasks: GitHubWatcherTaskRecord[] = [
+    makeDoneTask(701, 'agent/701-green'),
+    makeDoneTask(702, 'agent/702-pending'),
+    makeDoneTask(703, 'agent/703-missing'),
+    makeDoneTask(704, 'agent/704-red'),
+    // Non-agent branch must never be auto-merged.
+    makeDoneTask(705, 'feature/human-pr'),
+    makeDoneTask(706, 'agent/706-draft'),
+  ];
+
+  const mergedCalls: Array<{ pullNumber: number; sha: string; mergeMethod: string }> = [];
+  const deletedBranches: string[] = [];
+  const removedWorktrees: string[] = [];
+  const syncedRepos: Array<{ repoPath: string; baseBranch: string }> = [];
+  const logs: Array<{ level: string; message: string }> = [];
+  const workflowRunQueries: string[] = [];
+
+  const fakeGh = makeFakeGitHubApi([]);
+  fakeGh.api.getPullRequest = async (_repo, pullNumber) => prStateByNumber.get(pullNumber) ?? null;
+  fakeGh.api.listWorkflowRunsForCommit = async (_repo, headSha) => {
+    workflowRunQueries.push(headSha);
+    return runsBySha.get(headSha) ?? [];
+  };
+  fakeGh.api.mergePullRequest = async (_repo, pullNumber, params) => {
+    mergedCalls.push({ pullNumber, sha: params.sha, mergeMethod: params.mergeMethod });
+    const existing = prStateByNumber.get(pullNumber);
+    if (existing) {
+      prStateByNumber.set(pullNumber, {
+        ...existing,
+        state: 'closed',
+        merged: true,
+        mergedAt: '2027-01-02T12:00:00Z',
+      });
+    }
+    return { merged: true, sha: `merged-${params.sha}` };
+  };
+  fakeGh.api.deleteBranch = async (_repo, branchName) => {
+    deletedBranches.push(branchName);
+    return true;
+  };
+
+  let syncMode: 'updated' | 'skipped_dirty' = 'updated';
+  const settings = makeWatcherTestSettings({
+    autoMergePrs: false,
+    autoMergeMethod: 'squash',
+    cleanupMergedWorktrees: true,
+  });
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => settings,
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => persistedTasks,
+    saveTasks: (tasks) => {
+      persistedTasks = tasks;
+    },
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async () => {
+      throw new Error('should not create worktree');
+    },
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    isManagedWorktreePath: (p) => isManagedWorktreePath(p, managedRoot),
+    getWorktreeCleanupSafety: async () => ({ safe: true }),
+    removeIssueWorktree: async ({ worktreePath }) => {
+      removedWorktrees.push(worktreePath);
+    },
+    syncMainCloneFastForward: async (repoPath, baseBranch) => {
+      syncedRepos.push({ repoPath, baseBranch });
+      if (syncMode === 'skipped_dirty') {
+        return {
+          status: 'skipped_dirty',
+          targetBranch: baseBranch,
+          currentBranch: baseBranch,
+          message: 'В главном клоне есть незакоммиченные изменения — выполнен только git fetch',
+          gitOutput: '$ git fetch origin\nFrom origin',
+        };
+      }
+      return {
+        status: 'updated',
+        targetBranch: baseBranch,
+        currentBranch: baseBranch,
+        message: 'Главный клон обновлён: dev (1111111 → 2222222)',
+        gitOutput: '$ git fetch origin\n$ git merge --ff-only origin/dev\nFast-forward',
+      };
+    },
+    hasAgentsMd: () => false,
+    createSession: () => {
+      throw new Error('should not create session');
+    },
+    runSessionTurn: async () => {},
+    stopSessionTurn: async () => {},
+    log: (level, message) => {
+      logs.push({ level, message });
+    },
+    now: () => 5000,
+  });
+
+  // With autoMergePrs=false, nothing is merged or queried for Actions runs.
+  await watcher.pollOnce();
+  assert.equal(mergedCalls.length, 0);
+  assert.equal(workflowRunQueries.length, 0);
+
+  // Enable autoMergePrs and poll.
+  settings.autoMergePrs = true;
+  await watcher.pollOnce();
+
+  // #701 merged with squash and verified headSha, branch deleted, main clone synced, worktree removed in same poll!
+  assert.deepEqual(mergedCalls, [
+    { pullNumber: 701, sha: 'sha-green-701', mergeMethod: 'squash' },
+  ]);
+  assert.deepEqual(deletedBranches, ['agent/701-green']);
+  assert.deepEqual(syncedRepos, [{ repoPath: '/repo/partyvibe', baseBranch: 'dev' }]);
+  assert.deepEqual(removedWorktrees, [managedPath('agent-701')]);
+  assert.ok(logs.some((l) => l.message.includes('git merge --ff-only origin/dev')));
+
+  const byId = new Map(watcher.getSnapshot().tasks.map((t) => [t.id, t]));
+  assert.equal(byId.get('fenazemax/partyVibeIDE#701')?.prState, 'merged');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#701')?.autoMergeState, 'merged');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#701')?.mainRepoSyncState, 'updated');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#701')?.worktreeCleanupState, 'removed');
+
+  // #702 (pending) and #703 (missing) wait without merging.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#702')?.autoMergeState, 'waiting_ci');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#703')?.autoMergeState, 'waiting_ci');
+
+  // #704 (red CI) gets comment + agent:ci-failed label, not merged.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#704')?.autoMergeState, 'ci_failed');
+  assert.equal(byId.get('fenazemax/partyVibeIDE#704')?.autoMergeCheckedSha, 'sha-red-704-v1');
+  assert.ok(
+    fakeGh.addedLabels.some(
+      (entry) => entry.issue === 704 && entry.labels.includes(GITHUB_WATCHER_LABELS.CI_FAILED),
+    ),
+  );
+  const redComment = fakeGh.postedComments.find((c) => c.issue === 704)?.body ?? '';
+  assert.match(redComment, /CI/);
+  assert.equal(hasWatcherMarker(redComment), true);
+
+  // #705 (foreign/non-agent branch) and #706 (draft) are untouched.
+  assert.equal(byId.get('fenazemax/partyVibeIDE#705')?.autoMergeState, undefined);
+  assert.equal(byId.get('fenazemax/partyVibeIDE#706')?.autoMergeState, undefined);
+  assert.equal(workflowRunQueries.includes('sha-foreign-705'), false);
+  assert.equal(workflowRunQueries.includes('sha-draft-706'), false);
+
+  // Next poll with SAME sha on #704 must NOT re-query CI or re-comment.
+  const commentCountBefore = fakeGh.postedComments.length;
+  workflowRunQueries.length = 0;
+  await watcher.pollOnce();
+  assert.equal(workflowRunQueries.includes('sha-red-704-v1'), false);
+  assert.equal(fakeGh.postedComments.length, commentCountBefore);
+
+  // Push new commit to #704 with green CI and dirty main clone -> merges, removes agent:ci-failed, sets warning!
+  prStateByNumber.set(704, {
+    ...prStateByNumber.get(704)!,
+    headSha: 'sha-red-704-v2',
+  });
+  syncMode = 'skipped_dirty';
+  await watcher.pollOnce();
+
+  assert.equal(mergedCalls.length, 2);
+  assert.deepEqual(mergedCalls[1], {
+    pullNumber: 704,
+    sha: 'sha-red-704-v2',
+    mergeMethod: 'squash',
+  });
+  assert.ok(
+    fakeGh.removedLabels.some(
+      (entry) => entry.issue === 704 && entry.label === GITHUB_WATCHER_LABELS.CI_FAILED,
+    ),
+  );
+  const task704After = watcher.getSnapshot().tasks.find((t) => t.id === 'fenazemax/partyVibeIDE#704');
+  assert.equal(task704After?.prState, 'merged');
+  assert.equal(task704After?.mainRepoSyncState, 'warning');
+  assert.match(task704After?.mainRepoSyncMessage ?? '', /незакоммиченные изменения/);
+});
+
+test('GitHubIssueWatcher surfaces clear permission errors for missing Actions: read and Contents: write (#220)', async () => {
+  const makeTask = (num: number): GitHubWatcherTaskRecord => ({
+    id: `fenazemax/partyVibeIDE#${num}`,
+    projectId: 'proj-1',
+    repoFullName: 'fenazemax/partyVibeIDE',
+    issueNumber: num,
+    issueTitle: `Perm test ${num}`,
+    issueUrl: `https://github.com/fenazemax/partyVibeIDE/issues/${num}`,
+    provider: 'agy',
+    baseBranch: 'dev',
+    branchName: `agent/${num}-perm`,
+    status: 'done',
+    prNumber: num,
+    prUrl: `https://github.com/fenazemax/partyVibeIDE/pull/${num}`,
+    prState: 'open',
+    startedAt: 100,
+    updatedAt: 100,
+    finishedAt: 110,
+  });
+
+  const fakeGh = makeFakeGitHubApi([]);
+  fakeGh.api.getPullRequest = async (_repo, pullNumber) => ({
+    number: pullNumber,
+    htmlUrl: `https://github.com/fenazemax/partyVibeIDE/pull/${pullNumber}`,
+    state: 'open',
+    merged: false,
+    mergedAt: null,
+    headSha: `sha-${pullNumber}`,
+    headRef: `agent/${pullNumber}-perm`,
+  });
+  fakeGh.api.listWorkflowRunsForCommit = async (_repo, headSha) => {
+    if (headSha === 'sha-801') {
+      throw new GitHubApiError(
+        403,
+        'Resource not accessible by personal access token',
+        'GitHub API 403: Resource not accessible by personal access token',
+      );
+    }
+    return [
+      { id: 1, name: 'CI', status: 'completed', conclusion: 'success', htmlUrl: '', headSha },
+    ];
+  };
+  fakeGh.api.mergePullRequest = async () => {
+    throw new GitHubApiError(
+      403,
+      'Resource not accessible by personal access token',
+      'GitHub API 403: Resource not accessible by personal access token',
+    );
+  };
+
+  let persistedTasks = [makeTask(801), makeTask(802)];
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'github_pat_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings({ autoMergePrs: true }),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => persistedTasks,
+    saveTasks: (tasks) => {
+      persistedTasks = tasks;
+    },
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async () => {
+      throw new Error('unused');
+    },
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 0,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {},
+    hasAgentsMd: () => false,
+    createSession: () => {
+      throw new Error('unused');
+    },
+    runSessionTurn: async () => {},
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+
+  const byId = new Map(watcher.getSnapshot().tasks.map((t) => [t.id, t]));
+  assert.equal(byId.get('fenazemax/partyVibeIDE#801')?.autoMergeState, 'error');
+  assert.match(byId.get('fenazemax/partyVibeIDE#801')?.autoMergeMessage ?? '', /Actions: read/);
+
+  assert.equal(byId.get('fenazemax/partyVibeIDE#802')?.autoMergeState, 'error');
+  assert.match(byId.get('fenazemax/partyVibeIDE#802')?.autoMergeMessage ?? '', /Contents: write/);
 });

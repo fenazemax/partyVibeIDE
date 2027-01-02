@@ -1,15 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
   CornerDownLeft,
   ExternalLink,
-  Mic,
+  Paperclip,
   Pin,
   PinOff,
   Radio,
-  Send,
-  Smile,
 } from 'lucide-react';
-import { formatDisplayHandle, MAX_VOICE_NOTE_DURATION_MS } from '@partyvibe/shared';
+import {
+  formatDisplayHandle,
+  MAX_PARTY_CHAT_ATTACHMENTS,
+  MAX_VOICE_NOTE_DURATION_MS,
+} from '@partyvibe/shared';
 import { useAdeStore } from '../store/adeStore';
 import { useUpdateDraft } from '../store/updateDrafts';
 import { PinnedActivity } from './PartyThreads';
@@ -17,17 +19,15 @@ import { PredictionPanel } from './PredictionWidget';
 import { BingoDrawer } from './BingoWidget';
 import { ChallengeWheelDrawer } from './ChallengeWheelWidget';
 import { VoiceNotePlayer } from './VoiceNotePlayer';
-import { VoiceRecordingBar } from './VoiceRecordingBar';
 import { PartyChatMessageText } from './PartyChatMessageText';
+import { PartyChatAttachments } from './PartyChatAttachments';
 import {
-  PartyEmojiAutocomplete,
-  type EmojiAutocompleteSuggestion,
-} from './PartyEmojiAutocomplete';
-import { PartyEmojiPicker } from './PartyEmojiPicker';
-import { STANDARD_EMOJIS } from '../data/standardEmojis';
-import { recordRecentEmoji } from '../services/partyEmojiCache';
-import { extractEmojiAutocompleteQuery } from '../utils/partyEmojiParser';
+  buildPendingPartyFiles,
+  PartyChatComposer,
+  type PendingPartyFile,
+} from './PartyChatComposer';
 import { MicAudioRecorder, uint8ToBase64, type RecordedAudio } from '../services/audioRecorder';
+import { extractFilesFromFileList } from '../utils/imageAttachments';
 import { formatUiError } from '../utils/errors';
 import { flatIconButton, flatToolbarButton } from '../utils/flatControls';
 
@@ -54,102 +54,88 @@ export function PartyChatPanel({
   } = useAdeStore();
 
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
-  useUpdateDraft('party', Object.values(chatDrafts).some(Boolean));
+  const [pendingFilesByRoom, setPendingFilesByRoom] = useState<Record<string, PendingPartyFile[]>>(
+    {},
+  );
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [isUploadingFiles, setIsUploadingFiles] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
+  const pendingFilesRef = useRef(pendingFilesByRoom);
+  pendingFilesRef.current = pendingFilesByRoom;
+
+  useUpdateDraft(
+    'party',
+    Object.values(chatDrafts).some(Boolean) ||
+      Object.values(pendingFilesByRoom).some((list) => list.length > 0) ||
+      isUploadingFiles,
+  );
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
-  const [cursorPos, setCursorPos] = useState(0);
-  const [autocompleteIndex, setAutocompleteIndex] = useState(0);
-  const [autocompleteDismissedAt, setAutocompleteDismissedAt] = useState<string | null>(null);
 
   const [voiceNoteState, setVoiceNoteState] = useState<'idle' | 'recording' | 'uploading'>('idle');
   const [voiceElapsedMs, setVoiceElapsedMs] = useState(0);
   const [voiceBars, setVoiceBars] = useState<number[]>(() => Array.from({ length: 20 }, () => 0.08));
   const voiceRecorderRef = useRef<MicAudioRecorder | null>(null);
-  const voicePttAtRef = useRef<number | null>(null);
 
   const activeSpace = party?.spaces.find((s) => s.id === party.activeSpaceId) ?? null;
   const spaceEmojis = useMemo(() => activeSpace?.emojis ?? [], [activeSpace?.emojis]);
   const room = `${party?.serverUrl}:${party?.user?.id}:${activeSpace?.id}`;
   const chatInput = chatDrafts[room] ?? '';
+  const pendingFiles = pendingFilesByRoom[room] ?? [];
   const setChatInput = (value: string) => setChatDrafts((prev) => ({ ...prev, [room]: value }));
 
-  const autocompleteMatch = useMemo(() => {
-    const match = extractEmojiAutocompleteQuery(chatInput, cursorPos);
-    if (!match) return null;
-    if (autocompleteDismissedAt === `${match.start}:${match.query}`) return null;
-    return match;
-  }, [chatInput, cursorPos, autocompleteDismissedAt]);
+  const addPendingFiles = (incoming: File[]) => {
+    if (!activeSpace || !party?.connected || isUploadingFiles) return;
+    const current = pendingFilesRef.current[room] ?? [];
+    const { added, errors } = buildPendingPartyFiles(current.length, incoming);
+    if (errors.length > 0) {
+      setFileError(errors.join('. '));
+    } else {
+      setFileError(null);
+    }
+    if (added.length === 0) return;
+    setPendingFilesByRoom((prev) => ({
+      ...prev,
+      [room]: [...(prev[room] ?? []), ...added],
+    }));
+  };
 
-  const autocompleteItems = useMemo<EmojiAutocompleteSuggestion[]>(() => {
-    if (!autocompleteMatch) return [];
-    const q = autocompleteMatch.query.toLowerCase();
-    const custom: EmojiAutocompleteSuggestion[] = spaceEmojis
-      .filter((e) => e.name.toLowerCase().includes(q))
-      .slice(0, 8)
-      .map((emoji) => ({ kind: 'custom', emoji }));
-    const standard: EmojiAutocompleteSuggestion[] = STANDARD_EMOJIS.filter(
-      (item) =>
-        item.shortcode.toLowerCase().includes(q) ||
-        item.keywords.some((kw) => kw.toLowerCase().includes(q)),
-    )
-      .slice(0, Math.max(0, 10 - custom.length))
-      .map((item) => ({ kind: 'standard', item }));
-    return [...custom, ...standard];
-  }, [autocompleteMatch, spaceEmojis]);
+  const removePendingFile = (id: string) => {
+    setPendingFilesByRoom((prev) => {
+      const current = prev[room] ?? [];
+      const target = current.find((item) => item.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      const next = current.filter((item) => item.id !== id);
+      return { ...prev, [room]: next };
+    });
+  };
+
+  const clearPendingFiles = () => {
+    setPendingFilesByRoom((prev) => {
+      const current = prev[room] ?? [];
+      for (const item of current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      return { ...prev, [room]: [] };
+    });
+  };
 
   useEffect(() => {
-    setAutocompleteIndex(0);
-  }, [autocompleteMatch?.query, autocompleteMatch?.start]);
-
-  const insertAtCursor = (snippet: string) => {
-    const input = inputRef.current;
-    const start = input?.selectionStart ?? chatInput.length;
-    const end = input?.selectionEnd ?? chatInput.length;
-    const next = `${chatInput.slice(0, start)}${snippet}${chatInput.slice(end)}`;
-    const nextCursor = start + snippet.length;
-    setChatInput(next.slice(0, 2000));
-    setCursorPos(Math.min(nextCursor, 2000));
-    requestAnimationFrame(() => {
-      input?.focus();
-      input?.setSelectionRange(nextCursor, nextCursor);
-    });
-  };
-
-  const applyAutocompleteItem = (item: EmojiAutocompleteSuggestion) => {
-    if (!autocompleteMatch) return;
-    const replacement =
-      item.kind === 'custom' ? `:${item.emoji.name}: ` : `${item.item.char} `;
-    if (item.kind === 'custom') {
-      recordRecentEmoji({
-        kind: 'custom',
-        id: item.emoji.id,
-        name: item.emoji.name,
-        spaceId: item.emoji.spaceId,
-      });
-    } else {
-      recordRecentEmoji({
-        kind: 'standard',
-        char: item.item.char,
-        shortcode: item.item.shortcode,
-      });
-    }
-    const next = `${chatInput.slice(0, autocompleteMatch.start)}${replacement}${chatInput.slice(autocompleteMatch.end)}`;
-    const nextCursor = autocompleteMatch.start + replacement.length;
-    setChatInput(next.slice(0, 2000));
-    setCursorPos(Math.min(nextCursor, 2000));
-    setAutocompleteDismissedAt(null);
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(nextCursor, nextCursor);
-    });
-  };
+    setFileError(null);
+    dragDepthRef.current = 0;
+    setDragOver(false);
+  }, [room]);
 
   useEffect(() => {
     return () => {
       if (voiceRecorderRef.current) {
         voiceRecorderRef.current.cancel();
         voiceRecorderRef.current = null;
+      }
+      for (const list of Object.values(pendingFilesRef.current)) {
+        for (const item of list) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
       }
     };
   }, []);
@@ -230,13 +216,45 @@ export function PartyChatPanel({
   };
 
   const cancelVoiceNoteRecording = () => {
-    voicePttAtRef.current = null;
     if (voiceRecorderRef.current) {
       voiceRecorderRef.current.cancel();
       voiceRecorderRef.current = null;
     }
     setVoiceNoteState('idle');
     setVoiceElapsedMs(0);
+  };
+
+  const hasDraggedFiles = (e: DragEvent<HTMLDivElement>): boolean =>
+    Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!activeSpace || !party?.connected || isUploadingFiles || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!activeSpace || !party?.connected || isUploadingFiles || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if (!activeSpace || !party?.connected || isUploadingFiles) return;
+    const files = extractFilesFromFileList(e.dataTransfer?.files);
+    if (files.length > 0) addPendingFiles(files);
   };
 
   const activeSpaceLiveStreams = (activeSpace?.worktrees ?? []).filter(
@@ -250,7 +268,24 @@ export function PartyChatPanel({
   }, [lastChatMessageId]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+    <div
+      className="relative flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragOver && (
+        <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-elevated)]/95 p-4 text-center">
+          <Paperclip className="size-6 text-[var(--accent)]" />
+          <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+            Отпустите файлы, чтобы прикрепить
+          </div>
+          <div className="text-[12px] text-[var(--text-muted)]">
+            До {MAX_PARTY_CHAT_ATTACHMENTS} файлов, максимум 10 МБ каждый
+          </div>
+        </div>
+      )}
       {/* Compact Party Chat Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]/80 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -395,155 +430,39 @@ export function PartyChatPanel({
                   {m.voiceNote && (
                     <VoiceNotePlayer spaceId={activeSpace.id} voiceNote={m.voiceNote} />
                   )}
+                  {m.attachments && m.attachments.length > 0 && (
+                    <PartyChatAttachments spaceId={activeSpace.id} attachments={m.attachments} />
+                  )}
                 </div>
               ))
             )}
             <div ref={chatBottomRef} />
           </div>
 
-          {voiceNoteState !== 'idle' ? (
-            <div className="shrink-0 border-t border-[var(--border-hairline)] p-2.5">
-              <VoiceRecordingBar
-                compact
-                mode={voiceNoteState === 'uploading' ? 'processing' : 'recording'}
-                elapsedMs={voiceElapsedMs}
-                maxDurationMs={MAX_VOICE_NOTE_DURATION_MS}
-                bars={voiceBars}
-                statusText="Отправка голосового…"
-                confirmLabel="Отправить"
-                confirmVariant="send"
-                onCancel={cancelVoiceNoteRecording}
-                onConfirm={() => void stopAndSendVoiceNote()}
-              />
-            </div>
-          ) : (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!chatInput.trim() || !party?.connected) return;
-                setEmojiPickerOpen(false);
-                void partySendChat(chatInput)
-                  .then(() =>
-                    setChatDrafts((prev) =>
-                      prev[room] === chatInput ? { ...prev, [room]: '' } : prev,
-                    ),
-                  )
-                  .catch((err) =>
-                    useAdeStore
-                      .getState()
-                      .setToast(formatUiError(err, { action: 'отправить сообщение в Пати' })),
-                  );
-              }}
-              className="relative flex shrink-0 gap-2 border-t border-[var(--border-hairline)] p-3"
-            >
-              {autocompleteItems.length > 0 && (
-                <PartyEmojiAutocomplete
-                  items={autocompleteItems}
-                  activeIndex={autocompleteIndex}
-                  onSelect={applyAutocompleteItem}
-                  onHoverIndex={setAutocompleteIndex}
-                />
-              )}
-              {emojiPickerOpen && (
-                <PartyEmojiPicker
-                  space={activeSpace}
-                  currentUserId={party?.user?.id ?? null}
-                  connected={Boolean(party?.connected)}
-                  onInsertText={(snippet) => insertAtCursor(snippet)}
-                  onClose={() => setEmojiPickerOpen(false)}
-                />
-              )}
-              <input
-                ref={inputRef}
-                type="text"
-                value={chatInput}
-                maxLength={2000}
-                onChange={(e) => {
-                  setChatInput(e.target.value);
-                  setCursorPos(e.target.selectionStart ?? e.target.value.length);
-                  setAutocompleteDismissedAt(null);
-                }}
-                onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? chatInput.length)}
-                onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? chatInput.length)}
-                onKeyDown={(e) => {
-                  if (autocompleteItems.length > 0) {
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setAutocompleteIndex((prev) => (prev + 1) % autocompleteItems.length);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setAutocompleteIndex(
-                        (prev) => (prev - 1 + autocompleteItems.length) % autocompleteItems.length,
-                      );
-                      return;
-                    }
-                    if (e.key === 'Enter' || e.key === 'Tab') {
-                      const picked = autocompleteItems[autocompleteIndex];
-                      if (picked) {
-                        e.preventDefault();
-                        applyAutocompleteItem(picked);
-                        return;
-                      }
-                    }
-                    if (e.key === 'Escape' && autocompleteMatch) {
-                      e.preventDefault();
-                      setAutocompleteDismissedAt(
-                        `${autocompleteMatch.start}:${autocompleteMatch.query}`,
-                      );
-                      return;
-                    }
-                  }
-                }}
-                placeholder={
-                  party?.connected ? `Написать в ${activeSpace.name}...` : 'Ожидание подключения…'
-                }
-                className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setEmojiPickerOpen((prev) => !prev)}
-                className={`${flatIconButton(emojiPickerOpen)} h-9 w-9 shrink-0`}
-                title="Смайлики"
-                aria-label="Смайлики"
-                aria-expanded={emojiPickerOpen}
-              >
-                <Smile className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                disabled={!party?.connected}
-                onPointerDown={(e) => {
-                  if (e.button !== 0) return;
-                  voicePttAtRef.current = Date.now();
-                  void startVoiceNoteRecording();
-                }}
-                onPointerUp={() => {
-                  if (voicePttAtRef.current !== null) {
-                    const heldMs = Date.now() - voicePttAtRef.current;
-                    voicePttAtRef.current = null;
-                    if (heldMs >= 280) {
-                      void stopAndSendVoiceNote();
-                    }
-                  }
-                }}
-                className={`${flatIconButton(false)} h-9 w-9 shrink-0`}
-                title="Записать голосовое сообщение (клик или удержание, до 60 сек)"
-                aria-label="Записать голосовое сообщение"
-              >
-                <Mic className="h-4 w-4" />
-              </button>
-              <button
-                type="submit"
-                disabled={!chatInput.trim() || !party?.connected}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
-                aria-label="Отправить сообщение"
-              >
-                <Send className="h-4 w-4" />
-              </button>
-            </form>
-          )}
+          <PartyChatComposer
+            space={activeSpace}
+            currentUserId={party?.user?.id ?? null}
+            spaceId={activeSpace.id}
+            spaceName={activeSpace.name}
+            connected={Boolean(party?.connected)}
+            chatInput={chatInput}
+            onChatInputChange={setChatInput}
+            pendingFiles={pendingFiles}
+            onAddFiles={addPendingFiles}
+            onRemoveFile={removePendingFile}
+            onClearFiles={clearPendingFiles}
+            fileError={fileError}
+            onDismissFileError={() => setFileError(null)}
+            onFileError={(msg) => setFileError(msg)}
+            onUploadingChange={setIsUploadingFiles}
+            voiceNoteState={voiceNoteState}
+            voiceElapsedMs={voiceElapsedMs}
+            voiceBars={voiceBars}
+            onStartVoiceRecording={() => void startVoiceNoteRecording()}
+            onStopVoiceRecording={() => void stopAndSendVoiceNote()}
+            onCancelVoiceRecording={cancelVoiceNoteRecording}
+            onSendText={(text) => partySendChat(text)}
+          />
         </>
       )}
     </div>

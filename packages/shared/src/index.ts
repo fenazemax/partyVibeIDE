@@ -818,12 +818,43 @@ export function canDeletePartyEmoji(
   return actorUserId === spaceOwnerId || actorUserId === emojiCreatorId;
 }
 
+export const MAX_PARTY_CHAT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_PARTY_CHAT_ATTACHMENTS = 5;
+export const DEFAULT_PARTY_FILE_TTL_MS = 5 * 24 * 60 * 60 * 1000; // 5 days
+export const DEFAULT_PARTY_SPACE_FILES_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MiB
+export const PARTY_CHAT_ATTACHMENT_EXPIRED_MESSAGE =
+  'Файл удалён (срок хранения 5 дней истёк)';
+
 export interface PartyVoiceNote {
   id: string;
   durationMs: number;
   mimeType: string;
   sizeBytes: number;
   waveform: number[];
+}
+
+export interface PartyChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+  expiresAt: number;
+  expired?: boolean;
+  textPreview?: string;
+}
+
+export interface PartyFileUploadProgressEvent {
+  uploadId: string;
+  spaceId: string;
+  fileName: string;
+  loadedBytes: number;
+  totalBytes: number;
+}
+
+export function isPartyChatImageMime(mimeType: string): boolean {
+  const clean = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(clean);
 }
 
 export interface PartyChatMessage {
@@ -834,6 +865,7 @@ export interface PartyChatMessage {
   authorColor: string;
   text: string;
   voiceNote?: PartyVoiceNote;
+  attachments?: PartyChatAttachment[];
   createdAt: number;
 }
 

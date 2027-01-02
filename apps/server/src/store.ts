@@ -22,6 +22,7 @@ import {
   type AssignableSpaceRole,
   type DiffFileSummary,
   type FriendRequestItem,
+  type PartyChatAttachment,
   type PartyChatMessage,
   type PartyEmoji,
   type PartyVoiceNote,
@@ -1083,11 +1084,13 @@ export class PartyServerStore {
     text: string,
     voiceNote?: PartyVoiceNote,
     onEvict?: (evicted: PartyChatMessage) => void,
+    attachments?: PartyChatAttachment[],
   ): PartyChatMessage | null {
     const space = this.db.spaces.find((s) => s.id === spaceId && s.memberIds.includes(authorId));
     const user = this.getUserById(authorId);
     const trimmed = text.trim();
-    if (!space || !user || (!trimmed && !voiceNote)) return null;
+    const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined;
+    if (!space || !user || (!trimmed && !voiceNote && !cleanAttachments)) return null;
 
     const msg: PartyChatMessage = {
       id: makeId('msg'),
@@ -1097,6 +1100,7 @@ export class PartyServerStore {
       authorColor: user.avatarColor,
       text: trimmed.slice(0, 2000),
       ...(voiceNote ? { voiceNote } : {}),
+      ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
       createdAt: Date.now(),
     };
     this.db.chatMessages.push(msg);
@@ -1242,6 +1246,57 @@ export class PartyServerStore {
     return { ok: true, emoji, memberIds: [...space.memberIds] };
   }
 
+  findChatAttachment(
+    spaceId: string,
+    fileId: string,
+  ): { message: PartyChatMessage; attachment: PartyChatAttachment } | null {
+    for (const m of this.db.chatMessages) {
+      if (m.spaceId !== spaceId || !m.attachments) continue;
+      const att = m.attachments.find((a) => a.id === fileId);
+      if (att) return { message: m, attachment: att };
+    }
+    return null;
+  }
+
+  getActiveChatFileIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const m of this.db.chatMessages) {
+      for (const att of m.attachments ?? []) {
+        if (!att.expired) ids.add(att.id);
+      }
+    }
+    return ids;
+  }
+
+  markChatAttachmentExpired(spaceId: string, fileId: string): boolean {
+    const found = this.findChatAttachment(spaceId, fileId);
+    if (!found || found.attachment.expired) return false;
+    found.attachment.expired = true;
+    delete found.attachment.textPreview;
+    this.save();
+    return true;
+  }
+
+  markExpiredChatAttachments(
+    now = Date.now(),
+    isMissingOnDisk?: (spaceId: string, fileId: string) => boolean,
+  ): number {
+    let changed = 0;
+    for (const m of this.db.chatMessages) {
+      if (!m.attachments?.length) continue;
+      for (const att of m.attachments) {
+        if (att.expired) continue;
+        if (now >= att.expiresAt || isMissingOnDisk?.(m.spaceId, att.id)) {
+          att.expired = true;
+          delete att.textPreview;
+          changed++;
+        }
+      }
+    }
+    if (changed > 0) this.save();
+    return changed;
+  }
+
   addSideComment(
     authorId: string,
     worktreeId: string,
@@ -1370,6 +1425,8 @@ export class PartyServerStore {
     watchersByWorktree: Map<string, Set<string>>,
     watcherActivityByUser?: Map<string, WatcherActivity>,
     streamByWorktree?: Map<string, StreamInfo>,
+    isChatFileAlive?: (spaceId: string, fileId: string, now: number) => boolean,
+    now = Date.now(),
   ) {
     const me = this.getUserById(userId);
     if (!me) return null;
@@ -1469,8 +1526,21 @@ export class PartyServerStore {
           .filter((m) => m.spaceId === s.id)
           .map((m) => {
             const author = this.getUserById(m.authorId);
+            const attachments = m.attachments?.map((att) => {
+              const expired = Boolean(
+                att.expired ||
+                  now >= att.expiresAt ||
+                  (isChatFileAlive && !isChatFileAlive(s.id, att.id, now)),
+              );
+              if (expired) {
+                const { textPreview: _dropPreview, ...rest } = att;
+                return { ...rest, expired: true };
+              }
+              return { ...att };
+            });
             return {
               ...m,
+              ...(attachments ? { attachments } : {}),
               authorHandle: author
                 ? this.getPublicHandle(author, viewerAnonymous)
                 : formatDisplayHandle(m.authorHandle, viewerAnonymous),
