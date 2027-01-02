@@ -76,8 +76,13 @@ import { OwnerChallengeBanner } from './ChallengeWheelWidget';
 import { CanvasToolPopover } from './CanvasToolPopover';
 import {
   ProviderModelPopover,
+  getAgentModelError,
   groupModelsIntoFamilies,
   resolveEffortForFamily,
+  setAgentLoadingModels,
+  setAgentModelError,
+  type ModelErrorsByAgent,
+  type ModelLoadingByAgent,
   type PopoverModelOption,
 } from './ProviderModelPopover';
 import { WorktreeTerminals, RemoteTerminalView } from './TerminalView';
@@ -315,9 +320,10 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const [modelsByAgent, setModelsByAgent] = useState<
     Partial<Record<AgentType, PopoverModelOption[]>>
   >({});
-  const [loadingModels, setLoadingModels] = useState(false);
-  const modelsRequest = useRef(0);
-  const [modelError, setModelError] = useState('');
+  const [loadingModelsByAgent, setLoadingModelsByAgent] = useState<ModelLoadingByAgent>({});
+  const modelsRequestByAgent = useRef<Partial<Record<AgentType, number>>>({});
+  const [modelErrorByAgent, setModelErrorByAgent] = useState<ModelErrorsByAgent>({});
+  const activeModelError = getAgentModelError(modelErrorByAgent, selectedAgent);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef<HTMLElement | null>(null);
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
@@ -399,32 +405,43 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const loadModels = useCallback(
     (agent: AgentType, forceRefresh = false) => {
       if (agent === 'pty') return;
-      const request = ++modelsRequest.current;
-      setModelError('');
-      setLoadingModels(true);
+      const request = (modelsRequestByAgent.current[agent] ?? 0) + 1;
+      modelsRequestByAgent.current[agent] = request;
+      setModelErrorByAgent((prev) => setAgentModelError(prev, agent, ''));
+      setLoadingModelsByAgent((prev) => setAgentLoadingModels(prev, agent, true));
       void window.partyvibe
         .fetchAgentModels(agent, forceRefresh, activeWorktreePath)
         .then((list) => {
-          if (request === modelsRequest.current && list.length > 0) {
+          if (modelsRequestByAgent.current[agent] === request && list.length > 0) {
             setModelsByAgent((prev) => ({ ...prev, [agent]: list }));
           }
         })
         .catch((err) => {
-          if (request === modelsRequest.current) {
-            setModelError(formatUiError(err, { action: 'загрузить список моделей' }));
+          if (modelsRequestByAgent.current[agent] === request) {
+            setModelErrorByAgent((prev) =>
+              setAgentModelError(
+                prev,
+                agent,
+                formatUiError(err, { action: 'загрузить список моделей' }),
+              ),
+            );
           }
         })
         .finally(() => {
-          if (request === modelsRequest.current) setLoadingModels(false);
+          if (modelsRequestByAgent.current[agent] === request) {
+            setLoadingModelsByAgent((prev) => setAgentLoadingModels(prev, agent, false));
+          }
         });
     },
     [activeWorktreePath],
   );
 
   useEffect(() => {
-    ++modelsRequest.current;
-    setModelError('');
-    setLoadingModels(false);
+    for (const key of Object.keys(modelsRequestByAgent.current) as AgentType[]) {
+      modelsRequestByAgent.current[key] = (modelsRequestByAgent.current[key] ?? 0) + 1;
+    }
+    setModelErrorByAgent({});
+    setLoadingModelsByAgent({});
     if (isTui || !agents.length || selectedAgent === 'pty' || !activeWorktreeId) return;
     if (selectedAgent === 'opencode') setModelsByAgent((prev) => ({ ...prev, opencode: undefined }));
     if (selectedAgent === 'opencode' || !modelsByAgentRef.current[selectedAgent]) {
@@ -1770,9 +1787,9 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
             }
             className="flex min-h-0 shrink-0 flex-col px-4 py-2.5"
           >
-            {modelError && !isSpectator && (
+            {activeModelError && !isSpectator && (
               <div role="alert" className="mb-2 shrink-0 text-xs break-words text-[var(--sem-warn)]">
-                {modelError}
+                {activeModelError}
               </div>
             )}
             <div
@@ -2023,8 +2040,8 @@ export function AgentWorkspace({ onOpenDiff }: { onOpenDiff?: () => void }) {
                       selectedEffort={selectedEffort}
                       isRunning={isRunning}
                       modelsByAgent={modelsByAgent}
-                      loadingModels={loadingModels}
-                      modelError={modelError}
+                      loadingModelsByAgent={loadingModelsByAgent}
+                      modelErrorByAgent={modelErrorByAgent}
                       onLoadModels={loadModels}
                       onCommitSelection={(agent, model, effort) => {
                         if (agent !== selectedAgent) {
