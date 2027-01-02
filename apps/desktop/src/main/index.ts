@@ -67,7 +67,7 @@ import {
 import { branchHealth } from '../daemon/branch-health';
 import type { OpenCodeSessionAction, ThreadTarget } from '../preload/collaboration';
 import { TITLEBAR_OVERLAY_HEIGHT } from '../preload/window-chrome';
-import { OpenCodeSessions } from '../daemon/opencode-sessions';
+import { formatOpenCodeModelSelection, OpenCodeSessions } from '../daemon/opencode-sessions';
 import { getAgentsUsage } from '../daemon/agent-usage-service';
 import {
   extractCliFilePaths,
@@ -996,12 +996,14 @@ function submitOpenCode(
   attachments?: SavedAttachment[],
   share?: ThreadTarget,
   contextTurns?: Array<{ role: 'user' | 'assistant'; text: string }>,
+  effort?: string,
 ) {
+  const effectiveModel = formatOpenCodeModelSelection(model, effort);
   // Keep the draft until OpenCode accepts this prompt. The live event feed
   // continues independently, but stop must wait for its final status.
   return new Promise<{ ok: boolean }>((resolve, reject) => {
     let submitted = false;
-    const run = openCode.run(chatId, cwd, prompt, model, (event) => {
+    const run = openCode.run(chatId, cwd, prompt, effectiveModel, (event) => {
       if (event.type === 'user_message') {
         submitted = true;
         resolve({ ok: true });
@@ -2216,6 +2218,7 @@ function registerIpcHandlers(): void {
           savedAttachments,
           share,
           effectiveContextTurns,
+          opts.effort,
         );
         const ocSessionId = stateStore.getState().openCodeSessions[opts.chatId];
         if (ocSessionId) {
@@ -3299,7 +3302,18 @@ app.whenReady().then(() => {
       opts.onEvent?.(enriched);
     };
     if (session.agentType === 'opencode') {
-      await submitOpenCode(session.worktreeId, session.id, cwd, prompt, emit, session.model);
+      await submitOpenCode(
+        session.worktreeId,
+        session.id,
+        cwd,
+        prompt,
+        emit,
+        session.model,
+        undefined,
+        undefined,
+        undefined,
+        session.effort,
+      );
       const ocSessionId = stateStore.getState().openCodeSessions[session.id];
       if (ocSessionId) sessionStore?.setAgentSession('opencode', session.id, ocSessionId, cwd);
       return;
@@ -3716,7 +3730,18 @@ app.whenReady().then(() => {
               if (existingOc?.sessionId && !stateStore.getState().openCodeSessions[sessionId]) {
                 stateStore.setOpenCodeSession(sessionId, existingOc.sessionId);
               }
-              await submitOpenCode(worktreeId, sessionId, cwd, prompt, emit, model, attachments, share);
+              await submitOpenCode(
+                worktreeId,
+                sessionId,
+                cwd,
+                prompt,
+                emit,
+                model,
+                attachments,
+                share,
+                undefined,
+                effort,
+              );
               const activeRun = nativeRuns.get(sessionId);
               if (activeRun) {
                 await activeRun.done;

@@ -278,6 +278,19 @@ async function activeSessions(client: OpenCodeClient, signal: AbortSignal) {
   return active;
 }
 
+export function formatOpenCodeModelSelection(
+  model?: string,
+  effort?: string,
+): string | undefined {
+  const trimmedModel = model?.trim();
+  if (!trimmedModel || trimmedModel === 'default') return undefined;
+  const trimmedEffort = effort?.trim();
+  if (trimmedEffort && !trimmedModel.includes('#')) {
+    return `${trimmedModel}#${trimmedEffort}`;
+  }
+  return trimmedModel;
+}
+
 export function modelRef(value: string): ModelRef {
   const [name, variant, extra] = value.trim().split('#');
   const slash = name.indexOf('/');

@@ -33,6 +33,11 @@ import { AgentError, type Effort, type RuntimeEvent, type ToolCallRecord, type T
 import type { UnifiedSessionStore } from '../daemon/session-store';
 import { providerMessage, TuiProvider } from './tui-provider';
 import { checkoutKey } from './tui-inspect';
+import {
+  buildTuiSelectCommand,
+  matchCatalogModelForLegacyBinding,
+  prepareImportedTuiBinding,
+} from './tui-select';
 import { isPathInside, terminatePtyAndWait } from '../daemon/process-utils';
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
@@ -80,7 +85,11 @@ interface Pane {
   term?: pty.IPty;
   channel?: TuiChannel;
   input: TuiInput;
-  state?: Pick<Extract<RuntimeEvent, { type: 'state' }>, 'active' | 'account' | 'model' | 'modelName' | 'effort' | 'theme'>;
+  state?: Pick<
+    Extract<RuntimeEvent, { type: 'state' }>,
+    'active' | 'account' | 'model' | 'modelName' | 'effort' | 'supportedEfforts' | 'theme'
+  >;
+  hydratedBindings: Set<string>;
   request?: AbortController;
   cwd: string;
   dirty: boolean;
@@ -233,7 +242,7 @@ export class TuiHost {
               cwd: resolvedTree.path,
               agentType,
               model: model && model !== 'default' ? model : undefined,
-              effort,
+              effort: effort || undefined,
               prompt,
               ...(savedAttachments.length > 0 ? { attachments: savedAttachments } : {}),
               signal: controller.signal,
@@ -258,7 +267,7 @@ export class TuiHost {
             await runCliTurn({
               agentType,
               model,
-              effort,
+              effort: effort || undefined,
               cwd: resolvedTree.path,
               prompt,
               ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
@@ -323,9 +332,9 @@ export class TuiHost {
         }
         if (msg.event.type === 'error') return this.reject(pane, msg.event.message);
         if (msg.event.type === 'state') {
-          const { active, account, model, modelName, effort, theme } = msg.event;
+          const { active, account, model, modelName, effort, supportedEfforts, theme, sessions } = msg.event;
           const isInitial = !pane.state;
-          pane.state = { active, account, model, modelName, effort, theme };
+          pane.state = { active, account, model, modelName, effort, supportedEfforts, theme };
           if (isInitial && pane.initialSessionId && pane.initialSessionId !== active) {
             const targetSessionId = pane.initialSessionId;
             pane.initialSessionId = undefined;
@@ -346,8 +355,18 @@ export class TuiHost {
                 account: cliAccountId(agentType),
                 model: 'default',
                 name: resolveCliModelName(agentType, 'default'),
+                supportedEfforts: [],
               },
             });
+          } else if (
+            account &&
+            isCliAccount(account) &&
+            model &&
+            model !== 'default' &&
+            supportedEfforts === undefined &&
+            !sessions.some((s) => s.id === active && s.busy)
+          ) {
+            void this.hydrateLegacyBindingEfforts(msg.client, pane, active, account, model);
           }
           this.syncTuiStateToUnifiedStore(pane, msg.event);
         } else if (
@@ -476,19 +495,14 @@ export class TuiHost {
     }
     if (input.type === 'select') {
       try {
-        const { account, model, effort } = input;
-        if (typeof account !== 'string' || typeof model !== 'string') throw new AgentError('Invalid model.');
-        const agentType = parseCliAgentType(account);
-        const name = agentType
-          ? resolveCliModelName(agentType, model)
-          : this.provider.select(account, model);
+        const provider = this.provider;
         input = {
-          type: 'select',
-          session: input.session,
-          account,
-          model,
-          name,
-          ...(effort !== undefined ? { effort } : {}),
+          ...buildTuiSelectCommand(input, (account, model) => {
+            const agentType = parseCliAgentType(account);
+            return agentType
+              ? resolveCliModelName(agentType, model)
+              : provider.select(account, model);
+          }),
         };
       } catch (error) {
         return this.reject(pane, providerMessage(error));
@@ -760,6 +774,56 @@ export class TuiHost {
     }
   }
 
+  private async hydrateLegacyBindingEfforts(
+    client: string,
+    pane: Pane,
+    session: string,
+    account: string,
+    model: string,
+  ): Promise<void> {
+    const key = `${session}\0${account}\0${model}`;
+    if (pane.hydratedBindings.has(key)) return;
+    pane.hydratedBindings.add(key);
+    const agentType = parseCliAgentType(account);
+    if (!agentType) return;
+    try {
+      const catalog = await listCliModels(agentType, {
+        openCodeModels:
+          agentType === 'opencode' && this.openCodeModels
+            ? () => this.openCodeModels!(pane.cwd)
+            : undefined,
+      });
+      if (this.panes.get(client) !== pane) return;
+      if (pane.request) return;
+      if (
+        !pane.state ||
+        pane.state.active !== session ||
+        pane.state.account !== account ||
+        pane.state.model !== model ||
+        pane.state.supportedEfforts !== undefined
+      ) {
+        return;
+      }
+      const matched = matchCatalogModelForLegacyBinding(catalog.models, agentType, model);
+      if (!matched) return;
+      const supportedEfforts = matched.model.efforts ?? [];
+      this.post({
+        type: 'hydrate-efforts',
+        client,
+        session,
+        account,
+        model,
+        nextModel: matched.model.slug,
+        modelName: resolveCliModelName(agentType, matched.model.slug),
+        ...(matched.extractedEffort ? { effort: matched.extractedEffort } : {}),
+        supportedEfforts,
+        ...(matched.model.defaultEffort ? { defaultEffort: matched.model.defaultEffort } : {}),
+      });
+    } catch {
+      // Best-effort background hydration; user can still re-select via /models.
+    }
+  }
+
   selectAgent(id: string, agentType: AgentType): void {
     const pane = this.panes.get(id);
     if (!pane || !pane.state || agentType === 'pty') return;
@@ -774,6 +838,7 @@ export class TuiHost {
         account,
         model: 'default',
         name: resolveCliModelName(agentType, 'default'),
+        supportedEfforts: [],
       },
     });
   }
@@ -810,7 +875,7 @@ export class TuiHost {
         title: nextTitle,
         ...(parsedAgent ? { agentType: parsedAgent } : {}),
         ...(state.model && state.model !== 'default' ? { model: state.model } : {}),
-        ...(state.effort ? { effort: state.effort } : {}),
+        ...(state.effort !== undefined ? { effort: state.effort } : {}),
       });
     }
     // Sync native ChatGPT messages into unified store so handoff to ChatUI preserves full history.
@@ -870,18 +935,17 @@ export class TuiHost {
     if (!record || record.worktreeId !== pane.tree) return false;
     const turns = this.bridge.sessionStore.getConversationTurns(sessionId, 80);
     const agentType = record.agentType !== 'pty' ? record.agentType : 'agy';
-    const model = record.model || 'default';
+    const binding = prepareImportedTuiBinding({
+      agentType,
+      model: record.model,
+      effort: record.effort,
+    });
     this.post({
       type: 'import-session',
       client,
       id: record.id,
       title: record.title,
-      binding: {
-        account: cliAccountId(agentType),
-        model,
-        modelName: resolveCliModelName(agentType, model),
-        effort: record.effort ?? 'medium',
-      },
+      binding,
       messages: turns.map((t) => ({ role: t.role, text: t.text })),
     });
     return true;
@@ -920,6 +984,7 @@ export class TuiHost {
       tree: worktreeId,
       cwd,
       dirty: false,
+      hydratedBindings: new Set(),
       initialAgent: agentType && agentType !== 'pty' ? agentType : undefined,
       initialSessionId,
       shared: Boolean(shareWithParty),
