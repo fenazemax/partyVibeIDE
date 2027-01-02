@@ -28,7 +28,12 @@ import {
   type ProjectRecord,
   type UnifiedSessionRecord,
 } from '@partyvibe/shared';
-import { createIssueWorktree, isGitLockError } from '../src/daemon/git-service.ts';
+import {
+  createIssueWorktree,
+  formatGitErrorOutput,
+  isGitLockError,
+  pushWorktreeBranch,
+} from '../src/daemon/git-service.ts';
 import { GitHubClient } from '../src/daemon/github-client.ts';
 import {
   GitHubIssueWatcher,
@@ -1781,4 +1786,329 @@ test('GitHubIssueWatcher fails immediately on bare waiting_input without questio
   assert.match(comment, /Агенту нужен ответ/);
   assert.match(comment, /Уточните, пожалуйста, нужно ли менять API\./);
   assert.doesNotMatch(comment, /Превышен таймаут/);
+});
+
+test('pushWorktreeBranch preserves sanitized stdout+stderr tail on hook failure and supports noVerify (#207)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'partyvibe-push-hook-'));
+  const remoteDir = join(root, 'origin.git');
+  const repoDir = join(root, 'repo');
+  const hooksDir = join(root, 'githooks');
+  const secretToken = 'ghp_HOOKSECRETTOKEN1234567890ABCDEF';
+
+  try {
+    execFileSync('git', ['init', '--bare', remoteDir], { stdio: 'ignore' });
+    execFileSync('git', ['init', '-b', 'dev', repoDir], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+    execFileSync('git', ['remote', 'add', 'origin', remoteDir], { cwd: repoDir });
+
+    writeFileSync(join(repoDir, 'README.md'), 'init\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+    execFileSync('git', ['push', '-u', 'origin', 'dev'], { cwd: repoDir, stdio: 'ignore' });
+
+    const branch = 'agent/207-hook-test';
+    execFileSync('git', ['checkout', '-b', branch], { cwd: repoDir, stdio: 'ignore' });
+    writeFileSync(join(repoDir, 'change.txt'), 'updated\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'feat: test change'], { cwd: repoDir });
+
+    mkdirSync(hooksDir, { recursive: true });
+    const hookScript = [
+      '#!/bin/sh',
+      'i=0',
+      'while [ "$i" -lt 80 ]; do',
+      '  echo "passing-noise-line-$i 0123456789abcdefghijklmnopqrstuvwxyz"',
+      '  i=$((i + 1))',
+      'done',
+      `echo "FAIL_HOOK_STDOUT_MARKER token=${secretToken}"`,
+      'echo "FAIL_HOOK_STDERR_MARKER: tar: Cannot connect to C: resolve failed" >&2',
+      'exit 1',
+      '',
+    ].join('\n');
+    writeFileSync(join(hooksDir, 'pre-push'), hookScript, { encoding: 'utf8', mode: 0o755 });
+    execFileSync('git', ['config', 'core.hooksPath', hooksDir.replace(/\\/g, '/')], {
+      cwd: repoDir,
+    });
+
+    let pushErr: Error | null = null;
+    try {
+      await pushWorktreeBranch(repoDir, branch, secretToken);
+    } catch (err) {
+      pushErr = err instanceof Error ? err : new Error(String(err));
+    }
+
+    assert.ok(pushErr, 'pushWorktreeBranch should reject when pre-push hook fails');
+    assert.match(pushErr.message, /FAIL_HOOK_STDOUT_MARKER/);
+    assert.match(pushErr.message, /FAIL_HOOK_STDERR_MARKER/);
+    assert.match(pushErr.message, /failed to push some refs/i);
+    assert.doesNotMatch(pushErr.message, new RegExp(secretToken));
+    assert.match(pushErr.message, /\[REDACTED_GITHUB_TOKEN\]/);
+    assert.ok(pushErr.message.length <= 2000, `expected bounded error length, got ${pushErr.message.length}`);
+    assert.doesNotMatch(pushErr.message, /passing-noise-line-0\b/);
+
+    await pushWorktreeBranch(repoDir, branch, secretToken, { noVerify: true });
+
+    const remoteRef = execFileSync('git', ['rev-parse', '--verify', `refs/heads/${branch}`], {
+      cwd: remoteDir,
+      encoding: 'utf8',
+    }).trim();
+    assert.ok(remoteRef.length >= 7, 'branch must be pushed to origin when noVerify is true');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('formatGitErrorOutput combines stdout+stderr, keeps tail, redacts tokens, and falls back (#207)', () => {
+  const token = 'ghp_FORMATTOKEN1234567890123456789';
+  assert.equal(
+    formatGitErrorOutput('stdout-info', 'stderr-info', 'fallback'),
+    'stdout-info\nstderr-info',
+  );
+  assert.equal(formatGitErrorOutput('', '', 'fallback-msg'), 'fallback-msg');
+  assert.equal(formatGitErrorOutput('same-line', 'same-line', 'fallback'), 'same-line');
+
+  const noisy = `VERY_FIRST_HEAD_LINE\n${'filler-line\n'.repeat(80)}tail-cause token=${token}`;
+  const formatted = formatGitErrorOutput(noisy, 'error: failed to push some refs', 'fallback', {
+    githubToken: token,
+    maxChars: 240,
+  });
+  assert.ok(formatted.length <= 240);
+  assert.match(formatted, /tail-cause/);
+  assert.match(formatted, /failed to push some refs/);
+  assert.doesNotMatch(formatted, new RegExp(token));
+  assert.match(formatted, /\[REDACTED_GITHUB_TOKEN\]/);
+  assert.doesNotMatch(formatted, /VERY_FIRST_HEAD_LINE/);
+});
+
+test('watcher settings default runGitHooksOnPush to false and respect toggle (#207)', () => {
+  assert.equal(DEFAULT_GITHUB_WATCHER_SETTINGS.runGitHooksOnPush, false);
+  assert.equal(normalizeGitHubWatcherSettings({}).runGitHooksOnPush, false);
+  assert.equal(normalizeGitHubWatcherSettings({ runGitHooksOnPush: true }).runGitHooksOnPush, true);
+});
+
+test('GitHubIssueWatcher passes noVerify according to runGitHooksOnPush setting (#207)', async () => {
+  const runWithHooksSetting = async (issueNumber: number, runGitHooksOnPush: boolean) => {
+    const issue = makeIssue({ number: issueNumber, labels: ['agent:agy'] });
+    const fakeGh = makeFakeGitHubApi([issue]);
+    const pushCalls: Array<{ branch: string; opts?: { noVerify?: boolean } }> = [];
+
+    const settings = makeWatcherTestSettings({ runGitHooksOnPush });
+
+    const watcher = new GitHubIssueWatcher({
+      github: fakeGh.api,
+      getToken: () => 'ghp_123456789012345678901234567890',
+      getSettings: () => settings,
+      getProjects: () => [makeWatcherTestProject()],
+      loadTasks: () => [],
+      saveTasks: () => {},
+      isAgentAvailable: async () => true,
+      fetchAgentModels: async () => [],
+      createIssueWorktree: async (_repoPath, opts) => ({
+        path: `/worktrees/agent-${issueNumber}`,
+        branch: opts.branchName,
+        reused: false,
+      }),
+      getWorktreeChangeState: async () => ({
+        aheadCommits: 1,
+        uncommittedSafeFiles: [],
+        skippedSecretFiles: [],
+      }),
+      commitSafeWorktreeChanges: async () => null,
+      pushWorktreeBranch: async (_wt, branch, _token, opts) => {
+        pushCalls.push({ branch, opts });
+      },
+      hasAgentsMd: () => false,
+      createSession: ({ worktreeId, title, agentType }): UnifiedSessionRecord => ({
+        id: `sess-${issueNumber}`,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        threadId: `sess-${issueNumber}`,
+        handoffGroupId: `sess-${issueNumber}`,
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+      runSessionTurn: async ({ onEvent }) => {
+        onEvent({ id: 'e1', ts: 2, type: 'status', state: 'idle' });
+      },
+      stopSessionTurn: async () => {},
+    });
+
+    await watcher.pollOnce();
+    await watcher.waitForActiveRuns();
+    return pushCalls;
+  };
+
+  const defaultCalls = await runWithHooksSetting(403, false);
+  assert.equal(defaultCalls.length, 1);
+  assert.deepEqual(defaultCalls[0]?.opts, { noVerify: true });
+
+  const hooksOnCalls = await runWithHooksSetting(404, true);
+  assert.equal(hooksOnCalls.length, 1);
+  assert.deepEqual(hooksOnCalls[0]?.opts, { noVerify: false });
+});
+
+test('GitHubIssueWatcher separates push failure from agent failure and retries push+PR without re-running agent (#207)', async () => {
+  const secretToken = 'ghp_PUSHFAILTOKEN1234567890ABCDEFG';
+  const issue = makeIssue({ number: 207, title: 'Fix push error reporting', labels: ['agent:agy'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  const wtPath = '/worktrees/agent-207-fix-push';
+  let agentTurns = 0;
+  let sessionCreates = 0;
+  let pushAttempts = 0;
+  let persistedTasks: GitHubWatcherTaskRecord[] = [];
+  const settings = makeWatcherTestSettings();
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => secretToken,
+    getSettings: () => settings,
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => persistedTasks,
+    saveTasks: (tasks) => {
+      persistedTasks = tasks;
+    },
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: wtPath,
+      branch: opts.branchName,
+      reused: Boolean(opts.reuseExisting),
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {
+      pushAttempts += 1;
+      if (pushAttempts === 1) {
+        throw new Error(
+          `✖ ensureRuntimeDownloaded failed (token=${secretToken})\nerror: failed to push some refs`,
+        );
+      }
+    },
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType }): UnifiedSessionRecord => {
+      sessionCreates += 1;
+      return {
+        id: `sess-207-${sessionCreates}`,
+        worktreeId,
+        mode: 'chat',
+        title,
+        agentType,
+        threadId: `sess-207-${sessionCreates}`,
+        handoffGroupId: `sess-207-${sessionCreates}`,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+    },
+    runSessionTurn: async ({ onEvent }) => {
+      agentTurns += 1;
+      onEvent({ id: 'ev-idle', ts: 2, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+
+  assert.equal(agentTurns, 1);
+  assert.equal(pushAttempts, 1);
+  assert.equal(fakeGh.createdPrs.length, 0);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.ok(!issue.labels.includes(GITHUB_WATCHER_LABELS.IN_PROGRESS));
+
+  const failComment = fakeGh.postedComments.at(-1)?.body ?? '';
+  assert.doesNotMatch(failComment, /Ошибка выполнения агентом/);
+  assert.match(failComment, /завершил работу, но не удалось запушить ветку/);
+  assert.match(failComment, /agent\/207-fix-push-error-reporting/);
+  assert.match(failComment, /ensureRuntimeDownloaded failed/);
+  assert.match(failComment, new RegExp(wtPath.replace(/\//g, '\\/')));
+  assert.doesNotMatch(failComment, new RegExp(secretToken));
+  assert.match(failComment, /\[REDACTED_GITHUB_TOKEN\]/);
+
+  const failedTask = watcher.getSnapshot().tasks[0];
+  assert.equal(failedTask?.status, 'failed');
+  assert.equal(failedTask?.failedStage, 'push');
+  assert.equal(failedTask?.worktreePath, wtPath);
+
+  await watcher.retryTask(failedTask!.id);
+  await watcher.waitForActiveRuns();
+
+  assert.equal(agentTurns, 1, 'retry after push failure must not re-run agent');
+  assert.equal(sessionCreates, 1, 'retry after push failure must not create a new agent session');
+  assert.equal(pushAttempts, 2);
+  assert.equal(fakeGh.createdPrs.length, 1);
+  assert.ok(issue.labels.includes(GITHUB_WATCHER_LABELS.DONE));
+  assert.ok(!issue.labels.includes(GITHUB_WATCHER_LABELS.FAILED));
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
+  assert.equal(watcher.getSnapshot().tasks[0]?.failedStage, undefined);
+});
+
+test('GitHubIssueWatcher retry after push failure falls back to running agent if worktree was removed (#207)', async () => {
+  const issue = makeIssue({ number: 208, title: 'Deleted worktree retry', labels: ['agent:agy'] });
+  const fakeGh = makeFakeGitHubApi([issue]);
+  let agentTurns = 0;
+  let pushAttempts = 0;
+  let worktreeRemoved = false;
+
+  const watcher = new GitHubIssueWatcher({
+    github: fakeGh.api,
+    getToken: () => 'ghp_123456789012345678901234567890',
+    getSettings: () => makeWatcherTestSettings(),
+    getProjects: () => [makeWatcherTestProject()],
+    loadTasks: () => [],
+    saveTasks: () => {},
+    isAgentAvailable: async () => true,
+    fetchAgentModels: async () => [],
+    createIssueWorktree: async (_repoPath, opts) => ({
+      path: worktreeRemoved ? '/worktrees/agent-208-fresh' : '/worktrees/agent-208',
+      branch: opts.branchName,
+      reused: Boolean(opts.reuseExisting && !worktreeRemoved),
+    }),
+    getWorktreeChangeState: async () => ({
+      aheadCommits: 1,
+      uncommittedSafeFiles: [],
+      skippedSecretFiles: [],
+    }),
+    commitSafeWorktreeChanges: async () => null,
+    pushWorktreeBranch: async () => {
+      pushAttempts += 1;
+      if (pushAttempts === 1) throw new Error('hook rejected push');
+    },
+    hasAgentsMd: () => false,
+    createSession: ({ worktreeId, title, agentType }): UnifiedSessionRecord => ({
+      id: `sess-208-${agentTurns + 1}`,
+      worktreeId,
+      mode: 'chat',
+      title,
+      agentType,
+      threadId: `sess-208-${agentTurns + 1}`,
+      handoffGroupId: `sess-208-${agentTurns + 1}`,
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    runSessionTurn: async ({ onEvent }) => {
+      agentTurns += 1;
+      onEvent({ id: `ev-idle-${agentTurns}`, ts: 2, type: 'status', state: 'idle' });
+    },
+    stopSessionTurn: async () => {},
+  });
+
+  await watcher.pollOnce();
+  await watcher.waitForActiveRuns();
+  assert.equal(watcher.getSnapshot().tasks[0]?.failedStage, 'push');
+  assert.equal(agentTurns, 1);
+
+  worktreeRemoved = true;
+  await watcher.retryTask(watcher.getSnapshot().tasks[0]!.id);
+  await watcher.waitForActiveRuns();
+
+  assert.equal(agentTurns, 2, 'must re-run agent when saved worktree no longer exists');
+  assert.equal(watcher.getSnapshot().tasks[0]?.status, 'done');
+  assert.equal(fakeGh.createdPrs.length, 1);
 });

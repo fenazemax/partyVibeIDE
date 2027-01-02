@@ -484,6 +484,16 @@ export function GitHubWatcherSettingsSection() {
           <span>Открывать Pull Request как Draft</span>
         </label>
 
+        <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+          <input
+            type="checkbox"
+            checked={settings.runGitHooksOnPush}
+            onChange={(e) => void applyPatch({ runGitHooksOnPush: e.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          <span>Запускать git-хуки при пуше</span>
+        </label>
+
         <div className="space-y-1">
           <label className="block text-[11px] font-medium text-[var(--text-muted)]">
             Доверенные логины комментаторов (помимо OWNER/MEMBER/COLLABORATOR, через запятую)
@@ -833,6 +843,11 @@ export function GitHubWatcherSettingsSection() {
           <div className="divide-y divide-[var(--border-hairline)] border-y border-[var(--border-hairline)]">
             {snapshot.tasks.slice(0, 15).map((task) => {
               const busy = busyTaskId === task.id;
+              const isPublishRetry =
+                task.status === 'failed' &&
+                (task.failedStage === 'commit' ||
+                  task.failedStage === 'push' ||
+                  task.failedStage === 'pr');
               return (
                 <div key={task.id} className="space-y-1.5 py-2.5">
                   <div className="flex items-start justify-between gap-2">
@@ -868,7 +883,7 @@ export function GitHubWatcherSettingsSection() {
                           className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                         >
                           <RotateCcw className="size-3" />
-                          <span>Перезапустить</span>
+                          <span>{isPublishRetry ? 'Повторить пуш' : 'Перезапустить'}</span>
                         </button>
                       )}
                       {task.status === 'interrupted' && (
